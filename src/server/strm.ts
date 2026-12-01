@@ -1336,3 +1336,395 @@ export async function sync115LibraryToStrmReal(params: {
     msg: `STRM 同步完成：扫描 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，新增或更新 ${createdOrUpdated} 个，已有跳过 ${skipped} 个${extraStr}${safetyGuardMsg}`,
   };
 }
+
+export interface ParsedLocalEpisodeKey {
+  season: number;
+  episode: number;
+  key: string;
+  isSpecial: boolean;
+}
+
+/**
+ * Extracts a canonical deduplication key (e.g. `S01E05`, `S00E01`) from a media / .strm filename
+ * plus optional parent directory hint (e.g. `Season 01`, `Season 00`).
+ */
+export function extractEpisodeKeyFromMediaName(
+  fileName: string,
+  parentDirName = ''
+): ParsedLocalEpisodeKey | null {
+  const base = String(fileName || '')
+    .replace(/\.strm$/i, '')
+    .replace(VIDEO_EXT_RE, '')
+    .trim();
+  if (!base) return null;
+
+  // Infer season from parent directory if present (e.g. "Season 00", "Season 02", "Specials")
+  let parentSeason: number | null = null;
+  if (parentDirName) {
+    if (/^(?:specials|ova|oad|sp|特典|特别篇)$/i.test(parentDirName.trim())) {
+      parentSeason = 0;
+    } else {
+      const pm = parentDirName.match(/(?:season|s)\s*0*(\d{1,2})\b/i) || parentDirName.match(/第\s*0*(\d{1,2})\s*季/);
+      if (pm) parentSeason = Number(pm[1]);
+    }
+  }
+
+  // 1. Standard SxxExx (supports 1..4 digit episode numbers for long-running anime)
+  const seMatch = base.match(/\bS0*(\d{1,2})\s*[._ -]*E(?:P)?0*(\d{1,4})\b/i);
+  if (seMatch) {
+    const season = Number(seMatch[1]);
+    const episode = Number(seMatch[2]);
+    if (Number.isFinite(season) && Number.isFinite(episode)) {
+      const key = `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+      return { season, episode, key, isSpecial: season === 0 };
+    }
+  }
+
+  // 2. Explicit EPxx / E01 / 第XX集 / 第XX话
+  const epMatch =
+    base.match(/(?:^|[\s._\-[（(])E(?:P)?0*(\d{1,4})(?:$|[\s._\-\])）])/i) ||
+    base.match(/第\s*0*(\d{1,4})\s*[集话話]/);
+  if (epMatch) {
+    const season = parentSeason !== null ? parentSeason : 1;
+    const episode = Number(epMatch[1]);
+    if (Number.isFinite(episode) && episode > 0) {
+      const key = `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+      return { season, episode, key, isSpecial: season === 0 };
+    }
+  }
+
+  // 3. Fallback bracketed/trailing episode number (excluding 4-digit years like 2024 or resolutions like 1080/2160)
+  const cleanedForNum = base
+    .replace(/\{tmdb-\d+\}/gi, ' ')
+    .replace(/\b(?:19\d{2}|20\d{2}|2160|1080|720|480|264|265)\b/gi, ' ');
+  const looseMatch = cleanedForNum.match(/(?:^|[\s._\-–—\[【(（])0*(\d{1,4})(?:$|[\s._\-–—\]】)）])/);
+  if (looseMatch) {
+    const season = parentSeason !== null ? parentSeason : 1;
+    const episode = Number(looseMatch[1]);
+    if (Number.isFinite(episode) && episode > 0 && episode < 2000) {
+      const key = `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+      return { season, episode, key, isSpecial: season === 0 };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes a deterministic media quality score from filename tags so duplicate-skipping
+ * never blocks genuine quality upgrades (e.g. 1080P WEB-DL -> 4K HDR REMUX).
+ */
+export function computeSimpleQualityRank(fileName: string): number {
+  const s = String(fileName || '');
+  let score = 0;
+  if (/2160p|4k|uhd/i.test(s)) score += 400;
+  else if (/1080p|fhd/i.test(s)) score += 200;
+  else if (/720p/i.test(s)) score += 100;
+
+  if (/remux/i.test(s)) score += 180;
+  else if (/blu-?ray|bdrip|bdmv/i.test(s)) score += 140;
+  else if (/web-?dl/i.test(s)) score += 90;
+  else if (/webrip/i.test(s)) score += 70;
+  else if (/hdtv/i.test(s)) score += 40;
+
+  if (/dv|dovi|dolby\.?vision|杜比视界/i.test(s)) score += 40;
+  if (/hdr10\+|hdr10|hdr|hlg/i.test(s)) score += 25;
+  if (/atmos|truehd|dts-?hd|ma\.?7\.1|dts-?x/i.test(s)) score += 20;
+  if (/60fps|120fps|高帧率/i.test(s)) score += 15;
+  return score;
+}
+
+/**
+ * Lists already-archived episode keys (or `__MOVIE__`) and their best quality rank
+ * inside a specific relative target directory under `strmRoot`.
+ */
+export function listExistingLocalEpisodeRanks(
+  strmRoot: string,
+  relativeSegments: string[],
+  mediaType: 'movie' | 'tv'
+): Map<string, number> {
+  const map = new Map<string, number>();
+  const rootResolved = getStrmRootResolved(strmRoot);
+  if (!fs.existsSync(rootResolved)) return map;
+  const safeSegments = relativeSegments.filter((s) => s.trim() !== '').map(sanitizeFsSegment);
+  const targetDir = path.resolve(rootResolved, ...safeSegments);
+  if (!targetDir.startsWith(rootResolved + path.sep) || !fs.existsSync(targetDir)) {
+    return map;
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(targetDir, { withFileTypes: true });
+  } catch {
+    return map;
+  }
+
+  const parentDirName = safeSegments[safeSegments.length - 1] || '';
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const isMedia = ent.name.toLowerCase().endsWith('.strm') || VIDEO_EXT_RE.test(ent.name);
+    if (!isMedia) continue;
+    const rank = computeSimpleQualityRank(ent.name);
+    if (mediaType === 'movie') {
+      const prev = map.get('__MOVIE__');
+      if (prev === undefined || rank > prev) map.set('__MOVIE__', rank);
+    } else {
+      const parsed = extractEpisodeKeyFromMediaName(ent.name, parentDirName);
+      const key = parsed
+        ? parsed.key
+        : `RAW:${ent.name.replace(/\.strm$/i, '').replace(VIDEO_EXT_RE, '').toLowerCase()}`;
+      const prev = map.get(key);
+      if (prev === undefined || rank > prev) map.set(key, rank);
+    }
+  }
+  return map;
+}
+
+function normalizeFolderMatchKey(raw: string): string {
+  return String(raw || '')
+    .replace(/\{tmdb-\d+\}/gi, '')
+    .replace(/\[tmdb-\d+\]/gi, '')
+    .replace(/\(\d{4}\)/g, '')
+    .toLowerCase()
+    .replace(/[\s._\-:：·,，!！?？'"“”‘’()（）\[\]【】]/g, '');
+}
+
+export interface LocalShowArchiveCount {
+  foundDir: boolean;
+  regularCount: number;
+  specialCount: number;
+  totalFiles: number;
+  regularKeys: string[];
+  specialKeys: string[];
+  matchedDirs: string[];
+}
+
+/**
+ * Counts real, deduplicated archived episodes (`.strm` or local media files) for a show/movie
+ * under `strmRoot`, excluding temporary instant-ingest directories (e.g. `_temp`).
+ * Regular seasons (`S01+`) count toward `regularCount`; `Season 00 / S00` count toward `specialCount`.
+ */
+export function countLocalArchivedEpisodesForShow(params: {
+  strmRoot: string;
+  tmdbId?: number;
+  title: string;
+  official?: string;
+  year?: string;
+  mediaType: 'movie' | 'tv';
+  skipTopDirs?: string[];
+}): LocalShowArchiveCount {
+  const empty: LocalShowArchiveCount = {
+    foundDir: false,
+    regularCount: 0,
+    specialCount: 0,
+    totalFiles: 0,
+    regularKeys: [],
+    specialKeys: [],
+    matchedDirs: [],
+  };
+
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) return empty;
+
+  const skipSet = new Set(
+    (params.skipTopDirs && params.skipTopDirs.length > 0 ? params.skipTopDirs : ['_temp']).map((s) =>
+      sanitizeFsSegment(s).toLowerCase()
+    )
+  );
+  const tmdbTags =
+    params.tmdbId && params.tmdbId > 0
+      ? [
+          `{tmdb-${params.tmdbId}}`,
+          `[tmdb-${params.tmdbId}]`,
+          `[tmdbid=${params.tmdbId}]`,
+          `{tmdbid=${params.tmdbId}}`,
+        ]
+      : [];
+  const candidateNormNames = new Set<string>();
+  const addNorm = (s?: string) => {
+    const n = normalizeFolderMatchKey(s || '');
+    if (n && n.length >= 2) candidateNormNames.add(n);
+  };
+  addNorm(params.official);
+  addNorm(params.title);
+
+  const tmdbMatchedDirs: string[] = [];
+  const nameMatchedDirs: string[] = [];
+
+  const findShowDirs = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (depth === 0 && skipSet.has(ent.name.toLowerCase())) continue;
+      const full = path.join(dir, ent.name);
+      const lower = ent.name.toLowerCase();
+      if (tmdbTags.some((tag) => lower.includes(tag))) {
+        tmdbMatchedDirs.push(full);
+        continue;
+      }
+      // Fallback name match only on directories that don't carry a different tmdb tag
+      const hasOtherTmdb = /[\[{]tmdb(?:id)?[-=]\d+[\]}]/i.test(ent.name);
+      if (!hasOtherTmdb && depth >= 1) {
+        const normDir = normalizeFolderMatchKey(ent.name);
+        if (normDir && candidateNormNames.has(normDir)) {
+          nameMatchedDirs.push(full);
+          continue;
+        }
+      }
+      findShowDirs(full, depth + 1);
+    }
+  };
+
+  findShowDirs(rootResolved, 0);
+  const matchedDirs = tmdbMatchedDirs.length > 0 ? tmdbMatchedDirs : nameMatchedDirs;
+  if (matchedDirs.length === 0) return empty;
+
+  const regularSet = new Set<string>();
+  const specialSet = new Set<string>();
+  let totalFiles = 0;
+
+  const walkShowDir = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const parentName = path.basename(dir);
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walkShowDir(full, depth + 1);
+      } else if (ent.isFile()) {
+        const isMedia = ent.name.toLowerCase().endsWith('.strm') || VIDEO_EXT_RE.test(ent.name);
+        if (!isMedia) continue;
+        totalFiles += 1;
+        if (params.mediaType === 'movie') {
+          regularSet.add('MOVIE');
+        } else {
+          const parsed = extractEpisodeKeyFromMediaName(ent.name, parentName);
+          if (parsed) {
+            if (parsed.isSpecial) specialSet.add(parsed.key);
+            else regularSet.add(parsed.key);
+          } else {
+            const isSpecialDir = /^(?:season\s*0*0|specials|ova|oad|sp|特典|特别篇)$/i.test(parentName.trim());
+            const stem = ent.name.replace(/\.strm$/i, '').replace(VIDEO_EXT_RE, '').toLowerCase();
+            if (isSpecialDir) specialSet.add(`RAW:${stem}`);
+            else regularSet.add(`RAW:${stem}`);
+          }
+        }
+      }
+    }
+  };
+
+  for (const d of matchedDirs) {
+    walkShowDir(d, 0);
+  }
+
+  return {
+    foundDir: true,
+    regularCount: regularSet.size,
+    specialCount: specialSet.size,
+    totalFiles,
+    regularKeys: Array.from(regularSet).sort(),
+    specialKeys: Array.from(specialSet).sort(),
+    matchedDirs: matchedDirs.map((d) => path.relative(rootResolved, d).split(path.sep).join('/')),
+  };
+}
+
+/**
+ * Looks up an already-archived (formal or temp) local `.strm` file's 115 pickcode for a given
+ * TMDB movie or TV episode so virtual Emby item clicks can 302-stream in 0ms if already on disk.
+ */
+export function findLocalPickCodeForShowEpisode(params: {
+  strmRoot: string;
+  tmdbId: number;
+  title?: string;
+  mediaType: 'movie' | 'tv';
+  season?: number;
+  episode?: number;
+}): { pickCode: string; fileName: string } | null {
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved) || !params.tmdbId) return null;
+
+  const tmdbTags = [
+    `{tmdb-${params.tmdbId}}`,
+    `[tmdb-${params.tmdbId}]`,
+    `[tmdbid=${params.tmdbId}]`,
+    `{tmdbid=${params.tmdbId}}`,
+  ];
+  const targetEpKey =
+    params.mediaType === 'tv' && params.season !== undefined && params.episode !== undefined
+      ? `S${String(params.season).padStart(2, '0')}E${String(params.episode).padStart(2, '0')}`
+      : null;
+
+  const candidateDirs: string[] = [];
+  const findDirs = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const full = path.join(dir, ent.name);
+      const lower = ent.name.toLowerCase();
+      if (tmdbTags.some((tag) => lower.includes(tag))) {
+        candidateDirs.push(full);
+        continue;
+      }
+      findDirs(full, depth + 1);
+    }
+  };
+  findDirs(rootResolved, 0);
+  if (candidateDirs.length === 0) return null;
+
+  let bestMatch: { pickCode: string; fileName: string; rank: number } | null = null;
+  const walkStrm = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const parentName = path.basename(dir);
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walkStrm(full, depth + 1);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
+        if (targetEpKey) {
+          const parsed = extractEpisodeKeyFromMediaName(ent.name, parentName);
+          if (!parsed || parsed.key !== targetEpKey) continue;
+        }
+        try {
+          const content = fs.readFileSync(full, 'utf8').slice(0, 4096);
+          const pc = extractPickCodeFromStrmContent(content);
+          if (!pc) continue;
+          const rank = computeSimpleQualityRank(ent.name);
+          if (!bestMatch || rank > bestMatch.rank) {
+            bestMatch = { pickCode: pc, fileName: ent.name, rank };
+          }
+        } catch {
+          // continue
+        }
+      }
+    }
+  };
+
+  for (const d of candidateDirs) walkStrm(d, 0);
+  const found = bestMatch as { pickCode: string; fileName: string; rank: number } | null;
+  return found ? { pickCode: found.pickCode, fileName: found.fileName } : null;
+}
+
+

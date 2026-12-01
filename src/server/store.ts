@@ -77,10 +77,14 @@ import {
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
 import { embyProxyManager } from './embyProxy.ts';
+import type { VirtualPlayOutcome } from './embyVirtual.ts';
 import {
   cleanupTempStrmSubdir,
+  countLocalArchivedEpisodesForShow,
   countStrmFiles,
   deleteLocalStrmRelPaths,
+  extractEpisodeKeyFromMediaName,
+  findLocalPickCodeForShowEpisode,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
   writeStrmFile,
@@ -281,6 +285,7 @@ export class CloudSubStore {
     recentEvents: [],
   };
   private rectifyCancelRequested = false;
+  private virtualPlayInFlight = new Map<string, Promise<VirtualPlayOutcome>>();
 
   constructor() {
     const t = nowSec();
@@ -1451,6 +1456,7 @@ export class CloudSubStore {
       );
       this.logs = snap.logs || [];
       this.syncSequenceCounters();
+      this.reconcileAllSubscriptionsRealCounts({ silent: false });
     } else {
       const cleanStart = String(process.env.CLOUDSUB_CLEAN_START || '').toLowerCase() === 'true';
       if (cleanStart) {
@@ -1899,6 +1905,97 @@ export class CloudSubStore {
   }
 
   /**
+   * Computes the authoritative real deduplicated episode count for a subscription from the
+   * local STRM archive directory (excluding temporary instant-ingest folders like `_temp`).
+   */
+  getRealLocalArchivedCounts(sub: Pick<Subscription, 'tmdb_id' | 'title' | 'official' | 'year' | 'media_type'>) {
+    if (!this.cfg.strm_enable || !this.cfg.strm_dir?.trim()) {
+      return null;
+    }
+    const skipDirs = ['_temp'];
+    const customTemp = (this.cfg.instant_temp_subdir || '').trim();
+    if (customTemp && !skipDirs.includes(customTemp)) skipDirs.push(customTemp);
+    const local = countLocalArchivedEpisodesForShow({
+      strmRoot: this.cfg.strm_dir,
+      tmdbId: sub.tmdb_id,
+      title: sub.title,
+      official: sub.official,
+      year: sub.year,
+      mediaType: sub.media_type,
+      skipTopDirs: skipDirs,
+    });
+    return local.foundDir ? local : null;
+  }
+
+  /**
+   * Reconciles a single subscription's `have_eps`, `special_eps`, `missing_eps`, and completion state
+   * against real deduplicated local archive files on disk.
+   */
+  reconcileSubscriptionCountsFromLocalDisk(sub: Subscription): {
+    updated: boolean;
+    reopened: boolean;
+    localFound: boolean;
+  } {
+    const local = this.getRealLocalArchivedCounts(sub);
+    if (!local) return { updated: false, reopened: false, localFound: false };
+
+    const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
+    const nextHave = local.regularCount;
+    const nextSpecial = local.specialCount;
+    const nextMissing = effTotal > 0 ? Math.max(0, effTotal - nextHave) : 0;
+
+    const changed =
+      sub.have_eps !== nextHave ||
+      sub.special_eps !== nextSpecial ||
+      sub.missing_eps !== nextMissing ||
+      (nextMissing > 0 && (sub.status === 'done' || sub.state === 'complete'));
+
+    sub.have_eps = nextHave;
+    sub.special_eps = nextSpecial;
+    sub.missing_eps = nextMissing;
+    const pol = this.applyCompletionPolicy(sub);
+    return { updated: changed || Boolean(pol.reopened), reopened: Boolean(pol.reopened), localFound: true };
+  }
+
+  /**
+   * Self-heals stock subscriptions on startup or manual sync when persisted `have_eps`
+   * was inflated above the real deduplicated files on disk (e.g. 40 STRM files marked 60/60 done).
+   */
+  reconcileAllSubscriptionsRealCounts(opts?: { silent?: boolean }): { corrected: number; reopened: number } {
+    if (!this.cfg.strm_enable || !this.cfg.strm_dir?.trim()) {
+      return { corrected: 0, reopened: 0 };
+    }
+    let corrected = 0;
+    let reopened = 0;
+    const correctedTitles: string[] = [];
+    for (const sub of this.subs.slice()) {
+      const prevHave = sub.have_eps;
+      const prevStatus = sub.status;
+      const res = this.reconcileSubscriptionCountsFromLocalDisk(sub);
+      if (res.updated) {
+        corrected += 1;
+        if (res.reopened) reopened += 1;
+        if (prevHave !== sub.have_eps || prevStatus !== sub.status) {
+          correctedTitles.push(
+            `《${sub.official || sub.title}》(${prevHave}→${sub.have_eps}/${sub.total_eps}${res.reopened ? '，已恢复追更' : ''})`
+          );
+        }
+      }
+    }
+    if (corrected > 0) {
+      if (!opts?.silent && correctedTitles.length > 0) {
+        this.addLog(
+          'INFO',
+          '真实集数校准',
+          `已按本地去重 STRM 实盘校准 ${corrected} 条订阅（恢复追更 ${reopened} 条）：${correctedTitles.slice(0, 6).join('、')}`
+        );
+      }
+      this.persist();
+    }
+    return { corrected, reopened };
+  }
+
+  /**
    * Applies completion & `done_action` policy when a subscription reaches `missing_eps === 0`.
    */
   applyCompletionPolicy(sub: Subscription): { removed: boolean; reopened?: boolean } {
@@ -2231,17 +2328,30 @@ export class CloudSubStore {
     };
     this.found.unshift(rec);
 
-    const deltaEps = Math.max(1, params.archivedEpisodeCount || 1);
+    const deltaEps = Math.max(0, params.archivedEpisodeCount ?? 1);
 
-    // Update subscription episode coverage & apply TMDB ongoing / done_action policy
+    // Update subscription episode coverage using real deduplicated local archive files whenever available
+    // (NEVER blindly stack `have_eps + deltaEps` across repeated transfers!)
     if (sub) {
-      if (sub.total_eps > 0) {
-        sub.have_eps = Math.min(sub.total_eps, sub.have_eps + deltaEps);
-        sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+      const localReal = this.getRealLocalArchivedCounts(sub);
+      const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
+      if (localReal) {
+        sub.have_eps = localReal.regularCount;
+        sub.special_eps = localReal.specialCount;
+        sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - sub.have_eps) : 0;
       } else {
-        sub.have_eps += deltaEps;
+        // Fallback when local STRM directory does not exist (e.g. STRM disabled):
+        // avoid stacking whole-batch duplicate counts blindly on top of existing have_eps
+        if (sub.media_type === 'movie') {
+          sub.have_eps = deltaEps > 0 ? 1 : sub.have_eps;
+          sub.missing_eps = Math.max(0, effTotal - sub.have_eps);
+        } else if (deltaEps > 0) {
+          const nextHave = deltaEps === 1 ? sub.have_eps + 1 : Math.max(sub.have_eps, deltaEps);
+          sub.have_eps = effTotal > 0 ? Math.min(effTotal, nextHave) : nextHave;
+          sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - sub.have_eps) : 0;
+        }
+        if (evalRes.is_special) sub.special_eps += 1;
       }
-      if (evalRes.is_special) sub.special_eps += 1;
       sub.skip_rounds = 0;
       sub.miss_rounds = 0;
       sub.last_poll_at = t;
@@ -2560,6 +2670,13 @@ export class CloudSubStore {
         if (rapid.discoveredSeries && rapid.discoveredSeries.length > 0) {
           await this.handleDiscoveredCompanionSeries(rapid.discoveredSeries);
         }
+        // If every target episode in this share was already archived locally at >= quality,
+        // do NOT record a duplicate transfer or inflate have_eps — just reconcile from disk!
+        if (rapid.rapidCount === 0 && (rapid.skippedExistingCount || 0) > 0) {
+          if (sub) this.reconcileSubscriptionCountsFromLocalDisk(sub);
+          this.persist();
+          return { ok: true, msg: rapid.msg };
+        }
       }
     }
 
@@ -2772,7 +2889,174 @@ export class CloudSubStore {
     };
   }
 
-  private async executeInstantIngestTask(taskId: number, autoSubscribeOverride?: boolean): Promise<void> {
+  /**
+   * Resolves a user clicking Play on a TMDB virtual item injected into Emby (port 8095).
+   * - If the target movie/episode already has a local `.strm` (formal or temp), returns its 115 pickCode in 0ms.
+   * - Otherwise searches PanSou & live-verifies candidates:
+   *   - Resource found -> starts high-priority transfer & returns `stream` as soon as target pickCode is ready (<=22s),
+   *     or `processing` if still transferring in background.
+   *   - No resource found -> automatically adds the TMDB item to CloudSub subscriptions ("另类订阅") and returns `subscribed`.
+   */
+  resolveVirtualEmbyPlayReal(params: {
+    mediaType: MediaType;
+    tmdbId: number;
+    season?: number;
+    episode?: number;
+  }): Promise<VirtualPlayOutcome> {
+    const key = `${params.mediaType}:${params.tmdbId}:${params.season ?? 0}:${params.episode ?? 0}`;
+    const existing = this.virtualPlayInFlight.get(key);
+    if (existing) return existing;
+
+    const promise = this.runVirtualEmbyPlayInternal(params).finally(() => {
+      // Keep result briefly (10s) for back-to-back PlaybackInfo + /stream or retry probes, then clear
+      setTimeout(() => {
+        if (this.virtualPlayInFlight.get(key) === promise) {
+          this.virtualPlayInFlight.delete(key);
+        }
+      }, 10_000);
+    });
+
+    this.virtualPlayInFlight.set(key, promise);
+    return promise;
+  }
+
+  private async runVirtualEmbyPlayInternal(params: {
+    mediaType: MediaType;
+    tmdbId: number;
+    season?: number;
+    episode?: number;
+  }): Promise<VirtualPlayOutcome> {
+    // 1. Instant 0ms hit if this movie or episode already exists on disk (formal archive or _temp)
+    if (this.cfg.strm_dir?.trim()) {
+      const localHit = findLocalPickCodeForShowEpisode({
+        strmRoot: this.cfg.strm_dir,
+        tmdbId: params.tmdbId,
+        mediaType: params.mediaType,
+        season: params.season,
+        episode: params.episode,
+      });
+      if (localHit?.pickCode) {
+        return {
+          outcome: 'stream',
+          pickCode: localHit.pickCode,
+          fileName: localHit.fileName,
+          message: `命中本地已入库文件：${localHit.fileName}`,
+        };
+      }
+    }
+
+    if (!this.secrets.cookie115.trim()) {
+      return {
+        outcome: 'error',
+        message: '未登录 115 网盘，无法执行虚拟点播',
+      };
+    }
+
+    // 2. Fetch canonical TMDB detail so title/year/metadata are 100% exact
+    let title = `TMDB #${params.tmdbId}`;
+    let year = '';
+    let poster = '';
+    if (this.secrets.tmdb_api_key.trim()) {
+      const d = await fetchTmdbDetail({
+        base: this.cfg.tmdb_base,
+        apiKey: this.secrets.tmdb_api_key,
+        mediaType: params.mediaType,
+        tmdbId: params.tmdbId,
+      });
+      if (d.ok && d.item) {
+        title = d.item.title || title;
+        year = d.item.year || '';
+        poster = d.item.poster || '';
+      }
+    }
+
+    const now = nowSec();
+    const ttlHours = Math.max(1, Math.min(720, Number(this.cfg.instant_temp_ttl_hours || 24)));
+    const epTag =
+      params.mediaType === 'tv' && params.season !== undefined && params.episode !== undefined
+        ? ` S${String(params.season).padStart(2, '0')}E${String(params.episode).padStart(2, '0')}`
+        : '';
+
+    const task: InstantIngestTask = {
+      id: ++this.nextInstantId,
+      query: `${title}${epTag}`.trim(),
+      source: 'emby_virtual',
+      tmdb_id: params.tmdbId,
+      media_type: params.mediaType,
+      title,
+      year,
+      poster,
+      status: 'searching',
+      stage_msg: `Emby 虚拟点播触发《${title}${epTag}》，正在检索网盘资源…`,
+      file_count: 0,
+      expires_at: now + ttlHours * 3600,
+      created_at: now,
+      updated_at: now,
+    };
+    this.instantTasks.unshift(task);
+    if (this.instantTasks.length > 120) this.instantTasks.length = 120;
+    this.addLog('INFO', 'Emby虚拟点播', `用户点击播放虚拟条目《${title}${epTag}》(TMDB:${params.tmdbId})，开始检索网盘资源`);
+    this.persist();
+
+    // 3. Race early outcome (stream ready or auto-subscribed) against 22s player wait budget
+    return await new Promise<VirtualPlayOutcome>((resolve) => {
+      let settled = false;
+      const finish = (outcome: VirtualPlayOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waitTimer);
+        resolve(outcome);
+      };
+
+      const waitTimer = setTimeout(() => {
+        finish({
+          outcome: 'processing',
+          taskId: task.id,
+          message: `《${title}》已匹配资源并正在后台高速转存，请 15 秒后再次点击播放`,
+        });
+      }, 22_000);
+
+      void this.executeInstantIngestTask(task.id, undefined, {
+        tmdbId: params.tmdbId,
+        mediaType: params.mediaType,
+        targetSeason: params.season,
+        targetEpisode: params.episode,
+        autoSubscribeOnNoResource: true,
+        onEarlyOutcome: (out) => finish({ ...out, taskId: task.id }),
+      }).then(() => {
+        if (!settled) {
+          const finalTask = this.instantTasks.find((t) => t.id === task.id);
+          if (finalTask?.status === 'subscribed') {
+            finish({
+              outcome: 'subscribed',
+              subId: finalTask.sub_id,
+              taskId: task.id,
+              message: finalTask.stage_msg,
+            });
+          } else {
+            finish({
+              outcome: 'error',
+              taskId: task.id,
+              message: finalTask?.stage_msg || '虚拟点播处理未完成',
+            });
+          }
+        }
+      });
+    });
+  }
+
+  private async executeInstantIngestTask(
+    taskId: number,
+    autoSubscribeOverride?: boolean,
+    opts?: {
+      tmdbId?: number;
+      mediaType?: MediaType;
+      targetSeason?: number;
+      targetEpisode?: number;
+      autoSubscribeOnNoResource?: boolean;
+      onEarlyOutcome?: (outcome: VirtualPlayOutcome) => void;
+    }
+  ): Promise<void> {
     const getTask = () => this.instantTasks.find((t) => t.id === taskId);
     const updateTask = (patch: Partial<InstantIngestTask>) => {
       const t = getTask();
@@ -2785,13 +3069,13 @@ export class CloudSubStore {
     if (!task) return;
 
     try {
-      // 1. Parse optional year hint (e.g. "沙丘 2021") and query TMDB
+      // 1. Resolve canonical TMDB metadata (exact by tmdbId when invoked via virtual item, else search)
       const yearHintMatch = task.query.match(/\b((?:19|20)\d{2})\b/);
       const hintYear = yearHintMatch ? yearHintMatch[1] : '';
       const searchTitle = task.query.replace(/\b(?:19|20)\d{2}\b/g, '').trim() || task.query;
 
-      let tmdbId = 0;
-      let mediaType: MediaType = 'movie';
+      let tmdbId = opts?.tmdbId || 0;
+      let mediaType: MediaType = opts?.mediaType || 'movie';
       let title = searchTitle;
       let year = hintYear;
       let poster = '';
@@ -2799,39 +3083,12 @@ export class CloudSubStore {
       let originalTitle = '';
       let genres: string[] = [];
       let region: MediaRegion = '华语';
-      let totalEps = 1;
+      let totalEps = mediaType === 'movie' ? 1 : 0;
       let seasonMap: Subscription['season_map'] = undefined;
       let tmdbStatus = '';
 
       if (this.secrets.tmdb_api_key.trim()) {
-        const tmdbRes = await searchTmdb({
-          kw: searchTitle,
-          kind: 'multi',
-          apiKey: this.secrets.tmdb_api_key,
-          base: this.cfg.tmdb_base,
-        });
-        const tmdbHits = tmdbRes.ok ? tmdbRes.items : [];
-        if (tmdbHits.length > 0) {
-          const normTarget = normalizeText(searchTitle);
-          const ranked = [...tmdbHits].sort((a, b) => {
-            const aExact = normalizeText(a.title) === normTarget ? 10 : 0;
-            const bExact = normalizeText(b.title) === normTarget ? 10 : 0;
-            const aYr = hintYear && a.year === hintYear ? 8 : 0;
-            const bYr = hintYear && b.year === hintYear ? 8 : 0;
-            return bExact + bYr - (aExact + aYr);
-          });
-          const best = ranked[0];
-          tmdbId = best.tmdb_id;
-          mediaType = best.media_type;
-          title = best.title || searchTitle;
-          year = best.year || hintYear;
-          poster = best.poster || '';
-          overview = best.overview || '';
-          originalTitle = best.original_title || '';
-          genres = best.genres || [];
-          region = best.region || inferSmartRegion({ title, overview });
-          totalEps = best.episodes || 1;
-
+        if (tmdbId > 0) {
           const detailRes = await fetchTmdbDetail({
             tmdbId,
             mediaType,
@@ -2846,13 +3103,130 @@ export class CloudSubStore {
             overview = detail.overview || overview;
             originalTitle = detail.original_title || originalTitle;
             genres = detail.genres?.length ? detail.genres : genres;
-            region = detail.region || region;
+            region = detail.region || inferSmartRegion({ title, overview });
             totalEps = detail.episodes || totalEps;
             seasonMap = detail.season_map;
             tmdbStatus = detail.tmdb_status || '';
           }
+        } else {
+          const tmdbRes = await searchTmdb({
+            kw: searchTitle,
+            kind: 'multi',
+            apiKey: this.secrets.tmdb_api_key,
+            base: this.cfg.tmdb_base,
+          });
+          const tmdbHits = tmdbRes.ok ? tmdbRes.items : [];
+          if (tmdbHits.length > 0) {
+            const normTarget = normalizeText(searchTitle);
+            const ranked = [...tmdbHits].sort((a, b) => {
+              const aExact = normalizeText(a.title) === normTarget ? 10 : 0;
+              const bExact = normalizeText(b.title) === normTarget ? 10 : 0;
+              const aYr = hintYear && a.year === hintYear ? 8 : 0;
+              const bYr = hintYear && b.year === hintYear ? 8 : 0;
+              return bExact + bYr - (aExact + aYr);
+            });
+            const best = ranked[0];
+            tmdbId = best.tmdb_id;
+            mediaType = best.media_type;
+            title = best.title || searchTitle;
+            year = best.year || hintYear;
+            poster = best.poster || '';
+            overview = best.overview || '';
+            originalTitle = best.original_title || '';
+            genres = best.genres || [];
+            region = best.region || inferSmartRegion({ title, overview });
+            totalEps = best.episodes || 1;
+
+            const detailRes = await fetchTmdbDetail({
+              tmdbId,
+              mediaType,
+              apiKey: this.secrets.tmdb_api_key,
+              base: this.cfg.tmdb_base,
+            });
+            const detail = detailRes.ok ? detailRes.item : undefined;
+            if (detail) {
+              title = detail.title || title;
+              year = detail.year || year;
+              poster = detail.poster || poster;
+              overview = detail.overview || overview;
+              originalTitle = detail.original_title || originalTitle;
+              genres = detail.genres?.length ? detail.genres : genres;
+              region = detail.region || region;
+              totalEps = detail.episodes || totalEps;
+              seasonMap = detail.season_map;
+              tmdbStatus = detail.tmdb_status || '';
+            }
+          }
         }
       }
+
+      const handleNoResource = async (reason: string) => {
+        if (opts?.autoSubscribeOnNoResource && tmdbId > 0) {
+          const existingSub = this.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType);
+          let linkedSub = existingSub;
+          let created = false;
+          if (!linkedSub) {
+            linkedSub = this.addSubscription({
+              tmdb_id: tmdbId,
+              media_type: mediaType,
+              title,
+              year,
+              poster,
+              overview,
+              alias: originalTitle,
+              genres,
+              region,
+            });
+            if (totalEps > 0) {
+              linkedSub.total_eps = Math.max(linkedSub.total_eps, totalEps);
+              linkedSub.missing_eps = Math.max(0, linkedSub.total_eps - linkedSub.have_eps);
+            }
+            if (seasonMap && seasonMap.length > 0) linkedSub.season_map = seasonMap;
+            if (tmdbStatus) linkedSub.tmdb_status = tmdbStatus;
+            linkedSub.status = 'active';
+            linkedSub.state = 'tracking';
+            linkedSub.state_detail = 'Emby 点播无源 · 已自动加入追更';
+            created = true;
+          }
+          const subMsg = created
+            ? `${reason}，已自动加入 CloudSub 追更订阅 (#${linkedSub.id})`
+            : `${reason}，该片已在 CloudSub 追更订阅中 (#${linkedSub.id})`;
+          updateTask({
+            status: 'subscribed',
+            sub_id: linkedSub.id,
+            sub_created: created,
+            stage_msg: subMsg,
+          });
+          this.addLog('INFO', 'Emby虚拟订阅', `《${title}${year ? ` (${year})` : ''}》${subMsg}`);
+          if (created && this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+            void this.sendWecomNotice({
+              kind: 'companion',
+              badge: 'Emby 点播自动订阅',
+              title: `${title}${year ? ` (${year})` : ''}`,
+              subtitle: '当前暂无可用网盘资源，已为您自动加入追更队列',
+              posterUrl: poster,
+              jumpUrl: this.cfg.public_url || `https://www.themoviedb.org/${mediaType}/${tmdbId}`,
+              btnText: '查看订阅',
+              fields: [
+                { label: '触发来源', value: 'Emby 虚拟条目点击播放', icon: '🎬', highlight: true },
+                { label: '原因说明', value: reason, icon: '🔎' },
+                { label: '追更状态', value: `已加入订阅 #${linkedSub.id}，后续有源将自动入库`, icon: '📌' },
+              ],
+              overview: overview.slice(0, 140),
+              footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
+            });
+          }
+          opts.onEarlyOutcome?.({
+            outcome: 'subscribed',
+            subId: linkedSub.id,
+            message: subMsg,
+          });
+          return;
+        }
+        updateTask({ status: 'failed', stage_msg: reason });
+        this.addLog('WARN', '即时点播', `《${title}》${reason}`);
+        opts?.onEarlyOutcome?.({ outcome: 'error', message: reason });
+      };
 
       updateTask({
         tmdb_id: tmdbId || undefined,
@@ -2864,16 +3238,17 @@ export class CloudSubStore {
       });
 
       // 2. Search PanSou & score + live-verify top candidates
+      if (!this.cfg.pansou_url.trim()) {
+        await handleNoResource('未配置 PanSou 搜索地址');
+        return;
+      }
+
       const psRes = await searchPanSouReal({
         pansouUrl: this.cfg.pansou_url,
         kw: title,
       });
       if (!psRes.ok || psRes.items.length === 0) {
-        updateTask({
-          status: 'failed',
-          stage_msg: psRes.error || `PanSou 未搜到《${title}》的网盘资源`,
-        });
-        this.addLog('WARN', '即时点播', `《${title}》即时入库未搜到资源：${psRes.error || '0 条结果'}`);
+        await handleNoResource(psRes.error || `PanSou 暂未搜到《${title}》的网盘资源`);
         return;
       }
 
@@ -2907,11 +3282,7 @@ export class CloudSubStore {
         .sort((a, b) => b.rankScore - a.rankScore);
 
       if (scored.length === 0) {
-        updateTask({
-          status: 'failed',
-          stage_msg: `搜到 ${psRes.items.length} 条结果，但无满足匹配度要求的 115/阿里资源`,
-        });
-        this.addLog('WARN', '即时点播', `《${title}》搜到 ${psRes.items.length} 条结果但均未过匹配门槛`);
+        await handleNoResource(`搜到 ${psRes.items.length} 条结果，但暂未匹配到符合要求的 115/阿里资源`);
         return;
       }
 
@@ -2935,11 +3306,7 @@ export class CloudSubStore {
       chosen = chosen || fallbackUnknown;
 
       if (!chosen) {
-        updateTask({
-          status: 'failed',
-          stage_msg: '候选网盘分享链接验活均已失效，请换个片名重试',
-        });
-        this.addLog('WARN', '即时点播', `《${title}》前 ${Math.min(6, scored.length)} 条候选链接验活均失效`);
+        await handleNoResource('候选网盘分享链接验活均已失效');
         return;
       }
 
@@ -2948,8 +3315,28 @@ export class CloudSubStore {
         share_url: chosen.item.url,
         share_note: chosen.item.note,
         score: Number(chosen.match.score.toFixed(2)),
-        stage_msg: `已锁定${chosen.item.cloud === '115' ? ' 115 ' : '阿里云盘'}有效资源，正在高优先级转存并写入临时点播…`,
+        stage_msg: `已锁定${chosen.item.cloud === '115' ? ' 115 ' : '阿里云盘'}有效资源，正在高优先级转存并准备 302 起播…`,
       });
+
+      const targetEpKey =
+        mediaType === 'tv' && opts?.targetSeason !== undefined && opts?.targetEpisode !== undefined
+          ? `S${String(opts.targetSeason).padStart(2, '0')}E${String(opts.targetEpisode).padStart(2, '0')}`
+          : null;
+      let streamSignaled = false;
+      const emitStreamIfMatched = (pickCode: string, fileName: string, seasonDir?: string, allowFallback = false) => {
+        if (streamSignaled || !pickCode || !opts?.onEarlyOutcome) return;
+        if (targetEpKey && !allowFallback) {
+          const parsed = extractEpisodeKeyFromMediaName(fileName, seasonDir || '');
+          if (!parsed || parsed.key !== targetEpKey) return;
+        }
+        streamSignaled = true;
+        opts.onEarlyOutcome({
+          outcome: 'stream',
+          pickCode,
+          fileName,
+          message: `已获取 115 原画直链：${fileName}`,
+        });
+      };
 
       const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
       const strmRoot = path.resolve(this.cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
@@ -2996,6 +3383,16 @@ export class CloudSubStore {
               secret: this.secrets.strm_secret,
             },
             onVideosReady: async ({ showDirName, archivePath, videos }) => {
+              // Immediately unblock waiting Emby virtual Play request with the matching 115 pickCode!
+              if (videos.length > 0 && opts?.onEarlyOutcome) {
+                for (const v of videos) {
+                  emitStreamIfMatched(v.pickCode, v.finalName, v.seasonDir, false);
+                }
+                if (!streamSignaled) {
+                  emitStreamIfMatched(videos[0].pickCode, videos[0].finalName, videos[0].seasonDir, true);
+                }
+              }
+
               const safeShowDir = sanitizeFsSegment(showDirName);
               const writtenTempRels: string[] = [];
               for (const v of videos) {
@@ -3037,8 +3434,7 @@ export class CloudSubStore {
         );
 
         if (!recv.ok) {
-          updateTask({ status: 'failed', stage_msg: recv.msg });
-          this.addLog('WARN', '即时点播', `《${title}》115 转存归档失败：${recv.msg}`);
+          await handleNoResource(`115 转存归档失败：${recv.msg}`);
           return;
         }
         receivedCount = recv.receivedCount;
@@ -3047,6 +3443,7 @@ export class CloudSubStore {
         formalStrmPaths = recv.formalStrmRelPaths || [];
       } else {
         // Aliyun rapid transfer -> 115 -> archive
+        let firstRapidPick: { pickCode: string; fileName: string; seasonDir?: string } | null = null;
         const rapid = await runWith115Priority('high', () =>
           aliShareRapidTransferTo115Real({
             cookie115: this.secrets.cookie115,
@@ -3081,12 +3478,19 @@ export class CloudSubStore {
               baseUrl: this.cfg.strm_base_url,
               secret: this.secrets.strm_secret,
             },
+            onFileRapidReady: (info) => {
+              if (!firstRapidPick) firstRapidPick = info;
+              emitStreamIfMatched(info.pickCode, info.fileName, info.seasonDir, false);
+            },
           })
         );
         if (!rapid.ok) {
-          updateTask({ status: 'failed', stage_msg: rapid.msg });
-          this.addLog('WARN', '即时点播', `《${title}》阿里秒传归档失败：${rapid.msg}`);
+          await handleNoResource(`阿里秒传归档失败：${rapid.msg}`);
           return;
+        }
+        if (!streamSignaled && firstRapidPick) {
+          const p = firstRapidPick as { pickCode: string; fileName: string; seasonDir?: string };
+          emitStreamIfMatched(p.pickCode, p.fileName, p.seasonDir, true);
         }
         receivedCount = rapid.rapidCount || 1;
         formalArchivePath = `${cls.categoryFolder}/${cls.subCategory}/${title}${year ? ` (${year})` : ''}`;
@@ -3139,18 +3543,33 @@ export class CloudSubStore {
             genres,
             region,
           });
-          added.status = 'done';
-          added.state = 'done';
-          added.have_eps = Math.max(receivedCount, totalEps || 1);
-          added.total_eps = Math.max(added.total_eps, added.have_eps);
-          added.missing_eps = 0;
           if (seasonMap && seasonMap.length > 0) added.season_map = seasonMap;
           if (tmdbStatus) added.tmdb_status = tmdbStatus;
+          if (totalEps > 0) added.total_eps = Math.max(added.total_eps, totalEps);
+          const localReal = this.getRealLocalArchivedCounts(added);
+          const effTotal = added.media_type === 'movie' ? Math.max(1, added.total_eps) : added.total_eps;
+          if (localReal) {
+            added.have_eps = localReal.regularCount;
+            added.special_eps = localReal.specialCount;
+          } else {
+            added.have_eps =
+              added.media_type === 'movie'
+                ? receivedCount > 0
+                  ? 1
+                  : 0
+                : effTotal > 0
+                  ? Math.min(effTotal, Math.max(0, receivedCount))
+                  : Math.max(0, receivedCount);
+          }
+          added.missing_eps = effTotal > 0 ? Math.max(0, effTotal - added.have_eps) : 0;
           added.last_poll_at = doneAt;
-          added.state_detail =
-            this.cfg.done_action === 'keep'
-              ? `即时入库·已完成（每 ${Math.max(24, this.cfg.done_poll_hours || 480)} 小时巡检洗版）`
-              : '即时入库·已完成（如需自动洗版请在设置开启「完结后保留低频洗版」）';
+          this.applyCompletionPolicy(added);
+          if (added.missing_eps === 0 && added.status === 'done') {
+            added.state_detail =
+              this.cfg.done_action === 'keep'
+                ? `即时入库·已完成（每 ${Math.max(24, this.cfg.done_poll_hours || 480)} 小时巡检洗版）`
+                : '即时入库·已完成（如需自动洗版请在设置开启「完结后保留低频洗版」）';
+          }
           linkedSubId = added.id;
           subCreated = true;
         }
@@ -3344,13 +3763,24 @@ export class CloudSubStore {
                 l.title.toLowerCase() === (sub.official || sub.title).toLowerCase()
             );
           const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
-          if (lib) {
+          const localReal = this.getRealLocalArchivedCounts(sub);
+          if (localReal) {
+            // Local deduplicated STRM files on disk are the authoritative truth (prevents Emby metadata inflation)
+            sub.have_eps = localReal.regularCount;
+            sub.special_eps = localReal.specialCount;
+            sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - sub.have_eps) : 0;
+            if (lib) {
+              lib.have_eps = localReal.regularCount;
+              lib.special_eps = localReal.specialCount;
+              lib.updated_at = t;
+            }
+          } else if (lib) {
             sub.have_eps = lib.have_eps;
-            sub.missing_eps = Math.max(0, effTotal - lib.have_eps);
+            sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - lib.have_eps) : 0;
             sub.special_eps = lib.special_eps;
             lib.updated_at = t;
           } else {
-            // Item is absent from Emby (cleared or deleted) -> reset library progress so completed subs reopen
+            // Item is absent from both local STRM archive and Emby -> reset library progress so completed subs reopen
             sub.have_eps = 0;
             sub.special_eps = 0;
             sub.missing_eps = effTotal > 0 ? effTotal : 1;
@@ -4272,9 +4702,19 @@ export class CloudSubStore {
         this.library.find((l) => l.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
         this.library.find((l) => l.title.toLowerCase() === (sub.official || sub.title).toLowerCase());
       const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
-      if (lib) {
+      const localReal = this.getRealLocalArchivedCounts(sub);
+      if (localReal) {
+        sub.have_eps = localReal.regularCount;
+        sub.special_eps = localReal.specialCount;
+        sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - sub.have_eps) : 0;
+        if (lib) {
+          lib.have_eps = localReal.regularCount;
+          lib.special_eps = localReal.specialCount;
+          lib.updated_at = t;
+        }
+      } else if (lib) {
         sub.have_eps = lib.have_eps;
-        sub.missing_eps = Math.max(0, effTotal - lib.have_eps);
+        sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - lib.have_eps) : 0;
         sub.special_eps = lib.special_eps;
         lib.updated_at = t;
       } else {

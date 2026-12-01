@@ -1586,11 +1586,17 @@ async function startServer() {
         strmCacheMin: store.cfg.strm_cache_min,
         strmRedirectMode: store.cfg.strm_redirect_mode,
         instantEnable: Boolean(store.cfg.instant_enable),
-        instantSearchPrefix: store.cfg.instant_search_prefix || '@',
-        instantSearchDelaySec: Math.max(0, Math.min(30, Number(store.cfg.instant_search_delay_sec ?? 5))),
-        onInstantSearch: (query) => {
-          store.triggerInstantIngestReal({ query, source: 'emby_search' });
-        },
+        tmdbBase: store.cfg.tmdb_base,
+        tmdbApiKey: store.secrets.tmdb_api_key,
+        isSubscribed: (tmdbId, mediaType) =>
+          store.subs.some((s) => s.tmdb_id === tmdbId && s.media_type === mediaType),
+        onVirtualPlay: (parsed) =>
+          store.resolveVirtualEmbyPlayReal({
+            mediaType: parsed.mediaType,
+            tmdbId: parsed.tmdbId,
+            season: parsed.season,
+            episode: parsed.episode,
+          }),
         onLog: (level, stage, msg) => store.addLog(level, stage, msg),
         handleStrmPlay,
         handleStrmHls,

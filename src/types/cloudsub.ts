@@ -253,13 +253,13 @@ export interface ArchiveLedgerEntry {
 export interface InstantIngestTask {
   id: number;
   query: string;
-  source: 'emby_search' | 'api' | 'ui';
+  source: 'emby_search' | 'emby_virtual' | 'api' | 'ui';
   tmdb_id?: number;
   media_type?: MediaType;
   title: string;
   year: string;
   poster: string;
-  status: 'searching' | 'temp_ready' | 'archived' | 'rejected' | 'failed';
+  status: 'searching' | 'temp_ready' | 'archived' | 'subscribed' | 'rejected' | 'failed';
   stage_msg: string;
   cloud?: CloudKind;
   share_url?: string;

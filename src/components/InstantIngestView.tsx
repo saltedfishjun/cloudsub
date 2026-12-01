@@ -18,7 +18,7 @@ interface InstantIngestViewProps {
   onGoToEmbyProxySettings: () => void;
 }
 
-type TaskFilter = 'all' | 'active' | 'archived' | 'failed';
+type TaskFilter = 'all' | 'active' | 'archived' | 'subscribed' | 'failed';
 
 export function InstantIngestView({
   cfg,
@@ -27,8 +27,6 @@ export function InstantIngestView({
   onGoToEmbyProxySettings,
 }: InstantIngestViewProps) {
   const [instantEnable, setInstantEnable] = useState<boolean>(Boolean(cfg.instant_enable));
-  const [searchPrefix, setSearchPrefix] = useState<string>(cfg.instant_search_prefix || '@');
-  const [delaySec, setDelaySec] = useState<number>(cfg.instant_search_delay_sec ?? 5);
   const [tempSubdir, setTempSubdir] = useState<string>(cfg.instant_temp_subdir || '_temp');
   const [ttlHours, setTtlHours] = useState<number>(cfg.instant_temp_ttl_hours ?? 24);
   const [autoSubscribe, setAutoSubscribe] = useState<boolean>(Boolean(cfg.instant_auto_subscribe));
@@ -46,15 +44,11 @@ export function InstantIngestView({
 
   useEffect(() => {
     setInstantEnable(Boolean(cfg.instant_enable));
-    setSearchPrefix(cfg.instant_search_prefix || '@');
-    setDelaySec(cfg.instant_search_delay_sec ?? 5);
     setTempSubdir(cfg.instant_temp_subdir || '_temp');
     setTtlHours(cfg.instant_temp_ttl_hours ?? 24);
     setAutoSubscribe(Boolean(cfg.instant_auto_subscribe));
   }, [
     cfg.instant_enable,
-    cfg.instant_search_prefix,
-    cfg.instant_search_delay_sec,
     cfg.instant_temp_subdir,
     cfg.instant_temp_ttl_hours,
     cfg.instant_auto_subscribe,
@@ -96,14 +90,12 @@ export function InstantIngestView({
         method: 'POST',
         body: JSON.stringify({
           instant_enable: instantEnable,
-          instant_search_prefix: searchPrefix.trim() || '@',
-          instant_search_delay_sec: Math.max(0, Math.min(30, Math.round(Number(delaySec) || 0))),
           instant_temp_subdir: tempSubdir.trim() || '_temp',
           instant_temp_ttl_hours: Math.max(1, Math.min(720, Math.round(Number(ttlHours) || 24))),
           instant_auto_subscribe: autoSubscribe,
         }),
       });
-      onToast('Emby 搜索点播设置已保存并立即生效');
+      onToast('Emby 虚拟点播设置已保存并立即生效');
       await onRefresh();
     } catch (err) {
       onToast((err as Error).message, 'error');
@@ -187,13 +179,15 @@ export function InstantIngestView({
   const counts = useMemo(() => {
     let active = 0;
     let archived = 0;
+    let subscribed = 0;
     let failed = 0;
     for (const t of tasks) {
       if (t.status === 'searching' || t.status === 'temp_ready') active += 1;
       else if (t.status === 'archived') archived += 1;
+      else if (t.status === 'subscribed') subscribed += 1;
       else failed += 1;
     }
-    return { all: tasks.length, active, archived, failed };
+    return { all: tasks.length, active, archived, subscribed, failed };
   }, [tasks]);
 
   const filteredTasks = useMemo(() => {
@@ -201,6 +195,7 @@ export function InstantIngestView({
     return tasks.filter((t) => {
       if (filter === 'active' && t.status !== 'searching' && t.status !== 'temp_ready') return false;
       if (filter === 'archived' && t.status !== 'archived') return false;
+      if (filter === 'subscribed' && t.status !== 'subscribed') return false;
       if (filter === 'failed' && t.status !== 'failed' && t.status !== 'rejected') return false;
       if (!kw) return true;
       const hay = `${t.title} ${t.query} ${t.stage_msg} ${t.formal_archive_path || ''}`.toLowerCase();
@@ -209,24 +204,19 @@ export function InstantIngestView({
   }, [tasks, filter, listFilterKw]);
 
   const proxyStatus = cfg.emby_proxy_status;
-  const effectivePrefix = searchPrefix.trim() || '@';
   const tempFullPath = `${(cfg.strm_dir || './data/strm').replace(/\/+$/, '')}/${tempSubdir.trim() || '_temp'}`;
 
   return (
     <div className="space-y-6">
-      {/* 1. Primary Instant Search Bar & Runtime Guide */}
+      {/* 1. Primary Instant Search Bar & Virtual TMDB Workflow Guide */}
       <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              即时搜片与边看边归档
+              Emby 虚拟搜索点播与另类订阅
             </h2>
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              在 Emby 反代端口搜索框输入{' '}
-              <code className="font-mono text-sky-700 dark:text-sky-400">
-                {effectivePrefix}片名
-              </code>
-              （停止输入 <span className="font-mono tabular-nums">{delaySec}</span> 秒后自动触发，防止中文分段输入误搜），或在此直接输入片名立即点播入库。
+              在 Emby 反代端口直接正常搜索片名（无需任何前缀），搜索结果会自动追加带海报的 TMDB 虚拟条目。打开虚拟条目点击「播放」：有网盘资源则即时转存并 302 原画起播（同时后台自动归档）；若暂无网盘资源，则自动加入 CloudSub 追更订阅并在播放器展示提示画面。
             </p>
           </div>
 
@@ -252,7 +242,7 @@ export function InstantIngestView({
                   void handleTriggerInstant();
                 }
               }}
-              placeholder="输入片名立即搜片点播（如：复仇者联盟、流浪地球2、沙丘 2021）…"
+              placeholder="在此手动输入片名直接搜片入库（如：复仇者联盟、流浪地球2、沙丘 2021）…"
               className="w-full rounded-lg border border-slate-200 bg-white py-2.5 pl-9 pr-3 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
@@ -299,7 +289,7 @@ export function InstantIngestView({
         {!proxyStatus?.listening && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
             <span>
-              如需在 Emby 搜索框直接输入 <code className="font-mono">{effectivePrefix}片名</code> 触发点播，请先启用 Emby 302 反代端口。
+              如需在 Emby 正常搜索页直接看到 TMDB 虚拟条目并点播放即刻看片 / 自动订阅，请先启用 Emby 302 反代端口。
             </span>
             <button
               type="button"
@@ -317,10 +307,10 @@ export function InstantIngestView({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              点播触发与清理设置
+              虚拟点播与临时目录设置
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              所有参数直接在此调整并即时生效；Emby 搜索延时默认为 5 秒，输入完成停顿后才检索，避免分段打字触发残缺片名。
+              已彻底取消搜索前缀机制：普通搜索自动注入 TMDB 虚拟结果，仅在你点开虚拟条目并点击「播放」后才执行转存或加入追更，杜绝打字中途误触发。
             </p>
           </div>
 
@@ -346,49 +336,19 @@ export function InstantIngestView({
           </div>
         </div>
 
-        <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <label className="space-y-1.5">
             <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              启用 Emby 搜索即时入库
+              Emby 搜索注入 TMDB 虚拟条目
             </span>
             <select
               value={instantEnable ? 'true' : 'false'}
               onChange={(e) => setInstantEnable(e.target.value === 'true')}
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
-              <option value="true">开启（推荐）</option>
+              <option value="true">开启（普通搜索自动追加）</option>
               <option value="false">关闭</option>
             </select>
-          </label>
-
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              Emby 搜索触发前缀
-            </span>
-            <input
-              value={searchPrefix}
-              maxLength={8}
-              onChange={(e) => setSearchPrefix(e.target.value)}
-              placeholder="@"
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </label>
-
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              输入完成延时触发（秒）
-            </span>
-            <input
-              type="number"
-              min={0}
-              max={30}
-              value={delaySec}
-              onChange={(e) => setDelaySec(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-            <span className="block text-[11px] text-slate-400">
-              推荐 5 秒（0–30 秒）；输入停顿满设定秒数才执行搜片，续输自动重置计时。
-            </span>
           </label>
 
           <label className="space-y-1.5">
@@ -419,15 +379,15 @@ export function InstantIngestView({
 
           <label className="space-y-1.5">
             <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              归档后加入洗版订阅
+              有源归档后加入洗版订阅
             </span>
             <select
               value={autoSubscribe ? 'true' : 'false'}
               onChange={(e) => setAutoSubscribe(e.target.value === 'true')}
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
-              <option value="true">开启（加入已完成订阅，后续自动洗版）</option>
-              <option value="false">关闭（仅单次归档）</option>
+              <option value="true">开启（入库后持续追更/洗版）</option>
+              <option value="false">关闭（仅单次归档，无源仍自动订阅）</option>
             </select>
           </label>
         </div>
@@ -439,7 +399,7 @@ export function InstantIngestView({
         )}
       </section>
 
-      {/* 3. Instant Ingest Task Queue */}
+      {/* 3. Instant Ingest & Virtual Play Task Queue */}
       <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-col gap-3 border-b border-slate-200 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-6 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
@@ -448,6 +408,7 @@ export function InstantIngestView({
                 { key: 'all', label: '全部', count: counts.all },
                 { key: 'active', label: '进行中', count: counts.active },
                 { key: 'archived', label: '已归档', count: counts.archived },
+                { key: 'subscribed', label: '无源已订阅', count: counts.subscribed },
                 { key: 'failed', label: '未成功/剔除', count: counts.failed },
               ] as const
             ).map((item) => (
@@ -497,9 +458,7 @@ export function InstantIngestView({
               {tasks.length === 0 ? '暂无点播记录' : '当前筛选条件下无匹配任务'}
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              在上方输入片名立即试播，或在 Emby 搜索框输入{' '}
-              <code className="font-mono">{effectivePrefix}片名</code> 停顿{' '}
-              <span className="font-mono tabular-nums">{delaySec}</span> 秒即可自动触发。
+              在 Emby 反代端口直接搜索片名、点开带有「[点播]」标记的虚拟条目并点击播放，或在上方直接输入片名触发。
             </p>
           </div>
         ) : (
@@ -508,20 +467,24 @@ export function InstantIngestView({
               const statusMeta =
                 task.status === 'archived'
                   ? { label: '已归档', cls: 'text-emerald-600 dark:text-emerald-400' }
-                  : task.status === 'temp_ready'
-                    ? { label: '临时可播 · 归档中', cls: 'text-sky-600 dark:text-sky-400' }
-                    : task.status === 'searching'
-                      ? { label: '高优搜片中', cls: 'text-amber-600 dark:text-amber-400' }
-                      : task.status === 'rejected'
-                        ? { label: '已彻底剔除', cls: 'text-slate-500 dark:text-slate-400' }
-                        : { label: '未成功', cls: 'text-rose-600 dark:text-rose-400' };
+                  : task.status === 'subscribed'
+                    ? { label: '无源 · 已自动订阅', cls: 'text-indigo-600 dark:text-indigo-400' }
+                    : task.status === 'temp_ready'
+                      ? { label: '临时可播 · 归档中', cls: 'text-sky-600 dark:text-sky-400' }
+                      : task.status === 'searching'
+                        ? { label: '高优搜片中', cls: 'text-amber-600 dark:text-amber-400' }
+                        : task.status === 'rejected'
+                          ? { label: '已彻底剔除', cls: 'text-slate-500 dark:text-slate-400' }
+                          : { label: '未成功', cls: 'text-rose-600 dark:text-rose-400' };
 
               const sourceLabel =
-                task.source === 'emby_search'
-                  ? 'Emby 搜索'
-                  : task.source === 'api'
-                    ? '外部 API'
-                    : '面板触发';
+                task.source === 'emby_virtual'
+                  ? 'Emby 虚拟点播'
+                  : task.source === 'emby_search'
+                    ? 'Emby 搜索'
+                    : task.source === 'api'
+                      ? '外部 API'
+                      : '面板触发';
               const hasTemp =
                 !task.cleaned_at &&
                 Boolean(task.temp_dir_rel || (task.temp_strm_paths && task.temp_strm_paths.length > 0));
@@ -558,14 +521,14 @@ export function InstantIngestView({
                       {task.query && task.title && task.query !== task.title && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span>搜索词：{task.query}</span>
+                          <span>请求：{task.query}</span>
                         </>
                       )}
                       {task.sub_id ? (
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums text-sky-600 dark:text-sky-400">
-                            洗版订阅 #{task.sub_id}
+                            {task.status === 'subscribed' ? `追更订阅 #${task.sub_id}` : `关联订阅 #${task.sub_id}`}
                           </span>
                         </>
                       ) : null}

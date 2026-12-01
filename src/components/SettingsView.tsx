@@ -1050,11 +1050,10 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               <div className="min-w-0 flex-1 space-y-0.5">
                 <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   <Search className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                  Emby 搜索点播（已独立至侧边栏）
+                  Emby 虚拟搜索点播（已独立至侧边栏）
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  当前触发前缀 <code className="font-mono">{form.instant_search_prefix || '@'}</code> · 延时{' '}
-                  <span className="font-mono tabular-nums">{form.instant_search_delay_sec ?? 5}s</span> · 临时目录{' '}
+                  当前状态：{form.instant_enable ? '已开启（普通搜索自动追加 TMDB 虚拟条目，无需前缀）' : '已关闭'} · 临时目录{' '}
                   <code className="font-mono">{form.instant_temp_subdir || '_temp'}</code>（保留{' '}
                   <span className="font-mono tabular-nums">{form.instant_temp_ttl_hours ?? 24}h</span>）。
                 </p>

@@ -24,7 +24,13 @@ import {
   isAdPollutedFileName,
   stripAdPromoSegments,
 } from './matcher.ts';
-import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
+import {
+  computeSimpleQualityRank,
+  extractEpisodeKeyFromMediaName,
+  listExistingLocalEpisodeRanks,
+  recordStrmManifestEntry,
+  writeStrmFile,
+} from './strm.ts';
 
 const UA_115 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
@@ -685,7 +691,31 @@ export async function resolveAliShareFolderNameReal(params: {
   return fallbackShareName;
 }
 
-async function listAliShareVideosReal(params: {
+export function compareAliShareFilesNaturally(a: AliShareFile, b: AliShareFile): number {
+  const aParent = a.relFolders[a.relFolders.length - 1] || '';
+  const bParent = b.relFolders[b.relFolders.length - 1] || '';
+  const aEp = extractEpisodeKeyFromMediaName(a.name, aParent);
+  const bEp = extractEpisodeKeyFromMediaName(b.name, bParent);
+
+  if (aEp && bEp) {
+    // Sort regular seasons (S01+) before specials (S00) so main episodes are always prioritized
+    const aSpec = aEp.isSpecial ? 1 : 0;
+    const bSpec = bEp.isSpecial ? 1 : 0;
+    if (aSpec !== bSpec) return aSpec - bSpec;
+    if (aEp.season !== bEp.season) return aEp.season - bEp.season;
+    if (aEp.episode !== bEp.episode) return aEp.episode - bEp.episode;
+  } else if (aEp && !bEp) {
+    return -1;
+  } else if (!aEp && bEp) {
+    return 1;
+  }
+
+  const aPath = [...a.relFolders, a.name].join('/');
+  const bPath = [...b.relFolders, b.name].join('/');
+  return aPath.localeCompare(bPath, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+}
+
+export async function listAliShareVideosReal(params: {
   shareId: string;
   shareToken: string;
   parentFileId: string;
@@ -693,14 +723,14 @@ async function listAliShareVideosReal(params: {
   maxFiles?: number;
 }): Promise<{ ok: boolean; files: AliShareFile[]; rateLimited?: boolean; error?: string }> {
   const maxDepth = params.maxDepth ?? 4;
-  const maxFiles = params.maxFiles ?? 40;
+  const maxFiles = params.maxFiles ?? 2000;
   const videos: AliShareFile[] = [];
   let rateLimitErr = '';
 
   const walk = async (parentId: string, relFolders: string[], depth: number): Promise<string | null> => {
     if (rateLimitErr || depth > maxDepth || videos.length >= maxFiles) return null;
     let marker = '';
-    for (let page = 0; page < 5 && videos.length < maxFiles && !rateLimitErr; page++) {
+    for (let page = 0; page < 50 && videos.length < maxFiles && !rateLimitErr; page++) {
       const req = await aliFetchJsonGuarded<{
         items?: Array<{
           file_id?: string;
@@ -901,6 +931,7 @@ async function listAliShareVideosReal(params: {
   if (err && videos.length === 0) {
     return { ok: false, files: [], error: err };
   }
+  videos.sort(compareAliShareFilesNaturally);
   return { ok: true, files: videos };
 }
 
@@ -1581,9 +1612,11 @@ export async function aliShareRapidTransferTo115Real(params: {
     baseUrl: string;
     secret: string;
   };
+  onFileRapidReady?: (info: { pickCode: string; fileName: string; seasonDir?: string }) => void;
 }): Promise<{
   ok: boolean;
   rapidCount: number;
+  skippedExistingCount?: number;
   missedCount: number;
   strmGenerated: number;
   renamedFiles?: Array<{ oldName: string; newName: string }>;
@@ -1681,6 +1714,7 @@ export async function aliShareRapidTransferTo115Real(params: {
     shareId: parsedShare.shareId,
     shareToken: stRes.shareToken,
     parentFileId: parsedShare.parentFileId,
+    maxFiles: 2000,
   });
   if (!listRes.ok || listRes.files.length === 0) {
     return {
@@ -1782,6 +1816,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
 
   let rapidCount = 0;
+  let skippedExistingCount = 0;
   let missedCount = 0;
   let strmGenerated = 0;
   let upgradedCleaned = 0;
@@ -1790,6 +1825,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   let consecutiveDlFailures = 0;
   let lastError = '';
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
+  const localDirRankCache = new Map<string, Map<string, number>>();
   let aliCleanupResult: { ok: boolean; error?: string } = { ok: true };
 
   try {
@@ -1837,43 +1873,8 @@ export async function aliShareRapidTransferTo115Real(params: {
         : cls;
       const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
 
-      // Copy into Aliyun temp folder so we have authoritative SHA1 + download URL for sign_check
-      const copied = await copyAliShareFileReal({
-        accessToken: aliAuth.accessToken,
-        shareToken: stRes.shareToken,
-        shareId: parsedShare.shareId,
-        fileId: srcFile.fileId,
-        toDriveId: aliAuth.driveId,
-        toParentFileId: tempFolder.fileId,
-        session: aliSession,
-      });
-      if (!copied.ok || !copied.copiedFileId) {
-        missedCount += 1;
-        lastError = copied.error || '转存到阿里暂存区失败';
-        if (copied.rateLimited) break;
-        continue;
-      }
-
-      const meta = await getAliFileMetaReal({
-        accessToken: aliAuth.accessToken,
-        driveId: aliAuth.driveId,
-        fileId: copied.copiedFileId,
-        session: aliSession,
-      });
-      if (meta.rateLimited) {
-        missedCount += 1;
-        lastError = meta.error || '阿里云盘触发频率保护';
-        break;
-      }
-      const sha1 = meta.sha1 || srcFile.sha1;
-      const fileSize = meta.size || srcFile.size;
-      if (!sha1 || fileSize <= 0) {
-        missedCount += 1;
-        lastError = `文件「${srcFile.name}」未返回有效 SHA1`;
-        continue;
-      }
-
-      // Compute canonical TMDB filename & 4-category 115 folder path (with parent folder context + seasonMap)
+      // Compute canonical TMDB filename & 4-category 115 folder path BEFORE copying into Aliyun temp
+      // so already-archived episodes (equal or higher quality) can be skipped without wasting Aliyun quota!
       const ext = srcFile.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
       const adPolluted = isAdPollutedFileName(srcFile.name);
       const cleanFileName = adPolluted ? stripAdPromoSegments(srcFile.name) : srcFile.name;
@@ -1920,6 +1921,67 @@ export async function aliShareRapidTransferTo115Real(params: {
 
       const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
       if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);
+
+      // Skip already-archived episodes at equal or higher quality (still allows higher-quality upgrades / 洗版)
+      if (params.strmConfig?.enable && params.strmConfig.dir) {
+        const dirKey = `${effMediaType}::${targetSegments.join('/')}`;
+        let existingRanks = localDirRankCache.get(dirKey);
+        if (!existingRanks) {
+          existingRanks = listExistingLocalEpisodeRanks(
+            params.strmConfig.dir,
+            targetSegments,
+            effMediaType
+          );
+          localDirRankCache.set(dirKey, existingRanks);
+        }
+        const candKey =
+          effMediaType === 'movie'
+            ? '__MOVIE__'
+            : extractEpisodeKeyFromMediaName(evaluated.formatted_file, evaluated.season_dir || '')?.key ||
+              `RAW:${evaluated.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '').toLowerCase()}`;
+        const existingRank = existingRanks.get(candKey);
+        const candRank = computeSimpleQualityRank(`${evaluated.formatted_file} ${srcFile.name}`);
+        if (existingRank !== undefined && existingRank >= candRank) {
+          skippedExistingCount += 1;
+          continue;
+        }
+      }
+
+      // Copy into Aliyun temp folder so we have authoritative SHA1 + download URL for sign_check
+      const copied = await copyAliShareFileReal({
+        accessToken: aliAuth.accessToken,
+        shareToken: stRes.shareToken,
+        shareId: parsedShare.shareId,
+        fileId: srcFile.fileId,
+        toDriveId: aliAuth.driveId,
+        toParentFileId: tempFolder.fileId,
+        session: aliSession,
+      });
+      if (!copied.ok || !copied.copiedFileId) {
+        missedCount += 1;
+        lastError = copied.error || '转存到阿里暂存区失败';
+        if (copied.rateLimited) break;
+        continue;
+      }
+
+      const meta = await getAliFileMetaReal({
+        accessToken: aliAuth.accessToken,
+        driveId: aliAuth.driveId,
+        fileId: copied.copiedFileId,
+        session: aliSession,
+      });
+      if (meta.rateLimited) {
+        missedCount += 1;
+        lastError = meta.error || '阿里云盘触发频率保护';
+        break;
+      }
+      const sha1 = meta.sha1 || srcFile.sha1;
+      const fileSize = meta.size || srcFile.size;
+      if (!sha1 || fileSize <= 0) {
+        missedCount += 1;
+        lastError = `文件「${srcFile.name}」未返回有效 SHA1`;
+        continue;
+      }
 
       const ensured = await ensure115PathReal(params.cookie115, params.libraryRootCid, targetSegments);
       if (!ensured.ok || !ensured.cid) {
@@ -2028,6 +2090,17 @@ export async function aliShareRapidTransferTo115Real(params: {
             }
           }
         }
+        if (rapid.pickCode && params.onFileRapidReady && !routedSub) {
+          try {
+            params.onFileRapidReady({
+              pickCode: rapid.pickCode,
+              fileName: evaluated.formatted_file,
+              seasonDir: evaluated.season_dir ?? undefined,
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
       } else {
         missedCount += 1;
         lastError = rapid.msg;
@@ -2052,10 +2125,25 @@ export async function aliShareRapidTransferTo115Real(params: {
   }
 
   if (rapidCount === 0) {
+    if (skippedExistingCount > 0 && missedCount === 0) {
+      return {
+        ok: true,
+        rapidCount: 0,
+        skippedExistingCount,
+        missedCount: 0,
+        strmGenerated: 0,
+        renamedFiles: [],
+        excludedCount,
+        routedOtherCount,
+        discoveredSeries,
+        msg: `阿里云盘分享内 ${skippedExistingCount} 个目标视频均已归档且画质不低于当前源，已自动跳过重复秒传`,
+      };
+    }
     const allExcluded = excludedCount > 0 && missedCount === 0;
     return {
       ok: false,
       rapidCount: 0,
+      skippedExistingCount,
       missedCount,
       strmGenerated: 0,
       excludedCount,
@@ -2068,6 +2156,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   }
 
   const extras: string[] = [];
+  if (skippedExistingCount > 0) extras.push(`跳过已归档 ${skippedExistingCount} 集`);
   if (routedOtherCount > 0) extras.push(`分流其他订阅 ${routedOtherCount} 个`);
   if (excludedCount > 0) extras.push(`剔除无关剧 ${excludedCount} 个`);
   if (discoveredSeries.length > 0) {
@@ -2083,6 +2172,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   return {
     ok: true,
     rapidCount,
+    skippedExistingCount,
     missedCount,
     strmGenerated,
     renamedFiles,
@@ -2090,6 +2180,6 @@ export async function aliShareRapidTransferTo115Real(params: {
     excludedCount,
     routedOtherCount,
     discoveredSeries,
-    msg: `阿里云盘 → 115 SHA1 秒传完成：命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
+    msg: `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
   };
 }

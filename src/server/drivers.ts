@@ -5559,8 +5559,81 @@ export async function fetchEmbyLibraryReal(params: {
       }>;
     };
 
+    const rawItems = json.Items || [];
+    const hasSeries = rawItems.some((it) => it.Type === 'Series');
+    const seriesRegularEps = new Map<string, Set<string>>();
+    const seriesSpecialEps = new Map<string, Set<string>>();
+    const seriesTotalEpFiles = new Map<string, number>();
+    let realEpisodeQueryOk = false;
+
+    if (hasSeries) {
+      try {
+        const epQs = new URLSearchParams({
+          api_key: key,
+          Recursive: 'true',
+          IncludeItemTypes: 'Episode',
+          IsMissing: 'false',
+          IsVirtualUnaired: 'false',
+          Fields: 'ParentIndexNumber,IndexNumber,SeriesId,Path',
+          Limit: '20000',
+        });
+        const epRes = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${epQs.toString()}`, {
+          headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+          signal: AbortSignal.timeout(25000),
+        });
+        if (epRes.ok) {
+          const epJson = (await epRes.json()) as {
+            Items?: Array<{
+              Id?: string;
+              SeriesId?: string;
+              ParentIndexNumber?: number;
+              IndexNumber?: number;
+              Path?: string;
+              LocationType?: string;
+            }>;
+          };
+          realEpisodeQueryOk = true;
+          for (const ep of epJson.Items || []) {
+            if (String(ep.LocationType || '').toLowerCase() === 'virtual') continue;
+            const sid = String(ep.SeriesId || '');
+            if (!sid) continue;
+            seriesTotalEpFiles.set(sid, (seriesTotalEpFiles.get(sid) || 0) + 1);
+            const seasonNum =
+              typeof ep.ParentIndexNumber === 'number' && Number.isFinite(ep.ParentIndexNumber)
+                ? ep.ParentIndexNumber
+                : 1;
+            const epNum =
+              typeof ep.IndexNumber === 'number' && Number.isFinite(ep.IndexNumber)
+                ? ep.IndexNumber
+                : null;
+            const dedupKey =
+              epNum !== null
+                ? `S${seasonNum}E${epNum}`
+                : `ID:${String(ep.Id || ep.Path || Math.random())}`;
+            if (seasonNum === 0) {
+              let set = seriesSpecialEps.get(sid);
+              if (!set) {
+                set = new Set<string>();
+                seriesSpecialEps.set(sid, set);
+              }
+              set.add(dedupKey);
+            } else {
+              let set = seriesRegularEps.get(sid);
+              if (!set) {
+                set = new Set<string>();
+                seriesRegularEps.set(sid, set);
+              }
+              set.add(dedupKey);
+            }
+          }
+        }
+      } catch {
+        realEpisodeQueryOk = false;
+      }
+    }
+
     const out: LibraryItem[] = [];
-    for (const raw of json.Items || []) {
+    for (const raw of rawItems) {
       const id = String(raw.Id || '');
       if (!id) continue;
       const mediaType: MediaType = raw.Type === 'Movie' ? 'movie' : 'tv';
@@ -5582,10 +5655,24 @@ export async function fetchEmbyLibraryReal(params: {
         note: libPath,
       });
 
+      const regularCount =
+        mediaType === 'movie'
+          ? 1
+          : realEpisodeQueryOk
+            ? (seriesRegularEps.get(id)?.size ?? 0)
+            : Math.max(0, Number(raw.RecursiveItemCount || raw.ChildCount || 0));
+      const specialCount =
+        mediaType === 'movie'
+          ? 0
+          : realEpisodeQueryOk
+            ? (seriesSpecialEps.get(id)?.size ?? 0)
+            : 0;
       const fileCount =
         mediaType === 'movie'
           ? 1
-          : Math.max(1, Number(raw.RecursiveItemCount || raw.ChildCount || 1));
+          : realEpisodeQueryOk
+            ? (seriesTotalEpFiles.get(id) ?? regularCount + specialCount)
+            : regularCount;
       const sourceName = raw.MediaSources?.[0]?.Name || libPath;
       const qualityParts: string[] = [];
       if (/4K|2160/i.test(sourceName)) qualityParts.push('4K');
@@ -5612,9 +5699,9 @@ export async function fetchEmbyLibraryReal(params: {
         poster: raw.ImageTags?.Primary ? `/api/emby/image/${encodeURIComponent(id)}` : '',
         library_path: libPath || `Emby/${cls.category}/${cls.subCategory}/${title}`,
         quality: qualityParts.join(' · '),
-        have_eps: fileCount,
-        total_eps: fileCount,
-        special_eps: 0,
+        have_eps: regularCount,
+        total_eps: regularCount,
+        special_eps: specialCount,
         file_count: fileCount,
         size_gb: sizeGb,
         emby_item_id: id,
