@@ -39,7 +39,7 @@ import {
   WORDS_REPLACE_DEFAULT,
 } from './src/server/matcher.ts';
 import { startBackgroundScheduler } from './src/server/scheduler.ts';
-import { isSafeExternalUrl, store } from './src/server/store.ts';
+import { isSafeExternalUrlAsync, store } from './src/server/store.ts';
 import {
   isAllowed115HlsHost,
   isSafeRedirectCdnUrl,
@@ -326,7 +326,7 @@ async function startServer() {
     const pw = String(req.body?.pw || '').trim();
     const note = String(req.body?.note || '外部 API 转存任务').trim();
     const subId = Number(req.body?.sub_id || 0);
-    const urlCheck = isSafeExternalUrl(url);
+    const urlCheck = await isSafeExternalUrlAsync(url);
     if (!url || !urlCheck.ok) {
       res.status(400).json({ error: urlCheck.reason || 'invalid url' });
       return;
@@ -673,7 +673,7 @@ async function startServer() {
 
   app.post('/api/transfer', async (req, res) => {
     const url = String(req.body?.url || '').trim();
-    const urlCheck = isSafeExternalUrl(url);
+    const urlCheck = await isSafeExternalUrlAsync(url);
     if (!url || !urlCheck.ok) {
       res.status(400).json({ ok: false, msg: urlCheck.reason || '分享链接无效' });
       return;
@@ -1225,6 +1225,30 @@ async function startServer() {
     return (store.cfg.strm_base_url || '').trim().replace(/\/+$/, '');
   };
 
+  const waitForDrainOrClose = (res: ServerResponse): Promise<boolean> => {
+    if (res.destroyed || res.writableEnded) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const cleanup = () => {
+        res.off('drain', onDrain);
+        res.off('close', onAbort);
+        res.off('error', onAbort);
+        res.off('finish', onAbort);
+      };
+      const onDrain = () => {
+        cleanup();
+        resolve(!res.destroyed && !res.writableEnded);
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve(false);
+      };
+      res.once('drain', onDrain);
+      res.once('close', onAbort);
+      res.once('error', onAbort);
+      res.once('finish', onAbort);
+    });
+  };
+
   const streamDirectUrlToClient = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -1261,19 +1285,28 @@ async function startServer() {
         return;
       }
       const reader = upstream.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!res.write(Buffer.from(value))) {
-          await new Promise<void>((resolve) => res.once('drain', resolve));
+      try {
+        while (true) {
+          if (res.destroyed || res.writableEnded) break;
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (res.destroyed || res.writableEnded) break;
+          if (!res.write(Buffer.from(value))) {
+            const canContinue = await waitForDrainOrClose(res);
+            if (!canContinue) break;
+          }
         }
+      } finally {
+        await reader.cancel().catch(() => {});
       }
-      res.end();
+      if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
     } catch {
       if (!res.headersSent) {
         res.statusCode = 502;
         res.end();
-      } else {
+      } else if (!res.destroyed && !res.writableEnded) {
         res.end();
       }
     }
@@ -1513,19 +1546,28 @@ async function startServer() {
         return;
       }
       const reader = upstream.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!res.write(Buffer.from(value))) {
-          await new Promise<void>((resolve) => res.once('drain', resolve));
+      try {
+        while (true) {
+          if (res.destroyed || res.writableEnded) break;
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (res.destroyed || res.writableEnded) break;
+          if (!res.write(Buffer.from(value))) {
+            const canContinue = await waitForDrainOrClose(res);
+            if (!canContinue) break;
+          }
         }
+      } finally {
+        await reader.cancel().catch(() => {});
       }
-      res.end();
+      if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
     } catch {
       if (!res.headersSent) {
         res.statusCode = 502;
         res.end();
-      } else {
+      } else if (!res.destroyed && !res.writableEnded) {
         res.end();
       }
     }

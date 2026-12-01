@@ -61,6 +61,7 @@ import {
   setAliAlertHook,
   triggerEmbyRefreshReal,
   validateServiceUrl,
+  validateServiceUrlAsync,
   verifyShareLinkAliveReal,
   type LibraryRectifyExecPlan,
 } from './drivers.ts';
@@ -175,30 +176,11 @@ const POSTER_FANTASY = '/src/assets/images/poster_fantasy_journey_1795964350079.
 const nowSec = () => Math.floor(Date.now() / 1000);
 
 export function isSafeExternalUrl(rawUrl: string): { ok: boolean; reason?: string } {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, reason: '仅允许 http/https 协议' };
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '::1' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      /^0\./.test(host)
-    ) {
-      return { ok: false, reason: '拒绝访问内网、回环或云元数据地址' };
-    }
-    return { ok: true };
-  } catch {
-    return { ok: false, reason: 'URL 格式无效' };
-  }
+  return validateServiceUrl(rawUrl, { allowLan: false });
+}
+
+export async function isSafeExternalUrlAsync(rawUrl: string): Promise<{ ok: boolean; reason?: string }> {
+  return validateServiceUrlAsync(rawUrl, { allowLan: false });
 }
 
 export class CloudSubStore {
@@ -5187,12 +5169,14 @@ export class CloudSubStore {
     subs: Subscription[];
     wordsReplaceText: string;
   } {
-    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens
+    // Strictly sanitized backup: NEVER exports secrets, cookies, API keys, or tokens,
+    // and ALWAYS forces destructive cloud deletion off for safe cross-machine restore.
     return {
       version: 1,
       exported_at: new Date().toISOString(),
       cfg: {
         ...this.cfg,
+        strm_delete_cloud_on_missing: false,
         category_dirs: { ...this.cfg.category_dirs },
       },
       subs: this.subs.map((s) => ({ ...s, genres: [...s.genres], extra_list: [...s.extra_list] })),
@@ -5275,7 +5259,6 @@ export class CloudSubStore {
         'strm_enable',
         'strm_prune_orphans',
         'strm_sync_subtitles',
-        'strm_delete_cloud_on_missing',
         'upgrade_delete_old',
         'checkin_115_enable',
         'jobs_enable',
@@ -5285,6 +5268,8 @@ export class CloudSubStore {
           (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k];
         }
       }
+      // Safety guardrail: restoring a backup NEVER enables destructive cloud deletion automatically
+      this.cfg.strm_delete_cloud_on_missing = false;
 
       const strKeys = [
         'cdir_cid',

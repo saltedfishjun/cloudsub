@@ -39,6 +39,19 @@ function getShanghaiNow(): { ymd: string; hm: string } {
   return { ymd: iso.slice(0, 10), hm: iso.slice(11, 16) };
 }
 
+async function runStep(stepName: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+  } catch (err) {
+    store.addLog('WARN', '后台调度器', `定时任务「${stepName}」执行异常：${(err as Error).message}`);
+    try {
+      store.persist();
+    } catch {
+      // ignore secondary persist error
+    }
+  }
+}
+
 export async function runScheduledTick(): Promise<void> {
   if (!store.cfg.jobs_enable || runningTick) return;
   runningTick = true;
@@ -53,53 +66,59 @@ export async function runScheduledTick(): Promise<void> {
       now - lastEmbySyncAt >= embyInterval
     ) {
       lastEmbySyncAt = now;
-      const syncRes = await store.syncEmbyLibraryReal();
-      const job = store.jobs.find((j) => j.key === 'emby_sync');
-      if (job) {
-        job.last_run_at = now;
-        job.last_status = syncRes.live ? 'ok' : 'warn';
-        job.last_summary = syncRes.msg;
-      }
-      store.persist();
+      await runStep('Emby 媒体库定时读取', async () => {
+        const syncRes = await store.syncEmbyLibraryReal();
+        const job = store.jobs.find((j) => j.key === 'emby_sync');
+        if (job) {
+          job.last_run_at = now;
+          job.last_status = syncRes.live ? 'ok' : 'warn';
+          job.last_summary = syncRes.msg;
+        }
+        store.persist();
+      });
     }
 
     // 2. Periodic Active Subscription Polling + Done-Action Long-Cycle Upgrade Polling
     const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
     if (store.cfg.pansou_url && now - lastPollAllAt >= pollInterval) {
       lastPollAllAt = now;
-      const activeSubs = store.subs.filter((s) => s.status === 'active');
-      for (const sub of activeSubs) {
-        await store.pollSubscriptionReal(sub.id);
-      }
-
-      let donePolled = 0;
-      if (store.cfg.done_action === 'keep') {
-        const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
-        const dueDoneSubs = store.subs.filter(
-          (s) => s.status === 'done' && now - (s.last_poll_at || 0) >= doneIntervalSec
-        );
-        for (const sub of dueDoneSubs.slice(0, 3)) {
+      await runStep('总巡检', async () => {
+        const activeSubs = store.subs.filter((s) => s.status === 'active');
+        for (const sub of activeSubs) {
           await store.pollSubscriptionReal(sub.id);
-          donePolled += 1;
         }
-      }
 
-      const job = store.jobs.find((j) => j.key === 'watchdog');
-      if (job) {
-        job.last_run_at = now;
-        job.last_status = 'ok';
-        job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
-          donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
-        }`;
-      }
-      store.persist();
+        let donePolled = 0;
+        if (store.cfg.done_action === 'keep') {
+          const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
+          const dueDoneSubs = store.subs.filter(
+            (s) => s.status === 'done' && now - (s.last_poll_at || 0) >= doneIntervalSec
+          );
+          for (const sub of dueDoneSubs.slice(0, 3)) {
+            await store.pollSubscriptionReal(sub.id);
+            donePolled += 1;
+          }
+        }
+
+        const job = store.jobs.find((j) => j.key === 'watchdog');
+        if (job) {
+          job.last_run_at = now;
+          job.last_status = 'ok';
+          job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
+            donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
+          }`;
+        }
+        store.persist();
+      });
     }
 
     // 2b. Periodic SkipWatch (疑似误判复核)
     const skipWatchInterval = Math.max(15, store.cfg.job_skipwatch_min || 60) * 60;
     if (now - lastSkipWatchAt >= skipWatchInterval) {
       lastSkipWatchAt = now;
-      store.runSkipWatchReal();
+      await runStep('跳过错漏巡检', () => {
+        store.runSkipWatchReal();
+      });
     }
 
     // 2c. Periodic 115 Staging Auto-Organizer (automatically picks up manually dropped files & async large packs)
@@ -114,14 +133,16 @@ export async function runScheduledTick(): Promise<void> {
       now - lastStagingAutoAt >= 600
     ) {
       lastStagingAutoAt = now;
-      const stgRes = await store.archiveStaging115(false, { auto: true });
-      const job = store.jobs.find((j) => j.key === 'staging_auto');
-      if (job) {
-        job.last_run_at = now;
-        job.last_status = stgRes.ok ? 'ok' : 'warn';
-        job.last_summary = stgRes.msg;
-      }
-      store.persist();
+      await runStep('中转暂存自动整理', async () => {
+        const stgRes = await store.archiveStaging115(false, { auto: true });
+        const job = store.jobs.find((j) => j.key === 'staging_auto');
+        if (job) {
+          job.last_run_at = now;
+          job.last_status = stgRes.ok ? 'ok' : 'warn';
+          job.last_summary = stgRes.msg;
+        }
+        store.persist();
+      });
     }
 
     // 3. Periodic 115 Empty Directory, 115 Expired Staging & Aliyun Expired Temp Cleanup
@@ -131,33 +152,35 @@ export async function runScheduledTick(): Promise<void> {
       now - lastCleanEmptyAt >= cleanInterval
     ) {
       lastCleanEmptyAt = now;
-      const parts: string[] = [];
-      let anyWarn = false;
+      await runStep('空目录与暂存清理', async () => {
+        const parts: string[] = [];
+        let anyWarn = false;
 
-      if (store.secrets.cookie115.trim()) {
-        const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-        parts.push(cleaned.msg);
-        if (!cleaned.ok) anyWarn = true;
+        if (store.secrets.cookie115.trim()) {
+          const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+          parts.push(cleaned.msg);
+          if (!cleaned.ok) anyWarn = true;
 
-        const expiredClean = await store.clean115ExpiredStagingNow();
-        parts.push(expiredClean.msg);
-        if (!expiredClean.ok) anyWarn = true;
-      }
-      if (store.secrets.ali_refresh_token.trim() && !store.cfg.ali_auth_circuit_open) {
-        const aliClean = await store.cleanAliTempNow();
-        parts.push(aliClean.msg);
-        if (!aliClean.ok) anyWarn = true;
-      }
+          const expiredClean = await store.clean115ExpiredStagingNow();
+          parts.push(expiredClean.msg);
+          if (!expiredClean.ok) anyWarn = true;
+        }
+        if (store.secrets.ali_refresh_token.trim() && !store.cfg.ali_auth_circuit_open) {
+          const aliClean = await store.cleanAliTempNow();
+          parts.push(aliClean.msg);
+          if (!aliClean.ok) anyWarn = true;
+        }
 
-      const summary = parts.join('；') || '空目录与暂存清理完成';
-      const job = store.jobs.find((j) => j.key === 'clean_empty');
-      if (job) {
-        job.last_run_at = now;
-        job.last_status = anyWarn ? 'warn' : 'ok';
-        job.last_summary = summary;
-      }
-      store.addLog(anyWarn ? 'WARN' : 'INFO', '定时清理空目录', summary);
-      store.persist();
+        const summary = parts.join('；') || '空目录与暂存清理完成';
+        const job = store.jobs.find((j) => j.key === 'clean_empty');
+        if (job) {
+          job.last_run_at = now;
+          job.last_status = anyWarn ? 'warn' : 'ok';
+          job.last_summary = summary;
+        }
+        store.addLog(anyWarn ? 'WARN' : 'INFO', '定时清理空目录', summary);
+        store.persist();
+      });
     }
 
     const { ymd, hm } = getShanghaiNow();
@@ -173,7 +196,9 @@ export async function runScheduledTick(): Promise<void> {
         now - lastCheckinAttemptAt >= 3600
       ) {
         lastCheckinAttemptAt = now;
-        await store.checkin115Now();
+        await runStep('115 每日自动签到', async () => {
+          await store.checkin115Now();
+        });
       }
     }
 
@@ -185,7 +210,9 @@ export async function runScheduledTick(): Promise<void> {
       now - lastAiReviewAt >= aiInterval
     ) {
       lastAiReviewAt = now;
-      await store.runAiPendingReview();
+      await runStep('AI 巡检归纳', async () => {
+        await store.runAiPendingReview();
+      });
     }
 
     // 6. Daily Summary Report (once per day at configured HH:MM in Asia/Shanghai)
@@ -198,42 +225,45 @@ export async function runScheduledTick(): Promise<void> {
       now - lastDailyAttemptAt >= 3600
     ) {
       lastDailyAttemptAt = now;
-      await store.runDailyReport();
+      await runStep('每日日报', async () => {
+        await store.runDailyReport();
+      });
     }
 
     // 7. Periodic STRM Library Full Sync (independent configurable interval in hours)
     const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
     if (store.cfg.strm_enable && store.secrets.cookie115.trim() && now - lastStrmSyncAt >= strmInterval) {
       lastStrmSyncAt = now;
-      const strmRes = await store.syncStrmLibraryReal();
-      const job = store.jobs.find((j) => j.key === 'strm_sync');
-      if (job) {
-        job.last_run_at = now;
-        job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
-        job.last_summary = strmRes.msg;
-        job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
-      }
-      store.persist();
+      await runStep('STRM 全量对账同步', async () => {
+        const strmRes = await store.syncStrmLibraryReal();
+        const job = store.jobs.find((j) => j.key === 'strm_sync');
+        if (job) {
+          job.last_run_at = now;
+          job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+          job.last_summary = strmRes.msg;
+          job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
+        }
+        store.persist();
+      });
     }
 
     // 8. Periodic Instant Temp STRM Expiration Cleanup (every 15 minutes)
     if (store.cfg.instant_enable && now - lastInstantCleanupAt >= 900) {
       lastInstantCleanupAt = now;
-      const cleanRes = await store.cleanupExpiredInstantTempReal();
-      const job = store.jobs.find((j) => j.key === 'instant_cleanup');
-      if (job) {
-        job.enabled = Boolean(store.cfg.instant_enable);
-        job.last_run_at = now;
-        job.last_status = cleanRes.ok ? 'ok' : 'warn';
-        job.last_summary = cleanRes.msg;
-      }
-      if (cleanRes.cleanedTasks > 0) {
-        store.persist();
-      }
+      await runStep('即时点播临时清理', async () => {
+        const cleanRes = await store.cleanupExpiredInstantTempReal();
+        const job = store.jobs.find((j) => j.key === 'instant_cleanup');
+        if (job) {
+          job.enabled = Boolean(store.cfg.instant_enable);
+          job.last_run_at = now;
+          job.last_status = cleanRes.ok ? 'ok' : 'warn';
+          job.last_summary = cleanRes.msg;
+        }
+        if (cleanRes.cleanedTasks > 0) {
+          store.persist();
+        }
+      });
     }
-  } catch (err) {
-    store.addLog('WARN', '后台调度器', `定时任务执行异常：${(err as Error).message}`);
-    store.persist();
   } finally {
     runningTick = false;
   }

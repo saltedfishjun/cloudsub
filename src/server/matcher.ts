@@ -77,7 +77,7 @@ export const EMOJI_CENSORSHIP_MAP: Array<[string, string]> = [
 
 export const WORDS_REPLACE_DEFAULT: Array<[string, string]> = [
   ['血落大鹿', '血洛大陆'],
-  ['第([0-9一二三四五六七八九十]+)季', 'S$1'],
+  ['第(\\d{1,2})季', 'S$1'],
   ['年番(\\d+)', '年番$1'],
   ['国漫', ''],
   ['【[^】]{1,20}】', ''],
@@ -119,13 +119,50 @@ const HOMOPHONE_FOLD_MAP: Record<string, string> = {
   逆: '匿',
 };
 
+const CENSORSHIP_EMOJI_KEYS_BY_LEN = [...EMOJI_CENSORSHIP_MAP].sort(
+  (a, b) => b[0].length - a[0].length
+);
+const CENSORSHIP_EMOJI_LOOKUP = new Map<string, string>(EMOJI_CENSORSHIP_MAP);
+const CENSORSHIP_EMOJI_RE = new RegExp(
+  CENSORSHIP_EMOJI_KEYS_BY_LEN.map(([e]) => e.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
+  'gu'
+);
+
+/**
+ * Restores anti-censorship emoji substitutions ONLY when the emoji is directly adjacent
+ * (no whitespace/punctuation between) to a CJK character or another censorship emoji
+ * (e.g. "🩸落大🦌" -> "血落大鹿", "凡人修🧚传" -> "凡人修仙传", "🔥影忍者" -> "火影忍者").
+ * Standalone decorative emojis surrounded by spaces/punctuation (e.g. "斗罗大陆 🔥 第2季",
+ * "间谍过家家 🌸") are left intact so stripResidualEmojis removes them cleanly without
+ * injecting spurious Chinese characters ("火"/"花").
+ */
 export function restoreCensoredEmojis(raw: string): string {
-  let out = String(raw || '');
-  for (const [emoji, ch] of EMOJI_CENSORSHIP_MAP) {
-    if (out.includes(emoji)) {
-      out = out.split(emoji).join(ch);
-    }
+  const src = String(raw || '');
+  if (!src) return '';
+  const matches: Array<{ start: number; end: number; emoji: string }> = [];
+  CENSORSHIP_EMOJI_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = CENSORSHIP_EMOJI_RE.exec(src)) !== null) {
+    matches.push({ start: m.index, end: m.index + m[0].length, emoji: m[0] });
   }
+  if (matches.length === 0) return src;
+
+  const isCjkChar = (ch: string): boolean => /[\u4e00-\u9fff]/.test(ch);
+  let out = '';
+  let cursor = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    out += src.slice(cursor, cur.start);
+    const prevCh = cur.start > 0 ? src[cur.start - 1] : '';
+    const nextCh = cur.end < src.length ? src[cur.end] : '';
+    const adjacentToPrevEmoji = i > 0 && matches[i - 1].end === cur.start;
+    const adjacentToNextEmoji = i + 1 < matches.length && matches[i + 1].start === cur.end;
+    const isInlineSubstitution =
+      isCjkChar(prevCh) || isCjkChar(nextCh) || adjacentToPrevEmoji || adjacentToNextEmoji;
+    out += isInlineSubstitution ? (CENSORSHIP_EMOJI_LOOKUP.get(cur.emoji) ?? cur.emoji) : cur.emoji;
+    cursor = cur.end;
+  }
+  out += src.slice(cursor);
   return out;
 }
 
@@ -168,6 +205,31 @@ const CN_NUM: Record<string, number> = {
   一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
 };
 
+function parseChineseOrArabicSeason(raw: string): number | null {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d{1,2}$/.test(s)) {
+    const n = parseInt(s, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (CN_NUM[s] !== undefined) return CN_NUM[s];
+  // Support 十一..十九, 二十..九十九
+  const tenIdx = s.indexOf('十');
+  if (tenIdx !== -1) {
+    const left = s.slice(0, tenIdx);
+    const right = s.slice(tenIdx + 1);
+    const tens = left ? CN_NUM[left] : 1;
+    const ones = right ? CN_NUM[right] : 0;
+    if (tens !== undefined && ones !== undefined && tens >= 1 && tens <= 9 && ones >= 0 && ones <= 9) {
+      return tens * 10 + ones;
+    }
+  }
+  return null;
+}
+
+const SEASON_SEGMENT_STRIP_RE =
+  /第\s*[0-9一二三四五六七八九十]+\s*[季部卷]|(?<![\dA-Za-z])\d{1,2}\s*季|\bSeason\s*\d{1,2}\b|\bS\d{1,2}\b|年番\s*\d+/gi;
+
 export function parseWordsReplaceText(text: string): {
   rows: Array<[string, string]>;
   invalid: string[];
@@ -208,7 +270,7 @@ export function normalizeText(raw: string): string {
 
 export function applyWordsReplace(input: string, customRules: Array<[string, string]>): string {
   // User custom rules run before default emoji restoration if they explicitly target an emoji,
-  // then built-in emoji restoration + default rules + custom rules again so both raw & restored forms match.
+  // then built-in emoji restoration + Chinese season normalization + default rules + custom rules again.
   let out = String(input || '');
   for (const [pat, rep] of customRules) {
     try {
@@ -218,6 +280,17 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
     }
   }
   out = restoreCensoredEmojis(out);
+  // Convert Chinese season labels cleanly to Arabic S<num> (never dirty "S二")
+  out = out.replace(/第\s*([一二三四五六七八九十]+)\s*季(?=\d)/g, (m, cn) => {
+    const n = parseChineseOrArabicSeason(cn);
+    return n !== null ? `S${n} ` : m;
+  });
+  out = out.replace(/第\s*([一二三四五六七八九十]+)\s*季/g, (m, cn) => {
+    const n = parseChineseOrArabicSeason(cn);
+    return n !== null ? `S${n}` : m;
+  });
+  // Separate glued numeric season + episode like "第2季05" -> "S2 05"
+  out = out.replace(/第\s*(\d{1,2})\s*季(?=\d)/g, 'S$1 ');
   for (const [pat, rep] of [...WORDS_REPLACE_DEFAULT, ...customRules]) {
     try {
       out = out.replace(new RegExp(pat, 'gi'), rep);
@@ -533,9 +606,11 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
     }
   }
 
-  // Case 2: Strip quality/codec/fps/audio/year/release tags and check if a clean episode number remains
+  // Case 2: Strip season markers, quality/codec/fps/audio/year/release tags and check if a clean episode number remains.
+  // Replacing season markers with a space also cleanly separates glued forms like "灵笼 第二季05.mkv" -> "灵笼  05" or "灵笼 2季05.mkv" -> "灵笼  05".
   const stripped = rawBase
     .replace(/\[[^\]]{2,32}\]|【[^】]{2,32}】/g, ' ')
+    .replace(SEASON_SEGMENT_STRIP_RE, ' ')
     .replace(QUAL_STRIP_RE, ' ')
     .replace(/\b(?:h|x)\.?\s*26[45]\b/gi, ' ')
     .replace(/\b\d{1,3}\s*(?:fps|帧|bit|声道|ch)\b/gi, ' ')
@@ -645,15 +720,17 @@ function parseSeasonAndEpisode(
   let season = 1;
   let hasExplicitSeason = false;
   const sMatch =
-    note.match(/\bS(\d{1,2})\b/i) ||
     note.match(/S(\d{1,2})\s*E\d/i) ||
+    note.match(/\bS(\d{1,2})\b/i) ||
     note.match(/\bSeason\s*(\d{1,2})\b/i) ||
-    note.match(/第\s*([0-9一二三四五六七八九十]+)\s*[季部]/);
+    note.match(/第\s*([0-9一二三四五六七八九十]+)\s*[季部]/) ||
+    note.match(/(?<![\dA-Za-z])(\d{1,2})\s*季/);
   if (sMatch) {
-    const rawS = sMatch[1];
-    const parsedNum = parseInt(rawS, 10);
-    season = CN_NUM[rawS] ?? (Number.isFinite(parsedNum) ? parsedNum : 1);
-    hasExplicitSeason = true;
+    const parsedSeason = parseChineseOrArabicSeason(sMatch[1]);
+    if (parsedSeason !== null) {
+      season = parsedSeason;
+      hasExplicitSeason = true;
+    }
   } else if (/年番\s*(\d+)/.test(note)) {
     const nf = note.match(/年番\s*(\d+)/);
     if (nf) {
@@ -669,9 +746,12 @@ function parseSeasonAndEpisode(
     episode = seMatch[2];
     hasExplicitSeason = true;
   } else {
+    // Strip explicit season segments FIRST so "第2季 / 第10季 / Season 2 / 2季" can NEVER be misread as an episode number
+    const noteWithoutSeason = note.replace(SEASON_SEGMENT_STRIP_RE, ' ');
     const eMatch =
-      note.match(/(?:(?<![A-Za-z0-9])EP?|第)\s*(\d{1,4}(?:\.5)?)\s*[集话期]?/i) ||
-      note.match(/(?<![A-Za-z0-9])SP\s*(\d{1,2})(?![A-Za-z0-9])/i);
+      noteWithoutSeason.match(/(?<![A-Za-z0-9])EP?\s*(\d{1,4}(?:\.5)?)(?![A-Za-z0-9])/i) ||
+      noteWithoutSeason.match(/第\s*(\d{1,4}(?:\.5)?)\s*[集话話期回]/) ||
+      noteWithoutSeason.match(/(?<![A-Za-z0-9])SP\s*(\d{1,2})(?![A-Za-z0-9])/i);
     if (eMatch) {
       episode = eMatch[1];
     }
