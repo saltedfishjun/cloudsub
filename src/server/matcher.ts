@@ -193,7 +193,7 @@ const RELEASE_TAG_PATTERNS: Record<string, RegExp> = {
 };
 
 const QUAL_STRIP_RE =
-  /(8k|4320p?|4k|2160p?|1440p?|2k|1080p?|720p?|480p|uhd|remux|blu-?ray|bluray|bdmv|bd(?:25|50|66|100)|bdrip|web-?dl|web-?rip|webrip|hdtv|hevc|h\.?265|x265|avc|h\.?264|x264|av1|10bit|12bit|dolby\s?vision|dovi|杜比视界|杜比全景声|hdr10\+|hdr10|hdrvivid|hdr|imax|60fps|60帧|dts-?hd(?:\s?ma)?|dts[.:]?x|truehd|atmos|ddp|dd\+|flac|aac|特效字幕|简繁|简中|繁中|中英|双语|中字|国语|粤语|内嵌|内封|官种|高码率|蓝光|高清|更新至?\d+集?|全\d+集|完结|合集版?|已刮削|年番\d*)/gi;
+  /(8k|4320p?|4k|2160p?|1440p?|2k|1080p?|720p?|480p|uhd|remux|blu-?ray|bluray|bdmv|bd(?:25|50|66|100)|bdrip|web-?dl|web-?rip|webrip|hdtv|hevc|h\.?265|x265|avc|h\.?264|x264|av1|10bit|12bit|dolby\s?vision|dovi|杜比视界|杜比全景声|hdr10\+|hdr10|hdrvivid|hdr|imax|60fps|60帧|dts[\s._-]?hd(?:[\s._-]?ma)?|dts[.:]?x|truehd|atmos|ddp|dd\+|flac|aac|特效字幕|简繁|简中|繁中|中英|双语|中字|国语|粤语|内嵌|内封|官种|高码率|蓝光|高清|更新至?\d+集?|全\d+集|完结|合集版?|已刮削|年番\d*)/gi;
 
 // Strict special markers (TV/Anime ONLY; ASCII tokens MUST be boundary-delimited so words like
 // Spider/Space/Speed/Despicable/Download/Road/Nova NEVER falsely trigger Season 00!)
@@ -920,41 +920,10 @@ export function evaluateMatchAndNaming(params: {
   const sanitizedNote = isAdPollutedFileName(note) ? stripAdPromoSegments(note) || note : note;
   const cleanedNote = applyWordsReplace(sanitizedNote, customReplaceRules);
   const tags = extractReleaseTags(sanitizedNote);
-  const strippedNote = cleanedNote
-    .replace(QUAL_STRIP_RE, ' ')
-    .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
-    .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const normCand = normalizeText(strippedNote);
-  const foldedCand = fuzzyHomophoneFold(normCand);
-  const candidates = [subTitle, ...alias.split(/[,，]/).map((s) => s.trim()).filter(Boolean)];
-  let bestSim = 0;
-  let matchedBy = subTitle;
-  for (const c of candidates) {
-    const nc = normalizeText(c);
-    if (!nc) continue;
-    let sim = diceSimilarity(nc, normCand);
-    if (normCand.includes(nc)) {
-      const coverage = nc.length / Math.max(nc.length, normCand.length);
-      sim = Math.max(sim, 0.78 + 0.22 * coverage);
-    }
-    // Homophone-aware fallback for anti-censorship substitutions (e.g. 🩸落大🦌 -> 血落大鹿 ~= 血洛大陆)
-    const fc = fuzzyHomophoneFold(nc);
-    if (fc && foldedCand) {
-      let fSim = diceSimilarity(fc, foldedCand) * 0.94;
-      if (foldedCand.includes(fc)) {
-        const coverage = fc.length / Math.max(fc.length, foldedCand.length);
-        fSim = Math.max(fSim, (0.76 + 0.2 * coverage) * 0.95);
-      }
-      if (fSim > sim) sim = fSim;
-    }
-    if (sim > bestSim) {
-      bestSim = sim;
-      matchedBy = c;
-    }
-  }
+  const strippedNote = stripTitleNoiseForSimilarity(sanitizedNote, customReplaceRules);
+  const titleMatch = scoreCandidateTitleMatch(sanitizedNote, subTitle, alias, customReplaceRules);
+  let bestSim = titleMatch.score;
+  let matchedBy = titleMatch.matchedBy;
 
   const tmdbHint = note.match(/tmdb[=:\s-]+(\d+)/i);
   const hasTmdbExact = tmdbHint ? Number(tmdbHint[1]) === Number(tmdbId) : false;
@@ -966,7 +935,14 @@ export function evaluateMatchAndNaming(params: {
     .map((w) => w.trim().toLowerCase())
     .filter(Boolean);
   const lowerNote = note.toLowerCase();
-  const hitNoise = noiseList.find((w) => lowerNote.includes(w));
+  const lowerNoteNoExt = lowerNote.replace(/\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|webm|strm)$/i, '');
+  const hitNoise = noiseList.find((w) => {
+    if (/^[a-z0-9]+$/i.test(w)) {
+      const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(lowerNoteNoExt);
+    }
+    return lowerNote.includes(w);
+  });
 
   const incList = includeWords
     .split(/[,，]/)
@@ -1466,47 +1442,226 @@ export function isStructuralFolderName(raw: string): boolean {
   return false;
 }
 
+const ENGLISH_STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'part',
+  'vol',
+  'volume',
+  'movie',
+  'film',
+  'edition',
+  'extended',
+  'uncut',
+  'remastered',
+  'directors',
+  'cut',
+]);
+
+function stripTitleNoiseForSimilarity(
+  rawText: string,
+  customReplaceRules: Array<[string, string]> = []
+): string {
+  const sanitized = isAdPollutedFileName(rawText)
+    ? stripAdPromoSegments(rawText) || rawText
+    : String(rawText || '');
+  let s = applyWordsReplace(sanitized, customReplaceRules);
+  // Strip video/strm file extensions and trailing release-group tags (e.g. -FGT, -FRDS, -WiKi)
+  s = s
+    .replace(/\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|webm|strm)$/i, '')
+    .replace(/-[A-Za-z0-9]{2,14}$/i, ' ');
+  // Strip leading ad/channel/bracket prefixes when non-empty title follows
+  for (let i = 0; i < 3; i++) {
+    const prev = s;
+    s = s
+      .replace(/^\s*(?:【[^】]{1,28}】|\[[^\]]{1,28}\]|（[^）]{1,24}）)\s*(?=[\u4e00-\u9fffA-Za-z0-9])/u, '')
+      .replace(/^\s*@[^\s/\\]{1,24}\s+/u, '')
+      .replace(/^\s*[A-Za-z]{1,2}[\s._\-·]+(?=[\u4e00-\u9fff])/u, '')
+      .replace(/^\s*\d{1,2}\s*[.、)\]-]\s*(?=[\u4e00-\u9fffA-Za-z])/u, '');
+    if (s === prev) break;
+  }
+  return s
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(/(?<![A-Za-z0-9])(?:7\.1|5\.1|2\.0)(?![A-Za-z0-9])/g, ' ')
+    .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
+    .replace(/\b(19|20)\d{2}\b/g, ' ')
+    .replace(/[._\-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractTrailingSequelNum(norm: string): { stem: string; num: number | null } {
+  const m = norm.match(/^(.+?)([2-9])$/);
+  if (!m) return { stem: norm, num: null };
+  const stem = m[1];
+  const cjkLen = (stem.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (cjkLen >= 2 || stem.length >= 4) {
+    return { stem, num: Number(m[2]) };
+  }
+  return { stem: norm, num: null };
+}
+
+function hasTrailingSequelCollisionInInclusion(normCand: string, nc: string, subMetaText = ''): boolean {
+  const ncSeq = extractTrailingSequelNum(nc);
+  if (ncSeq.num !== null) return false;
+  const idx = normCand.indexOf(nc);
+  if (idx < 0) return false;
+  const nextCh = normCand[idx + nc.length] || '';
+  // e.g. "复仇者联盟4" contains "复仇者联盟" followed immediately by "4" -> different installment!
+  // Exception: if the subscription itself already carries that installment digit (e.g. subTitle="复仇者联盟4：终局之战"
+  // while matching English alias "Avengers: Endgame" against "Avengers.Endgame4"), it is the SAME installment.
+  if (!/^[2-9二三四五六七八九]$/.test(nextCh)) return false;
+  if (subMetaText && subMetaText.includes(nextCh)) return false;
+  return true;
+}
+
+function extractSignificantLatinWords(text: string): string[] {
+  const rawTokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const words: string[] = [];
+  for (const tok of rawTokens) {
+    const alpha = tok.replace(/[0-9]+$/g, '');
+    if (alpha.length >= 3 && !ENGLISH_STOP_WORDS.has(alpha)) {
+      words.push(alpha);
+    }
+  }
+  return words;
+}
+
+function expandSubTitleVariants(
+  subTitle: string,
+  alias = ''
+): Array<{ text: string; label: string; weight: number }> {
+  const rawNames = [
+    subTitle,
+    ...String(alias || '')
+      .split(/[,，/|｜;；]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ];
+  const out: Array<{ text: string; label: string; weight: number }> = [];
+  const seen = new Set<string>();
+  const pushVariant = (text: string, label: string, weight: number) => {
+    const clean = text.trim();
+    const key = `${normalizeText(clean)}:${weight}`;
+    if (!clean || seen.has(key)) return;
+    seen.add(key);
+    out.push({ text: clean, label, weight });
+  };
+
+  for (const rawName of rawNames) {
+    if (!rawName.trim()) continue;
+    pushVariant(rawName, rawName, 1.0);
+    // Split colon-subtitle forms like "复仇者联盟4：终局之战" or "Avengers: Endgame"
+    const colonIdx = rawName.search(/[:：]/);
+    if (colonIdx > 0) {
+      const mainPart = rawName.slice(0, colonIdx).trim();
+      const subPart = rawName.slice(colonIdx + 1).trim();
+      const mainCjk = (mainPart.match(/[\u4e00-\u9fff]/g) || []).length;
+      const mainNormLen = normalizeText(mainPart).length;
+      if (mainCjk >= 3 || mainNormLen >= 5) {
+        pushVariant(mainPart, rawName, 0.96);
+      }
+      const subCjk = (subPart.match(/[\u4e00-\u9fff]/g) || []).length;
+      const subNormLen = normalizeText(subPart).length;
+      if (subCjk >= 3 || subNormLen >= 6) {
+        pushVariant(subPart, rawName, 0.86);
+      }
+    }
+  }
+  return out;
+}
+
+function scoreCandidateTitleMatch(
+  candidateText: string,
+  subTitle: string,
+  alias = '',
+  customReplaceRules: Array<[string, string]> = []
+): { score: number; matchedBy: string } {
+  const stripped = stripTitleNoiseForSimilarity(candidateText, customReplaceRules);
+  const normCand = normalizeText(stripped);
+  if (!normCand) return { score: 0, matchedBy: subTitle };
+  const foldedCand = fuzzyHomophoneFold(normCand);
+  const candSeq = extractTrailingSequelNum(normCand);
+  const candLatinSet = new Set(extractSignificantLatinWords(stripped));
+  const variants = expandSubTitleVariants(subTitle, alias);
+
+  const subMetaAll = `${subTitle} ${alias}`;
+  let best = 0;
+  let matchedBy = subTitle;
+
+  for (const variant of variants) {
+    const nc = normalizeText(variant.text);
+    if (!nc) continue;
+    const ncSeq = extractTrailingSequelNum(nc);
+    const sequelDiffOnSameStem =
+      ncSeq.num !== null &&
+      candSeq.num !== null &&
+      ncSeq.num !== candSeq.num &&
+      ncSeq.stem === candSeq.stem;
+    const inclusionSequelConflict = hasTrailingSequelCollisionInInclusion(normCand, nc, subMetaAll);
+
+    let sim = diceSimilarity(nc, normCand);
+    if (normCand.includes(nc) && !inclusionSequelConflict) {
+      const coverage = nc.length / Math.max(nc.length, normCand.length);
+      sim = Math.max(sim, 0.78 + 0.22 * coverage);
+    }
+
+    // Homophone-aware fallback for anti-censorship substitutions (e.g. 🩸落大🦌 -> 血落大鹿 ~= 血洛大陆)
+    const fc = fuzzyHomophoneFold(nc);
+    if (fc && foldedCand) {
+      const foldedCollision = hasTrailingSequelCollisionInInclusion(foldedCand, fc, subMetaAll);
+      let fSim = diceSimilarity(fc, foldedCand) * 0.94;
+      if (foldedCand.includes(fc) && !foldedCollision) {
+        const coverage = fc.length / Math.max(fc.length, foldedCand.length);
+        fSim = Math.max(fSim, (0.76 + 0.2 * coverage) * 0.95);
+      }
+      if (fSim > sim) sim = fSim;
+    }
+
+    // English word-token overlap (e.g. "Avengers: Endgame" <-> "Avengers.Endgame4.2019.2160p...")
+    const varLatinWords = extractSignificantLatinWords(variant.text);
+    if (!sequelDiffOnSameStem && !inclusionSequelConflict && varLatinWords.length > 0 && candLatinSet.size > 0) {
+      const hitCount = varLatinWords.filter((w) => candLatinSet.has(w)).length;
+      if (varLatinWords.length >= 2 && hitCount === varLatinWords.length) {
+        const tokenCov = hitCount / Math.max(hitCount, candLatinSet.size);
+        sim = Math.max(sim, 0.88 + 0.08 * tokenCov);
+      } else if (varLatinWords.length === 1 && hitCount === 1 && varLatinWords[0].length >= 7) {
+        sim = Math.max(sim, 0.84);
+      }
+    }
+
+    sim *= variant.weight;
+    if (sequelDiffOnSameStem) {
+      sim = Math.min(sim, 0.5);
+    } else if (inclusionSequelConflict) {
+      sim = Math.min(sim, 0.56);
+    }
+
+    if (sim > best) {
+      best = sim;
+      matchedBy = variant.label;
+    }
+  }
+
+  return { score: Math.round(best * 100) / 100, matchedBy };
+}
+
 export function computeTitleSimilarityFast(
   candidateText: string,
   subTitle: string,
   alias = '',
   customReplaceRules: Array<[string, string]> = []
 ): number {
-  const sanitized = isAdPollutedFileName(candidateText)
-    ? stripAdPromoSegments(candidateText) || candidateText
-    : candidateText;
-  const replaced = applyWordsReplace(sanitized, customReplaceRules);
-  const stripped = replaced
-    .replace(QUAL_STRIP_RE, ' ')
-    .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
-    .replace(/\b(19|20)\d{2}\b/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const normCand = normalizeText(stripped);
-  if (!normCand) return 0;
-  const foldedCand = fuzzyHomophoneFold(normCand);
-  const names = [subTitle, ...alias.split(/[,，]/).map((s) => s.trim()).filter(Boolean)];
-  let best = 0;
-  for (const name of names) {
-    const nc = normalizeText(name);
-    if (!nc) continue;
-    let sim = diceSimilarity(nc, normCand);
-    if (normCand.includes(nc)) {
-      const coverage = nc.length / Math.max(nc.length, normCand.length);
-      sim = Math.max(sim, 0.78 + 0.22 * coverage);
-    }
-    const fc = fuzzyHomophoneFold(nc);
-    if (fc && foldedCand) {
-      let fSim = diceSimilarity(fc, foldedCand) * 0.94;
-      if (foldedCand.includes(fc)) {
-        const coverage = fc.length / Math.max(fc.length, foldedCand.length);
-        fSim = Math.max(fSim, (0.76 + 0.2 * coverage) * 0.95);
-      }
-      if (fSim > sim) sim = fSim;
-    }
-    if (sim > best) best = sim;
-  }
-  return Math.round(best * 100) / 100;
+  return scoreCandidateTitleMatch(candidateText, subTitle, alias, customReplaceRules).score;
 }
 
 function countSharedCjkChars(a: string, b: string): number {
@@ -1517,6 +1672,11 @@ function countSharedCjkChars(a: string, b: string): number {
     if (setB.has(ch)) shared += 1;
   }
   return shared;
+}
+
+function extractExplicitYearFromText(text: string): string {
+  const ym = String(text || '').match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
+  return ym ? ym[1] : '';
 }
 
 export interface ShareVideoOwnershipInput {
@@ -1538,6 +1698,12 @@ export interface ShareOwnershipSubRef {
   counterpartYear?: string;
 }
 
+export type ShareExcludeReason =
+  | 'format_year_conflict'
+  | 'matched_other_done_sub'
+  | 'unrelated_franchise'
+  | 'multi_show_other';
+
 export type ShareVideoDecision =
   | { action: 'keep_target' }
   | { action: 'route_other_sub'; matchedSubId: number; matchedTitle: string }
@@ -1548,11 +1714,18 @@ export type ShareVideoDecision =
       mediaTypeGuess: MediaType;
       relationReason: string;
     }
-  | { action: 'exclude_unrelated'; rawFolderName: string; cleanedTitle: string };
+  | {
+      action: 'exclude_unrelated';
+      rawFolderName: string;
+      cleanedTitle: string;
+      excludeReason?: ShareExcludeReason;
+      excludeDetail?: string;
+    };
 
 export interface ShareOwnershipAnalysis {
   decisions: Map<string, ShareVideoDecision>;
   excludedFolders: string[];
+  excludeReasonSummary: string;
   discoveredGroups: Array<{
     rawFolderName: string;
     cleanedTitle: string;
@@ -1647,11 +1820,13 @@ export function analyzeShareVideoOwnership(params: {
   targetSub: ShareOwnershipSubRef;
   allSubs: ShareOwnershipSubRef[];
   customReplaceRules?: Array<[string, string]>;
+  shareNote?: string;
+  shareName?: string;
 }): ShareOwnershipAnalysis {
-  const { entries, targetSub, allSubs, customReplaceRules = [] } = params;
+  const { entries, targetSub, allSubs, customReplaceRules = [], shareNote = '', shareName = '' } = params;
   const decisions = new Map<string, ShareVideoDecision>();
   if (entries.length === 0) {
-    return { decisions, excludedFolders: [], discoveredGroups: [] };
+    return { decisions, excludedFolders: [], excludeReasonSummary: '', discoveredGroups: [] };
   }
 
   // Group entries by their most specific non-structural show folder
@@ -1663,13 +1838,23 @@ export function analyzeShareVideoOwnership(params: {
     entries: ShareVideoOwnershipInput[];
     targetSim: number;
     parentTargetSim: number;
+    hasExactTargetYear: boolean;
     bestOtherSub: ShareOwnershipSubRef | null;
     bestOtherSim: number;
+    bestOtherExactYear: boolean;
     isCompanionMovieSubfolder: boolean;
   }
 
   const buckets = new Map<string, FolderBucket>();
   const otherSubs = allSubs.filter((s) => s.id !== targetSub.id);
+
+  const shareNoteSim = shareNote.trim()
+    ? computeTitleSimilarityFast(shareNote, targetSub.title, targetSub.alias || '', customReplaceRules)
+    : 0;
+  const shareNameSim = shareName.trim()
+    ? computeTitleSimilarityFast(shareName, targetSub.title, targetSub.alias || '', customReplaceRules)
+    : 0;
+  const shareTitleSim = Math.max(shareNoteSim, shareNameSim);
 
   for (const ent of entries) {
     const showFolders = ent.relFolders.filter((seg) => !isStructuralFolderName(seg));
@@ -1686,18 +1871,6 @@ export function analyzeShareVideoOwnership(params: {
       const parentTargetSim = parentShowFolder
         ? computeTitleSimilarityFast(parentShowFolder, targetSub.title, targetSub.alias || '', customReplaceRules)
         : 0;
-
-      let bestOtherSub: ShareOwnershipSubRef | null = null;
-      let bestOtherSim = 0;
-      if (rawFolder) {
-        for (const os of otherSubs) {
-          const sim = scoreOtherSubForEntry(rawFolder, os, customReplaceRules);
-          if (sim > bestOtherSim) {
-            bestOtherSim = sim;
-            bestOtherSub = os;
-          }
-        }
-      }
 
       // Check if this folder is explicitly a theatrical movie / spinoff subfolder of the SAME IP
       // e.g. "吞噬星空 剧场版 🩸落大🦌" or "吞噬星空/🩸落大🦌"
@@ -1770,13 +1943,78 @@ export function analyzeShareVideoOwnership(params: {
         entries: [],
         targetSim,
         parentTargetSim,
-        bestOtherSub,
-        bestOtherSim,
+        hasExactTargetYear: false,
+        bestOtherSub: null,
+        bestOtherSim: 0,
+        bestOtherExactYear: false,
         isCompanionMovieSubfolder,
       };
       buckets.set(key, bucket);
     }
     bucket.entries.push(ent);
+  }
+
+  // Enrich each bucket using sample file names (captures English original titles & exact release years
+  // such as "Avengers.Endgame4.2019.2160p..." inside "F 复仇者联盟4 4K REMUX")
+  for (const bucket of buckets.values()) {
+    const sampleFiles = bucket.entries.slice(0, 2);
+    const sampleFileText = sampleFiles.map((e) => e.fileName).join(' ');
+    const combinedText = `${bucket.parentShowFolder} ${bucket.rawFolder} ${sampleFileText}`.trim();
+    const bucketYear =
+      extractExplicitYearFromText(bucket.rawFolder) ||
+      extractExplicitYearFromText(sampleFileText) ||
+      extractExplicitYearFromText(bucket.parentShowFolder);
+
+    let bestFileTargetSim = 0;
+    for (const sf of sampleFiles) {
+      const fSim = computeTitleSimilarityFast(
+        sf.fileName,
+        targetSub.title,
+        targetSub.alias || '',
+        customReplaceRules
+      );
+      if (fSim > bestFileTargetSim) bestFileTargetSim = fSim;
+    }
+
+    if (bucket.rawFolder) {
+      bucket.targetSim = Math.max(bucket.targetSim, bestFileTargetSim);
+    }
+    if (Boolean(targetSub.year) && bucketYear === targetSub.year) {
+      bucket.hasExactTargetYear = true;
+      if (bucket.targetSim >= 0.55) {
+        bucket.targetSim = Math.min(1.08, Math.round((bucket.targetSim + 0.08) * 100) / 100);
+      }
+    }
+
+    if (bucket.rawFolder) {
+      let bestOtherSub: ShareOwnershipSubRef | null = null;
+      let bestOtherSim = 0;
+      let bestOtherExactYear = false;
+      for (const os of otherSubs) {
+        // Evaluate folder & sample file titles, while ALWAYS checking format/year conflict against combinedText
+        // so a 2019 file inside "F 复仇者联盟4 4K REMUX" can NEVER be hijacked by "复仇者联盟 (2012)"!
+        let sim = scoreOtherSubForEntry(bucket.rawFolder, os, customReplaceRules);
+        for (const sf of sampleFiles) {
+          const fSim = scoreOtherSubForEntry(sf.fileName, os, customReplaceRules);
+          if (fSim > sim) sim = fSim;
+        }
+        if (hasShareEntryFormatOrYearConflict(combinedText, os)) {
+          sim = Math.max(0, sim - 0.55);
+        }
+        const exactYear = Boolean(os.year && bucketYear && os.year === bucketYear);
+        if (exactYear && sim >= 0.65) {
+          sim = Math.min(1.2, sim + 0.08);
+        }
+        if (sim > bestOtherSim) {
+          bestOtherSim = sim;
+          bestOtherSub = os;
+          bestOtherExactYear = exactYear;
+        }
+      }
+      bucket.bestOtherSub = bestOtherSub;
+      bucket.bestOtherSim = Math.round(bestOtherSim * 100) / 100;
+      bucket.bestOtherExactYear = bestOtherExactYear;
+    }
   }
 
   const nonRootBuckets = Array.from(buckets.values()).filter((b) => b.rawFolder !== '');
@@ -1819,6 +2057,8 @@ export function analyzeShareVideoOwnership(params: {
             action: 'exclude_unrelated',
             rawFolderName: label,
             cleanedTitle: bucket.cleanedTitle || e.fileName,
+            excludeReason: 'format_year_conflict',
+            excludeDetail: `与订阅类型/年份不符（${label}）`,
           });
         }
       } else {
@@ -1838,6 +2078,29 @@ export function analyzeShareVideoOwnership(params: {
       `${bucket.parentShowFolder} ${bucket.rawFolder}`,
       targetSub
     );
+
+    // 1.5 Single-movie / single-bucket strong target confirmation:
+    // If target is a movie, this is NOT a multi-show bundle, <= 2 videos, no format/year conflict with target,
+    // AND (file/folder year === targetSub.year OR targetSim >= 0.65 OR shareTitleSim >= 0.72),
+    // keep for target UNLESS another sub has BOTH an exact year match AND clearly higher title similarity.
+    const otherSubClearlyWinsMovie = Boolean(
+      bucket.bestOtherSub &&
+        bucket.bestOtherExactYear &&
+        !bucket.hasExactTargetYear &&
+        bucket.bestOtherSim >= 0.82 &&
+        bucket.bestOtherSim >= bucket.targetSim + 0.14
+    );
+    if (
+      targetSub.mediaType === 'movie' &&
+      !isMultiShowBundle &&
+      entries.length <= 2 &&
+      !bucketFormatConflict &&
+      !otherSubClearlyWinsMovie &&
+      (bucket.hasExactTargetYear || bucket.targetSim >= 0.65 || shareTitleSim >= 0.72)
+    ) {
+      resolveKeepOrFormatFilter(bucket);
+      continue;
+    }
 
     // 2. Matches ANOTHER existing subscription strongly (including same-title different-format sub!)
     if (
@@ -1860,6 +2123,8 @@ export function analyzeShareVideoOwnership(params: {
             action: 'exclude_unrelated',
             rawFolderName: bucket.rawFolder,
             cleanedTitle: bucket.cleanedTitle,
+            excludeReason: 'matched_other_done_sub',
+            excludeDetail: `归属校验命中其他已归档订阅《${bucket.bestOtherSub.title}》（目录：${bucket.rawFolder}）`,
           });
         }
       }
@@ -1874,6 +2139,8 @@ export function analyzeShareVideoOwnership(params: {
           action: 'exclude_unrelated',
           rawFolderName: bucket.rawFolder,
           cleanedTitle: bucket.cleanedTitle,
+          excludeReason: 'format_year_conflict',
+          excludeDetail: `目录与订阅类型/年份不符（${bucket.rawFolder}）`,
         });
       }
       continue;
@@ -1959,6 +2226,8 @@ export function analyzeShareVideoOwnership(params: {
             action: 'exclude_unrelated',
             rawFolderName: bucket.rawFolder,
             cleanedTitle: bucket.cleanedTitle,
+            excludeReason: 'multi_show_other',
+            excludeDetail: `合集包中的无关剧目目录（${bucket.rawFolder}）`,
           });
         }
       }
@@ -1982,6 +2251,8 @@ export function analyzeShareVideoOwnership(params: {
             action: 'exclude_unrelated',
             rawFolderName: bucket.rawFolder,
             cleanedTitle: bucket.cleanedTitle,
+            excludeReason: 'unrelated_franchise',
+            excludeDetail: `疑似不同系列/前缀无关片源（${bucket.rawFolder}）`,
           });
         }
         continue;
@@ -1992,9 +2263,67 @@ export function analyzeShareVideoOwnership(params: {
     resolveKeepOrFormatFilter(bucket);
   }
 
+  // 6. Small-share (<= 2 videos) non-conflict fallback:
+  // If an entire non-multi-show small share was excluded solely due to ambiguous similarity/done-sub collision
+  // (NOT a hard format/year conflict or unrelated franchise prefix), and shareNote / year / similarity supports targetSub,
+  // rescue to keep_target so valid English/prefixed shares are not falsely killed.
+  let keptOrRoutedCount = 0;
+  let hasHardConflictExclude = false;
+  for (const dec of decisions.values()) {
+    if (dec.action !== 'exclude_unrelated') {
+      keptOrRoutedCount += 1;
+    } else if (dec.excludeReason === 'format_year_conflict' || dec.excludeReason === 'unrelated_franchise') {
+      hasHardConflictExclude = true;
+    }
+  }
+  if (keptOrRoutedCount === 0 && !isMultiShowBundle && entries.length <= 2 && !hasHardConflictExclude) {
+    const bucketArr = Array.from(buckets.values());
+    const anyExactTargetYear = bucketArr.some((b) => b.hasExactTargetYear);
+    const maxTargetSim = bucketArr.reduce((acc, b) => Math.max(acc, b.targetSim), 0);
+    if (shareTitleSim >= 0.65 || anyExactTargetYear || maxTargetSim >= 0.55) {
+      excludedFoldersSet.clear();
+      for (const ent of entries) {
+        const fullPathText = [...ent.relFolders, ent.fileName].join(' ');
+        if (!hasShareEntryFormatOrYearConflict(fullPathText, targetSub)) {
+          decisions.set(ent.id, { action: 'keep_target' });
+        }
+      }
+    }
+  }
+
+  // Build accurate human-readable exclusion reason summary (never mis-report similarity/other-sub as "类型/年份不符")
+  const reasonCounts: Record<ShareExcludeReason, number> = {
+    format_year_conflict: 0,
+    matched_other_done_sub: 0,
+    unrelated_franchise: 0,
+    multi_show_other: 0,
+  };
+  const detailSamples: string[] = [];
+  for (const dec of decisions.values()) {
+    if (dec.action === 'exclude_unrelated') {
+      const r = dec.excludeReason || 'multi_show_other';
+      reasonCounts[r] = (reasonCounts[r] || 0) + 1;
+      if (dec.excludeDetail && detailSamples.length < 2 && !detailSamples.includes(dec.excludeDetail)) {
+        detailSamples.push(dec.excludeDetail);
+      }
+    }
+  }
+  const summaryParts: string[] = [];
+  if (reasonCounts.format_year_conflict > 0) summaryParts.push('与订阅类型/年份不符');
+  if (reasonCounts.matched_other_done_sub > 0) summaryParts.push('归属匹配命中其他已归档订阅');
+  if (reasonCounts.unrelated_franchise > 0) summaryParts.push('疑似不同系列/无关片源');
+  if (reasonCounts.multi_show_other > 0) summaryParts.push('归属匹配未通过（疑似无关目录）');
+  const excludeReasonSummary =
+    detailSamples.length > 0
+      ? detailSamples.join('；')
+      : summaryParts.length > 0
+        ? summaryParts.join('、')
+        : '归属校验未通过（疑似无关片源）';
+
   return {
     decisions,
     excludedFolders: Array.from(excludedFoldersSet),
+    excludeReasonSummary,
     discoveredGroups,
   };
 }

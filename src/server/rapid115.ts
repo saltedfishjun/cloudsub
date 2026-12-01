@@ -1598,6 +1598,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   region: MediaRegion;
   categoryOverride?: MediaCategory | '';
   alias?: string;
+  shareNote?: string;
   overview?: string;
   seasonMap?: TmdbSeasonInfo[];
   allSubs?: Subscription[];
@@ -1796,6 +1797,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       };
     }),
     customReplaceRules: params.customReplaceRules,
+    shareNote: params.shareNote,
   });
 
   const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
@@ -2150,7 +2152,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       routedOtherCount,
       discoveredSeries,
       msg: allExcluded
-        ? `阿里云盘分享内 ${excludedCount} 个视频均与订阅类型/年份不符（已自动过滤防止错入库）`
+        ? `阿里云盘分享内 ${excludedCount} 个视频归属校验未通过：${ownership.excludeReasonSummary || '疑似无关片源'}（已自动过滤防止错入库）`
         : `阿里云盘 → 115 秒传未命中（共 ${listRes.files.length} 个视频）：${lastError || '115 秒传库暂未收录'}`,
     };
   }

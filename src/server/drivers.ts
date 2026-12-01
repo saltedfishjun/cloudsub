@@ -1933,6 +1933,7 @@ export async function receiveAndArchive115Real(params: {
   seasonMap?: TmdbSeasonInfo[];
   allSubs?: Subscription[];
   customReplaceRules?: Array<[string, string]>;
+  shareNote?: string;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
   hasCrossFormatCounterpart?: boolean;
@@ -2209,6 +2210,7 @@ export async function receiveAndArchive115Real(params: {
         };
       }),
       customReplaceRules: params.customReplaceRules,
+      shareNote: params.shareNote,
     });
 
     const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
@@ -2593,7 +2595,7 @@ export async function receiveAndArchive115Real(params: {
         excludedCount: excludedVideoFids.length,
         routedOtherCount: 0,
         discoveredSeries,
-        msg: `分享内 ${excludedVideoFids.length} 个视频均与当前「${cls.category}」订阅类型/年份不符，已自动移入 115 回收站防止错入库`,
+        msg: `分享内 ${excludedVideoFids.length} 个视频归属校验未通过：${ownership.excludeReasonSummary || '疑似无关片源'}，已自动移入 115 回收站防止错入库`,
       };
     }
 
