@@ -313,21 +313,80 @@ const EPISODE_RANGE_ONLY_RE =
 const PURE_NOISE_OR_RANGE_RE =
   /^(?:\d{1,4}|\d{1,4}\s*[-~～_至到\s]\s*\d{1,4}\s*[集话期部卷季]?|(?:EP?|第)\s*\d{1,4}(?:\s*[-~～_至到]\s*(?:EP?)?\d{1,4})?\s*[集话]?|S\d{1,2}(?:\s*[-~～至到]\s*S?\d{1,2})?|(?:part|disc|cd|vol|volume)\s*\d{1,3}|更新至?\s*\d{1,4}\s*[集话]?|全\s*\d{1,4}\s*[集话]?)$/i;
 
+const AD_PROMO_BRACKET_RE =
+  /[【\[（(][^】\]）)]*(?:神秘的哥哥|玩偶哥|点击头像|订阅优质|优质资源|防失联|防走丢|防和谐|公众号|微信号?|扫码|加群|进群|免费领|电报群?|资源群|夸克群|阿里群|115群|q{1,2}\s*频道|tg\s*频道|telegram|频道号?|防迷路)[^】\]）)]*[】\]）)]/gi;
+
+const AD_PROMO_DETECT_RE =
+  /(?:点击头像|订阅优质资源|关注公众号|微信公众号|扫码关注|防失联|防走丢|防和谐|防迷路|更多(?:免费|优质)?资源|网盘资源(?:合集|分享)?|免费领取?|玩偶哥哥?|神秘的哥哥们?|q{1,2}\s*频道|tg\s*频道|telegram\s*频道?|电报群|资源群|夸克群|阿里群|115群)/i;
+
+const AD_PROMO_PHRASE_RE =
+  /(?:点击头像|订阅优质资源|关注公众号|微信公众号|扫码关注|防失联|防走丢|防和谐|防迷路|更多(?:免费|优质)?资源|网盘资源(?:合集|分享)?|免费领取?|持续更新请?关注|点赞收藏防迷路|资源来自|转存后观看)[^\s./\\【】\[\]()（）]*/gi;
+
+const AD_PROMO_CHANNEL_RE =
+  /(?:玩偶哥哥?|神秘的哥哥们?)\s*(?:q{1,2}\s*频道|tg\s*频道|频道|资源|分享)?[:：\-—_\s…]*|(?:q{1,2}\s*频道|tg\s*频道|telegram\s*频道?|电报群?|资源群|夸克群|阿里群|115群)[:：\-—_\s…]*(?:@?[A-Za-z0-9_]+)?/gi;
+
+export function isAdPollutedFileName(raw: string): boolean {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  return AD_PROMO_DETECT_RE.test(s);
+}
+
+export function stripAdPromoSegments(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  // Preserve extension if present so callers inspecting technical tags / extensions never lose it
+  const extMatch = s.match(/(\.[A-Za-z0-9]{2,5})$/);
+  const hasVideoExt = extMatch ? /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb|ass|srt|ssa|vtt)$/i.test(extMatch[1]) : false;
+  const ext = hasVideoExt && extMatch ? extMatch[1] : '';
+  const base = ext ? s.slice(0, -ext.length) : s;
+
+  const cleanedBase = base
+    .replace(AD_PROMO_BRACKET_RE, ' ')
+    .replace(AD_PROMO_PHRASE_RE, ' ')
+    .replace(AD_PROMO_CHANNEL_RE, ' ')
+    .replace(/[…]+/g, ' ')
+    .replace(/^[\s:：\-—_·•.,|+~～]+/, '')
+    .replace(/[\s:：\-—_·•.,|+~～]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanedBase) return '';
+  return ext ? `${cleanedBase}${ext}` : cleanedBase;
+}
+
+const SEASON_ONLY_FOLDER_RE =
+  /^(?:season\s*\d{1,2}|s\d{1,2}(?:\s*[-~～至到]\s*s?\d{1,2})?|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集)(?:\s*[+＋&＆/、和与及]\s*(?:season\s*\d{1,2}|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集))*$/i;
+
+const MAIN_SERIES_BONUS_NOTE_RE =
+  /[（(【\[]?\s*(?:含|附带?|带|外加|\+)\s*[^）)】\]]*(?:终章|中章|特别篇|番外篇?|SP\d*|OVA\d*|OAD\d*|前篇|后篇|总集篇)[^）)】\]]*[）)】\]]?/gi;
+
 export function isNoiseOrEpisodeRangeTitle(raw: string): boolean {
-  const s = stripResidualEmojis(restoreCensoredEmojis(String(raw || '')))
+  const adCleaned = isAdPollutedFileName(raw) ? stripAdPromoSegments(raw) : String(raw || '');
+  const s = stripResidualEmojis(restoreCensoredEmojis(adCleaned))
     .replace(DISCOVERY_BRACKET_NOISE_RE, ' ')
     .replace(/[【】\[\]()（）]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!s) return true;
-  if (EPISODE_RANGE_ONLY_RE.test(s) || PURE_NOISE_OR_RANGE_RE.test(s)) return true;
-  // Pure digits / punctuation / resolution tokens without any real CJK or >=2-letter title word
-  const stripped = s
+  if (EPISODE_RANGE_ONLY_RE.test(s) || PURE_NOISE_OR_RANGE_RE.test(s) || SEASON_ONLY_FOLDER_RE.test(s)) return true;
+  const afterQualSpaced = s
     .replace(QUAL_STRIP_RE, ' ')
     .replace(DISCOVERY_EXTRA_NOISE_RE, ' ')
+    .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
+    .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
     .replace(/\b\d+(?:\.\d+)?\s*(?:GB|MB|TB|G|M)\b/gi, ' ')
-    .replace(/[\d._\-~～/+:\s]+/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
+  if (
+    !afterQualSpaced ||
+    SEASON_ONLY_FOLDER_RE.test(afterQualSpaced) ||
+    EPISODE_RANGE_ONLY_RE.test(afterQualSpaced) ||
+    PURE_NOISE_OR_RANGE_RE.test(afterQualSpaced)
+  ) {
+    return true;
+  }
+  // Pure digits / punctuation / resolution tokens without any real CJK or >=2-letter title word
+  const stripped = afterQualSpaced.replace(/[\d._\-~～/+:\s]+/g, '').trim();
   if (!stripped || stripped.length < 2) return true;
   return false;
 }
@@ -336,20 +395,23 @@ export function cleanTitleForDiscovery(
   rawFolderName: string,
   customRules: Array<[string, string]> = []
 ): string {
-  const replaced = applyWordsReplace(rawFolderName, customRules);
+  const adCleaned = isAdPollutedFileName(rawFolderName) ? stripAdPromoSegments(rawFolderName) : rawFolderName;
+  const replaced = applyWordsReplace(adCleaned || rawFolderName, customRules);
   const cleaned = replaced
     .replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i, '')
     .replace(DISCOVERY_BRACKET_NOISE_RE, ' ')
+    .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
     .replace(/\b\d+(?:\.\d+)?\s*(?:GB|MB|TB)\b/gi, ' ')
     .replace(QUAL_STRIP_RE, ' ')
     .replace(DISCOVERY_EXTRA_NOISE_RE, ' ')
+    .replace(/\bSeason\s*\d{1,2}\b/gi, ' ')
     .replace(/\bS\d{1,2}(?:[-~]S?\d{1,2})?(?:E\d{1,4})?\b/gi, ' ')
     .replace(/\b(?:5\.1|7\.1|2\.0)\b/g, ' ')
     .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
     .replace(/[._\[\]【】()（）]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || stripResidualEmojis(restoreCensoredEmojis(rawFolderName)).trim() || rawFolderName.trim();
+  return cleaned || stripResidualEmojis(restoreCensoredEmojis(adCleaned || rawFolderName)).trim() || rawFolderName.trim();
 }
 
 export function extractReleaseTags(text: string): Record<string, string[]> {
@@ -855,8 +917,9 @@ export function evaluateMatchAndNaming(params: {
     counterpartYear = '',
   } = params;
 
-  const cleanedNote = applyWordsReplace(note, customReplaceRules);
-  const tags = extractReleaseTags(note);
+  const sanitizedNote = isAdPollutedFileName(note) ? stripAdPromoSegments(note) || note : note;
+  const cleanedNote = applyWordsReplace(sanitizedNote, customReplaceRules);
+  const tags = extractReleaseTags(sanitizedNote);
   const strippedNote = cleanedNote
     .replace(QUAL_STRIP_RE, ' ')
     .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
@@ -1351,33 +1414,55 @@ export function evaluateCandidatePriorityAndDedup(params: {
 // ============================================================================
 
 const STRUCTURAL_FOLDER_RE =
-  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期]|年番\s*\d*|sp\d*|ova|oad|特别篇|番外篇?|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|电影合集|影视合集|国漫|动漫|动画|剧集|电视剧|电影|纪录片|资源|视频|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?|剧场版)$/i;
+  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|电影合集|影视合集|国漫|动漫|动画|剧集|电视剧|电影|纪录片|资源|视频|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?|剧场版)$/i;
 
-const COMPANION_KEYWORD_RE = /(剧场版|电影版|大电影|前传|外传|衍生|特别篇|movie)/i;
+// Note: 特别篇/终章/番外 belong to the subscribed main series (routed to Season 00/Season XX), NOT separate franchise movies!
+const COMPANION_KEYWORD_RE = /(剧场版|电影版|大电影|前传|外传|衍生|movie)/i;
+
+const IN_SERIES_SEASON_OR_SPECIAL_RE =
+  /(?:\bSeason\s*\d{1,2}\b|\bS\d{1,2}\b|第\s*[0-9一二三四五六七八九十]+\s*[季部卷]|年番\s*\d*|特别篇|终章|中章|番外篇?|\bSP\d*\b|\bOVA\d*\b|\bOAD\d*\b)/i;
 
 export function isStructuralFolderName(raw: string): boolean {
-  const preClean = stripResidualEmojis(restoreCensoredEmojis(String(raw || '')))
+  if (isAdPollutedFileName(raw)) {
+    const adStripped = stripAdPromoSegments(raw);
+    if (!adStripped || adStripped.length < 2) return true;
+  }
+  const preClean = stripResidualEmojis(restoreCensoredEmojis(isAdPollutedFileName(raw) ? stripAdPromoSegments(raw) : String(raw || '')))
+    .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
     .replace(/[【】\[\]()（）]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!preClean) return true;
-  // Check episode ranges like "1-80", "1-110", "01~40", "EP01-EP24" BEFORE stripping hyphens!
-  if (EPISODE_RANGE_ONLY_RE.test(preClean) || PURE_NOISE_OR_RANGE_RE.test(preClean)) {
+  // Check episode ranges like "1-80", "1-110", "01~40", "EP01-EP24" and season-only folders BEFORE stripping hyphens!
+  if (
+    EPISODE_RANGE_ONLY_RE.test(preClean) ||
+    PURE_NOISE_OR_RANGE_RE.test(preClean) ||
+    SEASON_ONLY_FOLDER_RE.test(preClean)
+  ) {
     return true;
   }
   const cleaned = preClean
-    .replace(/[._\-+]/g, ' ')
+    .replace(/[._\-+＋&＆/、]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return true;
-  if (STRUCTURAL_FOLDER_RE.test(cleaned)) return true;
-  // Pure quality/tag folder like "4K HDR 60帧" or "2160p DV Atmos"
-  const afterQual = cleaned
-    .replace(QUAL_STRIP_RE, '')
-    .replace(DISCOVERY_EXTRA_NOISE_RE, '')
-    .replace(/\s+/g, '')
+  if (STRUCTURAL_FOLDER_RE.test(cleaned) || SEASON_ONLY_FOLDER_RE.test(cleaned)) return true;
+  // Re-test after stripping quality/release tags & standalone years (e.g. "Season 01 4K", "第2季 2160P", "Season 02 (2019) HDR")
+  const afterQualSpaced = cleaned
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(DISCOVERY_EXTRA_NOISE_RE, ' ')
+    .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
-  if (!afterQual) return true;
+  if (
+    !afterQualSpaced ||
+    STRUCTURAL_FOLDER_RE.test(afterQualSpaced) ||
+    SEASON_ONLY_FOLDER_RE.test(afterQualSpaced) ||
+    EPISODE_RANGE_ONLY_RE.test(afterQualSpaced) ||
+    PURE_NOISE_OR_RANGE_RE.test(afterQualSpaced)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1387,7 +1472,10 @@ export function computeTitleSimilarityFast(
   alias = '',
   customReplaceRules: Array<[string, string]> = []
 ): number {
-  const replaced = applyWordsReplace(candidateText, customReplaceRules);
+  const sanitized = isAdPollutedFileName(candidateText)
+    ? stripAdPromoSegments(candidateText) || candidateText
+    : candidateText;
+  const replaced = applyWordsReplace(sanitized, customReplaceRules);
   const stripped = replaced
     .replace(QUAL_STRIP_RE, ' ')
     .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
@@ -1618,9 +1706,21 @@ export function analyzeShareVideoOwnership(params: {
       const normTarget = normalizeText(targetSub.title);
       const normCleaned = normalizeText(cleanedTitle);
       const isNoiseFolder = isNoiseOrEpisodeRangeTitle(rawFolder) || isNoiseOrEpisodeRangeTitle(cleanedTitle);
+      const hasCompanionKw = COMPANION_KEYWORD_RE.test(rawFolder) || COMPANION_KEYWORD_RE.test(cleanedTitle);
+      // Main-series season/special pack (e.g. "灵笼S1（含终章+特别篇）", "一拳超人 Season 02 4K", "灵笼 终章+特别篇")
+      // belongs directly to the subscribed show itself, NOT a separate companion/spinoff!
+      const isMainSeriesSeasonOrSpecialPack =
+        !hasCompanionKw &&
+        IN_SERIES_SEASON_OR_SPECIAL_RE.test(rawFolder) &&
+        (targetSim >= 0.6 ||
+          parentTargetSim >= 0.72 ||
+          (Boolean(normTarget) && normCleaned.startsWith(normTarget)));
+
       const strippedTargetFromCleaned = normTarget ? normCleaned.replace(normTarget, '') : normCleaned;
-      const hasDistinctSpinoffSubtitle =
-        strippedTargetFromCleaned.replace(/(剧场版|电影版|大电影|前传|外传|衍生|特别篇|movie)/gi, '').length >= 2;
+      const strippedMainSeriesNotes = strippedTargetFromCleaned
+        .replace(/(剧场版|电影版|大电影|前传|外传|衍生|特别篇|终章|中章|番外篇?|正片|全集|合集|含|movie|ova\d*|oad\d*|sp\d*|season\d+|s\d{1,2}|第?[0-9一二三四五六七八九十]+[季部卷])/gi, '')
+        .trim();
+      const hasDistinctSpinoffSubtitle = strippedMainSeriesNotes.length >= 2;
 
       const kwMatch = cleanedTitle.match(COMPANION_KEYWORD_RE);
       let passesSameIpCheck = false;
@@ -1647,14 +1747,17 @@ export function analyzeShareVideoOwnership(params: {
 
       const isSubfolderInsideTarget =
         !isNoiseFolder &&
+        !isMainSeriesSeasonOrSpecialPack &&
         parentTargetSim >= 0.72 &&
         targetSim < 0.58 &&
         normCleaned.length >= 2 &&
-        !/\bS\d{1,2}\b/i.test(rawFolder);
+        !IN_SERIES_SEASON_OR_SPECIAL_RE.test(rawFolder) &&
+        !isStructuralFolderName(rawFolder);
 
       const isCompanionMovieSubfolder = Boolean(
         rawFolder &&
           !isNoiseFolder &&
+          !isMainSeriesSeasonOrSpecialPack &&
           targetSub.mediaType === 'tv' &&
           ((passesSameIpCheck && hasDistinctSpinoffSubtitle) || isSubfolderInsideTarget)
       );

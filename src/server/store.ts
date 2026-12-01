@@ -122,6 +122,7 @@ export interface InternalConfig {
   emby_proxy_port: number;
   instant_enable: boolean;
   instant_search_prefix: string;
+  instant_search_delay_sec: number;
   instant_temp_subdir: string;
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;
@@ -333,6 +334,7 @@ export class CloudSubStore {
       emby_proxy_port: envProxyPort > 0 ? envProxyPort : 8095,
       instant_enable: true,
       instant_search_prefix: '@',
+      instant_search_delay_sec: 5,
       instant_temp_subdir: '_temp',
       instant_temp_ttl_hours: 24,
       instant_auto_subscribe: true,
@@ -2794,6 +2796,7 @@ export class CloudSubStore {
       let year = hintYear;
       let poster = '';
       let overview = '';
+      let originalTitle = '';
       let genres: string[] = [];
       let region: MediaRegion = '华语';
       let totalEps = 1;
@@ -2824,6 +2827,7 @@ export class CloudSubStore {
           year = best.year || hintYear;
           poster = best.poster || '';
           overview = best.overview || '';
+          originalTitle = best.original_title || '';
           genres = best.genres || [];
           region = best.region || inferSmartRegion({ title, overview });
           totalEps = best.episodes || 1;
@@ -2840,6 +2844,7 @@ export class CloudSubStore {
             year = detail.year || year;
             poster = detail.poster || poster;
             overview = detail.overview || overview;
+            originalTitle = detail.original_title || originalTitle;
             genres = detail.genres?.length ? detail.genres : genres;
             region = detail.region || region;
             totalEps = detail.episodes || totalEps;
@@ -3130,6 +3135,7 @@ export class CloudSubStore {
             year,
             poster,
             overview,
+            alias: originalTitle,
             genres,
             region,
           });
@@ -5231,6 +5237,7 @@ export class CloudSubStore {
         'clean_115_days',
         'clean_ali_days',
         'emby_proxy_port',
+        'instant_search_delay_sec',
         'instant_temp_ttl_hours',
         'strm_cache_min',
         'job_watchdog_min',

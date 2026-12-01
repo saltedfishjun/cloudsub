@@ -16,7 +16,14 @@ import {
   refreshAliTokenReal,
   validateServiceUrl,
 } from './drivers.ts';
-import { analyzeShareVideoOwnership, classifyMediaCategory, evaluateMatchAndNaming } from './matcher.ts';
+import {
+  analyzeShareVideoOwnership,
+  classifyMediaCategory,
+  computeTitleSimilarityFast,
+  evaluateMatchAndNaming,
+  isAdPollutedFileName,
+  stripAdPromoSegments,
+} from './matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
 
 const UA_115 =
@@ -569,6 +576,115 @@ async function getAliShareTokenReal(
   return { ok: true, shareToken: json.share_token };
 }
 
+export async function resolveAliShareFolderNameReal(params: {
+  shareId: string;
+  shareToken: string;
+  folderFileId: string;
+}): Promise<string> {
+  const { shareId, shareToken, folderFileId } = params;
+  if (!folderFileId || folderFileId === 'root') return '';
+
+  const isUsableName = (name: string) => {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return false;
+    if (isAdPollutedFileName(trimmed) && stripAdPromoSegments(trimmed).length < 2) return false;
+    return true;
+  };
+
+  // 1. Primary: query folder metadata directly by share_id + file_id
+  try {
+    const req = await aliFetchJsonGuarded<{
+      file_id?: string;
+      name?: string;
+      type?: string;
+    }>('https://api.alipan.com/adrive/v2/file/get_by_share', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+        'x-share-token': shareToken,
+        Referer: 'https://www.alipan.com/',
+        Origin: 'https://www.alipan.com',
+      },
+      body: JSON.stringify({
+        share_id: shareId,
+        file_id: folderFileId,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (req.ok && req.status >= 200 && req.status < 300 && req.json?.name && isUsableName(req.json.name)) {
+      return String(req.json.name).trim();
+    }
+  } catch {
+    // Fall through to fallbacks
+  }
+
+  // 2. Fallback A: anonymous share info (lists top-level file_infos + share_name)
+  let fallbackShareName = '';
+  try {
+    const req = await aliFetchJsonGuarded<{
+      share_name?: string;
+      file_infos?: Array<{ file_id?: string; file_name?: string; name?: string; type?: string }>;
+    }>(`https://api.alipan.com/adrive/v3/share_link/get_share_by_anonymous?share_id=${encodeURIComponent(shareId)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+        Referer: 'https://www.alipan.com/',
+        Origin: 'https://www.alipan.com',
+      },
+      body: JSON.stringify({ share_id: shareId }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (req.ok && req.status >= 200 && req.status < 300 && req.json) {
+      const matched = (req.json.file_infos || []).find((fi) => String(fi.file_id || '') === folderFileId);
+      const matchedName = String(matched?.file_name || matched?.name || '').trim();
+      if (matchedName && isUsableName(matchedName)) {
+        return matchedName;
+      }
+      if (req.json.share_name && isUsableName(req.json.share_name)) {
+        fallbackShareName = String(req.json.share_name).trim();
+      }
+    }
+  } catch {
+    // Fall through to root listing fallback
+  }
+
+  // 3. Fallback B: list share root (1 page) to locate top-level folder by file_id
+  try {
+    const req = await aliFetchJsonGuarded<{
+      items?: Array<{ file_id?: string; name?: string; type?: string }>;
+    }>('https://api.alipan.com/adrive/v2/file/list_by_share', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': UA_WEB,
+        'x-share-token': shareToken,
+        Referer: 'https://www.alipan.com/',
+        Origin: 'https://www.alipan.com',
+      },
+      body: JSON.stringify({
+        share_id: shareId,
+        parent_file_id: 'root',
+        limit: 100,
+        order_by: 'name',
+        order_direction: 'ASC',
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (req.ok && req.status >= 200 && req.status < 300 && req.json?.items) {
+      const hit = req.json.items.find((it) => String(it.file_id || '') === folderFileId);
+      if (hit?.name && isUsableName(hit.name)) {
+        return String(hit.name).trim();
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  return fallbackShareName;
+}
+
 async function listAliShareVideosReal(params: {
   shareId: string;
   shareToken: string;
@@ -634,7 +750,9 @@ async function listAliShareVideosReal(params: {
         const name = String(it.name || '');
         if (!fid || !name) continue;
         if (it.type === 'folder') {
-          const subErr = await walk(fid, [...relFolders, name], depth + 1);
+          const isAdOnlyDir = isAdPollutedFileName(name) && stripAdPromoSegments(name).length < 2;
+          const nextRel = isAdOnlyDir ? relFolders : [...relFolders, name];
+          const subErr = await walk(fid, nextRel, depth + 1);
           if (rateLimitErr) return rateLimitErr;
           if (subErr && videos.length === 0) return subErr;
         } else if (VIDEO_EXT_RE.test(name)) {
@@ -657,7 +775,126 @@ async function listAliShareVideosReal(params: {
     return null;
   };
 
-  const err = await walk(params.parentFileId || 'root', [], 0);
+  // For /folder/<id> links, resolve the subfolder's own name first so title context is preserved!
+  let initialRelFolders: string[] = [];
+  if (params.parentFileId && params.parentFileId !== 'root') {
+    const rootFolderName = await resolveAliShareFolderNameReal({
+      shareId: params.shareId,
+      shareToken: params.shareToken,
+      folderFileId: params.parentFileId,
+    });
+    if (rootFolderName) {
+      initialRelFolders = [rootFolderName];
+    }
+  }
+
+  const err = await walk(params.parentFileId || 'root', initialRelFolders, 0);
+  if (rateLimitErr) {
+    return { ok: false, files: videos, rateLimited: true, error: rateLimitErr };
+  }
+
+  // Fallback for single-file Aliyun shares (or direct file_id links) where list_by_share(root) yields 0 items
+  if (videos.length === 0) {
+    const aliHeaders = {
+      'Content-Type': 'application/json',
+      'User-Agent': UA_WEB,
+      'x-share-token': params.shareToken,
+      Referer: 'https://www.alipan.com/',
+      Origin: 'https://www.alipan.com',
+    };
+
+    const probeSingleFile = async (fid: string, hintFolders: string[]): Promise<boolean> => {
+      if (!fid || fid === 'root') return false;
+      const gReq = await aliFetchJsonGuarded<{
+        file_id?: string;
+        name?: string;
+        size?: number;
+        type?: string;
+        content_hash?: string;
+        trashed?: boolean;
+      }>('https://api.alipan.com/adrive/v2/file/get_by_share', {
+        method: 'POST',
+        headers: aliHeaders,
+        body: JSON.stringify({
+          share_id: params.shareId,
+          file_id: fid,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!gReq.ok) {
+        if (gReq.rateLimited) rateLimitErr = gReq.error;
+        return false;
+      }
+      const item = gReq.json;
+      if (gReq.status >= 200 && gReq.status < 300 && item?.file_id && item.name && !item.trashed) {
+        if (item.type === 'file' && VIDEO_EXT_RE.test(item.name)) {
+          videos.push({
+            fileId: String(item.file_id),
+            name: String(item.name),
+            size: Number(item.size || 0),
+            sha1: String(item.content_hash || '').toUpperCase(),
+            type: 'file',
+            relFolders: hintFolders,
+            parentHint: hintFolders.join(' '),
+          });
+          return true;
+        }
+        if (item.type === 'folder' && fid !== params.parentFileId) {
+          const isAdOnly = isAdPollutedFileName(item.name) && stripAdPromoSegments(item.name).length < 2;
+          const nextRel = isAdOnly ? hintFolders : [...hintFolders, item.name];
+          await walk(String(item.file_id), nextRel, 1);
+          return videos.length > 0;
+        }
+      }
+      return false;
+    };
+
+    // 1. If URL pointed directly at a file_id, probe it first
+    if (params.parentFileId && params.parentFileId !== 'root') {
+      await probeSingleFile(params.parentFileId, initialRelFolders);
+    }
+
+    // 2. Query anonymous share metadata for single-file file_infos
+    if (videos.length === 0 && !rateLimitErr) {
+      const anonReq = await aliFetchJsonGuarded<{
+        share_name?: string;
+        file_infos?: Array<{ file_id?: string; file_name?: string; name?: string; type?: string }>;
+      }>(
+        `https://api.alipan.com/adrive/v3/share_link/get_share_by_anonymous?share_id=${encodeURIComponent(params.shareId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': UA_WEB,
+            Referer: 'https://www.alipan.com/',
+            Origin: 'https://www.alipan.com',
+          },
+          body: JSON.stringify({ share_id: params.shareId }),
+          signal: AbortSignal.timeout(12000),
+        }
+      );
+      if (anonReq.ok && anonReq.status >= 200 && anonReq.status < 300 && anonReq.json) {
+        const shareName = String(anonReq.json.share_name || '').trim();
+        const usableShareFolder =
+          shareName && !(isAdPollutedFileName(shareName) && stripAdPromoSegments(shareName).length < 2)
+            ? shareName
+            : '';
+        const infos = Array.isArray(anonReq.json.file_infos) ? anonReq.json.file_infos : [];
+        for (const fi of infos) {
+          if (rateLimitErr || videos.length >= maxFiles) break;
+          const fid = String(fi?.file_id || '').trim();
+          if (!fid) continue;
+          const fname = String(fi?.file_name || fi?.name || '').trim();
+          const hint =
+            usableShareFolder && usableShareFolder !== fname
+              ? [usableShareFolder]
+              : initialRelFolders;
+          await probeSingleFile(fid, hint);
+        }
+      }
+    }
+  }
+
   if (rateLimitErr) {
     return { ok: false, files: videos, rateLimited: true, error: rateLimitErr };
   }
@@ -1638,10 +1875,30 @@ export async function aliShareRapidTransferTo115Real(params: {
 
       // Compute canonical TMDB filename & 4-category 115 folder path (with parent folder context + seasonMap)
       const ext = srcFile.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+      const adPolluted = isAdPollutedFileName(srcFile.name);
+      const cleanFileName = adPolluted ? stripAdPromoSegments(srcFile.name) : srcFile.name;
+      const cleanParentHint = srcFile.relFolders
+        .filter((seg) => !(isAdPollutedFileName(seg) && stripAdPromoSegments(seg).length < 2))
+        .map((seg) => (isAdPollutedFileName(seg) ? stripAdPromoSegments(seg) : seg))
+        .filter(Boolean)
+        .join(' ');
       const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
-        srcFile.name
+        cleanFileName
       );
-      const evalNote = !hasOwnSeason && srcFile.parentHint ? `${srcFile.parentHint} ${srcFile.name}` : srcFile.name;
+      const fileSim = computeTitleSimilarityFast(
+        cleanFileName || srcFile.name,
+        effTitle,
+        effAlias || '',
+        params.customReplaceRules
+      );
+      const preferParentContext =
+        adPolluted ||
+        (!hasOwnSeason && Boolean(cleanParentHint)) ||
+        (Boolean(cleanParentHint) && fileSim < 0.45);
+      const evalNote =
+        preferParentContext && cleanParentHint
+          ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
+          : cleanFileName || srcFile.name;
 
       const evaluated = evaluateMatchAndNaming({
         subTitle: effTitle,
@@ -1655,7 +1912,7 @@ export async function aliShareRapidTransferTo115Real(params: {
         overview: effOverview,
         categoryDirs: params.categoryDirs,
         note: evalNote,
-        fileNameOnly: srcFile.name,
+        fileNameOnly: cleanFileName || srcFile.name,
         seasonMap: effSeasonMap,
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),

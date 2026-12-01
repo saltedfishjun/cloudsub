@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowUpRight,
   ChevronRight,
-  Clock,
   Copy,
   Database,
   Download,
@@ -25,7 +25,6 @@ import { apiRequest, formatRelative } from '../lib/api';
 import type {
   CloudDirItem,
   DiagnosticCheckItem,
-  InstantIngestTask,
   JobStatusItem,
   SafeConfig,
 } from '../types/cloudsub';
@@ -33,14 +32,16 @@ import { CloudQrLoginPanel } from './CloudQrLoginPanel';
 
 interface SettingsViewProps {
   cfg: SafeConfig;
+  initialTab?: SettingsTab;
+  onOpenInstant?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
 type SettingsTab = 'cloud' | 'match' | 'replace' | 'emby' | 'jobs' | 'ai' | 'ext';
 
-export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
-  const [tab, setTab] = useState<SettingsTab>('cloud');
+export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToast }: SettingsViewProps) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab || 'cloud');
   const [form, setForm] = useState<SafeConfig>(cfg);
   const [saving, setSaving] = useState(false);
 
@@ -62,12 +63,6 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
   const [runningJob, setRunningJob] = useState<string | null>(null);
   const [testingEmby, setTestingEmby] = useState(false);
   const [syncingStrm, setSyncingStrm] = useState(false);
-  const [instantTasks, setInstantTasks] = useState<InstantIngestTask[]>([]);
-  const [instantQuery, setInstantQuery] = useState('');
-  const [triggeringInstant, setTriggeringInstant] = useState(false);
-  const [cleaningInstant, setCleaningInstant] = useState(false);
-  const [instantBusyId, setInstantBusyId] = useState<number | null>(null);
-  const [confirmRejectId, setConfirmRejectId] = useState<number | null>(null);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [runningDiag, setRunningDiag] = useState(false);
@@ -96,6 +91,10 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
   }, [cfg]);
 
   useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
     if (tab === 'replace') {
       apiRequest<{ text: string; builtin: Array<[string, string]> }>('/api/words_replace')
         .then((res) => {
@@ -109,26 +108,7 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
         .then((res) => setJobs(res.items || []))
         .catch(() => {});
     }
-    if (tab === 'emby') {
-      apiRequest<{ items: InstantIngestTask[] }>('/api/instant/tasks')
-        .then((res) => setInstantTasks(res.items || []))
-        .catch(() => {});
-    }
   }, [tab]);
-
-  const hasActiveInstantTask = instantTasks.some(
-    (t) => t.status === 'searching' || t.status === 'temp_ready'
-  );
-
-  useEffect(() => {
-    if (tab !== 'emby' || !hasActiveInstantTask) return;
-    const timer = window.setInterval(() => {
-      apiRequest<{ items: InstantIngestTask[] }>('/api/instant/tasks')
-        .then((res) => setInstantTasks(res.items || []))
-        .catch(() => {});
-    }, 4000);
-    return () => window.clearInterval(timer);
-  }, [tab, hasActiveInstantTask]);
 
   const handleSaveSettings = async () => {
     setSaving(true);
@@ -318,87 +298,6 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
       onToast((err as Error).message, 'error');
     } finally {
       setSyncingStrm(false);
-    }
-  };
-
-  const refreshInstantTasks = async () => {
-    try {
-      const res = await apiRequest<{ items: InstantIngestTask[] }>('/api/instant/tasks');
-      setInstantTasks(res.items || []);
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleTriggerInstant = async () => {
-    const q = instantQuery.trim();
-    if (q.length < 2) {
-      onToast('请输入至少 2 个字符的片名', 'error');
-      return;
-    }
-    setTriggeringInstant(true);
-    try {
-      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/instant/trigger', {
-        method: 'POST',
-        body: JSON.stringify({ query: q }),
-      });
-      setInstantQuery('');
-      onToast(res.msg);
-      await refreshInstantTasks();
-    } catch (err) {
-      onToast((err as Error).message, 'error');
-    } finally {
-      setTriggeringInstant(false);
-    }
-  };
-
-  const handleCleanExpiredInstant = async () => {
-    setCleaningInstant(true);
-    try {
-      const res = await apiRequest<{ msg: string }>('/api/instant/cleanup-expired', {
-        method: 'POST',
-        body: '{}',
-      });
-      onToast(res.msg);
-      await refreshInstantTasks();
-    } catch (err) {
-      onToast((err as Error).message, 'error');
-    } finally {
-      setCleaningInstant(false);
-    }
-  };
-
-  const handleCleanTaskTemp = async (taskId: number) => {
-    setInstantBusyId(taskId);
-    try {
-      const res = await apiRequest<{ msg: string }>(`/api/instant/tasks/${taskId}/clean-temp`, {
-        method: 'POST',
-        body: '{}',
-      });
-      onToast(res.msg);
-      await refreshInstantTasks();
-    } catch (err) {
-      onToast((err as Error).message, 'error');
-    } finally {
-      setInstantBusyId(null);
-    }
-  };
-
-  const handleRejectInstantTask = async (taskId: number) => {
-    setInstantBusyId(taskId);
-    try {
-      const res = await apiRequest<{ msg: string }>(`/api/instant/tasks/${taskId}/reject`, {
-        method: 'POST',
-        body: JSON.stringify({ delete_cloud: true, remove_sub: true }),
-      });
-      setConfirmRejectId(null);
-      onToast(res.msg);
-      await refreshInstantTasks();
-      await onRefresh();
-    } catch (err) {
-      onToast((err as Error).message, 'error');
-    } finally {
-      setInstantBusyId(null);
     }
   };
 
@@ -1146,242 +1045,29 @@ export function SettingsView({ cfg, onRefresh, onToast }: SettingsViewProps) {
               </div>
             </div>
 
-            {/* Emby Instant Search Ingest + Watch-While-Archiving */}
-            <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    <Search className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                    Emby 搜索即时点播（边看边归档 · 定时清临时 · 自动洗版）
-                  </h3>
-                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                    通过上方 Emby 302 反代端口搜索 <code className="font-mono">{form.instant_search_prefix || '@'}片名</code>（或调用外部 API），CloudSub 将以最高优先级自动检索、验活并转存至 115；收到资源后立即向临时点播目录写入 <code className="font-mono">.strm</code> 供 Emby 秒开，同时后台无缝改名归档至正式媒体库，到期后仅清理临时目录。
-                  </p>
-                </div>
+            {/* Emby Instant Search Ingest — moved to top-level "Emby 点播" */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-5 dark:border-slate-800">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  <Search className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                  Emby 搜索点播（已独立至侧边栏）
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  当前触发前缀 <code className="font-mono">{form.instant_search_prefix || '@'}</code> · 延时{' '}
+                  <span className="font-mono tabular-nums">{form.instant_search_delay_sec ?? 5}s</span> · 临时目录{' '}
+                  <code className="font-mono">{form.instant_temp_subdir || '_temp'}</code>（保留{' '}
+                  <span className="font-mono tabular-nums">{form.instant_temp_ttl_hours ?? 24}h</span>）。
+                </p>
+              </div>
+              {onOpenInstant && (
                 <button
                   type="button"
-                  disabled={cleaningInstant}
-                  onClick={handleCleanExpiredInstant}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  onClick={onOpenInstant}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  <Clock className="h-3.5 w-3.5" />
-                  {cleaningInstant ? '清理中…' : '清理过期临时'}
+                  打开 Emby 点播
+                  <ArrowUpRight className="h-3.5 w-3.5" />
                 </button>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">启用搜索即时入库</span>
-                  <select
-                    value={form.instant_enable ? 'true' : 'false'}
-                    onChange={(e) => setForm({ ...form, instant_enable: e.target.value === 'true' })}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                  >
-                    <option value="true">开启（推荐）</option>
-                    <option value="false">关闭</option>
-                  </select>
-                </label>
-
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 搜索触发前缀</span>
-                  <input
-                    value={form.instant_search_prefix || '@'}
-                    maxLength={8}
-                    onChange={(e) => setForm({ ...form, instant_search_prefix: e.target.value })}
-                    placeholder="@"
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </label>
-
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">临时点播子目录</span>
-                  <input
-                    value={form.instant_temp_subdir || '_temp'}
-                    onChange={(e) => setForm({ ...form, instant_temp_subdir: e.target.value })}
-                    placeholder="_temp"
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </label>
-
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">临时目录保留（小时）</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={720}
-                    value={form.instant_temp_ttl_hours ?? 24}
-                    onChange={(e) => setForm({ ...form, instant_temp_ttl_hours: Number(e.target.value) })}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </label>
-
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">归档后加入洗版订阅</span>
-                  <select
-                    value={form.instant_auto_subscribe ? 'true' : 'false'}
-                    onChange={(e) => setForm({ ...form, instant_auto_subscribe: e.target.value === 'true' })}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                  >
-                    <option value="true">开启（加入已完成订阅）</option>
-                    <option value="false">关闭（仅单次归档）</option>
-                  </select>
-                </label>
-              </div>
-
-              <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 sm:px-4 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                <div className="break-all">
-                  <strong className="text-slate-800 dark:text-slate-200">Emby 临时点播库路径：</strong>
-                  <code className="ml-1 font-mono text-[11px] text-slate-900 dark:text-slate-100">
-                    {(form.strm_dir || './data/strm').replace(/\/+$/, '')}/{form.instant_temp_subdir || '_temp'}
-                  </code>
-                  <span className="ml-1.5 text-slate-500">（在 Emby 新建「临时点播」媒体库指向此目录；正式 STRM 同步会自动跳过它）</span>
-                </div>
-                <div className="break-all">
-                  <strong className="text-slate-800 dark:text-slate-200">使用方式：</strong>
-                  在通过 <code className="font-mono text-[11px]">:{form.emby_proxy_port || 8095}</code> 登录的 Emby 搜索框输入{' '}
-                  <code className="font-mono text-[11px] text-sky-700 dark:text-sky-400">
-                    {form.instant_search_prefix || '@'}流浪地球
-                  </code>
-                  ，或调用 <code className="font-mono text-[11px]">POST /api/ext/instant</code>。若对画质不满意，可在 Emby 删除正式版触发删云端，或直接点下方「彻底剔除」。
-                </div>
-                {form.instant_auto_subscribe && form.done_action !== 'keep' && (
-                  <div className="text-amber-700 dark:text-amber-400">
-                    提示：当前「匹配与命名」中的完结策略不是「完结后保留低频洗版」，建议改回「保留低频洗版」才能自动升级更高画质。
-                  </div>
-                )}
-              </div>
-
-              {/* Quick manual instant trigger */}
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  value={instantQuery}
-                  onChange={(e) => setInstantQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleTriggerInstant();
-                    }
-                  }}
-                  placeholder="快速测试：输入片名（如 流浪地球2 或 沙丘 2021）立即搜索并边看边归档…"
-                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-                <button
-                  type="button"
-                  disabled={triggeringInstant || instantQuery.trim().length < 2}
-                  onClick={handleTriggerInstant}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  {triggeringInstant ? '正在触发…' : '立即搜片并临时入库'}
-                </button>
-              </div>
-
-              {/* Recent instant ingest task list */}
-              {instantTasks.length > 0 && (
-                <div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950">
-                  {instantTasks.slice(0, 12).map((task) => {
-                    const statusMeta =
-                      task.status === 'archived'
-                        ? { label: '已归档', cls: 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300' }
-                        : task.status === 'temp_ready'
-                          ? { label: '临时可播 · 归档中', cls: 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300' }
-                          : task.status === 'searching'
-                            ? { label: '高优搜片中', cls: 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300' }
-                            : task.status === 'rejected'
-                              ? { label: '已彻底剔除', cls: 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400' }
-                              : { label: '未成功', cls: 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300' };
-                    const sourceLabel =
-                      task.source === 'emby_search' ? 'Emby 搜索' : task.source === 'api' ? '外部 API' : '面板触发';
-                    const hasTemp =
-                      !task.cleaned_at &&
-                      Boolean(task.temp_dir_rel || (task.temp_strm_paths && task.temp_strm_paths.length > 0));
-                    const isBusy = instantBusyId === task.id;
-                    const canReject =
-                      task.status !== 'searching' &&
-                      task.status !== 'rejected' &&
-                      (hasTemp ||
-                        (task.formal_strm_paths && task.formal_strm_paths.length > 0) ||
-                        (task.archived_fids && task.archived_fids.length > 0));
-
-                    return (
-                      <div key={task.id} className="flex flex-col gap-2 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-medium text-xs text-slate-900 dark:text-slate-100 break-words">
-                              {task.title || task.query}
-                              {task.year ? ` (${task.year})` : ''}
-                            </span>
-                            <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusMeta.cls}`}>
-                              {statusMeta.label}
-                            </span>
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-900 dark:text-slate-400">
-                              {sourceLabel}
-                            </span>
-                            {task.sub_id ? (
-                              <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300">
-                                已入洗版订阅 #{task.sub_id}
-                              </span>
-                            ) : null}
-                            {task.cleaned_at ? (
-                              <span className="text-[10px] text-slate-400">临时已清</span>
-                            ) : null}
-                          </div>
-                          <div className="text-[11px] leading-relaxed text-slate-500 break-words dark:text-slate-400">
-                            {task.stage_msg}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-400">
-                            <span>触发 {formatRelative(task.created_at)}</span>
-                            {task.formal_archive_path ? <span className="break-all">正式：{task.formal_archive_path}</span> : null}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          {hasTemp && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleCleanTaskTemp(task.id)}
-                              className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                            >
-                              清临时
-                            </button>
-                          )}
-                          {canReject && confirmRejectId !== task.id && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => setConfirmRejectId(task.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900/60 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              彻底剔除
-                            </button>
-                          )}
-                          {canReject && confirmRejectId === task.id && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleRejectInstantTask(task.id)}
-                                className="rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
-                              >
-                                {isBusy ? '删除中…' : '确认删本地+115'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => setConfirmRejectId(null)}
-                                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
-                              >
-                                取消
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
               )}
             </div>
 

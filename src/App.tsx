@@ -14,12 +14,14 @@ import {
   Moon,
   RefreshCw,
   ScrollText,
+  Search,
   Settings,
   Sliders,
   Sun,
   Tv,
   X,
 } from 'lucide-react';
+import { InstantIngestView } from './components/InstantIngestView';
 import { MatcherSandboxView } from './components/MatcherSandboxView';
 import { MediaDetailModal } from './components/MediaDetailModal';
 import { RankingsView } from './components/RankingsView';
@@ -40,6 +42,7 @@ import type {
 
 type TabKey =
   | 'rank'
+  | 'instant'
   | 'subs'
   | 'done'
   | 'pending'
@@ -61,6 +64,11 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
     group: '发现与追更',
     title: '热门榜单',
     subtitle: 'TMDB 本周趋势与高分口碑，实时展示 PanSou 115 / 阿里云盘资源数并支持一键订阅。',
+  },
+  instant: {
+    group: '发现与追更',
+    title: 'Emby 搜索点播',
+    subtitle: '在 Emby 搜索框输入 @片名（停止输入延时后触发）或在此直接搜片，自动边看边归档、定时清临时并可加入洗版订阅。',
   },
   subs: {
     group: '发现与追更',
@@ -111,6 +119,7 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>('rank');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'cloud' | 'emby'>('cloud');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [dark, setDark] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -362,6 +371,7 @@ export default function App() {
       label: '发现与追更',
       items: [
         { key: 'rank', label: '热门榜单', icon: Flame },
+        { key: 'instant', label: 'Emby 点播', icon: Search },
         { key: 'subs', label: '追更订阅', icon: Tv, count: activeSubsCount },
         { key: 'done', label: '已完结', icon: Archive, count: doneSubsCount },
       ],
@@ -683,6 +693,18 @@ export default function App() {
             />
           )}
 
+          {tab === 'instant' && state?.cfg && (
+            <InstantIngestView
+              cfg={state.cfg}
+              onRefresh={refreshAll}
+              onToast={pushToast}
+              onGoToEmbyProxySettings={() => {
+                setSettingsInitialTab('emby');
+                setTab('settings');
+              }}
+            />
+          )}
+
           {(tab === 'subs' || tab === 'done') && (
             <SubscriptionsView
               mode={tab === 'subs' ? 'active' : 'done'}
@@ -747,6 +769,8 @@ export default function App() {
           {tab === 'settings' && state?.cfg && (
             <SettingsView
               cfg={state.cfg}
+              initialTab={settingsInitialTab}
+              onOpenInstant={() => setTab('instant')}
               onRefresh={refreshAll}
               onToast={pushToast}
             />

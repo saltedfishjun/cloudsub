@@ -68,16 +68,29 @@ export function MediaDetailModal({
       .catch(() => setDetail(null));
   }, [media]);
 
+  const effectivePanSouKw =
+    detail?.title || subscription?.official || subscription?.title || media?.title || '';
+
   useEffect(() => {
-    if (!media) return;
+    if (!media || !effectivePanSouKw) return;
+    let cancelled = false;
     setLoadingPs(true);
     apiRequest<{ items: PanSouItem[] }>(
-      `/api/pansou?kw=${encodeURIComponent(media.title)}&all=${showAllPs ? '1' : '0'}`
+      `/api/pansou?kw=${encodeURIComponent(effectivePanSouKw)}&all=${showAllPs ? '1' : '0'}`
     )
-      .then((res) => setCandidates(res.items || []))
-      .catch(() => setCandidates([]))
-      .finally(() => setLoadingPs(false));
-  }, [media, showAllPs]);
+      .then((res) => {
+        if (!cancelled) setCandidates(res.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) setCandidates([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [media, effectivePanSouKw, showAllPs]);
 
   useEffect(() => {
     if (subscription) {

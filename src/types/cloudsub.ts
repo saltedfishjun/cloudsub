@@ -323,6 +323,7 @@ export interface SafeConfig {
   };
   instant_enable: boolean;
   instant_search_prefix: string;
+  instant_search_delay_sec: number;
   instant_temp_subdir: string;
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;

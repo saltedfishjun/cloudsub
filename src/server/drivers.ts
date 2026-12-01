@@ -27,7 +27,9 @@ import {
   extractReleaseTags,
   hasShareEntryFormatOrYearConflict,
   inferSmartRegion,
+  isAdPollutedFileName,
   normalizeText,
+  stripAdPromoSegments,
   type ShareOwnershipSubRef,
 } from './matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
@@ -819,14 +821,40 @@ export function isValidCloudShareUrl(url: string): boolean {
   }
 }
 
-function parseAliShareIdFromUrl(url: string): string | null {
-  const m = String(url || '').match(/(?:aliyundrive\.com|alipan\.com)\/s\/([A-Za-z0-9]+)/i);
-  return m ? m[1] : null;
+function parseAliShareMetaFromUrl(url: string): { shareId: string; folderId: string; pwd: string } | null {
+  try {
+    const parsed = new URL(String(url || '').trim());
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host !== 'alipan.com' &&
+      !host.endsWith('.alipan.com') &&
+      host !== 'aliyundrive.com' &&
+      !host.endsWith('.aliyundrive.com')
+    ) {
+      return null;
+    }
+    const m = parsed.pathname.match(/\/s\/([A-Za-z0-9_-]+)/i);
+    if (!m) return null;
+    const fm = parsed.pathname.match(/\/folder\/([A-Za-z0-9_-]+)/i);
+    const pwd =
+      parsed.searchParams.get('pwd') ||
+      parsed.searchParams.get('password') ||
+      parsed.searchParams.get('p') ||
+      '';
+    return {
+      shareId: m[1],
+      folderId: fm ? fm[1] : 'root',
+      pwd: pwd.trim(),
+    };
+  } catch {
+    const m = String(url || '').match(/(?:aliyundrive\.com|alipan\.com)\/s\/([A-Za-z0-9_-]+)/i);
+    return m ? { shareId: m[1], folderId: 'root', pwd: '' } : null;
+  }
 }
 
 /**
- * Directly checks whether a 115 or Aliyun Drive share link is alive without saving/transferring files.
- * Rejects non-cloud URLs (e.g. themoviedb.org) immediately as dead/invalid.
+ * Directly checks whether a 115 or Aliyun Drive share link is alive AND has retrievable content.
+ * Rejects non-cloud URLs (e.g. themoviedb.org) and empty/shell Aliyun shares (metadata exists but 0 retrievable items) as dead.
  */
 export async function verifyShareLinkAliveReal(params: {
   url: string;
@@ -846,57 +874,204 @@ export async function verifyShareLinkAliveReal(params: {
 
   const is115 =
     /(?:115\.com|115cdn\.com|anxia\.com)\/(?:s|sw)\//i.test(rawUrl) || params.cloud === '115';
-  const aliShareId = parseAliShareIdFromUrl(rawUrl);
+  const aliMeta = parseAliShareMetaFromUrl(rawUrl);
 
-  // 1. Aliyun Drive anonymous share info probe (fast, no auth required)
-  if (aliShareId) {
+  // 1. Aliyun Drive deep liveness probe: anonymous metadata -> share_token -> list_by_share / get_by_share
+  if (aliMeta) {
+    const aliShareId = aliMeta.shareId;
+    const effectivePwd = (params.pw || aliMeta.pwd || '').trim();
+    const aliDeadRe =
+      /ShareLink\.(Cancelled|Expired|Forbidden|NotFound)|NotFound\.ShareLink|NotFound\.File|ShareLinkTokenInvalid|cancelled|expired|not\s*found/i;
+    const aliHeaders = {
+      'Content-Type': 'application/json',
+      'User-Agent': UA_WEB,
+      Referer: 'https://www.alipan.com/',
+      Origin: 'https://www.alipan.com',
+    };
+
     try {
-      const resp = await fetch('https://api.alipan.com/adrive/v3/share_link/get_share_by_anonymous', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': UA_WEB,
-          Referer: 'https://www.alipan.com/',
-        },
-        body: JSON.stringify({ share_id: aliShareId }),
-        signal: AbortSignal.timeout(10000),
-      });
+      const resp = await fetch(
+        `https://api.alipan.com/adrive/v3/share_link/get_share_by_anonymous?share_id=${encodeURIComponent(aliShareId)}`,
+        {
+          method: 'POST',
+          headers: aliHeaders,
+          body: JSON.stringify({ share_id: aliShareId }),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
       const json = (await resp.json().catch(() => null)) as {
         share_name?: string;
         display_name?: string;
         expiration?: string;
+        file_count?: number;
+        has_pwd?: boolean;
+        file_infos?: Array<{ file_id?: string; file_name?: string; name?: string; type?: string }>;
         code?: string;
         message?: string;
       } | null;
 
-      if (resp.ok && json && (json.share_name || json.display_name)) {
-        if (json.expiration) {
-          const expMs = Date.parse(json.expiration);
-          if (Number.isFinite(expMs) && expMs < Date.now()) {
-            return { status: 'dead', msg: '阿里云盘分享已过期' };
-          }
+      if (!resp.ok || !json || !(json.share_name || json.display_name)) {
+        const code = String(json?.code || '');
+        const msgText = String(json?.message || '');
+        if (resp.status === 404 || aliDeadRe.test(`${code} ${msgText}`)) {
+          return {
+            status: 'dead',
+            msg: msgText ? `阿里云盘链接失效：${msgText}` : '阿里云盘分享已取消或过期',
+          };
         }
+        return { status: 'unknown', msg: msgText || `阿里云盘验活暂不可达 (HTTP ${resp.status})` };
+      }
+
+      const shareTitle = String(json.share_name || json.display_name || '').trim();
+      if (json.expiration) {
+        const expMs = Date.parse(json.expiration);
+        if (Number.isFinite(expMs) && expMs < Date.now()) {
+          return { status: 'dead', msg: '阿里云盘分享已过期', shareTitle };
+        }
+      }
+
+      const fileCount = typeof json.file_count === 'number' ? json.file_count : undefined;
+      const fileInfos = Array.isArray(json.file_infos) ? json.file_infos : [];
+      if (fileCount === 0 && fileInfos.length === 0) {
+        return { status: 'dead', msg: '阿里云盘分享为空（0 个文件）', shareTitle };
+      }
+
+      if (json.has_pwd && !effectivePwd) {
         return {
-          status: 'ok',
-          msg: '阿里云盘链接有效',
-          shareTitle: json.share_name || json.display_name || '',
+          status: 'unknown',
+          msg: '阿里云盘分享需要提取码，无法校验内部内容',
+          shareTitle,
         };
       }
 
-      const code = String(json?.code || '');
-      const msgText = String(json?.message || '');
-      if (
-        resp.status === 404 ||
-        /ShareLink\.(Cancelled|Expired|Forbidden|NotFound)|NotFound\.ShareLink|cancelled|expired|not\s*found/i.test(
-          `${code} ${msgText}`
-        )
-      ) {
+      // Step 2: Acquire share_token so we can verify actual retrievable content (catching empty/shell shares like epcsD3hwboz)
+      const tokResp = await fetch('https://api.alipan.com/v2/share_link/get_share_token', {
+        method: 'POST',
+        headers: aliHeaders,
+        body: JSON.stringify({
+          share_id: aliShareId,
+          share_pwd: effectivePwd,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const tokJson = (await tokResp.json().catch(() => null)) as {
+        share_token?: string;
+        code?: string;
+        message?: string;
+      } | null;
+
+      if (!tokResp.ok || !tokJson?.share_token) {
+        const tCode = String(tokJson?.code || '');
+        const tMsg = String(tokJson?.message || '');
+        if (tokResp.status === 429 || /TooManyRequests|RateLimit/i.test(`${tCode} ${tMsg}`)) {
+          return { status: 'unknown', msg: '阿里云盘验活触发频率限制，稍后重试', shareTitle };
+        }
+        if (/InvalidParameter\.SharePwd|ShareLink\.Pwd/i.test(`${tCode} ${tMsg}`)) {
+          return {
+            status: 'unknown',
+            msg: effectivePwd ? '阿里云盘提取码错误，无法校验内容' : '阿里云盘分享需要提取码，无法校验内容',
+            shareTitle,
+          };
+        }
+        if (tokResp.status === 404 || aliDeadRe.test(`${tCode} ${tMsg}`)) {
+          return {
+            status: 'dead',
+            msg: tMsg ? `阿里云盘分享已失效：${tMsg}` : '阿里云盘分享已取消或失效',
+            shareTitle,
+          };
+        }
+        return { status: 'unknown', msg: tMsg || `阿里云盘获取分享令牌失败 (HTTP ${tokResp.status})`, shareTitle };
+      }
+
+      const shareToken = tokJson.share_token;
+      const listResp = await fetch('https://api.alipan.com/adrive/v2/file/list_by_share', {
+        method: 'POST',
+        headers: {
+          ...aliHeaders,
+          'x-share-token': shareToken,
+        },
+        body: JSON.stringify({
+          share_id: aliShareId,
+          parent_file_id: aliMeta.folderId || 'root',
+          limit: 20,
+          order_by: 'name',
+          order_direction: 'ASC',
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const listJson = (await listResp.json().catch(() => null)) as {
+        items?: Array<{ file_id?: string; name?: string; type?: string }>;
+        code?: string;
+        message?: string;
+      } | null;
+
+      if (listResp.status === 429 || /TooManyRequests|RateLimit/i.test(`${listJson?.code || ''} ${listJson?.message || ''}`)) {
+        return { status: 'unknown', msg: '阿里云盘验活触发频率限制，稍后重试', shareTitle };
+      }
+
+      if (listResp.ok && Array.isArray(listJson?.items) && listJson.items.length > 0) {
         return {
-          status: 'dead',
-          msg: msgText ? `阿里云盘链接失效：${msgText}` : '阿里云盘分享已取消或过期',
+          status: 'ok',
+          msg: '阿里云盘链接有效（已核验内容可读取）',
+          shareTitle,
         };
       }
-      return { status: 'unknown', msg: msgText || `阿里云盘验活暂不可达 (HTTP ${resp.status})` };
+
+      // Step 3: Single-file share / direct-file fallback via file_infos or /folder/<id> using get_by_share
+      const candidateFileIds = new Set<string>();
+      for (const fi of fileInfos) {
+        const fid = String(fi?.file_id || '').trim();
+        if (fid) candidateFileIds.add(fid);
+      }
+      if (aliMeta.folderId && aliMeta.folderId !== 'root') {
+        candidateFileIds.add(aliMeta.folderId);
+      }
+
+      for (const fid of candidateFileIds) {
+        const getResp = await fetch('https://api.alipan.com/adrive/v2/file/get_by_share', {
+          method: 'POST',
+          headers: {
+            ...aliHeaders,
+            'x-share-token': shareToken,
+          },
+          body: JSON.stringify({
+            share_id: aliShareId,
+            file_id: fid,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const getJson = (await getResp.json().catch(() => null)) as {
+          file_id?: string;
+          name?: string;
+          type?: string;
+          trashed?: boolean;
+          status?: string;
+        } | null;
+        if (getResp.ok && getJson?.file_id && getJson?.name && !getJson.trashed && getJson.status !== 'deleted') {
+          // If it's a folder, we already confirmed list_by_share(folderId) was empty, so only accept actual files!
+          if (getJson.type === 'file') {
+            return {
+              status: 'ok',
+              msg: '阿里云盘单文件分享有效（已核验文件可读取）',
+              shareTitle: shareTitle || getJson.name,
+            };
+          }
+        }
+      }
+
+      if (!listResp.ok && listResp.status >= 500) {
+        return { status: 'unknown', msg: `阿里云盘列表接口暂不可达 (HTTP ${listResp.status})`, shareTitle };
+      }
+
+      // Metadata exists, share_token works, yet BOTH list_by_share and file_infos/get_by_share yield 0 retrievable items!
+      return {
+        status: 'dead',
+        msg:
+          fileCount && fileCount > 0
+            ? '阿里云盘空壳/失效分享（元信息存在但内容列表为空，无法转存）'
+            : '阿里云盘分享内容为空（无任何可读取文件）',
+        shareTitle,
+      };
     } catch (err) {
       return { status: 'unknown', msg: `阿里云盘验活超时：${(err as Error).message}` };
     }
@@ -1935,7 +2110,9 @@ export async function receiveAndArchive115Real(params: {
             return;
           }
           if (inner.ok) {
-            await collectMedia(inner.items, item.fid, [...relFolders, item.name], depth + 1);
+            const isAdOnlyDir = isAdPollutedFileName(item.name) && stripAdPromoSegments(item.name).length < 2;
+            const nextRel = isAdOnlyDir ? relFolders : [...relFolders, item.name];
+            await collectMedia(inner.items, item.fid, nextRel, depth + 1);
           }
           foldersToClean.push(item.fid);
         } else if (VIDEO_EXT_RE.test(item.name)) {
@@ -2121,10 +2298,26 @@ export async function receiveAndArchive115Real(params: {
       const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
 
       const ext = f.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+      const adPolluted = isAdPollutedFileName(f.name);
+      const cleanFileName = adPolluted ? stripAdPromoSegments(f.name) : f.name;
+      const cleanParentHint = parentHint && isAdPollutedFileName(parentHint) ? stripAdPromoSegments(parentHint) : parentHint;
       const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
-        f.name
+        cleanFileName
       );
-      const evalNote = !hasOwnSeason && parentHint ? `${parentHint} ${f.name}` : f.name;
+      const fileSim = computeTitleSimilarityFast(
+        cleanFileName || f.name,
+        effTitle,
+        effAlias || '',
+        params.customReplaceRules
+      );
+      const preferParentContext =
+        adPolluted ||
+        (!hasOwnSeason && Boolean(cleanParentHint)) ||
+        (Boolean(cleanParentHint) && fileSim < 0.45);
+      const evalNote =
+        preferParentContext && cleanParentHint
+          ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
+          : cleanFileName || f.name;
 
       const evaluated = evaluateMatchAndNaming({
         subTitle: effTitle,
@@ -2138,7 +2331,7 @@ export async function receiveAndArchive115Real(params: {
         overview: effOverview,
         categoryDirs: params.categoryDirs,
         note: evalNote,
-        fileNameOnly: f.name,
+        fileNameOnly: cleanFileName || f.name,
         seasonMap: effSeasonMap,
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),
@@ -2561,9 +2754,11 @@ export async function archive115StagingReal(params: {
         folderMeta.set(item.fid, meta);
         if (currentMeta) currentMeta.childDirFids.push(item.fid);
 
-        const nextHint = CS_RX_FOLDER_RE.test(item.name)
-          ? hint
-          : [hint, item.name].filter(Boolean).join(' ');
+        const isAdOnlyDir = isAdPollutedFileName(item.name) && stripAdPromoSegments(item.name).length < 2;
+        const nextHint =
+          CS_RX_FOLDER_RE.test(item.name) || isAdOnlyDir
+            ? hint
+            : [hint, item.name].filter(Boolean).join(' ');
         await scan(item.fid, nextHint, depth + 1);
         foldersToClean.push(item.fid);
       } else if (VIDEO_EXT_RE.test(item.name)) {
@@ -2719,7 +2914,10 @@ export async function archive115StagingReal(params: {
   const tmdbCache = new Map<string, RankingItem | null>();
   const lookupTmdbByQuery = async (rawHint: string, fileName: string): Promise<RankingItem | null> => {
     if (!params.tmdbApiKey?.trim()) return null;
-    const cleaned = cleanTitleForDiscovery(rawHint, params.customReplaceRules).slice(0, 32);
+    const cleaned = cleanTitleForDiscovery(rawHint, params.customReplaceRules)
+      .replace(/\s+(?:漫改电影|网络大?电影|院线电影|动画电影|动作奇幻|科幻动作|古装仙侠|玄幻动作|悬疑惊悚|喜剧爱情|奇幻冒险|武侠动作|剧情动作|动作科幻|奇幻动作)+$/g, '')
+      .trim()
+      .slice(0, 32);
     if (!cleaned || cleaned.length < 2) return null;
     const combined = `${rawHint} ${fileName}`;
     const yearMatch = combined.match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
@@ -2785,7 +2983,15 @@ export async function archive115StagingReal(params: {
 
   for (const entry of videos) {
     const ext = entry.file.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
-    const evalNote = entry.parentHint ? `${entry.parentHint} ${entry.file.name}` : entry.file.name;
+    const adPolluted = isAdPollutedFileName(entry.file.name);
+    const cleanFileName = adPolluted ? stripAdPromoSegments(entry.file.name) : entry.file.name;
+    const cleanParentHint =
+      entry.parentHint && isAdPollutedFileName(entry.parentHint)
+        ? stripAdPromoSegments(entry.parentHint)
+        : entry.parentHint;
+    const evalNote = cleanParentHint
+      ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
+      : cleanFileName || entry.file.name;
 
     let bestSub: Subscription | null = null;
     let bestEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
@@ -2803,7 +3009,7 @@ export async function archive115StagingReal(params: {
         overview: sub.overview,
         categoryDirs: params.categoryDirs,
         note: evalNote,
-        fileNameOnly: entry.file.name,
+        fileNameOnly: cleanFileName || entry.file.name,
         seasonMap: sub.season_map,
         ext: ext.replace(/^\./, ''),
         customReplaceRules: params.customReplaceRules,
@@ -2840,7 +3046,10 @@ export async function archive115StagingReal(params: {
       if (bestEval.season_dir) targetSegments.push(bestEval.season_dir);
       finalName = bestEval.formatted_file;
     } else {
-      const tmdbHit = await lookupTmdbByQuery(entry.parentHint || entry.file.name, entry.file.name);
+      const tmdbHit = await lookupTmdbByQuery(
+        cleanParentHint || cleanFileName || entry.file.name,
+        cleanFileName || entry.file.name
+      );
       if (tmdbHit) {
         const ev = evaluateMatchAndNaming({
           subTitle: tmdbHit.title,
@@ -2853,7 +3062,7 @@ export async function archive115StagingReal(params: {
           overview: tmdbHit.overview,
           categoryDirs: params.categoryDirs,
           note: evalNote,
-          fileNameOnly: entry.file.name,
+          fileNameOnly: cleanFileName || entry.file.name,
           seasonMap: tmdbHit.season_map,
           ext: ext.replace(/^\./, ''),
           customReplaceRules: params.customReplaceRules,

@@ -38,6 +38,7 @@ export interface EmbyProxyContext {
   strmRedirectMode: '302' | 'proxy';
   instantEnable?: boolean;
   instantSearchPrefix?: string;
+  instantSearchDelaySec?: number;
   onInstantSearch?: (query: string) => void;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', stage: string, msg: string) => void;
   handleStrmPlay?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
@@ -134,6 +135,10 @@ export class Emby302ProxyManager {
   private getContext: (() => EmbyProxyContext) | null = null;
   private mediaSourceCache = new Map<string, MediaSourceCacheEntry>();
   private instantSearchDedup = new Map<string, number>();
+  private instantSearchTimers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; query: string }
+  >();
   private stats = {
     redirects302: 0,
     proxied: 0,
@@ -162,7 +167,72 @@ export class Emby302ProxyManager {
     this.mediaSourceCache.clear();
   }
 
+  cancelPendingInstantSearch(clientKey: string): void {
+    const existing = this.instantSearchTimers.get(clientKey);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.instantSearchTimers.delete(clientKey);
+    }
+  }
+
+  scheduleDebouncedInstantSearch(
+    clientKey: string,
+    cleanQuery: string,
+    delaySec: number,
+    ctx: Pick<EmbyProxyContext, 'onInstantSearch' | 'onLog'>
+  ): void {
+    if (!ctx.onInstantSearch) return;
+    const fire = () => {
+      this.instantSearchTimers.delete(clientKey);
+      const normKey = cleanQuery.toLowerCase().replace(/\s+/g, ' ');
+      const nowMs = Date.now();
+      const lastAt = this.instantSearchDedup.get(normKey) || 0;
+      if (nowMs - lastAt > 120_000) {
+        this.instantSearchDedup.set(normKey, nowMs);
+        if (this.instantSearchDedup.size > 300) {
+          for (const [k, ts] of this.instantSearchDedup.entries()) {
+            if (nowMs - ts > 180_000) this.instantSearchDedup.delete(k);
+          }
+        }
+        if (delaySec > 0) {
+          ctx.onLog?.(
+            'INFO',
+            'Emby反代',
+            `Emby 搜索输入已稳定（延时 ${delaySec}s），触发即时点播：「${cleanQuery}」`
+          );
+        }
+        try {
+          ctx.onInstantSearch?.(cleanQuery);
+        } catch {
+          // Non-fatal
+        }
+      }
+    };
+
+    // Cancel any previous in-flight debounce timer for this client (e.g. "@复仇者" superseded by "@复仇者联盟")
+    this.cancelPendingInstantSearch(clientKey);
+
+    if (delaySec <= 0) {
+      fire();
+      return;
+    }
+
+    const timer = setTimeout(fire, Math.round(delaySec * 1000));
+    this.instantSearchTimers.set(clientKey, { timer, query: cleanQuery });
+    if (this.instantSearchTimers.size > 200) {
+      // Bound map size safely
+      const firstKey = this.instantSearchTimers.keys().next().value;
+      if (firstKey && firstKey !== clientKey) {
+        this.cancelPendingInstantSearch(firstKey);
+      }
+    }
+  }
+
   async stop(): Promise<void> {
+    for (const entry of this.instantSearchTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.instantSearchTimers.clear();
     if (!this.server) {
       this.listening = false;
       return;
@@ -567,8 +637,8 @@ export class Emby302ProxyManager {
 
     // 5.5 Emby Search Instant-Ingest Hook (e.g. searching "@流浪地球" in Emby)
     //     Requires an Emby auth token on the request (never triggered by unauthenticated scans),
-    //     deduplicates parallel Emby search widgets for 120s, triggers CloudSub instant ingest,
-    //     and strips the prefix before forwarding to Emby so existing/ingested matches also display!
+    //     debounces per-client typing (default 5s) so multi-segment IME input like "@复仇者" -> "@复仇者联盟"
+    //     only triggers the final completed title, deduplicates for 120s, and strips the prefix before forwarding.
     if (
       req.method === 'GET' &&
       ctx.instantEnable &&
@@ -583,30 +653,25 @@ export class Emby302ProxyManager {
           : '';
       if (prefix && searchParamKey) {
         const rawTerm = (urlObj.searchParams.get(searchParamKey) || '').trim();
+        const clientAuth = extractEmbyAuthToken(req, urlObj, '');
+        const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+        const clientKey = `${clientAuth || 'anon'}::${clientIp}`;
+
         if (rawTerm.startsWith(prefix)) {
           const cleanQuery = rawTerm.slice(prefix.length).trim();
-          const hasClientAuth = Boolean(extractEmbyAuthToken(req, urlObj, ''));
-          if (hasClientAuth && cleanQuery.length >= 2 && cleanQuery.length <= 80) {
-            const normKey = cleanQuery.toLowerCase().replace(/\s+/g, ' ');
-            const nowMs = Date.now();
-            const lastAt = this.instantSearchDedup.get(normKey) || 0;
-            if (nowMs - lastAt > 120_000) {
-              this.instantSearchDedup.set(normKey, nowMs);
-              if (this.instantSearchDedup.size > 300) {
-                for (const [k, ts] of this.instantSearchDedup.entries()) {
-                  if (nowMs - ts > 180_000) this.instantSearchDedup.delete(k);
-                }
-              }
-              try {
-                ctx.onInstantSearch(cleanQuery);
-              } catch {
-                // Non-fatal
-              }
-            }
+          if (clientAuth && cleanQuery.length >= 2 && cleanQuery.length <= 80) {
+            const delaySec = Math.max(0, Math.min(30, Number(ctx.instantSearchDelaySec ?? 5)));
+            this.scheduleDebouncedInstantSearch(clientKey, cleanQuery, delaySec, ctx);
             // Strip prefix when forwarding to Emby so Emby displays matching items normally
             urlObj.searchParams.set(searchParamKey, cleanQuery);
             req.url = `${urlObj.pathname}${urlObj.search}`;
+          } else if (clientAuth) {
+            // Too short (e.g. just "@" or "@复") — cancel any earlier pending search for this client
+            this.cancelPendingInstantSearch(clientKey);
           }
+        } else if (clientAuth) {
+          // User cleared search box or switched to normal non-prefixed search — cancel pending debounced trigger
+          this.cancelPendingInstantSearch(clientKey);
         }
       }
     }

@@ -1587,6 +1587,7 @@ async function startServer() {
         strmRedirectMode: store.cfg.strm_redirect_mode,
         instantEnable: Boolean(store.cfg.instant_enable),
         instantSearchPrefix: store.cfg.instant_search_prefix || '@',
+        instantSearchDelaySec: Math.max(0, Math.min(30, Number(store.cfg.instant_search_delay_sec ?? 5))),
         onInstantSearch: (query) => {
           store.triggerInstantIngestReal({ query, source: 'emby_search' });
         },
@@ -2147,6 +2148,7 @@ async function startServer() {
       'clean_115_days',
       'clean_ali_days',
       'emby_proxy_port',
+      'instant_search_delay_sec',
       'instant_temp_ttl_hours',
       'strm_cache_min',
       'job_watchdog_min',
@@ -2164,6 +2166,10 @@ async function startServer() {
         (store.cfg as unknown as Record<string, unknown>)[k] = Number(body[k]);
       }
     }
+    store.cfg.instant_search_delay_sec = Math.max(
+      0,
+      Math.min(30, Math.round(Number(store.cfg.instant_search_delay_sec ?? 5)))
+    );
     store.cfg.instant_temp_ttl_hours = Math.max(
       1,
       Math.min(720, Math.round(Number(store.cfg.instant_temp_ttl_hours || 24)))
