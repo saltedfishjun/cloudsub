@@ -86,6 +86,7 @@ export class CloudSubDatabase {
         extra_json TEXT NOT NULL DEFAULT '[]',
         py TEXT NOT NULL DEFAULT '',
         pyi TEXT NOT NULL DEFAULT '',
+        sub_source TEXT NOT NULL DEFAULT 'manual',
         created_at INTEGER NOT NULL DEFAULT 0,
         last_poll_at INTEGER NOT NULL DEFAULT 0
       );
@@ -169,6 +170,7 @@ export class CloudSubDatabase {
       ['extra_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['py', "TEXT NOT NULL DEFAULT ''"],
       ['pyi', "TEXT NOT NULL DEFAULT ''"],
+      ['sub_source', "TEXT NOT NULL DEFAULT 'manual'"],
       ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['last_poll_at', 'INTEGER NOT NULL DEFAULT 0'],
     ];
@@ -294,6 +296,14 @@ export class CloudSubDatabase {
         extra_list: Array.isArray(extraList) ? extraList : [],
         py: String(r.py || title.toLowerCase()),
         pyi: String(r.pyi || title.slice(0, 4).toLowerCase()),
+        sub_source:
+          r.sub_source === 'emby_favorite' ||
+          r.sub_source === 'emby_watch' ||
+          r.sub_source === 'emby_no_source' ||
+          r.sub_source === 'instant' ||
+          r.sub_source === 'manual'
+            ? r.sub_source
+            : 'manual',
         created_at: Number(r.created_at || 0),
         last_poll_at: Number(r.last_poll_at || r.last_run || 0),
       };
@@ -383,8 +393,8 @@ export class CloudSubDatabase {
           id, tmdb_id, media_type, title, official, year, poster, overview,
           genres_json, region, category_override, status, state, state_detail, alias,
           include_words, exclude_words, year_strict, total_eps, have_eps,
-          missing_eps, special_eps, extra_json, py, pyi, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          missing_eps, special_eps, extra_json, py, pyi, sub_source, created_at, last_poll_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -415,6 +425,7 @@ export class CloudSubDatabase {
           JSON.stringify(s.extra_list || []),
           s.py || safeTitle.toLowerCase(),
           s.pyi || safeTitle.slice(0, 4).toLowerCase(),
+          s.sub_source || 'manual',
           s.created_at,
           s.last_poll_at
         );

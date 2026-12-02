@@ -67,8 +67,8 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
   },
   instant: {
     group: '发现与追更',
-    title: 'Emby 搜索点播',
-    subtitle: '在 Emby 搜索框输入 @片名（停止输入延时后触发）或在此直接搜片，自动边看边归档、定时清临时并可加入洗版订阅。',
+    title: 'Emby 虚拟点播',
+    subtitle: '在 Emby 反代端口展示可自选的 TMDB 虚拟片库并注入搜索，先临时试看、看满阈值自动转正订阅，支持 ❤️ 收藏防误删保护。',
   },
   subs: {
     group: '发现与追更',

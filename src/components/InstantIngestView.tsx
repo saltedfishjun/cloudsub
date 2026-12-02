@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
+  ChevronDown,
   Clock,
   Heart,
   Library,
@@ -8,10 +9,11 @@ import {
   RefreshCw,
   Save,
   Search,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
-import type { InstantIngestTask, SafeConfig } from '../types/cloudsub';
+import type { InstantIngestTask, SafeConfig, VirtualViewKey } from '../types/cloudsub';
 
 interface InstantIngestViewProps {
   cfg: SafeConfig;
@@ -25,8 +27,23 @@ interface VirtualCatalogStatus {
   source: 'tmdb' | 'fallback' | 'none';
   updatedAt: number;
   expiresAt: number;
-  counts: { movie: number; tv: number; anime: number };
+  counts: Record<VirtualViewKey, number>;
 }
+
+const VIRTUAL_LIBRARY_OPTIONS: Array<{
+  key: VirtualViewKey;
+  label: string;
+  desc: string;
+  core?: boolean;
+}> = [
+  { key: 'movie', label: '🔥 热门电影', desc: '趋势 / 热映 / 热门 / 高分电影', core: true },
+  { key: 'tv', label: '📺 热播剧集', desc: '周榜热剧与正在播出剧集', core: true },
+  { key: 'anime', label: '✨ 热门动漫', desc: '新番与高分动画剧集', core: true },
+  { key: 'chinese', label: '🇨🇳 华语精选', desc: '国产剧与华语热门电影' },
+  { key: 'top_rated', label: '🏆 高分口碑', desc: 'TMDB 影史高分电影与神剧' },
+  { key: 'documentary', label: '📽️ 纪录片', desc: '自然 / 人文 / 历史纪录片' },
+  { key: 'upcoming', label: '🆕 即将上映', desc: '近期新片与连载新剧（适合提前收藏）' },
+];
 
 type TaskFilter = 'all' | 'active' | 'archived' | 'subscribed' | 'failed';
 
@@ -48,6 +65,17 @@ export function InstantIngestView({
   const [virtualLibsEnable, setVirtualLibsEnable] = useState<boolean>(
     cfg.instant_virtual_libs_enable !== false
   );
+  const [selectedLibs, setSelectedLibs] = useState<VirtualViewKey[]>(
+    cfg.instant_virtual_libs && cfg.instant_virtual_libs.length > 0
+      ? cfg.instant_virtual_libs
+      : ['movie', 'tv', 'anime']
+  );
+  const [libSize, setLibSize] = useState<number>(cfg.instant_virtual_lib_size || 200);
+  const [refreshHours, setRefreshHours] = useState<number>(cfg.instant_virtual_refresh_hours || 6);
+  const [hideInLibrary, setHideInLibrary] = useState<boolean>(Boolean(cfg.instant_hide_in_library));
+  const [unfavProtectManual, setUnfavProtectManual] = useState<boolean>(
+    cfg.instant_unfav_protect_manual !== false
+  );
   const [watchPromoteMin, setWatchPromoteMin] = useState<number>(
     cfg.instant_watch_promote_min ?? 5
   );
@@ -60,6 +88,7 @@ export function InstantIngestView({
   const [tempSubdir, setTempSubdir] = useState<string>(cfg.instant_temp_subdir || '_temp');
   const [ttlHours, setTtlHours] = useState<number>(cfg.instant_temp_ttl_hours ?? 24);
   const [autoSubscribe, setAutoSubscribe] = useState<boolean>(Boolean(cfg.instant_auto_subscribe));
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [tasks, setTasks] = useState<InstantIngestTask[]>([]);
@@ -77,6 +106,15 @@ export function InstantIngestView({
   useEffect(() => {
     setInstantEnable(Boolean(cfg.instant_enable));
     setVirtualLibsEnable(cfg.instant_virtual_libs_enable !== false);
+    setSelectedLibs(
+      cfg.instant_virtual_libs && cfg.instant_virtual_libs.length > 0
+        ? cfg.instant_virtual_libs
+        : ['movie', 'tv', 'anime']
+    );
+    setLibSize(cfg.instant_virtual_lib_size || 200);
+    setRefreshHours(cfg.instant_virtual_refresh_hours || 6);
+    setHideInLibrary(Boolean(cfg.instant_hide_in_library));
+    setUnfavProtectManual(cfg.instant_unfav_protect_manual !== false);
     setWatchPromoteMin(cfg.instant_watch_promote_min ?? 5);
     setWatchPromotePct(cfg.instant_watch_promote_pct ?? 15);
     setNoSourceAutoSub(cfg.instant_no_source_auto_sub !== false);
@@ -86,6 +124,11 @@ export function InstantIngestView({
   }, [
     cfg.instant_enable,
     cfg.instant_virtual_libs_enable,
+    cfg.instant_virtual_libs,
+    cfg.instant_virtual_lib_size,
+    cfg.instant_virtual_refresh_hours,
+    cfg.instant_hide_in_library,
+    cfg.instant_unfav_protect_manual,
     cfg.instant_watch_promote_min,
     cfg.instant_watch_promote_pct,
     cfg.instant_no_source_auto_sub,
@@ -129,6 +172,19 @@ export function InstantIngestView({
     return () => window.clearInterval(timer);
   }, [hasActiveTask, fetchTasks]);
 
+  const toggleVirtualLib = (key: VirtualViewKey) => {
+    setSelectedLibs((prev) => {
+      if (prev.includes(key)) {
+        if (prev.length <= 1) {
+          onToast('至少保留 1 个虚拟片库；如需全部关闭请切换下方“首页虚拟片库”开关', 'error');
+          return prev;
+        }
+        return prev.filter((k) => k !== key);
+      }
+      return [...prev, key];
+    });
+  };
+
   const handleSaveInstantConfig = async () => {
     setSaving(true);
     try {
@@ -137,6 +193,11 @@ export function InstantIngestView({
         body: JSON.stringify({
           instant_enable: instantEnable,
           instant_virtual_libs_enable: virtualLibsEnable,
+          instant_virtual_libs: selectedLibs,
+          instant_virtual_lib_size: Math.max(60, Math.min(300, Math.round(Number(libSize) || 200))),
+          instant_virtual_refresh_hours: Math.max(1, Math.min(72, Math.round(Number(refreshHours) || 6))),
+          instant_hide_in_library: hideInLibrary,
+          instant_unfav_protect_manual: unfavProtectManual,
           instant_watch_promote_min: Math.max(0, Math.min(60, Math.round(Number(watchPromoteMin) || 0))),
           instant_watch_promote_pct: Math.max(0, Math.min(90, Math.round(Number(watchPromotePct) || 0))),
           instant_no_source_auto_sub: noSourceAutoSub,
@@ -288,6 +349,10 @@ export function InstantIngestView({
 
   const proxyStatus = cfg.emby_proxy_status;
   const tempFullPath = `${(cfg.strm_dir || './data/strm').replace(/\/+$/, '')}/${tempSubdir.trim() || '_temp'}`;
+  const totalCachedItems = useMemo(() => {
+    if (!catalogStatus?.cached) return 0;
+    return selectedLibs.reduce((sum, key) => sum + (catalogStatus.counts?.[key] || 0), 0);
+  }, [catalogStatus, selectedLibs]);
 
   return (
     <div className="space-y-6">
@@ -299,7 +364,7 @@ export function InstantIngestView({
               Emby TMDB 虚拟片库 · 先试看后订阅
             </h2>
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              在 Emby 反代端口首页自动挂载「热门电影」「热播剧集」「热门动漫」3 个 TMDB 虚拟片库，并在正常搜索结果中追加全网虚拟片源。点击「播放」先临时转存试看，看满设定时长或进度后自动转正入库并订阅；点击原生「❤️ 收藏」可立即订阅或取消订阅。
+              在 Emby 反代端口首页挂载可自选的 TMDB 虚拟片库（支持按类型/年份动态补拉），并在普通搜索中追加全网虚拟片源。点击「播放」先临时试看，达标自动转正订阅；点击原生「❤️ 收藏」可快速订阅，面板直接订阅默认受防误删保护。
             </p>
           </div>
 
@@ -311,7 +376,7 @@ export function InstantIngestView({
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Library className={`h-3.5 w-3.5 ${refreshingCatalog ? 'animate-pulse' : ''}`} />
-              {refreshingCatalog ? '刷新榜单…' : '刷新虚拟片库'}
+              {refreshingCatalog ? '刷新片库…' : '刷新虚拟片库'}
             </button>
             <button
               type="button"
@@ -366,11 +431,10 @@ export function InstantIngestView({
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            虚拟片库缓存：
+            已启用片库：
             <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-              {catalogStatus?.cached
-                ? `电影 ${catalogStatus.counts.movie} / 剧集 ${catalogStatus.counts.tv} / 动漫 ${catalogStatus.counts.anime}`
-                : '待首次访问或点击刷新'}
+              {virtualLibsEnable ? `${selectedLibs.length} 个` : '已关闭'}
+              {catalogStatus?.cached && virtualLibsEnable ? `（共缓存 ${totalCachedItems} 部）` : ''}
             </strong>
           </span>
           <span aria-hidden="true">·</span>
@@ -385,7 +449,7 @@ export function InstantIngestView({
         {!proxyStatus?.listening && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
             <span>
-              如需在 Emby 首页展示 3 个 TMDB 虚拟片库并使用试看转正与 ❤️ 收藏订阅，请先启用 Emby 302 反代端口。
+              如需在 Emby 首页展示 TMDB 虚拟片库并使用试看转正与 ❤️ 收藏订阅，请先启用 Emby 302 反代端口。
             </span>
             <button
               type="button"
@@ -398,15 +462,15 @@ export function InstantIngestView({
         )}
       </section>
 
-      {/* 2. Direct Instant Settings Panel */}
+      {/* 2. Organized Settings Panel (2 Primary Groups + Collapsible Advanced Storage) */}
       <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              虚拟片库、试看转正与无源策略设置
+              虚拟片库与试看订阅设置
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              试看期间仅将资源暂存于 115 暂存目录与本地临时 STRM；未达观看阈值且未点 ❤️ 收藏的片源将在到期后自动清理，不污染正式片库。
+              试看资源仅暂存于 115 暂存目录与本地临时 STRM；未达转正阈值且未点 ❤️ 收藏的片源将在到期后自动清理，不污染正式片库。
             </p>
           </div>
 
@@ -432,116 +496,261 @@ export function InstantIngestView({
           </div>
         </div>
 
-        <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              Emby 虚拟点播总开关
-            </span>
-            <select
-              value={instantEnable ? 'true' : 'false'}
-              onChange={(e) => setInstantEnable(e.target.value === 'true')}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="true">开启（搜索注入 + 虚拟点播）</option>
-              <option value="false">关闭</option>
-            </select>
-          </label>
+        {/* Group A: Virtual Library Display & Catalog Depth */}
+        <div className="mt-5 space-y-4">
+          <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+            一、虚拟片库与展示扩充
+          </div>
 
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              首页 3 个独立 TMDB 虚拟片库
-            </span>
-            <select
-              value={virtualLibsEnable ? 'true' : 'false'}
-              onChange={(e) => setVirtualLibsEnable(e.target.value === 'true')}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="true">开启（热门电影 / 热播剧集 / 热门动漫）</option>
-              <option value="false">关闭（仅搜索页注入）</option>
-            </select>
-          </label>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Emby 虚拟点播总开关
+              </span>
+              <select
+                value={instantEnable ? 'true' : 'false'}
+                onChange={(e) => setInstantEnable(e.target.value === 'true')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="true">开启（片库 + 搜索注入）</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
 
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              试看转正时长（分钟，0 关闭）
-            </span>
-            <input
-              type="number"
-              min={0}
-              max={60}
-              value={watchPromoteMin}
-              onChange={(e) => setWatchPromoteMin(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                首页挂载 TMDB 虚拟片库
+              </span>
+              <select
+                value={virtualLibsEnable ? 'true' : 'false'}
+                onChange={(e) => setVirtualLibsEnable(e.target.value === 'true')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="true">开启（按下方勾选展示）</option>
+                <option value="false">关闭（仅搜索页注入）</option>
+              </select>
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                单库展示容量
+              </span>
+              <select
+                value={String(libSize)}
+                onChange={(e) => setLibSize(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="100">100 部 / 库（轻量）</option>
+                <option value="200">200 部 / 库（推荐）</option>
+                <option value="300">300 部 / 库（超长片单）</option>
+              </select>
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                缓存自动刷新周期
+              </span>
+              <select
+                value={String(refreshHours)}
+                onChange={(e) => setRefreshHours(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="6">每 6 小时（默认）</option>
+                <option value="12">每 12 小时</option>
+                <option value="24">每 24 小时</option>
+              </select>
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                隐藏 Emby 已有影片
+              </span>
+              <select
+                value={hideInLibrary ? 'true' : 'false'}
+                onChange={(e) => setHideInLibrary(e.target.value === 'true')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="false">否（完整展示热榜）</option>
+                <option value="true">是（仅展示未入库新片）</option>
+              </select>
+            </label>
+          </div>
+
+          {/* Selectable Virtual Libraries Grid */}
+          {virtualLibsEnable && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>勾选要在 Emby 首页展示的虚拟片库（在 Emby 内按类型或年份筛选时将自动向 TMDB 动态补拉更多影片）：</span>
+                <span className="font-mono tabular-nums">已选 {selectedLibs.length} / {VIRTUAL_LIBRARY_OPTIONS.length}</span>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                {VIRTUAL_LIBRARY_OPTIONS.map((opt) => {
+                  const checked = selectedLibs.includes(opt.key);
+                  const cachedCount = catalogStatus?.counts?.[opt.key] || 0;
+                  return (
+                    <label
+                      key={opt.key}
+                      className={`flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 transition-colors ${
+                        checked
+                          ? 'border-sky-300 bg-sky-50/50 dark:border-sky-800 dark:bg-sky-950/30'
+                          : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950 dark:hover:bg-slate-900'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleVirtualLib(opt.key)}
+                        className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                            {opt.label}
+                          </span>
+                          {cachedCount > 0 && (
+                            <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                              {cachedCount} 部
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                          {opt.desc}
+                        </p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Group B: Try-Watch & Subscription Rules (with Favorite vs Panel Direct-Sub Protection) */}
+        <div className="mt-6 space-y-4 border-t border-slate-100 pt-5 dark:border-slate-800">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+            <ShieldCheck className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+            二、试看转正与收藏防误删规则
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                试看转正时长（分钟，0 关闭）
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={60}
+                value={watchPromoteMin}
+                onChange={(e) => setWatchPromoteMin(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                试看转正进度（%，0 关闭）
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={90}
+                value={watchPromotePct}
+                onChange={(e) => setWatchPromotePct(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                无网盘资源时点击播放
+              </span>
+              <select
+                value={noSourceAutoSub ? 'true' : 'false'}
+                onChange={(e) => setNoSourceAutoSub(e.target.value === 'true')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="true">自动加入追更订阅并播放提示画面</option>
+                <option value="false">仅提示无源（需点 ❤️ 收藏才订阅）</option>
+              </select>
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                面板直接订阅防误删保护
+              </span>
+              <select
+                value={unfavProtectManual ? 'true' : 'false'}
+                onChange={(e) => setUnfavProtectManual(e.target.value === 'true')}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="true">开启（Emby 取消 ❤️ 仅删 Emby 订阅）</option>
+                <option value="false">关闭（Emby 取消 ❤️ 可删所有订阅）</option>
+              </select>
+            </label>
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            防误删说明：在 CloudSub 面板主动添加的订阅会标记为「面板订阅」，开启保护后即使在 Emby 中误点取消 ❤️ 收藏也不会被删除；而在 Emby 中通过 ❤️ 收藏 / 试看转正 / 无源点播创建的订阅仍可随时在 Emby 中取消 ❤️ 退订。
+          </p>
+        </div>
+
+        {/* Group C: Collapsible Storage & Advanced Options */}
+        <div className="mt-5 border-t border-slate-100 pt-4 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+          >
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
             />
-          </label>
+            存储与高级设置（临时目录、保留时长、手动点播归档策略）
+          </button>
 
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              试看转正进度（%，0 关闭）
-            </span>
-            <input
-              type="number"
-              min={0}
-              max={90}
-              value={watchPromotePct}
-              onChange={(e) => setWatchPromotePct(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </label>
+          {showAdvanced && (
+            <div className="mt-4 grid gap-4 sm:grid-cols-3">
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  临时点播子目录
+                </span>
+                <input
+                  value={tempSubdir}
+                  onChange={(e) => setTempSubdir(e.target.value)}
+                  placeholder="_temp"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </label>
 
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              无网盘资源时点击播放
-            </span>
-            <select
-              value={noSourceAutoSub ? 'true' : 'false'}
-              onChange={(e) => setNoSourceAutoSub(e.target.value === 'true')}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="true">自动加入追更订阅并播放提示画面</option>
-              <option value="false">仅提示无源（需点 ❤️ 收藏才订阅）</option>
-            </select>
-          </label>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  临时试看保留（小时）
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={720}
+                  value={ttlHours}
+                  onChange={(e) => setTtlHours(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </label>
 
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              临时点播子目录
-            </span>
-            <input
-              value={tempSubdir}
-              onChange={(e) => setTempSubdir(e.target.value)}
-              placeholder="_temp"
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </label>
-
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              临时试看保留（小时）
-            </span>
-            <input
-              type="number"
-              min={1}
-              max={720}
-              value={ttlHours}
-              onChange={(e) => setTtlHours(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </label>
-
-          <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              手动/API 点播归档后自动订阅
-            </span>
-            <select
-              value={autoSubscribe ? 'true' : 'false'}
-              onChange={(e) => setAutoSubscribe(e.target.value === 'true')}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="true">开启（入库后持续追更/洗版）</option>
-              <option value="false">关闭（仅单次归档）</option>
-            </select>
-          </label>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  手动/API 点播归档后自动订阅
+                </span>
+                <select
+                  value={autoSubscribe ? 'true' : 'false'}
+                  onChange={(e) => setAutoSubscribe(e.target.value === 'true')}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="true">开启（入库后持续追更/洗版）</option>
+                  <option value="false">关闭（仅单次归档）</option>
+                </select>
+              </label>
+            </div>
+          )}
         </div>
 
         {autoSubscribe && cfg.done_action !== 'keep' && (
@@ -610,7 +819,7 @@ export function InstantIngestView({
               {tasks.length === 0 ? '暂无点播记录' : '当前筛选条件下无匹配任务'}
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              在 Emby 反代端口打开「热门电影 / 热播剧集 / 热门动漫」或直接搜索影片，点击播放试看或点 ❤️ 收藏订阅。
+              在 Emby 反代端口打开虚拟片库或直接搜索影片，点击播放试看或点 ❤️ 收藏订阅。
             </p>
           </div>
         ) : (

@@ -28,9 +28,11 @@ import type {
   PendingItem,
   RankingItem,
   SafeConfig,
+  SubSource,
   Subscription,
   SuspectCandidateSample,
   SuspectItem,
+  VirtualViewKey,
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
@@ -78,7 +80,12 @@ import {
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
 import { embyProxyManager } from './embyProxy.ts';
-import type { ParsedVirtualItemId, VirtualPlayOutcome } from './embyVirtual.ts';
+import {
+  DEFAULT_VIRTUAL_VIEW_KEYS,
+  normalizeVirtualViewKeys,
+  type ParsedVirtualItemId,
+  type VirtualPlayOutcome,
+} from './embyVirtual.ts';
 import {
   cleanupTempStrmSubdir,
   countLocalArchivedEpisodesForShow,
@@ -90,6 +97,12 @@ import {
   sync115LibraryToStrmReal,
   writeStrmFile,
 } from './strm.ts';
+import {
+  maskProxyUrlForDisplay,
+  setTmdbNetworkConfig,
+  validateTmdbImageBase,
+  validateTmdbProxyUrl,
+} from './tmdbHttp.ts';
 import { sendWecomRichReal, summarizeArchivedEpisodes, type WecomRichNotice } from './wecom.ts';
 
 interface InternalSecrets {
@@ -132,6 +145,11 @@ export interface InternalConfig {
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;
   instant_virtual_libs_enable: boolean;
+  instant_virtual_libs: VirtualViewKey[];
+  instant_virtual_lib_size: number;
+  instant_virtual_refresh_hours: number;
+  instant_hide_in_library: boolean;
+  instant_unfav_protect_manual: boolean;
   instant_watch_promote_min: number;
   instant_watch_promote_pct: number;
   instant_no_source_auto_sub: boolean;
@@ -145,6 +163,8 @@ export interface InternalConfig {
   strm_delete_cloud_on_missing: boolean;
   upgrade_delete_old: boolean;
   tmdb_base: string;
+  tmdb_proxy: string;
+  tmdb_image_base: string;
   pansou_url: string;
   exclude_words: string;
   noise_words: string;
@@ -350,6 +370,11 @@ export class CloudSubStore {
       instant_temp_ttl_hours: 24,
       instant_auto_subscribe: true,
       instant_virtual_libs_enable: true,
+      instant_virtual_libs: [...DEFAULT_VIRTUAL_VIEW_KEYS],
+      instant_virtual_lib_size: 200,
+      instant_virtual_refresh_hours: 6,
+      instant_hide_in_library: false,
+      instant_unfav_protect_manual: true,
       instant_watch_promote_min: 5,
       instant_watch_promote_pct: 15,
       instant_no_source_auto_sub: true,
@@ -363,6 +388,8 @@ export class CloudSubStore {
       strm_delete_cloud_on_missing: false,
       upgrade_delete_old: false,
       tmdb_base: process.env.TMDB_BASE || 'https://api.themoviedb.org/3',
+      tmdb_proxy: process.env.TMDB_PROXY || '',
+      tmdb_image_base: process.env.TMDB_IMAGE_BASE || 'https://image.tmdb.org',
       pansou_url: process.env.PANSOU_URL || '',
       exclude_words: '抢先版,解说,花絮,预告,合集广告',
       noise_words: '预告,花絮,解说,枪版,TC,TS,CAM,宣传片',
@@ -1401,8 +1428,12 @@ export class CloudSubStore {
             ...this.cfg.category_dirs,
             ...(((snap.cfg as Partial<InternalConfig>).category_dirs || {}) as CategoryDirConfig),
           },
+          instant_virtual_libs: normalizeVirtualViewKeys(
+            (snap.cfg as Partial<InternalConfig>).instant_virtual_libs
+          ),
         };
       }
+      this.syncTmdbNetworkConfig();
       if (snap.secrets) {
         this.secrets = { ...this.secrets, ...(snap.secrets as Partial<InternalSecrets>) };
         // Auto-strip legacy hardcoded demo external tokens if persisted from an older build
@@ -1487,6 +1518,7 @@ export class CloudSubStore {
           },
         ];
       }
+      this.syncTmdbNetworkConfig();
       this.syncSequenceCounters();
       this.persist();
       this.db.markInitialized();
@@ -1645,9 +1677,18 @@ export class CloudSubStore {
     return this.cfg.p115_uid_masked;
   }
 
+  syncTmdbNetworkConfig(): void {
+    setTmdbNetworkConfig({
+      proxyUrl: this.cfg.tmdb_proxy || '',
+      imageBase: this.cfg.tmdb_image_base || 'https://image.tmdb.org',
+    });
+  }
+
   getSafeConfig(): SafeConfig {
     return {
       ...this.cfg,
+      tmdb_proxy: maskProxyUrlForDisplay(this.cfg.tmdb_proxy || ''),
+      instant_virtual_libs: normalizeVirtualViewKeys(this.cfg.instant_virtual_libs),
       category_dirs: { ...this.cfg.category_dirs },
       has_115cookie: Boolean(this.secrets.cookie115),
       p115_login_app: this.cfg.p115_login_app,
@@ -1771,6 +1812,7 @@ export class CloudSubStore {
     genres?: string[];
     region?: MediaRegion;
     category_override?: MediaCategory | '';
+    sub_source?: SubSource;
   }): Subscription {
     const existing = this.subs.find((s) => s.tmdb_id === input.tmdb_id);
     if (existing) {
@@ -1832,6 +1874,7 @@ export class CloudSubStore {
       extra_list: [],
       py: displayTitle.toLowerCase(),
       pyi: displayTitle.slice(0, 4).toLowerCase(),
+      sub_source: input.sub_source || 'manual',
       created_at: nowSec(),
       last_poll_at: nowSec(),
     };
@@ -3141,20 +3184,43 @@ export class CloudSubStore {
 
   /**
    * Handles native Emby ❤️ Favorite button on virtual TMDB items (`POST|DELETE /Users/:uid/FavoriteItems/cs_tmdb_*`).
-   * - Favorite (true): immediately subscribes in CloudSub and promotes any trial task to formal archive.
-   * - Unfavorite (false): removes the subscription from CloudSub.
+   * - Favorite (true): immediately subscribes in CloudSub (tagged `emby_favorite`) and promotes any trial task.
+   * - Unfavorite (false): protects CloudSub panel direct subscriptions (`manual` / `instant`) from accidental deletion
+   *   when `instant_unfav_protect_manual` is enabled; cleanly deletes Emby-originated subscriptions (`emby_favorite`,
+   *   `emby_watch`, `emby_no_source`).
    */
   async handleVirtualEmbyFavoriteReal(params: {
     parsed: ParsedVirtualItemId;
     isFavorite: boolean;
-  }): Promise<{ ok: boolean; isFavorite: boolean; subId?: number; msg: string }> {
+  }): Promise<{ ok: boolean; isFavorite: boolean; protected?: boolean; subId?: number; msg: string }> {
     const { tmdbId, mediaType } = params.parsed;
 
     if (!params.isFavorite) {
       const idx = this.subs.findIndex((s) => s.tmdb_id === tmdbId && s.media_type === mediaType);
       if (idx >= 0) {
+        const target = this.subs[idx];
+        const isDirectManualSub =
+          !target.sub_source || target.sub_source === 'manual' || target.sub_source === 'instant';
+        if (this.cfg.instant_unfav_protect_manual !== false && isDirectManualSub) {
+          this.addLog(
+            'INFO',
+            'Emby收藏防误删',
+            `已拦截 Emby 取消收藏《${target.title}》(TMDB:${tmdbId})：该条目为 CloudSub 面板直接订阅，已受防误删保护，如需删除请前往 CloudSub 订阅页`
+          );
+          return {
+            ok: true,
+            isFavorite: true,
+            protected: true,
+            subId: target.id,
+            msg: `《${target.title}》为 CloudSub 面板直接订阅，已防误删保护`,
+          };
+        }
         const removed = this.subs.splice(idx, 1)[0];
-        this.addLog('INFO', 'Emby收藏取消订阅', `用户在 Emby 取消收藏《${removed.title}》(TMDB:${tmdbId})，已移除 CloudSub 订阅`);
+        this.addLog(
+          'INFO',
+          'Emby收藏取消订阅',
+          `用户在 Emby 取消收藏《${removed.title}》(TMDB:${tmdbId}，来源：${removed.sub_source || 'emby'})，已移除 CloudSub 订阅`
+        );
         this.persist();
         return { ok: true, isFavorite: false, msg: `已取消订阅《${removed.title}》` };
       }
@@ -3248,6 +3314,12 @@ export class CloudSubStore {
           }
         }
 
+        const promotedSource: SubSource =
+          params.reason === 'favorite'
+            ? 'emby_favorite'
+            : params.reason === 'watch_progress'
+              ? 'emby_watch'
+              : 'instant';
         existingSub = this.addSubscription({
           tmdb_id: tmdbId,
           media_type: mediaType,
@@ -3258,6 +3330,7 @@ export class CloudSubStore {
           alias: originalTitle,
           genres,
           region,
+          sub_source: promotedSource,
         });
         if (totalEps > 0) {
           existingSub.total_eps = Math.max(existingSub.total_eps, totalEps);
@@ -3498,6 +3571,7 @@ export class CloudSubStore {
               alias: originalTitle,
               genres,
               region,
+              sub_source: 'emby_no_source',
             });
             if (totalEps > 0) {
               linkedSub.total_eps = Math.max(linkedSub.total_eps, totalEps);
@@ -3952,6 +4026,7 @@ export class CloudSubStore {
             alias: originalTitle,
             genres,
             region,
+            sub_source: 'instant',
           });
           if (seasonMap && seasonMap.length > 0) added.season_map = seasonMap;
           if (tmdbStatus) added.tmdb_status = tmdbStatus;
@@ -4142,7 +4217,7 @@ export class CloudSubStore {
     let subRemoved = false;
     if (params.removeSub !== false && task.sub_created && task.sub_id) {
       const idx = this.subs.findIndex((s) => s.id === task.sub_id);
-      if (idx >= 0) {
+      if (idx >= 0 && this.subs[idx].sub_source !== 'manual') {
         this.subs.splice(idx, 1);
         subRemoved = true;
       }
@@ -5071,8 +5146,11 @@ export class CloudSubStore {
         const chk = validateServiceUrl(base, { allowLan: true });
         if (!chk.ok) return { status: 'error', detail: `TMDB 基址无效：${chk.reason}` };
         const sr = await searchTmdb({ base, apiKey: this.secrets.tmdb_api_key, kw: '三体', kind: 'tv' });
-        if (!sr.ok) return { status: 'error', detail: `TMDB 请求失败：${sr.error || '网络异常'}` };
-        return { status: 'ok', detail: `TMDB 接口连通正常（命中 ${sr.items.length} 条测试结果）` };
+        const viaProxy = this.cfg.tmdb_proxy
+          ? `（经专用代理 ${maskProxyUrlForDisplay(this.cfg.tmdb_proxy)}）`
+          : '';
+        if (!sr.ok) return { status: 'error', detail: `TMDB 请求失败${viaProxy}：${sr.error || '网络异常'}` };
+        return { status: 'ok', detail: `TMDB 接口连通正常${viaProxy}（命中 ${sr.items.length} 条测试结果）` };
       }),
 
       timed('pansou', 'PanSou 搜源引擎', async () => {
@@ -6110,6 +6188,19 @@ export class CloudSubStore {
         }
       }
 
+      if (typeof incomingCfg.tmdb_proxy === 'string' && incomingCfg.tmdb_proxy.trim() !== '') {
+        const chk = validateTmdbProxyUrl(incomingCfg.tmdb_proxy.trim());
+        if (!chk.ok) {
+          return { ok: false, restoredSubs: 0, msg: `备份中 tmdb_proxy 无效：${chk.reason}` };
+        }
+      }
+      if (typeof incomingCfg.tmdb_image_base === 'string' && incomingCfg.tmdb_image_base.trim() !== '') {
+        const chk = validateTmdbImageBase(incomingCfg.tmdb_image_base.trim());
+        if (!chk.ok) {
+          return { ok: false, restoredSubs: 0, msg: `备份中 tmdb_image_base 无效：${chk.reason}` };
+        }
+      }
+
       const numKeys = [
         'poll_interval_min',
         'min_score',
@@ -6122,6 +6213,8 @@ export class CloudSubStore {
         'instant_temp_ttl_hours',
         'instant_watch_promote_min',
         'instant_watch_promote_pct',
+        'instant_virtual_lib_size',
+        'instant_virtual_refresh_hours',
         'strm_cache_min',
         'job_watchdog_min',
         'job_skipwatch_min',
@@ -6148,6 +6241,8 @@ export class CloudSubStore {
         'instant_auto_subscribe',
         'instant_virtual_libs_enable',
         'instant_no_source_auto_sub',
+        'instant_hide_in_library',
+        'instant_unfav_protect_manual',
         'strm_enable',
         'strm_prune_orphans',
         'strm_sync_subtitles',
@@ -6163,6 +6258,10 @@ export class CloudSubStore {
       // Safety guardrail: restoring a backup NEVER enables destructive cloud deletion automatically
       this.cfg.strm_delete_cloud_on_missing = false;
 
+      if (Array.isArray(incomingCfg.instant_virtual_libs)) {
+        this.cfg.instant_virtual_libs = normalizeVirtualViewKeys(incomingCfg.instant_virtual_libs);
+      }
+
       const strKeys = [
         'cdir_cid',
         'cdir_path',
@@ -6176,6 +6275,8 @@ export class CloudSubStore {
         'strm_dir',
         'strm_base_url',
         'tmdb_base',
+        'tmdb_proxy',
+        'tmdb_image_base',
         'pansou_url',
         'exclude_words',
         'noise_words',
@@ -6194,6 +6295,7 @@ export class CloudSubStore {
           (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k].trim();
         }
       }
+      this.syncTmdbNetworkConfig();
 
       if (
         incomingCfg.done_action === 'keep' ||

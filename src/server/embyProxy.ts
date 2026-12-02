@@ -23,7 +23,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import type { MediaType, RankingItem } from '../types/cloudsub.ts';
+import type { MediaType, RankingItem, SubSource, VirtualViewKey } from '../types/cloudsub.ts';
 import { validateServiceUrl } from './drivers.ts';
 import {
   buildEmbyBaseItemDto,
@@ -34,6 +34,7 @@ import {
   buildVirtualViewDtos,
   buildVirtualViewFolderDto,
   buildVirtualViewGenreDtos,
+  fetchDynamicDiscoverForViewCached,
   fetchTmdbRichDetailCached,
   fetchTmdbSeasonEpisodesCached,
   filterAndSortVirtualViewEntries,
@@ -48,6 +49,7 @@ import {
   serveVirtualTmdbImage,
   serveVirtualViewImage,
   type ParsedVirtualItemId,
+  type VirtualCatalogEntry,
   type VirtualPlayOutcome,
 } from './embyVirtual.ts';
 import {
@@ -68,6 +70,11 @@ export interface EmbyProxyContext {
   strmRedirectMode: '302' | 'proxy';
   instantEnable?: boolean;
   virtualLibsEnable?: boolean;
+  virtualLibs?: VirtualViewKey[];
+  virtualLibSize?: number;
+  virtualRefreshHours?: number;
+  hideInLibrary?: boolean;
+  unfavProtectManual?: boolean;
   watchPromoteMin?: number;
   watchPromotePct?: number;
   noSourceAutoSub?: boolean;
@@ -75,6 +82,8 @@ export interface EmbyProxyContext {
   tmdbApiKey?: string;
   fallbackRankings?: RankingItem[];
   isSubscribed?: (tmdbId: number, mediaType: MediaType) => boolean;
+  getSubscriptionInfo?: (tmdbId: number, mediaType: MediaType) => { subscribed: boolean; subSource?: SubSource };
+  isInLibrary?: (tmdbId: number, mediaType: MediaType) => boolean;
   onVirtualPlay?: (parsed: ParsedVirtualItemId) => Promise<VirtualPlayOutcome>;
   onVirtualProgress?: (info: {
     parsed: ParsedVirtualItemId;
@@ -85,7 +94,7 @@ export interface EmbyProxyContext {
   onVirtualFavorite?: (
     parsed: ParsedVirtualItemId,
     isFavorite: boolean
-  ) => Promise<{ ok: boolean; isFavorite: boolean; subId?: number; msg: string }>;
+  ) => Promise<{ ok: boolean; isFavorite: boolean; protected?: boolean; subId?: number; msg: string }>;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', stage: string, msg: string) => void;
   handleStrmPlay?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
   handleStrmHls?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
@@ -629,6 +638,23 @@ export class Emby302ProxyManager {
       return true;
     }
 
+    const getSubInfo = (tmdbId: number, mediaType: MediaType) => {
+      if (ctx.getSubscriptionInfo) return ctx.getSubscriptionInfo(tmdbId, mediaType);
+      return { subscribed: Boolean(ctx.isSubscribed?.(tmdbId, mediaType)) };
+    };
+    const filterOwnedIfNeeded = (list: VirtualCatalogEntry[]) => {
+      if (!ctx.hideInLibrary || !ctx.isInLibrary) return list;
+      return list.filter((e) => !ctx.isInLibrary!(e.item.tmdb_id, e.item.media_type));
+    };
+    const catalogOpts = {
+      base: tmdbBase,
+      apiKey: tmdbApiKey,
+      fallbackItems: ctx.fallbackRankings,
+      enabledViews: ctx.virtualLibs,
+      maxPerView: ctx.virtualLibSize,
+      refreshHours: ctx.virtualRefreshHours,
+    };
+
     // A. Virtual Library View / Virtual Item Image Proxy: GET /(emby/)?Items/(cs_view_*|cs_tmdb_*)/Images/:type
     const imgMatch = pathname.match(EMBY_ITEM_IMAGE_RE);
     if (imgMatch && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -636,11 +662,7 @@ export class Emby302ProxyManager {
       const imageType = decodeURIComponent(imgMatch[2] || 'Primary');
       const viewDef = parseVirtualViewId(rawId);
       if (viewDef) {
-        const catalog = await getVirtualLibraryCatalogCached({
-          base: tmdbBase,
-          apiKey: tmdbApiKey,
-          fallbackItems: ctx.fallbackRankings,
-        });
+        const catalog = await getVirtualLibraryCatalogCached(catalogOpts);
         await serveVirtualViewImage({ view: viewDef, imageType, catalog, res });
         return true;
       }
@@ -729,28 +751,27 @@ export class Emby302ProxyManager {
       const viewDef = parseVirtualViewId(parentIdParam);
       if (viewDef) {
         const [catalog, serverId] = await Promise.all([
-          getVirtualLibraryCatalogCached({
-            base: tmdbBase,
-            apiKey: tmdbApiKey,
-            fallbackItems: ctx.fallbackRankings,
-          }),
+          getVirtualLibraryCatalogCached(catalogOpts),
           this.ensureServerId(targetUrl),
         ]);
         const limit = Math.max(1, Math.min(40, Number(urlObj.searchParams.get('Limit') || 16) || 16));
-        const entries = (catalog.views[viewDef.key] || []).slice(0, limit);
-        const dtos = entries.map((e) =>
-          buildEmbyBaseItemDto({
+        const entries = filterOwnedIfNeeded(catalog.views[viewDef.key] || []).slice(0, limit);
+        const dtos = entries.map((e) => {
+          const subInfo = getSubInfo(e.item.tmdb_id, e.item.media_type);
+          return buildEmbyBaseItemDto({
             item: e.item,
             serverId,
-            alreadySubscribed: Boolean(ctx.isSubscribed?.(e.item.tmdb_id, e.item.media_type)),
+            alreadySubscribed: subInfo.subscribed,
+            subSource: subInfo.subSource,
+            protectManualUnfav: ctx.unfavProtectManual,
             posterPath: e.posterPath,
             backdropPath: e.backdropPath,
             parentId: viewDef.id,
             hideBadge: true,
             watchPromoteMin: ctx.watchPromoteMin,
             noSourceAutoSub: ctx.noSourceAutoSub,
-          })
-        );
+          });
+        });
         sendJson(res, 200, dtos);
         return true;
       }
@@ -766,14 +787,13 @@ export class Emby302ProxyManager {
       const viewDef = parseVirtualViewId(parentIdParam);
       if (viewDef) {
         const [catalog, serverId] = await Promise.all([
-          getVirtualLibraryCatalogCached({
-            base: tmdbBase,
-            apiKey: tmdbApiKey,
-            fallbackItems: ctx.fallbackRankings,
-          }),
+          getVirtualLibraryCatalogCached(catalogOpts),
           this.ensureServerId(targetUrl),
         ]);
-        const items = buildVirtualViewGenreDtos(catalog.views[viewDef.key] || [], serverId);
+        const items = buildVirtualViewGenreDtos(
+          filterOwnedIfNeeded(catalog.views[viewDef.key] || []),
+          serverId
+        );
         sendJson(res, 200, { Items: items, TotalRecordCount: items.length });
         return true;
       }
@@ -786,14 +806,11 @@ export class Emby302ProxyManager {
       const viewDef = parseVirtualViewId(rawId);
       if (viewDef) {
         const [catalog, serverId] = await Promise.all([
-          getVirtualLibraryCatalogCached({
-            base: tmdbBase,
-            apiKey: tmdbApiKey,
-            fallbackItems: ctx.fallbackRankings,
-          }),
+          getVirtualLibraryCatalogCached(catalogOpts),
           this.ensureServerId(targetUrl),
         ]);
-        sendJson(res, 200, buildVirtualViewFolderDto(viewDef, serverId, (catalog.views[viewDef.key] || []).length));
+        const count = filterOwnedIfNeeded(catalog.views[viewDef.key] || []).length;
+        sendJson(res, 200, buildVirtualViewFolderDto(viewDef, serverId, count));
         return true;
       }
       const parsed = parseVirtualItemId(rawId);
@@ -888,30 +905,56 @@ export class Emby302ProxyManager {
       const viewDef = parseVirtualViewId(parentIdParam);
       if (viewDef) {
         const [catalog, serverId] = await Promise.all([
-          getVirtualLibraryCatalogCached({
-            base: tmdbBase,
-            apiKey: tmdbApiKey,
-            fallbackItems: ctx.fallbackRankings,
-          }),
+          getVirtualLibraryCatalogCached(catalogOpts),
           this.ensureServerId(targetUrl),
         ]);
-        const { total, items: entries } = filterAndSortVirtualViewEntries(
-          catalog.views[viewDef.key] || [],
-          urlObj.searchParams
-        );
-        const dtos = entries.map((e) =>
-          buildEmbyBaseItemDto({
+        let pool = filterOwnedIfNeeded(catalog.views[viewDef.key] || []);
+        const genreFilter = (urlObj.searchParams.get('Genres') || '').trim();
+        const yearFilter = (urlObj.searchParams.get('Years') || '').trim();
+
+        // Dynamic TMDB /discover backfill when browsing by Genre or Year yields sparse cached matches
+        if ((genreFilter || yearFilter) && tmdbApiKey.trim()) {
+          const initialMatch = filterAndSortVirtualViewEntries(pool, urlObj.searchParams);
+          if (initialMatch.total < 24) {
+            const extraEntries = await fetchDynamicDiscoverForViewCached({
+              view: viewDef,
+              base: tmdbBase,
+              apiKey: tmdbApiKey,
+              genreFilter,
+              yearFilter,
+            });
+            if (extraEntries.length > 0) {
+              const seen = new Set(pool.map((e) => `${e.item.media_type}:${e.item.tmdb_id}`));
+              const merged = [...pool];
+              for (const ex of filterOwnedIfNeeded(extraEntries)) {
+                const k = `${ex.item.media_type}:${ex.item.tmdb_id}`;
+                if (!seen.has(k)) {
+                  seen.add(k);
+                  merged.push(ex);
+                }
+              }
+              pool = merged;
+            }
+          }
+        }
+
+        const { total, items: entries } = filterAndSortVirtualViewEntries(pool, urlObj.searchParams);
+        const dtos = entries.map((e) => {
+          const subInfo = getSubInfo(e.item.tmdb_id, e.item.media_type);
+          return buildEmbyBaseItemDto({
             item: e.item,
             serverId,
-            alreadySubscribed: Boolean(ctx.isSubscribed?.(e.item.tmdb_id, e.item.media_type)),
+            alreadySubscribed: subInfo.subscribed,
+            subSource: subInfo.subSource,
+            protectManualUnfav: ctx.unfavProtectManual,
             posterPath: e.posterPath,
             backdropPath: e.backdropPath,
             parentId: viewDef.id,
             hideBadge: true,
             watchPromoteMin: ctx.watchPromoteMin,
             noSourceAutoSub: ctx.noSourceAutoSub,
-          })
-        );
+          });
+        });
         sendJson(res, 200, { Items: dtos, TotalRecordCount: total });
         return true;
       }
@@ -1181,10 +1224,15 @@ export class Emby302ProxyManager {
             base: ctx.tmdbBase || 'https://api.themoviedb.org/3',
             apiKey: ctx.tmdbApiKey || '',
             fallbackItems: ctx.fallbackRankings,
+            enabledViews: ctx.virtualLibs,
+            maxPerView: ctx.virtualLibSize,
+            refreshHours: ctx.virtualRefreshHours,
           }).catch(() => {});
 
           const existingIds = new Set(existing.map((x) => String(x?.Id || '')));
-          const virtualViews = buildVirtualViewDtos(serverId).filter((v) => !existingIds.has(String(v.Id)));
+          const virtualViews = buildVirtualViewDtos(serverId, undefined, ctx.virtualLibs).filter(
+            (v) => !existingIds.has(String(v.Id))
+          );
           parsed.Items = [...existing, ...virtualViews];
           parsed.TotalRecordCount = (parsed.Items as unknown[]).length;
           finalBody = Buffer.from(JSON.stringify(parsed), 'utf8');
@@ -1223,13 +1271,17 @@ export class Emby302ProxyManager {
       this.ensureServerId(targetUrl),
     ]);
     if (!detail) return null;
-    const alreadySubscribed = Boolean(ctx.isSubscribed?.(parsed.tmdbId, parsed.mediaType));
+    const subInfo = ctx.getSubscriptionInfo
+      ? ctx.getSubscriptionInfo(parsed.tmdbId, parsed.mediaType)
+      : { subscribed: Boolean(ctx.isSubscribed?.(parsed.tmdbId, parsed.mediaType)) };
 
     if (parsed.kind === 'movie' || parsed.kind === 'tv') {
       return buildEmbyBaseItemDto({
         item: detail.item,
         serverId,
-        alreadySubscribed,
+        alreadySubscribed: subInfo.subscribed,
+        subSource: subInfo.subSource,
+        protectManualUnfav: ctx.unfavProtectManual,
         posterPath: detail.posterPath,
         backdropPath: detail.backdropPath,
         includeMediaSources: parsed.kind === 'movie',
@@ -1270,13 +1322,17 @@ export class Emby302ProxyManager {
       seasonNumber: seasonNum,
       fallbackCount: seasonInfo?.episode_count || detail.item.episodes || 12,
     });
-    const alreadySubscribed = Boolean(ctx.isSubscribed?.(tmdbId, 'tv'));
+    const subInfo = ctx.getSubscriptionInfo
+      ? ctx.getSubscriptionInfo(tmdbId, 'tv')
+      : { subscribed: Boolean(ctx.isSubscribed?.(tmdbId, 'tv')) };
     return eps.map((ep) =>
       buildEmbyEpisodeDto({
         detail,
         ep,
         serverId,
-        alreadySubscribed,
+        alreadySubscribed: subInfo.subscribed,
+        subSource: subInfo.subSource,
+        protectManualUnfav: ctx.unfavProtectManual,
         includeMediaSources,
         watchPromoteMin: ctx.watchPromoteMin,
         noSourceAutoSub: ctx.noSourceAutoSub,
@@ -1396,10 +1452,20 @@ export class Emby302ProxyManager {
 
           if (newCandidates.length > 0) {
             const injected = newCandidates.map((item) => {
-              const subscribed = Boolean(ctx.isSubscribed?.(item.tmdb_id, item.media_type));
+              const subInfo = ctx.getSubscriptionInfo
+                ? ctx.getSubscriptionInfo(item.tmdb_id, item.media_type)
+                : { subscribed: Boolean(ctx.isSubscribed?.(item.tmdb_id, item.media_type)) };
               return isHintsEndpoint
-                ? buildEmbySearchHintDto(item, serverId, subscribed)
-                : buildEmbyBaseItemDto({ item, serverId, alreadySubscribed: subscribed });
+                ? buildEmbySearchHintDto(item, serverId, subInfo.subscribed)
+                : buildEmbyBaseItemDto({
+                    item,
+                    serverId,
+                    alreadySubscribed: subInfo.subscribed,
+                    subSource: subInfo.subSource,
+                    protectManualUnfav: ctx.unfavProtectManual,
+                    watchPromoteMin: ctx.watchPromoteMin,
+                    noSourceAutoSub: ctx.noSourceAutoSub,
+                  });
             });
             parsed[listKey] = [...existingArr, ...injected];
             const prevTotal = Number(parsed.TotalRecordCount ?? existingArr.length);

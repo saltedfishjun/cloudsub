@@ -5,6 +5,15 @@ export type SubStatus = 'active' | 'done' | 'paused';
 export type CloudKind = '115' | 'aliyun';
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
 export type WecomMsgStyle = 'news' | 'mpnews' | 'textcard' | 'text';
+export type SubSource = 'manual' | 'emby_favorite' | 'emby_watch' | 'emby_no_source' | 'instant';
+export type VirtualViewKey =
+  | 'movie'
+  | 'tv'
+  | 'anime'
+  | 'chinese'
+  | 'top_rated'
+  | 'documentary'
+  | 'upcoming';
 
 export interface PanCounts {
   total: number;
@@ -69,6 +78,7 @@ export interface Subscription {
   extra_list: string[];
   py: string;
   pyi: string;
+  sub_source?: SubSource;
   created_at: number;
   last_poll_at: number;
 }
@@ -334,6 +344,11 @@ export interface SafeConfig {
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;
   instant_virtual_libs_enable: boolean;
+  instant_virtual_libs: VirtualViewKey[];
+  instant_virtual_lib_size: number;
+  instant_virtual_refresh_hours: number;
+  instant_hide_in_library: boolean;
+  instant_unfav_protect_manual: boolean;
   instant_watch_promote_min: number;
   instant_watch_promote_pct: number;
   instant_no_source_auto_sub: boolean;
@@ -348,6 +363,8 @@ export interface SafeConfig {
   strm_count?: number;
   upgrade_delete_old: boolean;
   tmdb_base: string;
+  tmdb_proxy: string;
+  tmdb_image_base: string;
   pansou_url: string;
   exclude_words: string;
   noise_words: string;

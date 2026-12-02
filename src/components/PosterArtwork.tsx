@@ -27,6 +27,12 @@ function pickGradient(title: string): string {
   return FALLBACK_GRADIENTS[sum % FALLBACK_GRADIENTS.length];
 }
 
+function isProxyableTmdbPoster(url?: string): boolean {
+  if (!url) return false;
+  if (!/^https?:\/\//i.test(url)) return false;
+  return url.includes('/t/p/');
+}
+
 export function PosterArtwork({
   src,
   title,
@@ -35,14 +41,20 @@ export function PosterArtwork({
   className = '',
   compact = false,
 }: PosterArtworkProps) {
+  const [useProxyFallback, setUseProxyFallback] = useState(false);
   const [errored, setErrored] = useState(false);
 
   useEffect(() => {
+    setUseProxyFallback(false);
     setErrored(false);
   }, [src]);
 
   const safeTitle = (title || '').trim() || '未命名影视';
-  const showImage = Boolean(src && !errored);
+  const effectiveSrc =
+    src && useProxyFallback && isProxyableTmdbPoster(src)
+      ? `/api/emby/poster-proxy?url=${encodeURIComponent(src)}`
+      : src;
+  const showImage = Boolean(effectiveSrc && !errored);
 
   return (
     <div
@@ -50,11 +62,17 @@ export function PosterArtwork({
     >
       {showImage ? (
         <img
-          src={src}
+          src={effectiveSrc}
           alt={safeTitle}
           loading="lazy"
           referrerPolicy="no-referrer"
-          onError={() => setErrored(true)}
+          onError={() => {
+            if (!useProxyFallback && isProxyableTmdbPoster(src)) {
+              setUseProxyFallback(true);
+            } else {
+              setErrored(true);
+            }
+          }}
           className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]"
         />
       ) : (

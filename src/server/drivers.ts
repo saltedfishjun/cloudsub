@@ -33,6 +33,7 @@ import {
   type ShareOwnershipSubRef,
 } from './matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
+import { buildTmdbImageUrl, tmdbFetch } from './tmdbHttp.ts';
 
 const UA_115 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
@@ -375,7 +376,7 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType): Ran
   const dateStr = String(raw.release_date || raw.first_air_date || '');
   const year = dateStr.slice(0, 4);
   const posterPath = String(raw.poster_path || '');
-  const poster = posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : '';
+  const poster = posterPath ? buildTmdbImageUrl('w500', posterPath) : '';
 
   let genres: string[] = [];
   if (Array.isArray(raw.genres)) {
@@ -457,7 +458,7 @@ export async function fetchTmdbRankings(params: {
     const collected: RankingItem[] = [];
     for (const target of endpoints) {
       const req = buildTmdbRequest(params.base, params.apiKey.trim(), target.ep, { page: '1' });
-      const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(15000) });
+      const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
       if (!res.ok) {
         return { ok: false, items: [], error: `TMDB HTTP ${res.status}` };
       }
@@ -498,7 +499,7 @@ export async function searchTmdb(params: {
       include_adult: 'false',
       page: '1',
     });
-    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(15000) });
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
     if (!res.ok) return { ok: false, items: [], error: `TMDB HTTP ${res.status}` };
     const json = (await res.json()) as { results?: Array<Record<string, unknown>> };
     const items = (json.results || [])
@@ -522,7 +523,7 @@ export async function fetchTmdbDetail(params: {
   }
   try {
     const req = buildTmdbRequest(params.base, params.apiKey.trim(), `/${params.mediaType}/${params.tmdbId}`, {});
-    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(15000) });
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
     if (!res.ok) return { ok: false, error: `TMDB HTTP ${res.status}` };
     const raw = (await res.json()) as Record<string, unknown>;
     return { ok: true, item: mapTmdbItem(raw, params.mediaType) };
@@ -597,7 +598,7 @@ export async function detectTmdbCrossFormatConflictReal(params: {
       include_adult: 'false',
       page: '1',
     });
-    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(8000) });
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 8000 });
     if (!res.ok) {
       const errResult: TmdbCrossFormatConflictResult = { hasConflict: false, source: 'none' };
       crossFormatConflictCache.set(cacheKey, { expiresAt: now + CROSS_FORMAT_ERROR_TTL_MS, result: errResult });

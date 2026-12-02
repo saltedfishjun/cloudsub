@@ -49,6 +49,7 @@ export function SubscriptionsView({
   onToast,
 }: SubscriptionsViewProps) {
   const [kw, setKw] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'panel' | 'emby_favorite' | 'emby_watch' | 'emby_no_source'>('all');
   const [sortBy, setSortBy] = useState<'time_desc' | 'missing_desc' | 'title_asc'>('time_desc');
   const [pollingId, setPollingId] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -119,9 +120,13 @@ export function SubscriptionsView({
   };
 
   const filtered = useMemo(() => {
-    const base = subs.filter((s) =>
-      mode === 'active' ? s.status === 'active' : s.status !== 'active'
-    );
+    const base = subs.filter((s) => {
+      if (mode === 'active' ? s.status !== 'active' : s.status === 'active') return false;
+      const src = s.sub_source || 'manual';
+      if (sourceFilter === 'panel') return src === 'manual' || src === 'instant';
+      if (sourceFilter !== 'all') return src === sourceFilter;
+      return true;
+    });
     const q = kw.trim().toLowerCase();
     const matched = q
       ? base.filter((s) => {
@@ -142,7 +147,7 @@ export function SubscriptionsView({
       }
       return b.created_at - a.created_at;
     });
-  }, [subs, mode, kw, sortBy]);
+  }, [subs, mode, kw, sourceFilter, sortBy]);
 
   const handlePoll = async (e: React.MouseEvent, id: number) => {
     e.stopPropagation();
@@ -177,6 +182,18 @@ export function SubscriptionsView({
               className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
             />
           </div>
+          <select
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value as typeof sourceFilter)}
+            aria-label="订阅来源筛选"
+            className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+          >
+            <option value="all">全部来源</option>
+            <option value="panel">面板直接订阅</option>
+            <option value="emby_favorite">Emby ❤️ 收藏</option>
+            <option value="emby_watch">Emby 试看转正</option>
+            <option value="emby_no_source">Emby 无源点播</option>
+          </select>
           <select
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
@@ -264,6 +281,18 @@ export function SubscriptionsView({
                       </h3>
                       <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                         {sub.year || '—'} · TMDB #{sub.tmdb_id}
+                      </span>
+                      <span className="text-xs text-slate-400 dark:text-slate-500">
+                        ·{' '}
+                        {sub.sub_source === 'emby_favorite'
+                          ? 'Emby 收藏'
+                          : sub.sub_source === 'emby_watch'
+                            ? 'Emby 试看转正'
+                            : sub.sub_source === 'emby_no_source'
+                              ? 'Emby 无源点播'
+                              : sub.sub_source === 'instant'
+                                ? '点播订阅'
+                                : '面板订阅'}
                       </span>
                       <span
                         className={`text-xs font-medium ${

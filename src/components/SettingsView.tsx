@@ -62,6 +62,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const [jobs, setJobs] = useState<JobStatusItem[]>([]);
   const [runningJob, setRunningJob] = useState<string | null>(null);
   const [testingEmby, setTestingEmby] = useState(false);
+  const [testingTmdb, setTestingTmdb] = useState(false);
   const [syncingStrm, setSyncingStrm] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
@@ -282,6 +283,26 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
       onToast((err as Error).message, 'error');
     } finally {
       setTestingEmby(false);
+    }
+  };
+
+  const handleTestTmdb = async () => {
+    setTestingTmdb(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/test/tmdb', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_api_key: tmdbKey || undefined,
+          tmdb_base: form.tmdb_base || '',
+          tmdb_proxy: form.tmdb_proxy || '',
+          tmdb_image_base: form.tmdb_image_base || '',
+        }),
+      });
+      onToast(res.msg, res.ok ? 'info' : 'error');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setTestingTmdb(false);
     }
   };
 
@@ -584,12 +605,25 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
 
             {/* Real Upstream Services (TMDB / PanSou) & Local SQLite Persistence */}
             <div className="border-t border-slate-200 pt-6 dark:border-slate-800">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                上游数据源（TMDB / PanSou）与本地持久化
-              </h3>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                配置后立即启用实时 TMDB 片库检索、PanSou 实时搜源验活与后台定时追更；所有配置和订阅自动持久化至 SQLite。
-              </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    上游数据源（TMDB / PanSou）与本地持久化
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    配置后立即启用实时 TMDB 片库检索、虚拟片库缓存与 PanSou 实时搜源；TMDB 专用代理仅作用于 TMDB 接口与海报图床，不影响 115、阿里云盘与 Emby。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={testingTmdb}
+                  onClick={() => void handleTestTmdb()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Globe className={`h-3.5 w-3.5 ${testingTmdb ? 'animate-spin' : ''}`} />
+                  {testingTmdb ? '探测 TMDB…' : '测试 TMDB 连通'}
+                </button>
+              </div>
               <div className="mt-4 grid gap-4 sm:grid-cols-3">
                 <label className="space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -618,6 +652,31 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                     value={form.pansou_url || ''}
                     onChange={(e) => setForm({ ...form, pansou_url: e.target.value })}
                     placeholder="http://192.168.1.10:8888"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+              </div>
+
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    TMDB 专用代理（可选 · 仅用于 TMDB）
+                  </span>
+                  <input
+                    value={form.tmdb_proxy || ''}
+                    onChange={(e) => setForm({ ...form, tmdb_proxy: e.target.value })}
+                    placeholder="http://192.168.1.2:7890（留空则直连）"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    TMDB 海报图床基址（支持自建反代）
+                  </span>
+                  <input
+                    value={form.tmdb_image_base || ''}
+                    onChange={(e) => setForm({ ...form, tmdb_image_base: e.target.value })}
+                    placeholder="https://image.tmdb.org"
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
                 </label>
@@ -1045,17 +1104,22 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               </div>
             </div>
 
-            {/* Emby Instant Search Ingest — moved to top-level "Emby 点播" */}
+            {/* Emby Virtual Library & Instant Play — moved to top-level "Emby 点播" */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-5 dark:border-slate-800">
               <div className="min-w-0 flex-1 space-y-0.5">
                 <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   <Search className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                  Emby 虚拟搜索点播（已独立至侧边栏）
+                  Emby TMDB 虚拟片库与试看点播（已独立至侧边栏）
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  当前状态：{form.instant_enable ? '已开启（普通搜索自动追加 TMDB 虚拟条目，无需前缀）' : '已关闭'} · 临时目录{' '}
-                  <code className="font-mono">{form.instant_temp_subdir || '_temp'}</code>（保留{' '}
-                  <span className="font-mono tabular-nums">{form.instant_temp_ttl_hours ?? 24}h</span>）。
+                  当前状态：{form.instant_enable ? '已开启' : '已关闭'} · 已启用{' '}
+                  <span className="font-mono tabular-nums">
+                    {form.instant_virtual_libs_enable !== false ? (form.instant_virtual_libs?.length || 3) : 0}
+                  </span>{' '}
+                  个虚拟片库（单库{' '}
+                  <span className="font-mono tabular-nums">{form.instant_virtual_lib_size || 200}</span> 部）· 试看满{' '}
+                  <span className="font-mono tabular-nums">{form.instant_watch_promote_min ?? 5}</span> 分钟自动转正 ·
+                  面板订阅防误删：{form.instant_unfav_protect_manual !== false ? '已保护' : '关闭'}。
                 </p>
               </div>
               {onOpenInstant && (

@@ -34,7 +34,9 @@ import {
 import { embyProxyManager } from './src/server/embyProxy.ts';
 import {
   getVirtualLibraryCatalogStatus,
+  normalizeVirtualViewKeys,
   refreshVirtualLibraryCatalog,
+  VIRTUAL_VIEWS,
 } from './src/server/embyVirtual.ts';
 import {
   classifyMediaCategory,
@@ -57,6 +59,15 @@ import {
   verifyHlsTargetUrl,
   verifyPickCodeSig,
 } from './src/server/strm.ts';
+import {
+  buildTmdbImageUrl,
+  extractTmdbImageRelPathSafe,
+  getTmdbNetworkConfig,
+  maskProxyUrlForDisplay,
+  tmdbFetch,
+  validateTmdbImageBase,
+  validateTmdbProxyUrl,
+} from './src/server/tmdbHttp.ts';
 import {
   buildSampleArchiveNotice,
   sendWecomRichReal,
@@ -925,7 +936,7 @@ async function startServer() {
     }
   });
 
-  // Strictly allowlisted TMDB image proxy for Canvas cover preview (prevents CORS taint & SSRF)
+  // Strictly allowlisted TMDB image proxy for Canvas cover preview (prevents CORS taint & SSRF, honors tmdb_proxy)
   app.get('/api/emby/poster-proxy', async (req, res) => {
     const rawUrl = String(req.query.url || '').trim();
     let parsed: URL;
@@ -935,12 +946,26 @@ async function startServer() {
       res.status(400).end();
       return;
     }
-    if (parsed.protocol !== 'https:' || parsed.hostname !== 'image.tmdb.org' || !parsed.pathname.startsWith('/t/p/')) {
+    const allowedHosts = new Set<string>(['image.tmdb.org']);
+    try {
+      const configuredImg = new URL(getTmdbNetworkConfig().imageBase);
+      if (configuredImg.hostname) allowedHosts.add(configuredImg.hostname.toLowerCase());
+    } catch {
+      // ignore
+    }
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+      !allowedHosts.has(parsed.hostname.toLowerCase()) ||
+      !parsed.pathname.startsWith('/t/p/')
+    ) {
       res.status(403).end();
       return;
     }
+    const relPath = extractTmdbImageRelPathSafe(parsed.pathname);
+    const sizeMatch = parsed.pathname.match(/^\/t\/p\/([A-Za-z0-9_]+)\//);
+    const rewrittenUrl = relPath ? buildTmdbImageUrl(sizeMatch?.[1] || 'w500', relPath) : parsed.toString();
     try {
-      const imgRes = await fetch(parsed.toString(), { signal: AbortSignal.timeout(12000) });
+      const imgRes = await tmdbFetch(rewrittenUrl, { headers: { Accept: 'image/*' }, timeoutMs: 12000 });
       if (!imgRes.ok) {
         res.status(404).end();
         return;
@@ -981,10 +1006,11 @@ async function startServer() {
     }
 
     // Fallback preview libraries built from local CloudSub library / subscriptions / rankings so users can design & download immediately
+    const configuredImgBase = getTmdbNetworkConfig().imageBase;
     const toCanvasSafePoster = (url: string) => {
       if (!url) return '';
       if (url.startsWith('/')) return url;
-      if (url.startsWith('https://image.tmdb.org/t/p/')) {
+      if (url.startsWith('https://image.tmdb.org/t/p/') || url.startsWith(`${configuredImgBase}/t/p/`)) {
         return `/api/emby/poster-proxy?url=${encodeURIComponent(url)}`;
       }
       return '';
@@ -1591,6 +1617,11 @@ async function startServer() {
         strmRedirectMode: store.cfg.strm_redirect_mode,
         instantEnable: Boolean(store.cfg.instant_enable),
         virtualLibsEnable: Boolean(store.cfg.instant_virtual_libs_enable),
+        virtualLibs: normalizeVirtualViewKeys(store.cfg.instant_virtual_libs),
+        virtualLibSize: Math.max(60, Math.min(300, Number(store.cfg.instant_virtual_lib_size || 200))),
+        virtualRefreshHours: Math.max(1, Math.min(72, Number(store.cfg.instant_virtual_refresh_hours || 6))),
+        hideInLibrary: Boolean(store.cfg.instant_hide_in_library),
+        unfavProtectManual: store.cfg.instant_unfav_protect_manual !== false,
         watchPromoteMin: Number(store.cfg.instant_watch_promote_min ?? 5),
         watchPromotePct: Number(store.cfg.instant_watch_promote_pct ?? 15),
         noSourceAutoSub: Boolean(store.cfg.instant_no_source_auto_sub),
@@ -1599,6 +1630,12 @@ async function startServer() {
         fallbackRankings: store.rankings,
         isSubscribed: (tmdbId, mediaType) =>
           store.subs.some((s) => s.tmdb_id === tmdbId && s.media_type === mediaType),
+        getSubscriptionInfo: (tmdbId, mediaType) => {
+          const found = store.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType);
+          return { subscribed: Boolean(found), subSource: found?.sub_source };
+        },
+        isInLibrary: (tmdbId, mediaType) =>
+          store.library.some((l) => l.tmdb_id === tmdbId && l.media_type === mediaType),
         onVirtualPlay: (parsed) =>
           store.resolveVirtualEmbyPlayReal({
             mediaType: parsed.mediaType,
@@ -1637,21 +1674,29 @@ async function startServer() {
   });
 
   app.post('/api/instant/virtual-libs/refresh', async (_req, res) => {
+    const enabledViews = normalizeVirtualViewKeys(store.cfg.instant_virtual_libs);
     const catalog = await refreshVirtualLibraryCatalog({
       base: store.cfg.tmdb_base,
       apiKey: store.secrets.tmdb_api_key,
       fallbackItems: store.rankings,
+      enabledViews,
+      maxPerView: store.cfg.instant_virtual_lib_size || 200,
+      refreshHours: store.cfg.instant_virtual_refresh_hours || 6,
     });
     const status = getVirtualLibraryCatalogStatus();
+    const summaryParts = VIRTUAL_VIEWS.filter((v) => enabledViews.includes(v.key)).map(
+      (v) => `${v.name.replace(/^[^\u4e00-\u9fa5A-Za-z0-9]+/, '').trim()} ${status.counts[v.key] || 0}`
+    );
+    const summary = summaryParts.join(' · ');
     store.addLog(
       'INFO',
       'TMDB虚拟片库',
-      `已刷新 Emby 虚拟片库缓存（热门电影 ${status.counts.movie} / 热播剧集 ${status.counts.tv} / 热门动漫 ${status.counts.anime}，来源：${catalog.source}）`
+      `已刷新 Emby 虚拟片库缓存（${summary}，来源：${catalog.source}）`
     );
     res.json({
       ok: true,
       catalog: status,
-      msg: `已刷新虚拟片库缓存（电影 ${status.counts.movie} · 剧集 ${status.counts.tv} · 动漫 ${status.counts.anime}）`,
+      msg: `已刷新虚拟片库缓存（${summary}）`,
     });
   });
 
@@ -2198,6 +2243,26 @@ async function startServer() {
       }
     }
 
+    // Validate dedicated TMDB-only proxy & image base
+    if (typeof body.tmdb_proxy === 'string') {
+      const rawProxy = body.tmdb_proxy.trim();
+      const maskedCurrent = maskProxyUrlForDisplay(store.cfg.tmdb_proxy || '');
+      if (rawProxy !== '' && rawProxy !== maskedCurrent) {
+        const chk = validateTmdbProxyUrl(rawProxy);
+        if (!chk.ok) {
+          res.status(400).json({ ok: false, msg: `TMDB 专用代理校验失败：${chk.reason}` });
+          return;
+        }
+      }
+    }
+    if (typeof body.tmdb_image_base === 'string' && body.tmdb_image_base.trim() !== '') {
+      const chk = validateTmdbImageBase(body.tmdb_image_base.trim());
+      if (!chk.ok) {
+        res.status(400).json({ ok: false, msg: `TMDB 图片基址校验失败：${chk.reason}` });
+        return;
+      }
+    }
+
     const numericFields = [
       'poll_interval_min',
       'min_score',
@@ -2210,6 +2275,8 @@ async function startServer() {
       'instant_temp_ttl_hours',
       'instant_watch_promote_min',
       'instant_watch_promote_pct',
+      'instant_virtual_lib_size',
+      'instant_virtual_refresh_hours',
       'strm_cache_min',
       'job_watchdog_min',
       'job_skipwatch_min',
@@ -2242,6 +2309,14 @@ async function startServer() {
       0,
       Math.min(90, Math.round(Number(store.cfg.instant_watch_promote_pct ?? 15)))
     );
+    store.cfg.instant_virtual_lib_size = Math.max(
+      60,
+      Math.min(300, Math.round(Number(store.cfg.instant_virtual_lib_size || 200)))
+    );
+    store.cfg.instant_virtual_refresh_hours = Math.max(
+      1,
+      Math.min(72, Math.round(Number(store.cfg.instant_virtual_refresh_hours || 6)))
+    );
 
     const boolFields = [
       'auto_transfer',
@@ -2253,6 +2328,8 @@ async function startServer() {
       'instant_auto_subscribe',
       'instant_virtual_libs_enable',
       'instant_no_source_auto_sub',
+      'instant_hide_in_library',
+      'instant_unfav_protect_manual',
       'strm_enable',
       'strm_prune_orphans',
       'strm_sync_subtitles',
@@ -2265,6 +2342,10 @@ async function startServer() {
       if (typeof body[k] === 'boolean') {
         (store.cfg as unknown as Record<string, unknown>)[k] = body[k];
       }
+    }
+
+    if (Array.isArray(body.instant_virtual_libs)) {
+      store.cfg.instant_virtual_libs = normalizeVirtualViewKeys(body.instant_virtual_libs);
     }
 
     if (typeof body.checkin_115_at === 'string' && body.checkin_115_at.trim() !== '') {
@@ -2313,6 +2394,21 @@ async function startServer() {
       if (typeof body[k] === 'string' && body[k].trim() !== '') {
         (store.cfg as unknown as Record<string, unknown>)[k] = body[k].trim();
       }
+    }
+
+    if (typeof body.tmdb_proxy === 'string') {
+      const rawProxy = body.tmdb_proxy.trim();
+      const maskedCurrent = maskProxyUrlForDisplay(store.cfg.tmdb_proxy || '');
+      if (rawProxy === '') {
+        store.cfg.tmdb_proxy = '';
+      } else if (rawProxy !== maskedCurrent) {
+        const chk = validateTmdbProxyUrl(rawProxy);
+        if (chk.ok) store.cfg.tmdb_proxy = chk.normalized;
+      }
+    }
+    if (typeof body.tmdb_image_base === 'string') {
+      const chk = validateTmdbImageBase(body.tmdb_image_base.trim());
+      if (chk.ok) store.cfg.tmdb_image_base = chk.normalized;
     }
 
     if (typeof body.instant_search_prefix === 'string' && body.instant_search_prefix.trim() !== '') {
@@ -2391,11 +2487,115 @@ async function startServer() {
         .filter(Boolean);
     }
 
+    store.syncTmdbNetworkConfig();
     embyProxyManager.clearMediaCache();
     await reconcileEmbyProxy();
     store.addLog('INFO', '保存配置', '系统配置已持久化写入本地 SQLite 数据库');
     store.persist();
     res.json({ ok: true, cfg: store.getSafeConfig() });
+  });
+
+  // Dedicated TMDB connectivity test (verifies API + poster reachability through optional TMDB-only proxy)
+  app.post('/api/test/tmdb', async (req, res) => {
+    const body = req.body || {};
+    const apiKey =
+      typeof body.tmdb_api_key === 'string' && body.tmdb_api_key.trim()
+        ? body.tmdb_api_key.trim()
+        : store.secrets.tmdb_api_key.trim();
+    if (!apiKey) {
+      res.status(400).json({ ok: false, msg: '请先填写或保存 TMDB API Key' });
+      return;
+    }
+
+    const base = (typeof body.tmdb_base === 'string' && body.tmdb_base.trim()
+      ? body.tmdb_base.trim()
+      : store.cfg.tmdb_base || 'https://api.themoviedb.org/3'
+    ).replace(/\/+$/, '');
+    const baseChk = validateServiceUrl(base, { allowLan: true });
+    if (!baseChk.ok) {
+      res.status(400).json({ ok: false, msg: `TMDB 接口基址无效：${baseChk.reason}` });
+      return;
+    }
+
+    let proxyUrl = store.cfg.tmdb_proxy || '';
+    if (typeof body.tmdb_proxy === 'string') {
+      const rawP = body.tmdb_proxy.trim();
+      const maskedCur = maskProxyUrlForDisplay(store.cfg.tmdb_proxy || '');
+      if (rawP === '') {
+        proxyUrl = '';
+      } else if (rawP !== maskedCur) {
+        const pChk = validateTmdbProxyUrl(rawP);
+        if (!pChk.ok) {
+          res.status(400).json({ ok: false, msg: `TMDB 专用代理无效：${pChk.reason}` });
+          return;
+        }
+        proxyUrl = pChk.normalized;
+      }
+    }
+
+    const imgBaseRaw =
+      typeof body.tmdb_image_base === 'string' && body.tmdb_image_base.trim()
+        ? body.tmdb_image_base.trim()
+        : store.cfg.tmdb_image_base || 'https://image.tmdb.org';
+    const imgChk = validateTmdbImageBase(imgBaseRaw);
+    if (!imgChk.ok) {
+      res.status(400).json({ ok: false, msg: `TMDB 图片基址无效：${imgChk.reason}` });
+      return;
+    }
+
+    const t0 = Date.now();
+    try {
+      const u = new URL(`${base}/search/tv`);
+      u.searchParams.set('language', 'zh-CN');
+      u.searchParams.set('query', '三体');
+      u.searchParams.set('page', '1');
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (apiKey.length > 60 && apiKey.includes('.')) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      } else {
+        u.searchParams.set('api_key', apiKey);
+      }
+
+      const apiResp = await tmdbFetch(u.toString(), { headers, timeoutMs: 10000 }, proxyUrl);
+      const apiMs = Date.now() - t0;
+      if (!apiResp.ok) {
+        res.json({
+          ok: false,
+          latencyMs: apiMs,
+          msg: `TMDB 接口返回 HTTP ${apiResp.status}${proxyUrl ? `（经代理 ${maskProxyUrlForDisplay(proxyUrl)}）` : ''}`,
+        });
+        return;
+      }
+      const json = (await apiResp.json().catch(() => null)) as {
+        results?: Array<{ poster_path?: string }>;
+      } | null;
+      const results = json?.results || [];
+      const samplePoster = results.find((r) => typeof r.poster_path === 'string' && r.poster_path)?.poster_path || '';
+
+      let imgNote = '';
+      if (samplePoster) {
+        const imgUrl = buildTmdbImageUrl('w500', samplePoster, imgChk.normalized);
+        try {
+          const imgRes = await tmdbFetch(imgUrl, { method: 'HEAD', timeoutMs: 8000 }, proxyUrl);
+          imgNote = imgRes.ok ? ' · 海报图床连通正常' : ` · 海报图床 HTTP ${imgRes.status}`;
+        } catch (imgErr) {
+          imgNote = ` · 海报图床不可达（${(imgErr as Error).message}）`;
+        }
+      }
+
+      const proxyTag = proxyUrl ? `（仅 TMDB 走代理 ${maskProxyUrlForDisplay(proxyUrl)}）` : '（直连）';
+      res.json({
+        ok: true,
+        latencyMs: apiMs,
+        msg: `TMDB 接口连通成功 ${proxyTag} · 延迟 ${apiMs}ms · 命中 ${results.length} 条${imgNote}`,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        latencyMs: Date.now() - t0,
+        msg: `TMDB 连通失败：${(err as Error).message}`,
+      });
+    }
   });
 
   app.post('/api/system/clear_demo', (_req, res) => {

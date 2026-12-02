@@ -20,28 +20,116 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { MediaType, RankingItem, TmdbSeasonInfo } from '../types/cloudsub.ts';
+import type { MediaType, RankingItem, SubSource, TmdbSeasonInfo, VirtualViewKey } from '../types/cloudsub.ts';
 import { fetchTmdbDetail, searchTmdb } from './drivers.ts';
+import { buildTmdbImageUrl, extractTmdbImageRelPathSafe, tmdbFetch } from './tmdbHttp.ts';
 
 const execFileAsync = promisify(execFile);
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export type VirtualItemKind = 'movie' | 'tv' | 'season' | 'episode';
-export type VirtualViewKey = 'movie' | 'tv' | 'anime';
+export type { VirtualViewKey };
 
 export interface VirtualViewDef {
   id: string;
   key: VirtualViewKey;
   name: string;
-  collectionType: 'movies' | 'tvshows';
-  mediaType: MediaType;
+  collectionType: 'movies' | 'tvshows' | 'mixed';
+  mediaType: MediaType | 'mixed';
+  defaultEnabled: boolean;
+  description: string;
 }
 
-export const VIRTUAL_VIEWS: VirtualViewDef[] = [
-  { id: 'cs_view_movie', key: 'movie', name: '🔥 热门电影', collectionType: 'movies', mediaType: 'movie' },
-  { id: 'cs_view_tv', key: 'tv', name: '📺 热播剧集', collectionType: 'tvshows', mediaType: 'tv' },
-  { id: 'cs_view_anime', key: 'anime', name: '✨ 热门动漫', collectionType: 'tvshows', mediaType: 'tv' },
+export const ALL_VIRTUAL_VIEW_KEYS: VirtualViewKey[] = [
+  'movie',
+  'tv',
+  'anime',
+  'chinese',
+  'top_rated',
+  'documentary',
+  'upcoming',
 ];
+
+export const DEFAULT_VIRTUAL_VIEW_KEYS: VirtualViewKey[] = ['movie', 'tv', 'anime'];
+
+export const VIRTUAL_VIEWS: VirtualViewDef[] = [
+  {
+    id: 'cs_view_movie',
+    key: 'movie',
+    name: '🔥 热门电影',
+    collectionType: 'movies',
+    mediaType: 'movie',
+    defaultEnabled: true,
+    description: 'TMDB 周榜趋势、正在热映、热门与高分电影聚合',
+  },
+  {
+    id: 'cs_view_tv',
+    key: 'tv',
+    name: '📺 热播剧集',
+    collectionType: 'tvshows',
+    mediaType: 'tv',
+    defaultEnabled: true,
+    description: 'TMDB 周榜热剧、正在播出与热门剧集（自动分离动画）',
+  },
+  {
+    id: 'cs_view_anime',
+    key: 'anime',
+    name: '✨ 热门动漫',
+    collectionType: 'tvshows',
+    mediaType: 'tv',
+    defaultEnabled: true,
+    description: 'TMDB 热门番剧、国漫与高分动画剧集',
+  },
+  {
+    id: 'cs_view_chinese',
+    key: 'chinese',
+    name: '🇨🇳 华语精选',
+    collectionType: 'mixed',
+    mediaType: 'mixed',
+    defaultEnabled: false,
+    description: '近期热门国产剧、华语院线电影与港台口碑佳作',
+  },
+  {
+    id: 'cs_view_top_rated',
+    key: 'top_rated',
+    name: '🏆 高分口碑',
+    collectionType: 'mixed',
+    mediaType: 'mixed',
+    defaultEnabled: false,
+    description: 'TMDB 影史高分电影与高分神剧榜单',
+  },
+  {
+    id: 'cs_view_documentary',
+    key: 'documentary',
+    name: '📽️ 纪录片',
+    collectionType: 'mixed',
+    mediaType: 'mixed',
+    defaultEnabled: false,
+    description: '自然、人文、历史与科技热门纪录片及系列',
+  },
+  {
+    id: 'cs_view_upcoming',
+    key: 'upcoming',
+    name: '🆕 即将上映',
+    collectionType: 'mixed',
+    mediaType: 'mixed',
+    defaultEnabled: false,
+    description: '近期新片与即将开播/连载新剧，适合提前点 ❤️ 收藏追更',
+  },
+];
+
+export function normalizeVirtualViewKeys(raw?: unknown): VirtualViewKey[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_VIRTUAL_VIEW_KEYS];
+  const validSet = new Set<string>(ALL_VIRTUAL_VIEW_KEYS);
+  const out: VirtualViewKey[] = [];
+  for (const item of raw) {
+    const k = String(item || '').trim() as VirtualViewKey;
+    if (validSet.has(k) && !out.includes(k)) {
+      out.push(k);
+    }
+  }
+  return out.length > 0 ? out : [...DEFAULT_VIRTUAL_VIEW_KEYS];
+}
 
 export interface ParsedVirtualItemId {
   raw: string;
@@ -90,6 +178,7 @@ export interface VirtualLibraryCatalog {
   updatedAt: number;
   expiresAt: number;
   source: 'tmdb' | 'fallback';
+  maxPerView?: number;
   views: Record<VirtualViewKey, VirtualCatalogEntry[]>;
 }
 
@@ -169,12 +258,13 @@ const searchCache = new Map<string, { expiresAt: number; items: RankingItem[] }>
 const searchInFlight = new Map<string, Promise<RankingItem[]>>();
 const detailCache = new Map<string, { expiresAt: number; detail: VirtualTmdbRichDetail }>();
 const seasonEpisodesCache = new Map<string, { expiresAt: number; episodes: VirtualTmdbEpisodeMeta[] }>();
+const discoverCache = new Map<string, { expiresAt: number; entries: VirtualCatalogEntry[] }>();
 const imageCache = new Map<string, { expiresAt: number; contentType: string; data: Buffer }>();
 const noticeVideoCache = new Map<string, Buffer>();
 
 let catalogMemoryCache: VirtualLibraryCatalog | null = null;
 let catalogRefreshInFlight: Promise<VirtualLibraryCatalog> | null = null;
-const CATALOG_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const DEFAULT_CATALOG_TTL_HOURS = 6;
 
 const TMDB_GENRE_ZH: Record<number, string> = {
   28: '动作',
@@ -225,11 +315,7 @@ function getCatalogCachePath(): string {
 }
 
 function extractTmdbImageRelPath(fullOrRel?: string): string {
-  const s = String(fullOrRel || '').trim();
-  if (!s) return '';
-  if (/^\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(s)) return s;
-  const m = s.match(/https?:\/\/image\.tmdb\.org\/t\/p\/[^/]+(\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp))/i);
-  return m ? m[1] : '';
+  return extractTmdbImageRelPathSafe(fullOrRel);
 }
 
 function buildTmdbApiRequest(base: string, apiKey: string, endpoint: string, extra?: Record<string, string>) {
@@ -309,7 +395,7 @@ function mapRawTmdbToCatalogEntry(raw: RawTmdbListItem, mediaType: MediaType): V
     title,
     original_title: orig,
     year,
-    poster: posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : '',
+    poster: posterPath ? buildTmdbImageUrl('w500', posterPath) : '',
     vote: Number(raw.vote_average || 0),
     popularity: Number(raw.popularity || 0),
     overview: String(raw.overview || '').trim(),
@@ -328,7 +414,7 @@ async function fetchTmdbListEndpoint(
 ): Promise<VirtualCatalogEntry[]> {
   try {
     const req = buildTmdbApiRequest(base, apiKey, endpoint, extra);
-    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(9000) });
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 10000 });
     if (!res.ok) return [];
     const json = (await res.json().catch(() => null)) as { results?: RawTmdbListItem[] } | null;
     const out: VirtualCatalogEntry[] = [];
@@ -342,23 +428,53 @@ async function fetchTmdbListEndpoint(
   }
 }
 
-function dedupeCatalogEntries(entries: VirtualCatalogEntry[], limit = 60): VirtualCatalogEntry[] {
-  const seen = new Set<number>();
+async function fetchTmdbListPages(
+  base: string,
+  apiKey: string,
+  endpoint: string,
+  mediaType: MediaType,
+  pages: number[],
+  extra?: Record<string, string>
+): Promise<VirtualCatalogEntry[]> {
+  const results = await Promise.all(
+    pages.map((p) =>
+      fetchTmdbListEndpoint(base, apiKey, endpoint, mediaType, {
+        ...(extra || {}),
+        page: String(p),
+      })
+    )
+  );
+  return results.flat();
+}
+
+function dedupeCatalogEntries(entries: VirtualCatalogEntry[], limit = 200): VirtualCatalogEntry[] {
+  const seen = new Set<string>();
   const out: VirtualCatalogEntry[] = [];
   for (const e of entries) {
-    if (seen.has(e.item.tmdb_id)) continue;
-    seen.add(e.item.tmdb_id);
+    const k = `${e.item.media_type}:${e.item.tmdb_id}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
     out.push(e);
     if (out.length >= limit) break;
   }
   return out;
 }
 
-function buildFallbackCatalog(fallbackItems?: RankingItem[]): VirtualLibraryCatalog {
+function makeEmptyViewsRecord(): Record<VirtualViewKey, VirtualCatalogEntry[]> {
+  return {
+    movie: [],
+    tv: [],
+    anime: [],
+    chinese: [],
+    top_rated: [],
+    documentary: [],
+    upcoming: [],
+  };
+}
+
+function buildFallbackCatalog(fallbackItems?: RankingItem[], maxPerView = 200): VirtualLibraryCatalog {
   const now = Date.now();
-  const movies: VirtualCatalogEntry[] = [];
-  const tvs: VirtualCatalogEntry[] = [];
-  const animes: VirtualCatalogEntry[] = [];
+  const views = makeEmptyViewsRecord();
   for (const item of fallbackItems || []) {
     const entry: VirtualCatalogEntry = {
       item,
@@ -366,24 +482,29 @@ function buildFallbackCatalog(fallbackItems?: RankingItem[]): VirtualLibraryCata
       backdropPath: '',
     };
     const isAnime = (item.genres || []).some((g) => /动画|动漫|Animation/i.test(g));
+    const isDoc = (item.genres || []).some((g) => /纪录|Documentary/i.test(g));
     if (item.media_type === 'movie') {
-      movies.push(entry);
+      views.movie.push(entry);
     } else if (isAnime) {
-      animes.push(entry);
+      views.anime.push(entry);
     } else {
-      tvs.push(entry);
+      views.tv.push(entry);
     }
+    if (item.region === '华语') views.chinese.push(entry);
+    if ((item.vote || 0) >= 8.0) views.top_rated.push(entry);
+    if (isDoc) views.documentary.push(entry);
+    views.upcoming.push(entry);
     seedDetailCacheFromEntry(entry);
+  }
+  for (const k of ALL_VIRTUAL_VIEW_KEYS) {
+    views[k] = dedupeCatalogEntries(views[k], maxPerView);
   }
   return {
     updatedAt: now,
     expiresAt: now + 30 * 60 * 1000,
     source: 'fallback',
-    views: {
-      movie: dedupeCatalogEntries(movies, 60),
-      tv: dedupeCatalogEntries(tvs, 60),
-      anime: dedupeCatalogEntries(animes, 60),
-    },
+    maxPerView,
+    views,
   };
 }
 
@@ -393,12 +514,14 @@ function loadCatalogFromDisk(): VirtualLibraryCatalog | null {
     if (!fs.existsSync(fp)) return null;
     const raw = JSON.parse(fs.readFileSync(fp, 'utf-8')) as VirtualLibraryCatalog;
     if (!raw || typeof raw !== 'object' || !raw.views) return null;
-    for (const key of ['movie', 'tv', 'anime'] as VirtualViewKey[]) {
-      for (const e of raw.views[key] || []) {
+    const views = makeEmptyViewsRecord();
+    for (const key of ALL_VIRTUAL_VIEW_KEYS) {
+      views[key] = Array.isArray(raw.views[key]) ? raw.views[key] : [];
+      for (const e of views[key]) {
         seedDetailCacheFromEntry(e);
       }
     }
-    return raw;
+    return { ...raw, views };
   } catch {
     return null;
   }
@@ -427,25 +550,34 @@ export function getVirtualLibraryCatalogStatus(): {
   if (!catalogMemoryCache) {
     catalogMemoryCache = loadCatalogFromDisk();
   }
+  const emptyCounts: Record<VirtualViewKey, number> = {
+    movie: 0,
+    tv: 0,
+    anime: 0,
+    chinese: 0,
+    top_rated: 0,
+    documentary: 0,
+    upcoming: 0,
+  };
   if (!catalogMemoryCache) {
     return {
       cached: false,
       source: 'none',
       updatedAt: 0,
       expiresAt: 0,
-      counts: { movie: 0, tv: 0, anime: 0 },
+      counts: emptyCounts,
     };
+  }
+  const counts = { ...emptyCounts };
+  for (const key of ALL_VIRTUAL_VIEW_KEYS) {
+    counts[key] = catalogMemoryCache.views[key]?.length || 0;
   }
   return {
     cached: true,
     source: catalogMemoryCache.source,
     updatedAt: catalogMemoryCache.updatedAt,
     expiresAt: catalogMemoryCache.expiresAt,
-    counts: {
-      movie: catalogMemoryCache.views.movie?.length || 0,
-      tv: catalogMemoryCache.views.tv?.length || 0,
-      anime: catalogMemoryCache.views.anime?.length || 0,
-    },
+    counts,
   };
 }
 
@@ -453,82 +585,213 @@ export async function refreshVirtualLibraryCatalog(params: {
   base: string;
   apiKey: string;
   fallbackItems?: RankingItem[];
+  enabledViews?: VirtualViewKey[];
+  maxPerView?: number;
+  refreshHours?: number;
 }): Promise<VirtualLibraryCatalog> {
   if (catalogRefreshInFlight) return catalogRefreshInFlight;
 
   const task = (async () => {
     const key = (params.apiKey || '').trim();
+    const maxPerView = Math.max(60, Math.min(300, Math.round(params.maxPerView || 200)));
+    const refreshHours = Math.max(1, Math.min(72, Math.round(params.refreshHours || DEFAULT_CATALOG_TTL_HOURS)));
+    const enabledSet = new Set<VirtualViewKey>(normalizeVirtualViewKeys(params.enabledViews));
+
     if (!key) {
-      const fb = buildFallbackCatalog(params.fallbackItems);
+      const fb = buildFallbackCatalog(params.fallbackItems, maxPerView);
       catalogMemoryCache = fb;
       return fb;
     }
 
-    const [
-      trendMovies1,
-      trendMovies2,
-      popMovies1,
-      nowMovies1,
-      trendTv1,
-      trendTv2,
-      popTv1,
-      topTv1,
-      animeDisc1,
-      animeDisc2,
-    ] = await Promise.all([
-      fetchTmdbListEndpoint(params.base, key, '/trending/movie/week', 'movie', { page: '1' }),
-      fetchTmdbListEndpoint(params.base, key, '/trending/movie/week', 'movie', { page: '2' }),
-      fetchTmdbListEndpoint(params.base, key, '/movie/popular', 'movie', { page: '1' }),
-      fetchTmdbListEndpoint(params.base, key, '/movie/now_playing', 'movie', { page: '1' }),
-      fetchTmdbListEndpoint(params.base, key, '/trending/tv/week', 'tv', { page: '1' }),
-      fetchTmdbListEndpoint(params.base, key, '/trending/tv/week', 'tv', { page: '2' }),
-      fetchTmdbListEndpoint(params.base, key, '/tv/popular', 'tv', { page: '1' }),
-      fetchTmdbListEndpoint(params.base, key, '/tv/on_the_air', 'tv', { page: '1' }),
-      fetchTmdbListEndpoint(params.base, key, '/discover/tv', 'tv', {
-        with_genres: '16',
-        sort_by: 'popularity.desc',
-        page: '1',
-      }),
-      fetchTmdbListEndpoint(params.base, key, '/discover/tv', 'tv', {
-        with_genres: '16',
-        sort_by: 'popularity.desc',
-        page: '2',
-      }),
-    ]);
+    const pagesScale = maxPerView >= 240 ? [1, 2, 3, 4] : maxPerView >= 150 ? [1, 2, 3] : [1, 2];
+    const shortPages = maxPerView >= 240 ? [1, 2, 3] : [1, 2];
+    const views = makeEmptyViewsRecord();
 
-    const movies = dedupeCatalogEntries(
-      [...trendMovies1, ...popMovies1, ...nowMovies1, ...trendMovies2],
-      60
-    );
-
-    const allTv = [...trendTv1, ...popTv1, ...topTv1, ...trendTv2];
     const isAnimeEntry = (e: VirtualCatalogEntry) =>
       (e.genreIds || []).includes(16) || (e.item.genres || []).includes('动画');
 
-    const tvs = dedupeCatalogEntries(
-      allTv.filter((e) => !isAnimeEntry(e)),
-      60
-    );
-    const animes = dedupeCatalogEntries(
-      [...allTv.filter(isAnimeEntry), ...animeDisc1, ...animeDisc2],
-      60
-    );
+    // Batch 1: Core movie, tv, anime (always kept warm if enabled)
+    let sharedTvPool: VirtualCatalogEntry[] = [];
+    if (enabledSet.has('movie') || enabledSet.has('tv') || enabledSet.has('anime')) {
+      const [trendMovies, popMovies, nowMovies, topMovies, trendTv, popTv, onAirTv, topTv, animeDisc] =
+        await Promise.all([
+          enabledSet.has('movie')
+            ? fetchTmdbListPages(params.base, key, '/trending/movie/week', 'movie', pagesScale)
+            : Promise.resolve([]),
+          enabledSet.has('movie')
+            ? fetchTmdbListPages(params.base, key, '/movie/popular', 'movie', pagesScale)
+            : Promise.resolve([]),
+          enabledSet.has('movie')
+            ? fetchTmdbListPages(params.base, key, '/movie/now_playing', 'movie', shortPages)
+            : Promise.resolve([]),
+          enabledSet.has('movie')
+            ? fetchTmdbListPages(params.base, key, '/movie/top_rated', 'movie', shortPages)
+            : Promise.resolve([]),
+          enabledSet.has('tv') || enabledSet.has('anime')
+            ? fetchTmdbListPages(params.base, key, '/trending/tv/week', 'tv', pagesScale)
+            : Promise.resolve([]),
+          enabledSet.has('tv') || enabledSet.has('anime')
+            ? fetchTmdbListPages(params.base, key, '/tv/popular', 'tv', pagesScale)
+            : Promise.resolve([]),
+          enabledSet.has('tv')
+            ? fetchTmdbListPages(params.base, key, '/tv/on_the_air', 'tv', shortPages)
+            : Promise.resolve([]),
+          enabledSet.has('tv')
+            ? fetchTmdbListPages(params.base, key, '/tv/top_rated', 'tv', shortPages)
+            : Promise.resolve([]),
+          enabledSet.has('anime')
+            ? fetchTmdbListPages(params.base, key, '/discover/tv', 'tv', pagesScale, {
+                with_genres: '16',
+                sort_by: 'popularity.desc',
+              })
+            : Promise.resolve([]),
+        ]);
 
-    if (movies.length === 0 && tvs.length === 0 && animes.length === 0) {
+      sharedTvPool = [...trendTv, ...popTv, ...onAirTv, ...topTv];
+
+      if (enabledSet.has('movie')) {
+        views.movie = dedupeCatalogEntries(
+          [...trendMovies, ...nowMovies, ...popMovies, ...topMovies],
+          maxPerView
+        );
+      }
+      if (enabledSet.has('tv')) {
+        views.tv = dedupeCatalogEntries(
+          sharedTvPool.filter((e) => !isAnimeEntry(e)),
+          maxPerView
+        );
+      }
+      if (enabledSet.has('anime')) {
+        const animeTop = await fetchTmdbListPages(params.base, key, '/discover/tv', 'tv', shortPages, {
+          with_genres: '16',
+          sort_by: 'vote_average.desc',
+          'vote_count.gte': '80',
+        });
+        views.anime = dedupeCatalogEntries(
+          [...sharedTvPool.filter(isAnimeEntry), ...animeDisc, ...animeTop],
+          maxPerView
+        );
+      }
+    }
+
+    // Batch 2: Optional extra virtual libraries (fetched only when enabled)
+    const extraTasks: Array<Promise<void>> = [];
+
+    if (enabledSet.has('chinese')) {
+      extraTasks.push(
+        (async () => {
+          const [zhTv, zhMovies] = await Promise.all([
+            fetchTmdbListPages(params.base, key, '/discover/tv', 'tv', pagesScale, {
+              with_original_language: 'zh',
+              sort_by: 'popularity.desc',
+            }),
+            fetchTmdbListPages(params.base, key, '/discover/movie', 'movie', pagesScale, {
+              with_original_language: 'zh',
+              sort_by: 'popularity.desc',
+            }),
+          ]);
+          // Interleave Chinese TV and Chinese movies for balanced homepage browsing
+          const merged: VirtualCatalogEntry[] = [];
+          const maxLen = Math.max(zhTv.length, zhMovies.length);
+          for (let i = 0; i < maxLen; i += 1) {
+            if (zhTv[i]) merged.push(zhTv[i]);
+            if (zhMovies[i]) merged.push(zhMovies[i]);
+          }
+          views.chinese = dedupeCatalogEntries(merged, maxPerView);
+        })()
+      );
+    }
+
+    if (enabledSet.has('top_rated')) {
+      extraTasks.push(
+        (async () => {
+          const [topM, topT] = await Promise.all([
+            fetchTmdbListPages(params.base, key, '/movie/top_rated', 'movie', pagesScale),
+            fetchTmdbListPages(params.base, key, '/tv/top_rated', 'tv', pagesScale),
+          ]);
+          const merged: VirtualCatalogEntry[] = [];
+          const maxLen = Math.max(topM.length, topT.length);
+          for (let i = 0; i < maxLen; i += 1) {
+            if (topM[i]) merged.push(topM[i]);
+            if (topT[i]) merged.push(topT[i]);
+          }
+          views.top_rated = dedupeCatalogEntries(merged, maxPerView);
+        })()
+      );
+    }
+
+    if (enabledSet.has('documentary')) {
+      extraTasks.push(
+        (async () => {
+          const [docM, docT] = await Promise.all([
+            fetchTmdbListPages(params.base, key, '/discover/movie', 'movie', pagesScale, {
+              with_genres: '99',
+              sort_by: 'popularity.desc',
+            }),
+            fetchTmdbListPages(params.base, key, '/discover/tv', 'tv', pagesScale, {
+              with_genres: '99',
+              sort_by: 'popularity.desc',
+            }),
+          ]);
+          const merged: VirtualCatalogEntry[] = [];
+          const maxLen = Math.max(docM.length, docT.length);
+          for (let i = 0; i < maxLen; i += 1) {
+            if (docT[i]) merged.push(docT[i]);
+            if (docM[i]) merged.push(docM[i]);
+          }
+          views.documentary = dedupeCatalogEntries(merged, maxPerView);
+        })()
+      );
+    }
+
+    if (enabledSet.has('upcoming')) {
+      extraTasks.push(
+        (async () => {
+          const [upM, onT] = await Promise.all([
+            fetchTmdbListPages(params.base, key, '/movie/upcoming', 'movie', pagesScale),
+            fetchTmdbListPages(params.base, key, '/tv/on_the_air', 'tv', pagesScale),
+          ]);
+          const merged: VirtualCatalogEntry[] = [];
+          const maxLen = Math.max(upM.length, onT.length);
+          for (let i = 0; i < maxLen; i += 1) {
+            if (upM[i]) merged.push(upM[i]);
+            if (onT[i]) merged.push(onT[i]);
+          }
+          views.upcoming = dedupeCatalogEntries(merged, maxPerView);
+        })()
+      );
+    }
+
+    if (extraTasks.length > 0) {
+      await Promise.all(extraTasks);
+    }
+
+    const totalFetched = ALL_VIRTUAL_VIEW_KEYS.reduce((acc, k) => acc + views[k].length, 0);
+    if (totalFetched === 0) {
       if (catalogMemoryCache) return catalogMemoryCache;
-      const fb = buildFallbackCatalog(params.fallbackItems);
+      const fb = buildFallbackCatalog(params.fallbackItems, maxPerView);
       catalogMemoryCache = fb;
       return fb;
+    }
+
+    // Preserve previously cached entries for views that weren't enabled in this refresh
+    if (catalogMemoryCache) {
+      for (const k of ALL_VIRTUAL_VIEW_KEYS) {
+        if (!enabledSet.has(k) && views[k].length === 0 && catalogMemoryCache.views[k]?.length) {
+          views[k] = catalogMemoryCache.views[k];
+        }
+      }
     }
 
     const now = Date.now();
     const catalog: VirtualLibraryCatalog = {
       updatedAt: now,
-      expiresAt: now + CATALOG_TTL_MS,
+      expiresAt: now + refreshHours * 60 * 60 * 1000,
       source: 'tmdb',
-      views: { movie: movies, tv: tvs, anime: animes },
+      maxPerView,
+      views,
     };
-    for (const vKey of ['movie', 'tv', 'anime'] as VirtualViewKey[]) {
+    for (const vKey of ALL_VIRTUAL_VIEW_KEYS) {
       for (const e of catalog.views[vKey]) {
         seedDetailCacheFromEntry(e);
       }
@@ -548,6 +811,9 @@ export async function getVirtualLibraryCatalogCached(params: {
   base: string;
   apiKey: string;
   fallbackItems?: RankingItem[];
+  enabledViews?: VirtualViewKey[];
+  maxPerView?: number;
+  refreshHours?: number;
   forceRefresh?: boolean;
 }): Promise<VirtualLibraryCatalog> {
   if (params.forceRefresh) {
@@ -556,12 +822,22 @@ export async function getVirtualLibraryCatalogCached(params: {
   if (!catalogMemoryCache) {
     catalogMemoryCache = loadCatalogFromDisk();
   }
+  const enabledKeys = normalizeVirtualViewKeys(params.enabledViews);
   const now = Date.now();
-  if (catalogMemoryCache && catalogMemoryCache.expiresAt > now) {
+  const missingEnabledView =
+    Boolean(params.apiKey.trim()) &&
+    catalogMemoryCache !== null &&
+    enabledKeys.some((k) => (catalogMemoryCache?.views[k]?.length || 0) === 0);
+
+  if (catalogMemoryCache && catalogMemoryCache.expiresAt > now && !missingEnabledView) {
     // If previously fell back while no key existed, upgrade now if key is configured
     if (!(catalogMemoryCache.source === 'fallback' && params.apiKey.trim())) {
       return catalogMemoryCache;
     }
+  }
+  // If user enabled a newly selected library that has 0 cached items, refresh synchronously once
+  if (missingEnabledView) {
+    return refreshVirtualLibraryCatalog(params);
   }
   // Stale-while-revalidate: if we have stale data, serve immediately and refresh in background
   if (catalogMemoryCache && (catalogMemoryCache.views.movie.length > 0 || catalogMemoryCache.views.tv.length > 0)) {
@@ -569,6 +845,86 @@ export async function getVirtualLibraryCatalogCached(params: {
     return catalogMemoryCache;
   }
   return refreshVirtualLibraryCatalog(params);
+}
+
+const ZH_GENRE_TO_TMDB_ID = new Map<string, number[]>(
+  Object.entries(TMDB_GENRE_ZH).reduce<Array<[string, number[]]>>((acc, [idStr, name]) => {
+    const key = name.toLowerCase();
+    const existing = acc.find(([k]) => k === key);
+    if (existing) existing[1].push(Number(idStr));
+    else acc.push([key, [Number(idStr)]]);
+    return acc;
+  }, [])
+);
+
+/**
+ * Dynamic TMDB `/discover` backfill when browsing a virtual library filtered by Genre or Year
+ * and local cached matches are sparse (< 24). Cached for 30 minutes per filter key.
+ */
+export async function fetchDynamicDiscoverForViewCached(params: {
+  view: VirtualViewDef;
+  base: string;
+  apiKey: string;
+  genreFilter: string;
+  yearFilter: string;
+}): Promise<VirtualCatalogEntry[]> {
+  const apiKey = (params.apiKey || '').trim();
+  if (!apiKey) return [];
+  const genreTokens = params.genreFilter
+    .split(/[|,]/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const yearTokens = params.yearFilter
+    .split(',')
+    .map((s) => s.trim())
+    .filter((y) => /^\d{4}$/.test(y));
+
+  if (genreTokens.length === 0 && yearTokens.length === 0) return [];
+
+  const genreIds = new Set<number>();
+  for (const tok of genreTokens) {
+    const ids = ZH_GENRE_TO_TMDB_ID.get(tok);
+    if (ids) ids.forEach((id) => genreIds.add(id));
+  }
+  if (params.view.key === 'anime') genreIds.add(16);
+  if (params.view.key === 'documentary') genreIds.add(99);
+
+  const year = yearTokens[0] || '';
+  if (genreIds.size === 0 && !year) return [];
+
+  const cacheKey = `${params.view.key}|g=${Array.from(genreIds).sort().join(',')}|y=${year}`;
+  const now = Date.now();
+  const hit = discoverCache.get(cacheKey);
+  if (hit && hit.expiresAt > now) {
+    return hit.entries;
+  }
+
+  const extraBase: Record<string, string> = {
+    sort_by: params.view.key === 'top_rated' ? 'vote_average.desc' : 'popularity.desc',
+  };
+  if (params.view.key === 'chinese') extraBase.with_original_language = 'zh';
+  if (params.view.key === 'top_rated') extraBase['vote_count.gte'] = '150';
+  if (genreIds.size > 0) extraBase.with_genres = Array.from(genreIds).join(',');
+
+  const batches: Array<Promise<VirtualCatalogEntry[]>> = [];
+  if (params.view.mediaType === 'movie' || params.view.mediaType === 'mixed') {
+    const extraMovie = { ...extraBase };
+    if (year) extraMovie.primary_release_year = year;
+    batches.push(fetchTmdbListPages(params.base, apiKey, '/discover/movie', 'movie', [1, 2], extraMovie));
+  }
+  if (params.view.mediaType === 'tv' || params.view.mediaType === 'mixed') {
+    const extraTv = { ...extraBase };
+    if (year) extraTv.first_air_date_year = year;
+    batches.push(fetchTmdbListPages(params.base, apiKey, '/discover/tv', 'tv', [1, 2], extraTv));
+  }
+
+  const fetched = dedupeCatalogEntries((await Promise.all(batches)).flat(), 80);
+  for (const e of fetched) {
+    seedDetailCacheFromEntry(e);
+  }
+  discoverCache.set(cacheKey, { expiresAt: now + 30 * 60 * 1000, entries: fetched });
+  trimMapOldest(discoverCache, 120);
+  return fetched;
 }
 
 export async function searchTmdbForVirtualCached(params: {
@@ -665,7 +1021,7 @@ export async function fetchTmdbRichDetailCached(params: {
       }),
       (async () => {
         const req = buildTmdbApiRequest(params.base, params.apiKey, `/${params.mediaType}/${params.tmdbId}`);
-        const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(8000) });
+        const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 8000 });
         if (!res.ok) return null;
         return (await res.json().catch(() => null)) as Record<string, unknown> | null;
       })(),
@@ -743,7 +1099,7 @@ export async function fetchTmdbSeasonEpisodesCached(params: {
       params.apiKey,
       `/tv/${params.tmdbId}/season/${params.seasonNumber}`
     );
-    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(8000) });
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 8000 });
     if (!res.ok) return makeFallback();
     const json = (await res.json().catch(() => null)) as {
       episodes?: Array<{
@@ -783,14 +1139,13 @@ export async function fetchTmdbSeasonEpisodesCached(params: {
 export function buildVirtualViewFolderDto(
   view: VirtualViewDef,
   serverId: string,
-  childCount = 40
+  childCount = 200
 ): Record<string, unknown> {
-  return {
+  const dto: Record<string, unknown> = {
     Name: view.name,
     ServerId: serverId || undefined,
     Id: view.id,
     Type: 'CollectionFolder',
-    CollectionType: view.collectionType,
     IsFolder: true,
     ChildCount: childCount,
     ImageTags: { Primary: 'v1' },
@@ -807,13 +1162,22 @@ export function buildVirtualViewFolderDto(
       Played: false,
     },
   };
+  if (view.collectionType !== 'mixed') {
+    dto.CollectionType = view.collectionType;
+  }
+  return dto;
 }
 
 export function buildVirtualViewDtos(
   serverId: string,
-  counts?: Partial<Record<VirtualViewKey, number>>
+  counts?: Partial<Record<VirtualViewKey, number>>,
+  enabledKeys?: VirtualViewKey[]
 ): Array<Record<string, unknown>> {
-  return VIRTUAL_VIEWS.map((v) => buildVirtualViewFolderDto(v, serverId, counts?.[v.key] ?? 40));
+  const keys = normalizeVirtualViewKeys(enabledKeys);
+  const enabledSet = new Set<VirtualViewKey>(keys);
+  return VIRTUAL_VIEWS.filter((v) => enabledSet.has(v.key)).map((v) =>
+    buildVirtualViewFolderDto(v, serverId, counts?.[v.key] ?? 200)
+  );
 }
 
 export function filterAndSortVirtualViewEntries(
@@ -958,15 +1322,26 @@ export function filterNewVirtualCandidates(params: {
 export function buildVirtualItemOverview(
   baseOverview: string,
   alreadySubscribed: boolean,
-  opts?: { watchPromoteMin?: number; noSourceAutoSub?: boolean }
+  opts?: {
+    watchPromoteMin?: number;
+    noSourceAutoSub?: boolean;
+    subSource?: SubSource;
+    protectManualUnfav?: boolean;
+  }
 ): string {
   const min = opts?.watchPromoteMin ?? 5;
   const noSourceHint =
     opts?.noSourceAutoSub === false
       ? '若暂无资源，点击「❤️ 收藏」即可加入追更订阅。'
       : '若暂无资源，点击播放或「❤️ 收藏」可自动加入追更订阅。';
+  const isManualProtected =
+    alreadySubscribed &&
+    opts?.protectManualUnfav !== false &&
+    (!opts?.subSource || opts.subSource === 'manual' || opts.subSource === 'instant');
   const banner = alreadySubscribed
-    ? '【CloudSub 已订阅】点击「播放」将实时检索网盘并 302 原画播放；取消「❤️ 收藏」可取消订阅。'
+    ? isManualProtected
+      ? '【CloudSub 面板直接订阅 · 防误删保护】点击「播放」将实时检索网盘并 302 原画播放；该订阅由 CloudSub 面板创建，在 Emby 内取消「❤️ 收藏」不会误删订阅。'
+      : '【CloudSub Emby 订阅】点击「播放」将实时检索网盘并 302 原画播放；再次点击取消「❤️ 收藏」可退订。'
     : `【CloudSub 虚拟点播 · 先试看后订阅】点击「播放」先临时试看${min > 0 ? `，观看满 ${min} 分钟自动转正并订阅` : ''}；也可点「❤️ 收藏」立即订阅。${noSourceHint}`;
   return baseOverview ? `${banner}\n\n${baseOverview}` : banner;
 }
@@ -1001,6 +1376,8 @@ export function buildEmbyBaseItemDto(params: {
   item: RankingItem;
   serverId: string;
   alreadySubscribed: boolean;
+  subSource?: SubSource;
+  protectManualUnfav?: boolean;
   posterPath?: string;
   backdropPath?: string;
   parentId?: string;
@@ -1039,6 +1416,8 @@ export function buildEmbyBaseItemDto(params: {
     Overview: buildVirtualItemOverview(item.overview || '', alreadySubscribed, {
       watchPromoteMin: params.watchPromoteMin,
       noSourceAutoSub: params.noSourceAutoSub,
+      subSource: params.subSource,
+      protectManualUnfav: params.protectManualUnfav,
     }),
     Genres: item.genres || [],
     RunTimeTicks: runtimeTicks,
@@ -1118,6 +1497,8 @@ export function buildEmbyEpisodeDto(params: {
   ep: VirtualTmdbEpisodeMeta;
   serverId: string;
   alreadySubscribed: boolean;
+  subSource?: SubSource;
+  protectManualUnfav?: boolean;
   includeMediaSources?: boolean;
   watchPromoteMin?: number;
   noSourceAutoSub?: boolean;
@@ -1146,6 +1527,8 @@ export function buildEmbyEpisodeDto(params: {
     Overview: buildVirtualItemOverview(ep.overview || detail.item.overview || '', alreadySubscribed, {
       watchPromoteMin: params.watchPromoteMin,
       noSourceAutoSub: params.noSourceAutoSub,
+      subSource: params.subSource,
+      protectManualUnfav: params.protectManualUnfav,
     }),
     PremiereDate: ep.airDate ? `${ep.airDate}T00:00:00.0000000Z` : undefined,
     RunTimeTicks: runtimeTicks,
@@ -1256,7 +1639,12 @@ async function proxyTmdbImageRelPath(
     return;
   }
 
-  const targetUrl = `https://image.tmdb.org/t/p/${sizePreset}${imgRel}`;
+  const targetUrl = buildTmdbImageUrl(sizePreset, imgRel);
+  if (!targetUrl) {
+    res.statusCode = 404;
+    res.end();
+    return;
+  }
   const now = Date.now();
   const cached = imageCache.get(targetUrl);
   if (cached && cached.expiresAt > now) {
@@ -1270,9 +1658,9 @@ async function proxyTmdbImageRelPath(
   }
 
   try {
-    const resp = await fetch(targetUrl, {
+    const resp = await tmdbFetch(targetUrl, {
       headers: { Accept: 'image/*' },
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 9000,
     });
     if (!resp.ok) {
       res.statusCode = 404;
@@ -1348,12 +1736,16 @@ export async function serveVirtualViewImage(params: {
   const imgRel = leadWithBackdrop?.backdropPath || leadWithBackdrop?.posterPath || '';
   if (!imgRel) {
     // Serve a clean 16:9 SVG library cover fallback when TMDB images aren't cached yet
-    const palette =
-      params.view.key === 'movie'
-        ? ['#0f172a', '#1e3a8a', '#38bdf8']
-        : params.view.key === 'tv'
-          ? ['#0f172a', '#065f46', '#34d399']
-          : ['#0f172a', '#581c87', '#c084fc'];
+    const paletteMap: Record<VirtualViewKey, [string, string, string]> = {
+      movie: ['#0f172a', '#1e3a8a', '#38bdf8'],
+      tv: ['#0f172a', '#065f46', '#34d399'],
+      anime: ['#0f172a', '#581c87', '#c084fc'],
+      chinese: ['#1e1b4b', '#991b1b', '#fca5a5'],
+      top_rated: ['#1c1917', '#854d0e', '#fde047'],
+      documentary: ['#0f172a', '#155e75', '#67e8f9'],
+      upcoming: ['#0f172a', '#3730a3', '#a5b4fc'],
+    };
+    const palette = paletteMap[params.view.key] || paletteMap.movie;
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette[0]}"/><stop offset="100%" stop-color="${palette[1]}"/></linearGradient></defs><rect width="800" height="450" fill="url(#g)"/><text x="50%" y="46%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="44" font-weight="700">${params.view.name}</text><text x="50%" y="60%" dominant-baseline="middle" text-anchor="middle" fill="${palette[2]}" font-family="sans-serif" font-size="22">CloudSub TMDB 虚拟片库</text></svg>`;
     const buf = Buffer.from(svg, 'utf-8');
     params.res.statusCode = 200;
