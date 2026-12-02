@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type {
   MediaType,
+  PosterDeliveryMode,
   RankingCategoryKey,
   RankingItem,
   SubSource,
@@ -31,13 +32,13 @@ import type {
 } from '../types/cloudsub.ts';
 import { fetchTmdbDetail, searchTmdb } from './drivers.ts';
 import {
-  fetchAllowlistedPosterImage,
   fetchDomesticPaginatedRankings,
   isAllowedExternalPosterUrl,
   isSyntheticExternalId,
   normalizeCompareTitle,
   searchDomesticExternal,
 } from './externalRankings.ts';
+import { serveOptimizedPosterResponse } from './posterCache.ts';
 import { buildTmdbImageUrl, extractTmdbImageRelPathSafe, tmdbFetch } from './tmdbHttp.ts';
 
 const execFileAsync = promisify(execFile);
@@ -1811,8 +1812,9 @@ export function buildEmbyPlaybackInfoResponse(params: {
 // ============================================================================
 async function proxyTmdbImageRelPath(
   imgRel: string,
-  sizePreset: 'w500' | 'w780' | 'w1280',
-  res: ServerResponse
+  sizePreset: 'w342' | 'w500' | 'w780' | 'w1280',
+  res: ServerResponse,
+  opts?: { deliveryMode?: PosterDeliveryMode; req?: IncomingMessage }
 ): Promise<void> {
   const raw = String(imgRel || '').trim();
   if (!raw) {
@@ -1845,58 +1847,17 @@ async function proxyTmdbImageRelPath(
     return;
   }
 
-  const now = Date.now();
-  const cached = imageCache.get(targetUrl);
-  if (cached && cached.expiresAt > now) {
-    res.statusCode = 200;
-    res.setHeader('Content-Type', cached.contentType);
-    res.setHeader('Content-Length', String(cached.data.length));
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.end(cached.data);
-    return;
-  }
+  const preset: 'thumb' | 'poster' | 'backdrop' =
+    sizePreset === 'w1280' ? 'backdrop' : sizePreset === 'w780' ? 'poster' : 'thumb';
 
-  try {
-    let buf: Buffer;
-    let contentType = 'image/jpeg';
-    if (isExternalFullUrl) {
-      const fetched = await fetchAllowlistedPosterImage(targetUrl);
-      if (!fetched.ok || !fetched.data) {
-        res.statusCode = fetched.status || 404;
-        res.end();
-        return;
-      }
-      buf = fetched.data;
-      contentType = fetched.contentType || 'image/jpeg';
-    } else {
-      const resp = await tmdbFetch(targetUrl, {
-        headers: { Accept: 'image/*' },
-        timeoutMs: 9000,
-      });
-      if (!resp.ok) {
-        res.statusCode = 404;
-        res.end();
-        return;
-      }
-      buf = Buffer.from(await resp.arrayBuffer());
-      contentType = resp.headers.get('content-type') || 'image/jpeg';
-    }
-
-    if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
-      imageCache.set(targetUrl, { expiresAt: now + 30 * 60 * 1000, contentType, data: buf });
-      trimMapOldest(imageCache, 180);
-    }
-    res.statusCode = 200;
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Length', String(buf.length));
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.end(buf);
-  } catch {
-    res.statusCode = 502;
-    res.end();
-  }
+  await serveOptimizedPosterResponse({
+    rawUrl: targetUrl,
+    preset,
+    deliveryMode: opts?.deliveryMode || 'smart_302',
+    allow302: true,
+    req: opts?.req,
+    res,
+  });
 }
 
 export async function serveVirtualTmdbImage(params: {
@@ -1904,9 +1865,11 @@ export async function serveVirtualTmdbImage(params: {
   imageType: string;
   tmdbBase: string;
   tmdbApiKey: string;
+  deliveryMode?: PosterDeliveryMode;
+  req?: IncomingMessage;
   res: ServerResponse;
 }): Promise<void> {
-  const { parsed, imageType, tmdbBase, tmdbApiKey, res } = params;
+  const { parsed, imageType, tmdbBase, tmdbApiKey, res, req, deliveryMode } = params;
   const detail = await fetchTmdbRichDetailCached({
     base: tmdbBase,
     apiKey: tmdbApiKey,
@@ -1935,21 +1898,22 @@ export async function serveVirtualTmdbImage(params: {
     }
   }
 
-  const sizePreset = lowerType === 'backdrop' ? 'w1280' : 'w500';
-  await proxyTmdbImageRelPath(imgRel, sizePreset, res);
+  const sizePreset = lowerType === 'backdrop' ? 'w1280' : 'w342';
+  await proxyTmdbImageRelPath(imgRel, sizePreset, res, { deliveryMode, req });
 }
 
 export async function serveVirtualViewImage(params: {
   view: VirtualViewDef;
   imageType: string;
   catalog: VirtualLibraryCatalog;
+  deliveryMode?: PosterDeliveryMode;
+  req?: IncomingMessage;
   res: ServerResponse;
 }): Promise<void> {
   const entries = params.catalog.views[params.view.key] || [];
   const leadWithBackdrop = entries.find((e) => e.backdropPath) || entries.find((e) => e.posterPath);
   const imgRel = leadWithBackdrop?.backdropPath || leadWithBackdrop?.posterPath || '';
   if (!imgRel) {
-    // Serve a clean 16:9 SVG library cover fallback when TMDB images aren't cached yet
     const paletteMap: Record<VirtualViewKey, [string, string, string]> = {
       movie: ['#0f172a', '#1e3a8a', '#38bdf8'],
       tv: ['#0f172a', '#065f46', '#34d399'],
@@ -1960,7 +1924,7 @@ export async function serveVirtualViewImage(params: {
       upcoming: ['#0f172a', '#3730a3', '#a5b4fc'],
     };
     const palette = paletteMap[params.view.key] || paletteMap.movie;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette[0]}"/><stop offset="100%" stop-color="${palette[1]}"/></linearGradient></defs><rect width="800" height="450" fill="url(#g)"/><text x="50%" y="46%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="44" font-weight="700">${params.view.name}</text><text x="50%" y="60%" dominant-baseline="middle" text-anchor="middle" fill="${palette[2]}" font-family="sans-serif" font-size="22">CloudSub TMDB 虚拟片库</text></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette[0]}"/><stop offset="100%" stop-color="${palette[1]}"/></linearGradient></defs><rect width="800" height="450" fill="url(#g)"/><text x="50%" y="46%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="44" font-weight="700">${params.view.name}</text><text x="50%" y="60%" dominant-baseline="middle" text-anchor="middle" fill="${palette[2]}" font-family="sans-serif" font-size="22">CloudSub 虚拟片库</text></svg>`;
     const buf = Buffer.from(svg, 'utf-8');
     params.res.statusCode = 200;
     params.res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
@@ -1970,7 +1934,10 @@ export async function serveVirtualViewImage(params: {
     return;
   }
   const sizePreset = params.imageType.toLowerCase() === 'backdrop' ? 'w1280' : 'w780';
-  await proxyTmdbImageRelPath(imgRel, sizePreset, params.res);
+  await proxyTmdbImageRelPath(imgRel, sizePreset, params.res, {
+    deliveryMode: params.deliveryMode,
+    req: params.req,
+  });
 }
 
 // ============================================================================

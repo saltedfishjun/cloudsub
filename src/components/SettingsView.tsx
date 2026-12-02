@@ -48,6 +48,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   // Write-only secret inputs (never pre-filled from server)
   const [tmdbKey, setTmdbKey] = useState('');
   const [embyKey, setEmbyKey] = useState('');
+  const [embyStandalonePassword, setEmbyStandalonePassword] = useState('');
   const [llmKey, setLlmKey] = useState('');
   const [wecomSecret, setWecomSecret] = useState('');
   const [extTokens, setExtTokens] = useState('');
@@ -64,6 +65,22 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const [testingEmby, setTestingEmby] = useState(false);
   const [testingTmdb, setTestingTmdb] = useState(false);
   const [syncingStrm, setSyncingStrm] = useState(false);
+  const [scanning115Cloud, setScanning115Cloud] = useState(false);
+  const [clearingPosterCache, setClearingPosterCache] = useState(false);
+  const [standaloneSummary, setStandaloneSummary] = useState<{
+    serverId: string;
+    titleCount: number;
+    episodeCount: number;
+    sessionCount: number;
+    watchStateCount: number;
+    lastScanAt: number;
+  } | null>(null);
+  const [posterCacheStats, setPosterCacheStats] = useState<{
+    fileCount: number;
+    totalBytes: number;
+    memoryEntries: number;
+    maxBytes: number;
+  } | null>(null);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [runningDiag, setRunningDiag] = useState(false);
@@ -109,6 +126,29 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
         .then((res) => setJobs(res.items || []))
         .catch(() => {});
     }
+    if (tab === 'emby') {
+      apiRequest<{
+        standalone?: {
+          serverId: string;
+          titleCount: number;
+          episodeCount: number;
+          sessionCount: number;
+          watchStateCount: number;
+          lastScanAt: number;
+        };
+        poster_cache?: {
+          fileCount: number;
+          totalBytes: number;
+          memoryEntries: number;
+          maxBytes: number;
+        };
+      }>('/api/emby-proxy/status')
+        .then((res) => {
+          if (res.standalone) setStandaloneSummary(res.standalone);
+          if (res.poster_cache) setPosterCacheStats(res.poster_cache);
+        })
+        .catch(() => {});
+    }
   }, [tab]);
 
   const handleSaveSettings = async () => {
@@ -120,6 +160,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           ...form,
           tmdb_api_key: tmdbKey || undefined,
           emby_api_key: embyKey || undefined,
+          emby_standalone_password: embyStandalonePassword || undefined,
           llm_api_key: llmKey || undefined,
           wecom_secret: wecomSecret || undefined,
           ext_tokens: extTokens || undefined,
@@ -127,6 +168,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
       });
       setTmdbKey('');
       setEmbyKey('');
+      setEmbyStandalonePassword('');
       setLlmKey('');
       setWecomSecret('');
       setExtTokens('');
@@ -136,6 +178,54 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
       onToast((err as Error).message, 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleScan115CloudLibrary = async () => {
+    setScanning115Cloud(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        msg: string;
+        standalone?: {
+          serverId: string;
+          titleCount: number;
+          episodeCount: number;
+          sessionCount: number;
+          watchStateCount: number;
+          lastScanAt: number;
+        };
+      }>('/api/emby/standalone/scan-115', { method: 'POST', body: '{}' });
+      if (res.standalone) setStandaloneSummary(res.standalone);
+      onToast(res.msg, res.ok ? 'info' : 'error');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setScanning115Cloud(false);
+    }
+  };
+
+  const handleClearPosterCache = async () => {
+    setClearingPosterCache(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        removedFiles: number;
+        freedBytes: number;
+        stats?: {
+          fileCount: number;
+          totalBytes: number;
+          memoryEntries: number;
+          maxBytes: number;
+        };
+      }>('/api/poster-cache/clear', { method: 'POST', body: '{}' });
+      if (res.stats) setPosterCacheStats(res.stats);
+      const mb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+      onToast(`已清空海报磁盘缓存（释放 ${res.removedFiles} 张，${mb} MB）`);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setClearingPosterCache(false);
     }
   };
 
@@ -1004,16 +1094,18 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               </label>
             </div>
 
-            {/* Emby 302 Reverse Proxy Entry (True Zero-Bandwidth Original-Quality Direct Link) */}
+            {/* Emby Protocol Service Port: Reverse Proxy OR Built-in Standalone Emby Server */}
             <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
                     <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                    Emby 302 反向代理入口（零带宽原画直连）
+                    Emby 协议入口（302 反代 / 独立内置 Emby 服务器）
                   </h3>
                   <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                    在独立端口完整反代上方 Emby 界面、API 与 WebSocket；在浏览器或 Infuse / VidHub / SenPlayer / Hills / 小秘 等客户端改连此端口，打开即是完整 Emby，点击播放 115 STRM 影片时自动透传客户端 UA 并 302 直连 115 原画 CDN，视频流量不经过部署机。
+                    {form.emby_server_mode === 'standalone'
+                      ? '独立内置 Emby 模式无需部署真 Emby、无需落盘 .strm 文件：CloudSub 直接模拟 Emby API，将 115 云端片库与虚拟榜单直接暴露给 Infuse / VidHub / SenPlayer / Yamby / Hills 等三方客户端，播放时 302 直连 115 原画 CDN。'
+                      : '反代模式在独立端口完整反代上方 Emby 界面、API 与 WebSocket；客户端改连此端口后，点击播放 115 STRM 影片自动透传真实 UA 并 302 直连 115 原画 CDN，不经过部署机流量。'}
                   </p>
                 </div>
                 {cfg.emby_proxy_status && (
@@ -1037,7 +1129,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                         }`}
                       />
                       {cfg.emby_proxy_status.listening
-                        ? `运行中 :${cfg.emby_proxy_status.port}`
+                        ? `${cfg.emby_proxy_status.mode === 'standalone' ? '独立 Emby' : '302 反代'} :${cfg.emby_proxy_status.port}`
                         : cfg.emby_proxy_status.lastError
                           ? '启动异常'
                           : '未开启'}
@@ -1048,7 +1140,24 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
 
               <div className="grid gap-4 sm:grid-cols-3">
                 <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">启用 Emby 302 反代端口</span>
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">服务运行模式</span>
+                  <select
+                    value={form.emby_server_mode || 'proxy'}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        emby_server_mode: e.target.value === 'standalone' ? 'standalone' : 'proxy',
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="proxy">反代现有 Emby（302 加速 + 虚拟片库）</option>
+                    <option value="standalone">独立内置 Emby 服务器（免真 Emby / 免 STRM）</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">启用 Emby 服务端口</span>
                   <select
                     value={form.emby_proxy_enable ? 'true' : 'false'}
                     onChange={(e) => setForm({ ...form, emby_proxy_enable: e.target.value === 'true' })}
@@ -1060,7 +1169,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 </label>
 
                 <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 反代监听端口</span>
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">服务监听端口</span>
                   <input
                     type="number"
                     min={1024}
@@ -1071,14 +1180,88 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                   />
                 </label>
+              </div>
 
-                <div className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">上游 Emby 目标</span>
-                  <div className="flex h-[34px] items-center rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-600 truncate dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                    {form.emby_url || '请先在上方填写 Emby 地址'}
+              {form.emby_server_mode === 'standalone' ? (
+                <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 服务器显示名称</span>
+                      <input
+                        value={form.emby_standalone_server_name || 'CloudSub Emby'}
+                        onChange={(e) =>
+                          setForm({ ...form, emby_standalone_server_name: e.target.value })
+                        }
+                        placeholder="CloudSub Emby"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">客户端登录用户名</span>
+                      <input
+                        value={form.emby_standalone_username || 'admin'}
+                        onChange={(e) =>
+                          setForm({ ...form, emby_standalone_username: e.target.value })
+                        }
+                        placeholder="admin"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        客户端登录密码（
+                        {cfg.has_emby_standalone_password
+                          ? '已设置，留空不变'
+                          : '未设置，必填后才可登录'}
+                        ）
+                      </span>
+                      <input
+                        type="password"
+                        value={embyStandalonePassword}
+                        onChange={(e) => setEmbyStandalonePassword(e.target.value)}
+                        placeholder={
+                          cfg.has_emby_standalone_password
+                            ? '留空保持现有密码，输入新密码则覆盖'
+                            : '请设置 4 位以上客户端登录密码'
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3.5 dark:border-slate-800">
+                    <div className="min-w-0 flex-1 space-y-0.5 text-xs text-slate-600 dark:text-slate-400">
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        115 云端直连片库索引（免 STRM · 归档新剧自动增量入库）
+                      </div>
+                      <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                        已索引 {standaloneSummary?.titleCount ?? 0} 部影视 ·{' '}
+                        {standaloneSummary?.episodeCount ?? 0} 个视频文件 ·{' '}
+                        {standaloneSummary?.sessionCount ?? 0} 台已登录客户端
+                        {standaloneSummary?.lastScanAt
+                          ? ` · 上次扫描 ${formatRelative(standaloneSummary.lastScanAt)}`
+                          : ' · 尚未全量扫描 115 媒体库'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={scanning115Cloud}
+                      onClick={() => void handleScan115CloudLibrary()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${scanning115Cloud ? 'animate-spin' : ''}`} />
+                      {scanning115Cloud ? '正在扫描 115 云端…' : '扫描 115 云端片库入库'}
+                    </button>
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  上游 Emby 目标：
+                  <code className="ml-1 font-mono text-[11px] text-slate-800 dark:text-slate-200">
+                    {form.emby_url || '请先在上方填写 Emby 地址'}
+                  </code>
+                </div>
+              )}
 
               {cfg.emby_proxy_status?.lastError && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
@@ -1092,15 +1275,97 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                   <strong className="ml-1 text-slate-900 dark:text-slate-100">
                     http://&lt;你的NAS或服务器IP&gt;:{form.emby_proxy_port || 8095}
                   </strong>
-                  <span className="ml-2 text-slate-500">（Docker 部署请确认已映射 {form.emby_proxy_port || 8095}:{form.emby_proxy_port || 8095}）</span>
+                  <span className="ml-2 text-slate-500">
+                    （支持 Infuse / VidHub / SenPlayer / Yamby / Hills；Docker 请映射{' '}
+                    {form.emby_proxy_port || 8095}:{form.emby_proxy_port || 8095}）
+                  </span>
                 </div>
                 {cfg.emby_proxy_status?.listening && (
                   <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-slate-500">
-                    <span>302 直连 <strong className="text-emerald-600 dark:text-emerald-400">{cfg.emby_proxy_status.redirects302}</strong></span>
-                    <span>缓存命中 <strong className="text-slate-800 dark:text-slate-200">{cfg.emby_proxy_status.cacheHits}</strong></span>
-                    <span>反代请求 <strong className="text-slate-800 dark:text-slate-200">{cfg.emby_proxy_status.proxied}</strong></span>
+                    <span>
+                      302 直连{' '}
+                      <strong className="text-emerald-600 dark:text-emerald-400">
+                        {cfg.emby_proxy_status.redirects302}
+                      </strong>
+                    </span>
+                    {cfg.emby_proxy_status.mode !== 'standalone' && (
+                      <>
+                        <span>
+                          缓存命中{' '}
+                          <strong className="text-slate-800 dark:text-slate-200">
+                            {cfg.emby_proxy_status.cacheHits}
+                          </strong>
+                        </span>
+                        <span>
+                          反代请求{' '}
+                          <strong className="text-slate-800 dark:text-slate-200">
+                            {cfg.emby_proxy_status.proxied}
+                          </strong>
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
+              </div>
+            </div>
+
+            {/* Poster Wall Acceleration & Persistent Disk Cache */}
+            <div className="space-y-3.5 border-t border-slate-200 pt-5 dark:border-slate-800">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <Zap className="h-4 w-4 text-amber-500" />
+                    海报墙加载加速与本地磁盘缓存
+                  </h3>
+                  <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    默认启用智能直连 / 302 分发：豆瓣、Bangumi 及直连 TMDB 海报自动降档为轻量缩略图由设备直接拉取 CDN（零服务端上行流量）；当已配置 TMDB 专用代理或直连失败时，自动回退至服务端本地磁盘缓存并支持 ETag / 304 秒开。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={clearingPosterCache}
+                  onClick={() => void handleClearPosterCache()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {clearingPosterCache ? '清空中…' : '清空海报缓存'}
+                </button>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">海报分发模式</span>
+                  <select
+                    value={form.poster_delivery_mode || 'smart_302'}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        poster_delivery_mode:
+                          e.target.value === 'proxy_cache' ? 'proxy_cache' : 'smart_302',
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="smart_302">智能直连 / 302 加速（推荐 · 零上行带宽）</option>
+                    <option value="proxy_cache">服务端磁盘缓存中转（兼容模式 · ETag/304）</option>
+                  </select>
+                </label>
+
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    本地海报磁盘缓存状态（7 天自动淘汰）
+                  </span>
+                  <div className="flex h-[34px] items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-[11px] tabular-nums text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                    <span>
+                      已缓存 {posterCacheStats?.fileCount ?? 0} 张 ·{' '}
+                      {((posterCacheStats?.totalBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB /{' '}
+                      {Math.round((posterCacheStats?.maxBytes ?? 200 * 1024 * 1024) / (1024 * 1024))} MB
+                    </span>
+                    <span className="text-slate-400">
+                      热内存 {posterCacheStats?.memoryEntries ?? 0} 张
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
 

@@ -23,8 +23,21 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import type { MediaType, RankingItem, SubSource, VirtualLibSourceMode, VirtualViewKey } from '../types/cloudsub.ts';
+import type {
+  EmbyServerMode,
+  MediaType,
+  PosterDeliveryMode,
+  RankingItem,
+  SubSource,
+  VirtualLibSourceMode,
+  VirtualViewKey,
+} from '../types/cloudsub.ts';
 import { validateServiceUrl } from './drivers.ts';
+import {
+  handleStandaloneEmbyRequest,
+  isStandaloneRequestAuthorized,
+  type StandaloneEmbyContext,
+} from './embyStandalone.ts';
 import {
   buildEmbyBaseItemDto,
   buildEmbyEpisodeDto,
@@ -62,6 +75,9 @@ import {
 } from './strm.ts';
 
 export interface EmbyProxyContext {
+  serverMode?: EmbyServerMode;
+  posterDeliveryMode?: PosterDeliveryMode;
+  standalone?: StandaloneEmbyContext;
   embyUrl: string;
   embyApiKey: string;
   cookie115: string;
@@ -104,6 +120,7 @@ export interface EmbyProxyContext {
 export interface EmbyProxyStatusSnapshot {
   enabled: boolean;
   listening: boolean;
+  mode: EmbyServerMode;
   port: number;
   target: string;
   redirects302: number;
@@ -248,10 +265,13 @@ export class Emby302ProxyManager {
   };
 
   getStatus(): EmbyProxyStatusSnapshot {
-    const target = this.getContext ? this.getContext().embyUrl.trim() : '';
+    const ctx = this.getContext?.();
+    const mode: EmbyServerMode = ctx?.serverMode === 'standalone' ? 'standalone' : 'proxy';
+    const target = mode === 'standalone' ? 'standalone://115-cloud' : ctx?.embyUrl.trim() || '';
     return {
       enabled: this.enabled,
       listening: this.listening,
+      mode,
       port: this.currentPort,
       target,
       redirects302: this.stats.redirects302,
@@ -382,13 +402,18 @@ export class Emby302ProxyManager {
         this.listening = true;
         this.lastError = '';
         const ctx = this.getContext?.();
+        const isStandalone = ctx?.serverMode === 'standalone';
         console.log(
-          `[CloudSub] Emby 302 Reverse Proxy listening on http://0.0.0.0:${desiredPort} -> ${ctx?.embyUrl || '(Emby URL not set)'}`
+          isStandalone
+            ? `[CloudSub] Standalone Emby Server listening on http://0.0.0.0:${desiredPort} (115 Direct 302 + Virtual Discovery)`
+            : `[CloudSub] Emby 302 Reverse Proxy listening on http://0.0.0.0:${desiredPort} -> ${ctx?.embyUrl || '(Emby URL not set)'}`
         );
         ctx?.onLog?.(
           'INFO',
-          'Emby反代',
-          `Emby 302 反代入口已启动：0.0.0.0:${desiredPort} → ${ctx?.embyUrl || '待配置 Emby 地址'}`
+          isStandalone ? '独立Emby' : 'Emby反代',
+          isStandalone
+            ? `独立内置 Emby 协议服务已启动：0.0.0.0:${desiredPort}（免真 Emby / 免 STRM，115 原画 302 直连）`
+            : `Emby 302 反代入口已启动：0.0.0.0:${desiredPort} → ${ctx?.embyUrl || '待配置 Emby 地址'}`
         );
         resolve();
       });
@@ -410,6 +435,10 @@ export class Emby302ProxyManager {
   }
 
   private async ensureServerId(targetUrl: URL): Promise<string> {
+    const ctx = this.getContext?.();
+    if (ctx?.serverMode === 'standalone' && ctx.standalone?.serverId) {
+      return ctx.standalone.serverId;
+    }
     if (this.cachedServerId) return this.cachedServerId;
     try {
       const base = targetUrl.toString().replace(/\/+$/, '');
@@ -665,7 +694,14 @@ export class Emby302ProxyManager {
       const viewDef = parseVirtualViewId(rawId);
       if (viewDef) {
         const catalog = await getVirtualLibraryCatalogCached(catalogOpts);
-        await serveVirtualViewImage({ view: viewDef, imageType, catalog, res });
+        await serveVirtualViewImage({
+          view: viewDef,
+          imageType,
+          catalog,
+          deliveryMode: ctx.posterDeliveryMode,
+          req,
+          res,
+        });
         return true;
       }
       const parsed = parseVirtualItemId(rawId);
@@ -675,6 +711,8 @@ export class Emby302ProxyManager {
           imageType,
           tmdbBase,
           tmdbApiKey,
+          deliveryMode: ctx.posterDeliveryMode,
+          req,
           res,
         });
         return true;
@@ -1077,7 +1115,28 @@ export class Emby302ProxyManager {
         return true;
       }
 
-      // Not a virtual item -> forward buffered body transparently to upstream Emby
+      // Not a virtual item:
+      if (ctx.serverMode === 'standalone' && ctx.standalone) {
+        // Persist Cloud Library watch progress directly in SQLite (body was already read)
+        if (itemId) {
+          const posTicks = Math.round(positionSec * 10_000_000);
+          const rtTicks = Math.round(runtimeSec * 10_000_000);
+          const isComplete = rtTicks > 0 && posTicks / rtTicks >= 0.9;
+          const prev = ctx.standalone.getWatchStates()[itemId];
+          ctx.standalone.saveWatchState(itemId, {
+            positionTicks: isComplete ? 0 : posTicks,
+            runtimeTicks: rtTicks || prev?.runtimeTicks || 0,
+            played: isComplete ? true : Boolean(prev?.played),
+            playCount: isComplete ? (prev?.playCount || 0) + 1 : prev?.playCount || 0,
+            lastPlayedAt: Math.floor(Date.now() / 1000),
+          });
+        }
+        res.statusCode = 204;
+        res.end();
+        return true;
+      }
+
+      // Proxy mode: forward buffered body transparently to upstream Emby
       this.forwardBufferedHttpRequest(req, res, targetUrl, rawBody);
       return true;
     }
@@ -1533,6 +1592,51 @@ export class Emby302ProxyManager {
       return;
     }
 
+    // 2.5 Standalone Emby Protocol Server Mode (No upstream Emby server required!)
+    if (ctx.serverMode === 'standalone' && ctx.standalone) {
+      const dummyTarget = new URL('http://127.0.0.1');
+      const imgMatch = pathname.match(EMBY_ITEM_IMAGE_RE);
+      const isVirtualImgReq =
+        Boolean(imgMatch) &&
+        (isVirtualItemId(decodeURIComponent(imgMatch![1] || '')) ||
+          isVirtualViewId(decodeURIComponent(imgMatch![1] || '')));
+
+      const hasVirtualTarget =
+        pathname.includes('cs_tmdb_') ||
+        pathname.includes('cs_view_') ||
+        isVirtualItemId(urlObj.searchParams.get('ParentId') || urlObj.searchParams.get('parentId') || '') ||
+        isVirtualViewId(urlObj.searchParams.get('ParentId') || urlObj.searchParams.get('parentId') || '') ||
+        isVirtualItemId(urlObj.searchParams.get('SeriesId') || urlObj.searchParams.get('seriesId') || '') ||
+        (urlObj.searchParams.get('Ids') || urlObj.searchParams.get('ids') || '')
+          .split(',')
+          .some((id) => isVirtualItemId(id.trim()) || isVirtualViewId(id.trim())) ||
+        (EMBY_SESSIONS_PLAYING_RE.test(pathname) && req.method === 'POST');
+
+      if (isVirtualImgReq) {
+        const handledImg = await this.tryHandleVirtualItemRequest(req, res, urlObj, pathname, dummyTarget, ctx);
+        if (handledImg) return;
+      } else if (hasVirtualTarget && req.method !== 'OPTIONS') {
+        if (!isStandaloneRequestAuthorized(req, urlObj, ctx.standalone)) {
+          sendJson(res, 401, { error: 'Unauthorized: missing or invalid Emby session token' });
+          return;
+        }
+        const handledVirtual = await this.tryHandleVirtualItemRequest(req, res, urlObj, pathname, dummyTarget, ctx);
+        if (handledVirtual) return;
+      }
+
+      await handleStandaloneEmbyRequest({
+        req,
+        res,
+        urlObj,
+        pathname,
+        ctx: ctx.standalone,
+        onRedirect302: () => {
+          this.stats.redirects302 += 1;
+        },
+      });
+      return;
+    }
+
     // 3. Validate configured upstream Emby target (strict target lock)
     const targetUrl = this.getValidatedTargetUrl(ctx);
     if (!targetUrl) {
@@ -1541,7 +1645,7 @@ export class Emby302ProxyManager {
       res.end(
         '<!doctype html><html><body style="font-family:sans-serif;padding:32px;max-width:600px;margin:auto">' +
           '<h2>CloudSub Emby 302 反代入口尚未绑定 Emby 地址</h2>' +
-          '<p>请先打开 CloudSub 管理后台 → 系统设置 →「Emby 与 STRM 加速」填写有效的 <code>Emby 地址</code>（如 <code>http://192.168.1.10:8096</code>）并保存。</p>' +
+          '<p>请先打开 CloudSub 管理后台 → 系统设置 →「Emby 与 STRM 加速」填写有效的 <code>Emby 地址</code>（如 <code>http://192.168.1.10:8096</code>），或切换为「独立内置 Emby 服务器」模式。</p>' +
           '</body></html>'
       );
       return;
@@ -1880,6 +1984,11 @@ export class Emby302ProxyManager {
 
   private handleWebSocketUpgrade(req: IncomingMessage, clientSocket: net.Socket, head: Buffer): void {
     const ctx = this.getContext?.();
+    if (ctx?.serverMode === 'standalone') {
+      clientSocket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
     const targetUrl = ctx ? this.getValidatedTargetUrl(ctx) : null;
     if (!targetUrl) {
       clientSocket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');

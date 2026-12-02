@@ -27,6 +27,61 @@ export type RankingCategoryKey =
   | 'documentary'
   | 'upcoming';
 export type VirtualLibSourceMode = 'douban' | 'hybrid' | 'tmdb';
+export type PosterDeliveryMode = 'smart_302' | 'proxy_cache';
+export type EmbyServerMode = 'proxy' | 'standalone';
+
+export interface CloudMediaSubtitle {
+  pickCode: string;
+  fileName: string;
+  ext: string;
+  language: string;
+  title: string;
+}
+
+export interface CloudMediaEpisode {
+  id: string; // e.g. cs_cloud_ep_<pickCode>
+  pickCode: string;
+  fid: string;
+  fileName: string;
+  relPath: string;
+  sizeBytes: number;
+  seasonNumber: number;
+  episodeNumber: number;
+  title: string;
+  quality: string;
+  subtitles: CloudMediaSubtitle[];
+  addedAt: number;
+}
+
+export interface CloudMediaTitle {
+  id: string; // e.g. cs_cloud_movie_<hash> or cs_cloud_tv_<hash>
+  mediaType: MediaType;
+  category: MediaCategory;
+  subCategory: string;
+  title: string;
+  year: string;
+  tmdbId?: number;
+  poster: string;
+  backdrop?: string;
+  overview: string;
+  genres: string[];
+  vote: number;
+  folderPath: string;
+  // For movies: single primary episode entry (episodes[0]) holds the pickCode
+  episodes: CloudMediaEpisode[];
+  addedAt: number;
+  updatedAt: number;
+}
+
+export interface StandaloneWatchState {
+  itemId: string;
+  positionTicks: number;
+  runtimeTicks: number;
+  played: boolean;
+  playCount: number;
+  isFavorite: boolean;
+  lastPlayedAt: number;
+}
 
 export interface PanCounts {
   total: number;
@@ -339,11 +394,17 @@ export interface SafeConfig {
   emby_truth: boolean;
   emby_auto_refresh: boolean;
   emby_url: string;
+  emby_server_mode: EmbyServerMode;
+  emby_standalone_server_name: string;
+  emby_standalone_username: string;
+  has_emby_standalone_password: boolean;
+  poster_delivery_mode: PosterDeliveryMode;
   emby_proxy_enable: boolean;
   emby_proxy_port: number;
   emby_proxy_status?: {
     enabled: boolean;
     listening: boolean;
+    mode?: EmbyServerMode;
     port: number;
     target: string;
     redirects302: number;

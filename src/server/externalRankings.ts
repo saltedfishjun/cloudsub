@@ -15,6 +15,7 @@
 import type {
   MediaRegion,
   MediaType,
+  PosterDeliveryMode,
   RankingCategoryKey,
   RankingItem,
   RankingSource,
@@ -109,12 +110,58 @@ export function normalizeDoubanPosterUrl(raw?: string): string {
   return s;
 }
 
-export function wrapPosterForWebProxy(rawUrl: string): string {
+export function toLightweightThumbUrl(rawUrl: string): string {
   const clean = normalizeDoubanPosterUrl(rawUrl);
   if (!clean) return '';
   const check = isAllowedExternalPosterUrl(clean);
-  if (check.allowed && check.kind === 'douban') {
+  if (!check.allowed || !check.parsed || !check.kind) return clean;
+  if (check.kind === 'tmdb') {
+    const nextPath = check.parsed.pathname.replace(
+      /^\/t\/p\/(?:original|w780|w500)\//i,
+      '/t/p/w342/'
+    );
+    return nextPath !== check.parsed.pathname
+      ? `${check.parsed.origin}${nextPath}${check.parsed.search}`
+      : clean;
+  }
+  if (check.kind === 'douban') {
+    const nextPath = check.parsed.pathname
+      .replace(/^\/view\/photo\/(?:l_ratio_poster|m_ratio_poster|l|m|raw)\/public\//i, '/view/photo/s_ratio_poster/public/')
+      .replace(/^\/view\/subject\/l\/public\//i, '/view/subject/m/public/');
+    return nextPath !== check.parsed.pathname ? `${check.parsed.origin}${nextPath}` : clean;
+  }
+  if (check.kind === 'bangumi') {
+    const nextPath = check.parsed.pathname.replace(/^\/pic\/cover\/l\//i, '/pic/cover/m/');
+    return nextPath !== check.parsed.pathname ? `${check.parsed.origin}${nextPath}` : clean;
+  }
+  return clean;
+}
+
+export function wrapPosterForWebProxy(
+  rawUrl: string,
+  deliveryMode: PosterDeliveryMode = 'smart_302'
+): string {
+  const clean = toLightweightThumbUrl(rawUrl);
+  if (!clean) return '';
+  const check = isAllowedExternalPosterUrl(clean);
+  if (!check.allowed || !check.kind) return clean;
+
+  if (deliveryMode === 'proxy_cache') {
     return `/api/emby/poster-proxy?url=${encodeURIComponent(clean)}`;
+  }
+
+  // In smart_302 mode:
+  // - Douban & Bangumi load directly in browser (with referrerPolicy="no-referrer" and PosterArtwork error fallback to /api/emby/poster-proxy)
+  // - TMDB loads directly unless a TMDB-only proxy is configured without a custom image mirror
+  if (check.kind === 'tmdb') {
+    const tmdbNet = getTmdbNetworkConfig();
+    const hasProxy = Boolean(tmdbNet.proxyUrl.trim());
+    const hasCustomMirror =
+      Boolean(tmdbNet.imageBase.trim()) &&
+      tmdbNet.imageBase.replace(/\/+$/, '').toLowerCase() !== 'https://image.tmdb.org';
+    if (hasProxy && !hasCustomMirror) {
+      return `/api/emby/poster-proxy?url=${encodeURIComponent(clean)}`;
+    }
   }
   return clean;
 }

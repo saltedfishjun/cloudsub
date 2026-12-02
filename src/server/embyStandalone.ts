@@ -1,0 +1,1905 @@
+/**
+ * Standalone Emby Protocol Emulator & Zero-STRM 115 Cloud Library Engine.
+ *
+ * Allows third-party Emby clients (Infuse, VidHub, SenPlayer, Yamby, Hills, AfuseKt,
+ * Emby App) to connect directly to CloudSub's Emby port WITHOUT deploying a real Emby
+ * Server and WITHOUT generating local `.strm` files:
+ *
+ * 1. Full Emby handshake & scrypt-verified token auth (`System/Info/Public`,
+ *    `Users/AuthenticateByName`, `Users/:uid`, `DisplayPreferences`, `Sessions`).
+ * 2. Direct 115 Cloud Library Views (`🎬 115 电影`, `📺 115 剧集`, `✨ 115 动漫`,
+ *    `📽️ 115 纪录片`) backed by 115 `pick_code` index in SQLite — playback returns
+ *    HTTP 302 straight to 115 CDN with the player's real User-Agent (zero bandwidth).
+ * 3. Seamless mounting of CloudSub's Virtual Discovery Libraries (Douban / Bangumi / TMDB)
+ *    right next to the user's 115 Cloud Library, plus unified Search (`Search/Hints` &
+ *    `Items?SearchTerm=...`), Continue Watching (`Items/Resume`), Played state,
+ *    ❤️ Favorite sync, and external 115 subtitle 302 streaming.
+ *
+ * Security invariants:
+ * - Password stored exclusively as `scrypt:<saltHex>:<hashHex>` (constant-time compare).
+ * - Never accepts empty passwords; rejects login until password is set in Settings or env.
+ * - Per-IP brute-force rate limiting on `Users/AuthenticateByName`.
+ * - Every private library/playback/progress endpoint validates the issued session token.
+ * - Subtitle & stream routes resolve ONLY indexed `pickCode` values (never arbitrary input).
+ */
+
+import crypto from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type {
+  CategoryDirConfig,
+  CloudMediaEpisode,
+  CloudMediaSubtitle,
+  CloudMediaTitle,
+  MediaCategory,
+  MediaType,
+  PosterDeliveryMode,
+  RankingItem,
+  StandaloneWatchState,
+  SubSource,
+  Subscription,
+  VirtualLibSourceMode,
+  VirtualViewKey,
+} from '../types/cloudsub.ts';
+import { list115AllFilesReal, type P115FileEntry } from './drivers.ts';
+import {
+  buildEmbySearchHintDto,
+  buildVirtualViewDtos,
+  filterNewVirtualCandidates,
+  getVirtualLibraryCatalogCached,
+  searchTmdbForVirtualCached,
+  type VirtualLibraryCatalog,
+} from './embyVirtual.ts';
+import { normalizeCompareTitle } from './externalRankings.ts';
+import { serveOptimizedPosterResponse } from './posterCache.ts';
+import {
+  isSafeRedirectCdnUrl,
+  resolve115DirectUrlReal,
+  resolve115ProDirectUrlReal,
+  sanitizeClientUserAgent,
+} from './strm.ts';
+
+export const STANDALONE_ADMIN_USER_ID = '00000000000000000000000000000001';
+const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
+const SUBTITLE_EXT_RE = /\.(ass|srt|ssa|sub|sup|vtt)$/i;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 100;
+
+export interface StandaloneSessionRecord {
+  token: string;
+  userId: string;
+  username: string;
+  deviceName: string;
+  clientName: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface CloudViewDef {
+  id: string;
+  category: MediaCategory;
+  name: string;
+  collectionType: 'movies' | 'tvshows';
+  palette: [string, string, string];
+}
+
+export const CLOUD_LIBRARY_VIEWS: CloudViewDef[] = [
+  {
+    id: 'cs_clib_movie',
+    category: '电影',
+    name: '🎬 115 电影',
+    collectionType: 'movies',
+    palette: ['#0f172a', '#1d4ed8', '#93c5fd'],
+  },
+  {
+    id: 'cs_clib_tv',
+    category: '剧集',
+    name: '📺 115 剧集',
+    collectionType: 'tvshows',
+    palette: ['#0f172a', '#047857', '#6ee7b7'],
+  },
+  {
+    id: 'cs_clib_anime',
+    category: '动漫',
+    name: '✨ 115 动漫',
+    collectionType: 'tvshows',
+    palette: ['#1e1b4b', '#6d28d9', '#ddd6fe'],
+  },
+  {
+    id: 'cs_clib_documentary',
+    category: '纪录片',
+    name: '📽️ 115 纪录片',
+    collectionType: 'movies',
+    palette: ['#0f172a', '#0e7490', '#a5f3fc'],
+  },
+];
+
+// ============================================================================
+// Password Hashing & Login Rate Limiting
+// ============================================================================
+export function hashStandalonePassword(plain: string): string {
+  const pwd = String(plain || '');
+  if (!pwd) return '';
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pwd, salt, 32).toString('hex');
+  return `scrypt:${salt}:${hash}`;
+}
+
+export function verifyStandalonePassword(plain: string, storedHash: string): boolean {
+  const pwd = String(plain || '');
+  const stored = String(storedHash || '').trim();
+  if (!pwd || !stored) return false;
+  const parts = stored.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexHash] = parts;
+  if (!salt || !hexHash || !/^[0-9a-f]{64}$/i.test(hexHash)) return false;
+  try {
+    const derived = crypto.scryptSync(pwd, salt, 32);
+    const expected = Buffer.from(hexHash, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+const loginFailureBuckets = new Map<string, { count: number; blockedUntil: number; firstAt: number }>();
+
+function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const entry = loginFailureBuckets.get(ip);
+  if (!entry) return { allowed: true };
+  if (entry.blockedUntil > now) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.blockedUntil - now) / 1000) };
+  }
+  if (now - entry.firstAt > 10 * 60 * 1000) {
+    loginFailureBuckets.delete(ip);
+  }
+  return { allowed: true };
+}
+
+function recordLoginFailure(ip: string): void {
+  const now = Date.now();
+  const cur = loginFailureBuckets.get(ip);
+  if (!cur || now - cur.firstAt > 10 * 60 * 1000) {
+    loginFailureBuckets.set(ip, { count: 1, blockedUntil: 0, firstAt: now });
+    return;
+  }
+  cur.count += 1;
+  if (cur.count >= 10) {
+    cur.blockedUntil = now + 10 * 60 * 1000;
+  }
+}
+
+function clearLoginFailures(ip: string): void {
+  loginFailureBuckets.delete(ip);
+}
+
+// ============================================================================
+// 115 Cloud Library Scanner & Auto-Indexer (Zero STRM)
+// ============================================================================
+function stableIdHash(input: string): string {
+  return crypto.createHash('sha1').update(input).digest('hex').slice(0, 14);
+}
+
+function detectQualityFromName(name: string): string {
+  const s = name.toUpperCase();
+  if (/2160P|4K|UHD/.test(s)) return '4K';
+  if (/1080P|1080I|FHD/.test(s)) return '1080P';
+  if (/720P/.test(s)) return '720P';
+  return 'HD';
+}
+
+function detectSubtitleLanguage(fileName: string): { language: string; title: string } {
+  const lower = fileName.toLowerCase();
+  if (/chs|zh-cn|sc|简|双语|简英|简繁/.test(lower)) return { language: 'chi', title: '简体中文' };
+  if (/cht|zh-tw|tc|繁/.test(lower)) return { language: 'chi', title: '繁体中文' };
+  if (/\.zh\.|\.chi\.|中文/.test(lower)) return { language: 'chi', title: '中文' };
+  if (/\.en\.|\.eng\.|english/.test(lower)) return { language: 'eng', title: 'English' };
+  if (/\.ja\.|\.jpn\.|日/.test(lower)) return { language: 'jpn', title: '日本語' };
+  return { language: 'chi', title: '外挂字幕' };
+}
+
+function parseFolderTitleMeta(rawName: string): {
+  title: string;
+  year: string;
+  tmdbId?: number;
+} {
+  let s = String(rawName || '').trim();
+  let tmdbId: number | undefined;
+  const tmdbM = s.match(/[\[{](?:tmdb(?:id)?|tmdbid)[=:\-\s]*(\d{1,10})[\]}]/i);
+  if (tmdbM) {
+    tmdbId = Number(tmdbM[1]);
+    s = s.replace(tmdbM[0], ' ');
+  }
+  let year = '';
+  const yrM = s.match(/[\[(（](19\d{2}|20\d{2})[\])）]/);
+  if (yrM) {
+    year = yrM[1];
+    s = s.replace(yrM[0], ' ');
+  } else {
+    const tailYr = s.match(/(?:^|[\s._-])(19\d{2}|20\d{2})(?:$|[\s._-])/);
+    if (tailYr) year = tailYr[1];
+  }
+  const title = s
+    .replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i, '')
+    .replace(/[\[\]()（）{}]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { title: title || rawName.trim(), year, tmdbId };
+}
+
+function parseSeasonEpisodeFromFile(
+  fileName: string,
+  parentFolderName: string
+): { season: number; episode: number } | null {
+  const s = String(fileName || '');
+  // Standard S01E05 / S1E12
+  let m = s.match(/S(\d{1,2})\s*E(\d{1,4})/i);
+  if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+
+  // Detect season from parent folder (Season 1 / 第2季 / S02)
+  let folderSeason = 1;
+  const fm = String(parentFolderName || '').match(/(?:Season\s*|S|第\s*)(\d{1,2})(?:\s*季)?/i);
+  if (fm) folderSeason = Number(fm[1]);
+  if (/specials|season\s*0|s00|特别篇/i.test(parentFolderName)) folderSeason = 0;
+
+  // E05 / EP05 / 第05集
+  m = s.match(/(?:EP?|第)\s*(\d{1,4})\s*(?:集|话|話)?(?:\b|[^\d])/i);
+  if (m) return { season: folderSeason, episode: Number(m[1]) };
+
+  // Anime bracketed [05] or - 05
+  m = s.match(/(?:\[\s*|-\s+)(\d{1,3})(?:\s*\]|\s*(?:v\d|END|完|\.|\[))/i);
+  if (m) {
+    const ep = Number(m[1]);
+    if (ep > 0 && ep < 1900) return { season: folderSeason, episode: ep };
+  }
+  return null;
+}
+
+function inferCategoryFromPathSegments(
+  segments: string[],
+  categoryDirs: CategoryDirConfig
+): { category: MediaCategory; subCategory: string; mediaTypeHint?: MediaType } {
+  const first = (segments[0] || '').trim();
+  const second = (segments[1] || '').trim();
+  const joined = segments.slice(0, 2).join('/');
+
+  if (first === categoryDirs.anime || /动漫|动画|番剧|anime/i.test(joined)) {
+    return { category: '动漫', subCategory: second || '动漫', mediaTypeHint: 'tv' };
+  }
+  if (first === categoryDirs.documentary || /纪录片|documentary/i.test(joined)) {
+    return { category: '纪录片', subCategory: second || '纪录片' };
+  }
+  if (first === categoryDirs.movie || /电影|movie|film/i.test(joined)) {
+    return { category: '电影', subCategory: second || '电影', mediaTypeHint: 'movie' };
+  }
+  if (first === categoryDirs.tv || /剧集|电视剧|美剧|日剧|韩剧|国产剧|tv|series/i.test(joined)) {
+    return { category: '剧集', subCategory: second || '剧集', mediaTypeHint: 'tv' };
+  }
+  return { category: '电影', subCategory: first || '综合' };
+}
+
+function isSeasonFolderName(name: string): boolean {
+  return /^(?:season\s*\d{1,2}|s\d{1,2}|specials|第\s*\d{1,2}\s*季|特别篇)$/i.test(name.trim());
+}
+
+/**
+ * Recursively scans the user's 115 media library root and builds a clean, zero-STRM
+ * Emby-ready cloud library index with movies, series, seasons, episodes, and adjacent subtitles.
+ */
+export async function scan115CloudLibraryReal(params: {
+  cookie115: string;
+  rootCid: string;
+  categoryDirs: CategoryDirConfig;
+  subs: Subscription[];
+  rankings: RankingItem[];
+  existingTitles?: CloudMediaTitle[];
+  maxDepth?: number;
+  maxFiles?: number;
+}): Promise<{ ok: boolean; titles: CloudMediaTitle[]; totalFiles: number; msg: string }> {
+  const cookie = params.cookie115.trim();
+  const rootCid = params.rootCid.trim();
+  if (!cookie || !rootCid) {
+    return { ok: false, titles: [], totalFiles: 0, msg: '请先配置 115 登录凭据与 115 媒体库根目录' };
+  }
+
+  const maxDepth = Math.max(1, Math.min(6, params.maxDepth || 5));
+  const maxFiles = Math.max(200, Math.min(15000, params.maxFiles || 8000));
+
+  interface ScannedFolder {
+    relParts: string[];
+    videos: P115FileEntry[];
+    subtitles: P115FileEntry[];
+  }
+
+  const folders: ScannedFolder[] = [];
+  let totalVideos = 0;
+
+  const walk = async (cid: string, relParts: string[], depth: number): Promise<void> => {
+    if (depth > maxDepth || totalVideos >= maxFiles) return;
+    const listed = await list115AllFilesReal(cookie, cid, 2000);
+    if (!listed.ok) return;
+
+    const videos: P115FileEntry[] = [];
+    const subtitles: P115FileEntry[] = [];
+    const subDirs: P115FileEntry[] = [];
+
+    for (const entry of listed.items) {
+      if (entry.isDir) {
+        if (!entry.name.startsWith('_temp') && !entry.name.startsWith('.')) {
+          subDirs.push(entry);
+        }
+      } else if (VIDEO_EXT_RE.test(entry.name) && entry.pickCode) {
+        videos.push(entry);
+      } else if (SUBTITLE_EXT_RE.test(entry.name) && entry.pickCode) {
+        subtitles.push(entry);
+      }
+    }
+
+    if (videos.length > 0) {
+      totalVideos += videos.length;
+      folders.push({ relParts, videos, subtitles });
+    }
+
+    for (const dir of subDirs) {
+      if (totalVideos >= maxFiles) break;
+      await walk(dir.fid, [...relParts, dir.name], depth + 1);
+    }
+  };
+
+  await walk(rootCid, [], 0);
+
+  // Lookup maps from existing subscriptions, rankings, and previously indexed titles
+  const subByTmdb = new Map<number, Subscription>();
+  const subByNorm = new Map<string, Subscription>();
+  for (const s of params.subs) {
+    if (s.tmdb_id > 0) subByTmdb.set(s.tmdb_id, s);
+    const n1 = normalizeCompareTitle(s.official || s.title);
+    if (n1) subByNorm.set(n1, s);
+    const n2 = normalizeCompareTitle(s.title);
+    if (n2) subByNorm.set(n2, s);
+  }
+  const rankByNorm = new Map<string, RankingItem>();
+  for (const r of params.rankings) {
+    const n = normalizeCompareTitle(r.title);
+    if (n && !rankByNorm.has(n)) rankByNorm.set(n, r);
+  }
+  const prevByKey = new Map<string, CloudMediaTitle>();
+  for (const t of params.existingTitles || []) {
+    prevByKey.set(t.id, t);
+  }
+
+  const titleMap = new Map<string, CloudMediaTitle>();
+  const now = Math.floor(Date.now() / 1000);
+
+  for (const folder of folders) {
+    const { relParts, videos, subtitles } = folder;
+    const catInfo = inferCategoryFromPathSegments(relParts, params.categoryDirs);
+
+    // Determine show/movie folder root (strip trailing "Season 01" if present)
+    const lastSeg = relParts[relParts.length - 1] || '';
+    const hasSeasonDir = isSeasonFolderName(lastSeg);
+    const titleFolderParts = hasSeasonDir ? relParts.slice(0, -1) : relParts;
+    const titleFolderName = titleFolderParts[titleFolderParts.length - 1] || '';
+
+    // Check if videos look episodic (multi-video folder or SxxEyy pattern or under TV/Anime)
+    const parsedEps = videos.map((v) => ({
+      v,
+      ep: parseSeasonEpisodeFromFile(v.name, lastSeg),
+    }));
+    const hasEpisodicNaming = parsedEps.some((x) => x.ep !== null);
+    const isSeries =
+      hasSeasonDir ||
+      catInfo.mediaTypeHint === 'tv' ||
+      (videos.length > 1 && hasEpisodicNaming);
+
+    // Helper to match adjacent subtitles to a video file
+    const matchSubtitles = (videoName: string): CloudMediaSubtitle[] => {
+      const base = videoName.replace(/\.[^.]+$/, '').toLowerCase();
+      const matched: CloudMediaSubtitle[] = [];
+      for (const sub of subtitles) {
+        const subLower = sub.name.toLowerCase();
+        if (subLower.startsWith(base) || videos.length === 1) {
+          const ext = (sub.name.match(/\.([^.]+)$/)?.[1] || 'srt').toLowerCase();
+          const lang = detectSubtitleLanguage(sub.name);
+          matched.push({
+            pickCode: sub.pickCode,
+            fileName: sub.name,
+            ext,
+            language: lang.language,
+            title: lang.title,
+          });
+        }
+      }
+      return matched;
+    };
+
+    if (!isSeries) {
+      // Each video file in a movie folder (or root) becomes a Movie item
+      for (const v of videos) {
+        const meta = parseFolderTitleMeta(
+          videos.length === 1 && titleFolderName && titleFolderParts.length >= 2
+            ? titleFolderName
+            : v.name
+        );
+        const norm = normalizeCompareTitle(meta.title);
+        const subMatch = (meta.tmdbId ? subByTmdb.get(meta.tmdbId) : undefined) || subByNorm.get(norm);
+        const rankMatch = rankByNorm.get(norm);
+        const id = `cs_cloud_movie_${stableIdHash(`${relParts.join('/')}/${v.pickCode}`)}`;
+        const prev = prevByKey.get(id);
+
+        const ep: CloudMediaEpisode = {
+          id: `cs_cloud_ep_${v.pickCode}`,
+          pickCode: v.pickCode,
+          fid: v.fid,
+          fileName: v.name,
+          relPath: [...relParts, v.name].join('/'),
+          sizeBytes: Number(v.size || 0),
+          seasonNumber: 1,
+          episodeNumber: 1,
+          title: subMatch?.official || subMatch?.title || meta.title,
+          quality: detectQualityFromName(v.name),
+          subtitles: matchSubtitles(v.name),
+          addedAt: v.updatedAt || now,
+        };
+
+        titleMap.set(id, {
+          id,
+          mediaType: 'movie',
+          category: catInfo.category === '剧集' ? '电影' : catInfo.category,
+          subCategory: catInfo.subCategory,
+          title: subMatch?.official || subMatch?.title || meta.title,
+          year: meta.year || subMatch?.year || rankMatch?.year || prev?.year || '',
+          tmdbId: meta.tmdbId || subMatch?.tmdb_id || rankMatch?.tmdb_id || prev?.tmdbId,
+          poster: subMatch?.poster || rankMatch?.poster || prev?.poster || '',
+          backdrop: prev?.backdrop || '',
+          overview: subMatch?.overview || rankMatch?.overview || prev?.overview || '',
+          genres:
+            (subMatch?.genres && subMatch.genres.length > 0 ? subMatch.genres : undefined) ||
+            (rankMatch?.genres && rankMatch.genres.length > 0 ? rankMatch.genres : undefined) ||
+            prev?.genres ||
+            [catInfo.category],
+          vote: rankMatch?.vote || prev?.vote || 0,
+          folderPath: relParts.join('/'),
+          episodes: [ep],
+          addedAt: v.updatedAt || prev?.addedAt || now,
+          updatedAt: now,
+        });
+      }
+    } else {
+      // Series / Anime: group all seasons under the show's folder path
+      const showFolderKey = titleFolderParts.join('/') || titleFolderName || videos[0].name;
+      const meta = parseFolderTitleMeta(titleFolderName || videos[0].name);
+      const norm = normalizeCompareTitle(meta.title);
+      const subMatch = (meta.tmdbId ? subByTmdb.get(meta.tmdbId) : undefined) || subByNorm.get(norm);
+      const rankMatch = rankByNorm.get(norm);
+      const id = `cs_cloud_tv_${stableIdHash(showFolderKey)}`;
+      const prev = prevByKey.get(id);
+
+      let existing = titleMap.get(id);
+      if (!existing) {
+        existing = {
+          id,
+          mediaType: 'tv',
+          category: catInfo.category === '电影' ? '剧集' : catInfo.category,
+          subCategory: catInfo.subCategory,
+          title: subMatch?.official || subMatch?.title || meta.title,
+          year: meta.year || subMatch?.year || rankMatch?.year || prev?.year || '',
+          tmdbId: meta.tmdbId || subMatch?.tmdb_id || rankMatch?.tmdb_id || prev?.tmdbId,
+          poster: subMatch?.poster || rankMatch?.poster || prev?.poster || '',
+          backdrop: prev?.backdrop || '',
+          overview: subMatch?.overview || rankMatch?.overview || prev?.overview || '',
+          genres:
+            (subMatch?.genres && subMatch.genres.length > 0 ? subMatch.genres : undefined) ||
+            (rankMatch?.genres && rankMatch.genres.length > 0 ? rankMatch.genres : undefined) ||
+            prev?.genres ||
+            [catInfo.category],
+          vote: rankMatch?.vote || prev?.vote || 0,
+          folderPath: showFolderKey,
+          episodes: [],
+          addedAt: prev?.addedAt || now,
+          updatedAt: now,
+        };
+        titleMap.set(id, existing);
+      }
+
+      // Sort videos naturally before assigning fallback episode numbers
+      const sorted = [...parsedEps].sort((a, b) => a.v.name.localeCompare(b.v.name, 'zh-CN', { numeric: true }));
+      let fallbackEpNum = existing.episodes.length + 1;
+      for (const { v, ep } of sorted) {
+        const sNum = ep ? ep.season : 1;
+        const eNum = ep ? ep.episode : fallbackEpNum++;
+        if (existing.episodes.some((x) => x.pickCode === v.pickCode)) continue;
+        existing.episodes.push({
+          id: `cs_cloud_ep_${v.pickCode}`,
+          pickCode: v.pickCode,
+          fid: v.fid,
+          fileName: v.name,
+          relPath: [...relParts, v.name].join('/'),
+          sizeBytes: Number(v.size || 0),
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          title: `第 ${eNum} 集`,
+          quality: detectQualityFromName(v.name),
+          subtitles: matchSubtitles(v.name),
+          addedAt: v.updatedAt || now,
+        });
+        if (v.updatedAt && v.updatedAt > existing.addedAt) existing.addedAt = v.updatedAt;
+      }
+      existing.episodes.sort((a, b) =>
+        a.seasonNumber !== b.seasonNumber ? a.seasonNumber - b.seasonNumber : a.episodeNumber - b.episodeNumber
+      );
+    }
+  }
+
+  const titles = Array.from(titleMap.values()).sort((a, b) => b.addedAt - a.addedAt);
+  return {
+    ok: true,
+    titles,
+    totalFiles: totalVideos,
+    msg: `已扫描 115 云端片库：索引 ${titles.length} 部影视（${totalVideos} 个视频文件，免 STRM 直连可用）`,
+  };
+}
+
+/**
+ * Incrementally inserts or updates a newly archived 115 item right into the Standalone
+ * Emby Cloud Library index so third-party players see it immediately without rescanning.
+ */
+export function upsertCloudLibraryEntry(
+  titles: CloudMediaTitle[],
+  params: {
+    mediaType: MediaType;
+    category: MediaCategory;
+    subCategory: string;
+    title: string;
+    year: string;
+    tmdbId?: number;
+    poster?: string;
+    overview?: string;
+    genres?: string[];
+    folderPath: string;
+    files: Array<{
+      pickCode: string;
+      fid?: string;
+      fileName: string;
+      relPath?: string;
+      sizeBytes?: number;
+      seasonNumber?: number;
+      episodeNumber?: number;
+    }>;
+  }
+): CloudMediaTitle[] {
+  const validFiles = params.files.filter((f) => f.pickCode && VIDEO_EXT_RE.test(f.fileName));
+  if (validFiles.length === 0) return titles;
+
+  const now = Math.floor(Date.now() / 1000);
+  const next = [...titles];
+  const normTarget = normalizeCompareTitle(params.title);
+
+  if (params.mediaType === 'movie') {
+    const f = validFiles[0];
+    const existingIdx = next.findIndex(
+      (t) =>
+        t.mediaType === 'movie' &&
+        ((params.tmdbId && t.tmdbId === params.tmdbId) ||
+          normalizeCompareTitle(t.title) === normTarget ||
+          t.episodes.some((e) => e.pickCode === f.pickCode))
+    );
+    const ep: CloudMediaEpisode = {
+      id: `cs_cloud_ep_${f.pickCode}`,
+      pickCode: f.pickCode,
+      fid: f.fid || '',
+      fileName: f.fileName,
+      relPath: f.relPath || `${params.folderPath}/${f.fileName}`,
+      sizeBytes: Number(f.sizeBytes || 0),
+      seasonNumber: 1,
+      episodeNumber: 1,
+      title: params.title,
+      quality: detectQualityFromName(f.fileName),
+      subtitles: [],
+      addedAt: now,
+    };
+    const record: CloudMediaTitle = {
+      id:
+        existingIdx >= 0
+          ? next[existingIdx].id
+          : `cs_cloud_movie_${stableIdHash(`${params.folderPath}/${f.pickCode}`)}`,
+      mediaType: 'movie',
+      category: params.category,
+      subCategory: params.subCategory,
+      title: params.title,
+      year: params.year,
+      tmdbId: params.tmdbId,
+      poster: params.poster || (existingIdx >= 0 ? next[existingIdx].poster : ''),
+      overview: params.overview || (existingIdx >= 0 ? next[existingIdx].overview : ''),
+      genres: params.genres && params.genres.length > 0 ? params.genres : [params.category],
+      vote: existingIdx >= 0 ? next[existingIdx].vote : 0,
+      folderPath: params.folderPath,
+      episodes: [ep],
+      addedAt: now,
+      updatedAt: now,
+    };
+    if (existingIdx >= 0) next[existingIdx] = record;
+    else next.unshift(record);
+    return next;
+  }
+
+  // TV / Anime
+  const existingIdx = next.findIndex(
+    (t) =>
+      t.mediaType === 'tv' &&
+      ((params.tmdbId && t.tmdbId === params.tmdbId) || normalizeCompareTitle(t.title) === normTarget)
+  );
+  const target: CloudMediaTitle =
+    existingIdx >= 0
+      ? { ...next[existingIdx], episodes: [...next[existingIdx].episodes] }
+      : {
+          id: `cs_cloud_tv_${stableIdHash(params.folderPath || params.title)}`,
+          mediaType: 'tv',
+          category: params.category,
+          subCategory: params.subCategory,
+          title: params.title,
+          year: params.year,
+          tmdbId: params.tmdbId,
+          poster: params.poster || '',
+          overview: params.overview || '',
+          genres: params.genres && params.genres.length > 0 ? params.genres : [params.category],
+          vote: 0,
+          folderPath: params.folderPath,
+          episodes: [],
+          addedAt: now,
+          updatedAt: now,
+        };
+
+  if (params.poster && !target.poster) target.poster = params.poster;
+  if (params.overview && !target.overview) target.overview = params.overview;
+  if (params.tmdbId && !target.tmdbId) target.tmdbId = params.tmdbId;
+
+  for (const f of validFiles) {
+    const parsed = parseSeasonEpisodeFromFile(f.fileName, params.folderPath);
+    const sNum = f.seasonNumber ?? parsed?.season ?? 1;
+    const eNum = f.episodeNumber ?? parsed?.episode ?? target.episodes.length + 1;
+    const epObj: CloudMediaEpisode = {
+      id: `cs_cloud_ep_${f.pickCode}`,
+      pickCode: f.pickCode,
+      fid: f.fid || '',
+      fileName: f.fileName,
+      relPath: f.relPath || `${params.folderPath}/${f.fileName}`,
+      sizeBytes: Number(f.sizeBytes || 0),
+      seasonNumber: sNum,
+      episodeNumber: eNum,
+      title: `第 ${eNum} 集`,
+      quality: detectQualityFromName(f.fileName),
+      subtitles: [],
+      addedAt: now,
+    };
+    const dupIdx = target.episodes.findIndex(
+      (e) => e.pickCode === f.pickCode || (e.seasonNumber === sNum && e.episodeNumber === eNum)
+    );
+    if (dupIdx >= 0) target.episodes[dupIdx] = epObj;
+    else target.episodes.push(epObj);
+  }
+
+  target.episodes.sort((a, b) =>
+    a.seasonNumber !== b.seasonNumber ? a.seasonNumber - b.seasonNumber : a.episodeNumber - b.episodeNumber
+  );
+  target.updatedAt = now;
+  target.addedAt = now;
+
+  if (existingIdx >= 0) next[existingIdx] = target;
+  else next.unshift(target);
+  return next;
+}
+
+// ============================================================================
+// Standalone Emby Protocol Handler
+// ============================================================================
+export interface StandaloneEmbyContext {
+  serverId: string;
+  serverName: string;
+  username: string;
+  passwordHash: string; // scrypt hash (from secrets) or empty
+  envPasswordOverride?: string; // process.env.CLOUDSUB_EMBY_PASSWORD
+  apiKey: string; // optional static emby api key
+  cookie115: string;
+  strmCacheMin: number;
+  posterDeliveryMode: PosterDeliveryMode;
+  virtualLibsEnable: boolean;
+  virtualSource: VirtualLibSourceMode;
+  virtualLibs: VirtualViewKey[];
+  virtualLibSize: number;
+  virtualRefreshHours: number;
+  tmdbBase: string;
+  tmdbApiKey: string;
+  fallbackRankings: RankingItem[];
+  getCloudTitles: () => CloudMediaTitle[];
+  getWatchStates: () => Record<string, StandaloneWatchState>;
+  saveWatchState: (itemId: string, patch: Partial<StandaloneWatchState>) => StandaloneWatchState;
+  getSessions: () => StandaloneSessionRecord[];
+  saveSessions: (sessions: StandaloneSessionRecord[]) => void;
+  isSubscribed?: (tmdbId: number, mediaType: MediaType) => boolean;
+  getSubscriptionInfo?: (tmdbId: number, mediaType: MediaType) => { subscribed: boolean; subSource?: SubSource };
+  onLog?: (level: 'INFO' | 'WARN' | 'ERROR', stage: string, msg: string) => void;
+}
+
+function sendStandaloneJson(
+  req: IncomingMessage,
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  opts?: { allowPublicCors?: boolean }
+): void {
+  const body = Buffer.from(JSON.stringify(data), 'utf8');
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Length', String(body.length));
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Application-Version', '4.8.10.0');
+  const origin = req.headers.origin;
+  if (opts?.allowPublicCors) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  } else if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.end(body);
+}
+
+function parseEmbyAuthHeaderToken(req: IncomingMessage, urlObj: URL): string {
+  const q =
+    urlObj.searchParams.get('api_key') ||
+    urlObj.searchParams.get('X-Emby-Token') ||
+    urlObj.searchParams.get('x-emby-token') ||
+    '';
+  if (q.trim()) return q.trim();
+  const h1 = req.headers['x-emby-token'] || req.headers['x-mediabrowser-token'];
+  if (typeof h1 === 'string' && h1.trim()) return h1.trim();
+  const auth = String(req.headers['x-emby-authorization'] || req.headers.authorization || '');
+  const m = auth.match(/Token\s*=\s*"?([^",\s]+)"?/i);
+  if (m?.[1]) return m[1].trim();
+  const bearer = auth.match(/^Bearer\s+([^\s]+)$/i);
+  if (bearer?.[1]) return bearer[1].trim();
+  return '';
+}
+
+function parseClientInfoFromAuthHeader(req: IncomingMessage): { client: string; device: string } {
+  const auth = String(req.headers['x-emby-authorization'] || req.headers.authorization || '');
+  const clientM = auth.match(/Client\s*=\s*"([^"]+)"/i);
+  const deviceM = auth.match(/Device\s*=\s*"([^"]+)"/i);
+  return {
+    client: clientM?.[1] || 'Emby Client',
+    device: deviceM?.[1] || 'Player',
+  };
+}
+
+function isTokenAuthorized(token: string, ctx: StandaloneEmbyContext): boolean {
+  const clean = token.trim();
+  if (!clean) return false;
+  if (ctx.apiKey.trim()) {
+    const a = Buffer.from(clean, 'utf8');
+    const b = Buffer.from(ctx.apiKey.trim(), 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  const now = Date.now();
+  const sessions = ctx.getSessions();
+  for (const s of sessions) {
+    if (s.expiresAt <= now) continue;
+    const a = Buffer.from(clean, 'utf8');
+    const b = Buffer.from(s.token, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  return false;
+}
+
+export function isStandaloneRequestAuthorized(
+  req: IncomingMessage,
+  urlObj: URL,
+  ctx: StandaloneEmbyContext
+): boolean {
+  const token = parseEmbyAuthHeaderToken(req, urlObj);
+  return isTokenAuthorized(token, ctx);
+}
+
+function escapeHtmlBasic(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildUserDto(ctx: StandaloneEmbyContext): Record<string, unknown> {
+  return {
+    Name: ctx.username || 'admin',
+    ServerId: ctx.serverId,
+    Id: STANDALONE_ADMIN_USER_ID,
+    HasPassword: true,
+    HasConfiguredPassword: true,
+    HasConfiguredEasyPassword: false,
+    EnableAutoLogin: false,
+    Policy: {
+      IsAdministrator: true,
+      IsHidden: false,
+      IsDisabled: false,
+      EnableAllFolders: true,
+      EnableMediaPlayback: true,
+      EnableAudioPlaybackTranscoding: false,
+      EnableVideoPlaybackTranscoding: false,
+      EnablePlaybackRemuxing: false,
+      EnableContentDownloading: true,
+      EnableRemoteAccess: true,
+      EnableLiveTvAccess: false,
+      EnableAllDevices: true,
+      EnableAllChannels: true,
+    },
+    Configuration: {
+      PlayDefaultAudioTrack: true,
+      DisplayMissingEpisodes: false,
+      SubtitleMode: 'Default',
+      EnableLocalPassword: false,
+      OrderedViews: [],
+      LatestItemsExcludes: [],
+      MyMediaExcludes: [],
+      HidePlayedInLatest: false,
+      RememberAudioSelections: true,
+      RememberSubtitleSelections: true,
+      EnableNextEpisodeAutoPlay: true,
+    },
+  };
+}
+
+function guessContainerFromFile(fileName: string): string {
+  const ext = (fileName.match(/\.([^.]+)$/)?.[1] || 'mkv').toLowerCase();
+  if (ext === 'm2ts' || ext === 'ts') return 'mpegts';
+  return ext;
+}
+
+function buildCloudUserData(state?: StandaloneWatchState): Record<string, unknown> {
+  const pos = state?.positionTicks || 0;
+  const rt = state?.runtimeTicks || 0;
+  const pct = rt > 0 ? Math.min(100, Math.round((pos / rt) * 1000) / 10) : 0;
+  return {
+    PlaybackPositionTicks: pos,
+    PlayedPercentage: pct,
+    PlayCount: state?.playCount || 0,
+    IsFavorite: Boolean(state?.isFavorite),
+    Played: Boolean(state?.played),
+    LastPlayedDate: state?.lastPlayedAt ? new Date(state.lastPlayedAt * 1000).toISOString() : undefined,
+  };
+}
+
+function buildCloudViewFolderDto(
+  view: CloudViewDef,
+  serverId: string,
+  count: number
+): Record<string, unknown> {
+  return {
+    Name: view.name,
+    ServerId: serverId,
+    Id: view.id,
+    Guid: view.id,
+    IsFolder: true,
+    Type: 'CollectionFolder',
+    CollectionType: view.collectionType,
+    ChildCount: count,
+    ImageTags: { Primary: `v_${view.id}_1` },
+    BackdropImageTags: [],
+    UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false },
+  };
+}
+
+function buildCloudTitleDto(
+  t: CloudMediaTitle,
+  serverId: string,
+  watchStates: Record<string, StandaloneWatchState>
+): Record<string, unknown> {
+  const isMovie = t.mediaType === 'movie';
+  const primaryEp = t.episodes[0];
+  const state = watchStates[t.id] || (primaryEp ? watchStates[primaryEp.id] : undefined);
+  const yearNum = /^\d{4}$/.test(t.year) ? Number(t.year) : undefined;
+  const imgTag = t.poster ? `c_${stableIdHash(t.poster).slice(0, 8)}` : undefined;
+  const runtimeTicks = (isMovie ? 115 : 45) * 60 * 10_000_000;
+  const seasonsSet = new Set(t.episodes.map((e) => e.seasonNumber));
+  const dto: Record<string, unknown> = {
+    Name: t.title,
+    ServerId: serverId,
+    Id: t.id,
+    Type: isMovie ? 'Movie' : 'Series',
+    MediaType: isMovie ? 'Video' : undefined,
+    IsFolder: !isMovie,
+    ProductionYear: yearNum,
+    PremiereDate: yearNum ? `${yearNum}-01-01T00:00:00.0000000Z` : undefined,
+    DateCreated: new Date((t.addedAt || Math.floor(Date.now() / 1000)) * 1000).toISOString(),
+    Overview: t.overview || `${t.category} · ${t.subCategory} · 115 云端原画直连`,
+    Genres: t.genres && t.genres.length > 0 ? t.genres : [t.category],
+    CommunityRating: t.vote > 0 ? Number(t.vote.toFixed(1)) : undefined,
+    ProviderIds: t.tmdbId ? { Tmdb: String(t.tmdbId) } : {},
+    ImageTags: imgTag ? { Primary: imgTag } : {},
+    BackdropImageTags: t.backdrop ? [imgTag || 'bg1'] : [],
+    RunTimeTicks: runtimeTicks,
+    ChildCount: isMovie ? undefined : seasonsSet.size || 1,
+    RecursiveItemCount: isMovie ? undefined : t.episodes.length,
+    Path: t.folderPath,
+    Container: isMovie && primaryEp ? guessContainerFromFile(primaryEp.fileName) : undefined,
+    UserData: buildCloudUserData(state),
+  };
+  if (isMovie && primaryEp) {
+    dto.MediaSources = [buildCloudMediaSource(t.id, primaryEp, t.title)];
+  }
+  return dto;
+}
+
+function buildCloudSeasonDtos(
+  t: CloudMediaTitle,
+  serverId: string
+): Array<Record<string, unknown>> {
+  const bySeason = new Map<number, CloudMediaEpisode[]>();
+  for (const ep of t.episodes) {
+    const arr = bySeason.get(ep.seasonNumber) || [];
+    arr.push(ep);
+    bySeason.set(ep.seasonNumber, arr);
+  }
+  const imgTag = t.poster ? `c_${stableIdHash(t.poster).slice(0, 8)}` : undefined;
+  return Array.from(bySeason.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([sNum, eps]) => ({
+      Name: sNum === 0 ? '特别篇' : `第 ${sNum} 季`,
+      ServerId: serverId,
+      Id: `cs_cloud_season_${t.id}_${sNum}`,
+      Type: 'Season',
+      IsFolder: true,
+      SeriesId: t.id,
+      SeriesName: t.title,
+      ParentId: t.id,
+      IndexNumber: sNum,
+      ChildCount: eps.length,
+      ImageTags: imgTag ? { Primary: imgTag } : {},
+      UserData: {
+        PlaybackPositionTicks: 0,
+        PlayCount: 0,
+        IsFavorite: false,
+        Played: false,
+        UnplayedItemCount: eps.length,
+      },
+    }));
+}
+
+function buildCloudMediaSource(
+  itemId: string,
+  ep: CloudMediaEpisode,
+  displayName: string,
+  token?: string
+): Record<string, unknown> {
+  const container = guessContainerFromFile(ep.fileName);
+  const runtimeTicks = 50 * 60 * 10_000_000;
+  const mediaStreams: Array<Record<string, unknown>> = [
+    {
+      Codec: 'h264',
+      Type: 'Video',
+      Index: 0,
+      IsDefault: true,
+      Width: ep.quality === '4K' ? 3840 : 1920,
+      Height: ep.quality === '4K' ? 2160 : 1080,
+      DisplayTitle: `${ep.quality} 115 原画直连`,
+    },
+    {
+      Codec: 'aac',
+      Type: 'Audio',
+      Index: 1,
+      Channels: 2,
+      IsDefault: true,
+      DisplayTitle: '原始音轨',
+    },
+  ];
+  ep.subtitles.forEach((sub, idx) => {
+    const streamIdx = 2 + idx;
+    const qs = token ? `?api_key=${encodeURIComponent(token)}` : '';
+    mediaStreams.push({
+      Codec: sub.ext,
+      Language: sub.language,
+      DisplayTitle: sub.title,
+      Title: sub.fileName,
+      Type: 'Subtitle',
+      Index: streamIdx,
+      IsExternal: true,
+      IsTextSubtitleStream: sub.ext !== 'sup' && sub.ext !== 'sub',
+      SupportsExternalStream: true,
+      DeliveryMethod: 'External',
+      DeliveryUrl: `/Videos/${encodeURIComponent(itemId)}/${encodeURIComponent(ep.id)}/Subtitles/${streamIdx}/Stream.${encodeURIComponent(sub.ext)}${qs}`,
+    });
+  });
+
+  const qs = token ? `&api_key=${encodeURIComponent(token)}` : '';
+  return {
+    Protocol: 'File',
+    Id: ep.id,
+    Path: ep.relPath || ep.fileName,
+    Type: 'Default',
+    Container: container,
+    Size: ep.sizeBytes || 1_800_000_000,
+    Name: displayName || ep.fileName,
+    IsRemote: false,
+    RunTimeTicks: runtimeTicks,
+    SupportsTranscoding: false,
+    SupportsDirectStream: true,
+    SupportsDirectPlay: true,
+    DirectStreamUrl: `/Videos/${encodeURIComponent(itemId)}/stream.${encodeURIComponent(container)}?static=true&MediaSourceId=${encodeURIComponent(ep.id)}${qs}`,
+    MediaStreams: mediaStreams,
+    DefaultAudioStreamIndex: 1,
+  };
+}
+
+function buildCloudEpisodeDto(
+  t: CloudMediaTitle,
+  ep: CloudMediaEpisode,
+  serverId: string,
+  watchStates: Record<string, StandaloneWatchState>,
+  token?: string
+): Record<string, unknown> {
+  const imgTag = t.poster ? `c_${stableIdHash(t.poster).slice(0, 8)}` : undefined;
+  const runtimeTicks = 45 * 60 * 10_000_000;
+  return {
+    Name: ep.title || `第 ${ep.episodeNumber} 集`,
+    ServerId: serverId,
+    Id: ep.id,
+    Type: 'Episode',
+    MediaType: 'Video',
+    IsFolder: false,
+    SeriesId: t.id,
+    SeriesName: t.title,
+    SeasonId: `cs_cloud_season_${t.id}_${ep.seasonNumber}`,
+    SeasonName: ep.seasonNumber === 0 ? '特别篇' : `第 ${ep.seasonNumber} 季`,
+    ParentIndexNumber: ep.seasonNumber,
+    IndexNumber: ep.episodeNumber,
+    Overview: `${ep.fileName}（${ep.quality} · 115 云端直连）`,
+    RunTimeTicks: runtimeTicks,
+    DateCreated: new Date((ep.addedAt || t.addedAt) * 1000).toISOString(),
+    Container: guessContainerFromFile(ep.fileName),
+    Path: ep.relPath,
+    ImageTags: imgTag ? { Primary: imgTag } : {},
+    MediaSources: [buildCloudMediaSource(ep.id, ep, ep.fileName, token)],
+    UserData: buildCloudUserData(watchStates[ep.id]),
+  };
+}
+
+function findCloudTitleOrEpisode(
+  titles: CloudMediaTitle[],
+  rawId: string
+): { title?: CloudMediaTitle; episode?: CloudMediaEpisode; seasonNumber?: number } {
+  const id = String(rawId || '').trim();
+  if (!id) return {};
+
+  // Check season id: cs_cloud_season_<titleId>_<sNum>
+  if (id.startsWith('cs_cloud_season_')) {
+    const rest = id.slice('cs_cloud_season_'.length);
+    const lastUnder = rest.lastIndexOf('_');
+    if (lastUnder > 0) {
+      const titleId = rest.slice(0, lastUnder);
+      const sNum = Number(rest.slice(lastUnder + 1));
+      const t = titles.find((x) => x.id === titleId);
+      if (t) return { title: t, seasonNumber: sNum };
+    }
+  }
+
+  for (const t of titles) {
+    if (t.id === id) {
+      return { title: t, episode: t.mediaType === 'movie' ? t.episodes[0] : undefined };
+    }
+    for (const ep of t.episodes) {
+      if (ep.id === id) {
+        return { title: t, episode: ep };
+      }
+    }
+  }
+  return {};
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<Record<string, unknown>> {
+  if (req.readableEnded) return {};
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const c of req) {
+    const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+    chunks.push(b);
+    total += b.length;
+    if (total >= maxBytes) break;
+  }
+  try {
+    return (JSON.parse(Buffer.concat(chunks).toString('utf8')) || {}) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function sendCloudViewSvgCover(view: CloudViewDef, res: ServerResponse): void {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${view.palette[0]}"/><stop offset="100%" stop-color="${view.palette[1]}"/></linearGradient></defs><rect width="800" height="450" fill="url(#g)"/><text x="50%" y="46%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="44" font-weight="700">${view.name}</text><text x="50%" y="60%" dominant-baseline="middle" text-anchor="middle" fill="${view.palette[2]}" font-family="sans-serif" font-size="22">CloudSub 115 云端原画直连</text></svg>`;
+  const buf = Buffer.from(svg, 'utf8');
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Content-Length', String(buf.length));
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.end(buf);
+}
+
+/**
+ * Handles all non-virtual Emby API routes when running in Standalone Emby Emulator Mode.
+ * (Virtual `cs_tmdb_*` and `cs_view_*` requests are still handled seamlessly by Emby302ProxyManager
+ * after token validation.)
+ */
+export async function handleStandaloneEmbyRequest(params: {
+  req: IncomingMessage;
+  res: ServerResponse;
+  urlObj: URL;
+  pathname: string;
+  ctx: StandaloneEmbyContext;
+  virtualCatalog?: VirtualLibraryCatalog;
+  onRedirect302?: () => void;
+}): Promise<boolean> {
+  const { req, res, urlObj, pathname, ctx } = params;
+  const method = (req.method || 'GET').toUpperCase();
+  const cleanPath = pathname.replace(/^\/emby(?=\/|$)/i, '') || '/';
+
+  // CORS preflight
+  if (method === 'OPTIONS') {
+    const origin = req.headers.origin;
+    res.statusCode = 204;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, HEAD, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, X-Emby-Authorization, X-Emby-Token, X-MediaBrowser-Token, Range'
+    );
+    res.end();
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. Public Discovery & Authentication Endpoints (No Token Required)
+  // --------------------------------------------------------------------------
+  if (cleanPath === '/' || /^\/web\/?$/i.test(cleanPath)) {
+    const safeName = escapeHtmlBasic(ctx.serverName || 'CloudSub Emby');
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${safeName}</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}main{max-width:460px;padding:32px;border-radius:16px;background:#1e293b;border:1px solid #334155}h1{margin:0 0 8px;font-size:20px}p{margin:8px 0;font-size:14px;color:#94a3b8;line-height:1.6}code{background:#0f172a;padding:2px 6px;border-radius:6px;color:#38bdf8}</style></head><body><main><h1>${safeName}</h1><p>CloudSub 独立内置 Emby 协议服务正在运行（免真 Emby / 免 STRM，115 原画 302 直连）。</p><p>请在 <strong>Infuse / VidHub / SenPlayer / Yamby / Hills</strong> 等 Emby 客户端中添加此服务器地址，使用已设置的用户名与密码登录观看。</p></main></body></html>`;
+    const buf = Buffer.from(html, 'utf8');
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Length', String(buf.length));
+    res.end(buf);
+    return true;
+  }
+
+  if (/^\/system\/ping$/i.test(cleanPath)) {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.end('Emby Server');
+    return true;
+  }
+
+  if (/^\/system\/info\/public$/i.test(cleanPath)) {
+    sendStandaloneJson(
+      req,
+      res,
+      200,
+      {
+        LocalAddress: `http://${req.headers.host || 'localhost'}`,
+        ServerName: ctx.serverName || 'CloudSub Emby',
+        Version: '4.8.10.0',
+        ProductName: 'Emby Server',
+        OperatingSystem: 'Linux',
+        Id: ctx.serverId,
+      },
+      { allowPublicCors: true }
+    );
+    return true;
+  }
+
+  if (/^\/branding\/configuration$/i.test(cleanPath)) {
+    sendStandaloneJson(req, res, 200, { LoginDisclaimer: '', CustomCss: '' }, { allowPublicCors: true });
+    return true;
+  }
+
+  if (/^\/users\/public$/i.test(cleanPath)) {
+    sendStandaloneJson(req, res, 200, [buildUserDto(ctx)], { allowPublicCors: true });
+    return true;
+  }
+
+  if (/^\/users\/authenticatebyname$/i.test(cleanPath) && method === 'POST') {
+    const ip = String(req.socket.remoteAddress || 'unknown');
+    const rl = checkLoginRateLimit(ip);
+    if (!rl.allowed) {
+      sendStandaloneJson(req, res, 429, {
+        error: `登录失败次数过多，请在 ${rl.retryAfterSec || 60} 秒后重试`,
+      });
+      return true;
+    }
+
+    const body = await readJsonBody(req);
+    const reqUser = String(body.Username ?? body.username ?? '').trim();
+    const reqPw = String(body.Pw ?? body.Password ?? body.pw ?? body.password ?? '');
+    const expectedUser = (ctx.username || 'admin').trim();
+
+    const envPw = (ctx.envPasswordOverride || '').trim();
+    const hasConfiguredPw = Boolean(envPw || ctx.passwordHash);
+    if (!hasConfiguredPw) {
+      sendStandaloneJson(req, res, 401, {
+        error: '请先在 CloudSub「系统设置 → Emby」中设置独立服务器登录密码',
+      });
+      return true;
+    }
+
+    let passwordOk = false;
+    if (envPw) {
+      const a = Buffer.from(reqPw, 'utf8');
+      const b = Buffer.from(envPw, 'utf8');
+      passwordOk = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } else {
+      passwordOk = verifyStandalonePassword(reqPw, ctx.passwordHash);
+    }
+
+    if (reqUser.toLowerCase() !== expectedUser.toLowerCase() || !passwordOk) {
+      recordLoginFailure(ip);
+      ctx.onLog?.('WARN', '独立Emby', `客户端登录被拒绝（用户：${reqUser || '空'}，来源：${ip}）`);
+      sendStandaloneJson(req, res, 401, { error: '用户名或密码错误' });
+      return true;
+    }
+
+    clearLoginFailures(ip);
+    const clientInfo = parseClientInfoFromAuthHeader(req);
+    const token = crypto.randomBytes(24).toString('hex');
+    const now = Date.now();
+    const sessions = ctx.getSessions().filter((s) => s.expiresAt > now);
+    sessions.push({
+      token,
+      userId: STANDALONE_ADMIN_USER_ID,
+      username: expectedUser,
+      deviceName: clientInfo.device,
+      clientName: clientInfo.client,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+    });
+    while (sessions.length > MAX_SESSIONS) sessions.shift();
+    ctx.saveSessions(sessions);
+
+    ctx.onLog?.('INFO', '独立Emby', `客户端登录成功：${clientInfo.client} (${clientInfo.device})`);
+    sendStandaloneJson(req, res, 200, {
+      User: buildUserDto(ctx),
+      SessionInfo: {
+        Id: `sess_${token.slice(0, 12)}`,
+        UserId: STANDALONE_ADMIN_USER_ID,
+        UserName: expectedUser,
+        Client: clientInfo.client,
+        DeviceName: clientInfo.device,
+        ServerId: ctx.serverId,
+      },
+      AccessToken: token,
+      ServerId: ctx.serverId,
+    });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. Public-Safe Image Requests (Emby clients often fetch images without token header)
+  // --------------------------------------------------------------------------
+  const imgMatch = cleanPath.match(/^\/items\/([^/?]+)\/images\/([^/?]+)(?:\/\d+)?$/i);
+  if (imgMatch && (method === 'GET' || method === 'HEAD')) {
+    const rawId = decodeURIComponent(imgMatch[1] || '');
+    const imgType = (imgMatch[2] || 'Primary').toLowerCase();
+    const cloudView = CLOUD_LIBRARY_VIEWS.find((v) => v.id === rawId);
+    if (cloudView) {
+      const catTitles = ctx.getCloudTitles().filter((t) => t.category === cloudView.category);
+      const lead = catTitles.find((t) => t.backdrop || t.poster);
+      if (lead && (lead.backdrop || lead.poster)) {
+        await serveOptimizedPosterResponse({
+          rawUrl: imgType === 'backdrop' ? lead.backdrop || lead.poster : lead.poster || lead.backdrop || '',
+          preset: imgType === 'backdrop' ? 'backdrop' : 'poster',
+          deliveryMode: ctx.posterDeliveryMode,
+          allow302: true,
+          req,
+          res,
+        });
+        return true;
+      }
+      sendCloudViewSvgCover(cloudView, res);
+      return true;
+    }
+
+    const found = findCloudTitleOrEpisode(ctx.getCloudTitles(), rawId);
+    if (found.title) {
+      const imgUrl =
+        imgType === 'backdrop'
+          ? found.title.backdrop || found.title.poster
+          : found.title.poster || found.title.backdrop || '';
+      if (imgUrl) {
+        await serveOptimizedPosterResponse({
+          rawUrl: imgUrl,
+          preset: imgType === 'backdrop' ? 'backdrop' : 'thumb',
+          deliveryMode: ctx.posterDeliveryMode,
+          allow302: true,
+          req,
+          res,
+        });
+        return true;
+      }
+      res.statusCode = 404;
+      res.end();
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. Enforce Token Authentication for All Private Library & Playback Routes
+  // --------------------------------------------------------------------------
+  const token = parseEmbyAuthHeaderToken(req, urlObj);
+  if (!isTokenAuthorized(token, ctx)) {
+    sendStandaloneJson(req, res, 401, { error: 'Unauthorized: missing or invalid Emby token' });
+    return true;
+  }
+
+  // Session logout
+  if (/^\/sessions\/logout$/i.test(cleanPath) && method === 'POST') {
+    const remaining = ctx.getSessions().filter((s) => s.token !== token);
+    ctx.saveSessions(remaining);
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+
+  // System Info / Users / DisplayPreferences / Capabilities / BitrateTest
+  if (/^\/system\/info$/i.test(cleanPath)) {
+    sendStandaloneJson(req, res, 200, {
+      ServerName: ctx.serverName || 'CloudSub Emby',
+      Version: '4.8.10.0',
+      ProductName: 'Emby Server',
+      OperatingSystem: 'Linux',
+      Id: ctx.serverId,
+      CanSelfRestart: false,
+      SupportsLibraryMonitor: false,
+      WebSocketPortNumber: Number(urlObj.port || 8095),
+    });
+    return true;
+  }
+
+  if (/^\/users\/[^/?]+$/i.test(cleanPath) && method === 'GET') {
+    sendStandaloneJson(req, res, 200, buildUserDto(ctx));
+    return true;
+  }
+  if (/^\/users$/i.test(cleanPath) && method === 'GET') {
+    sendStandaloneJson(req, res, 200, [buildUserDto(ctx)]);
+    return true;
+  }
+  if (/^\/displaypreferences\/[^/?]+$/i.test(cleanPath)) {
+    if (method === 'POST') {
+      res.statusCode = 204;
+      res.end();
+      return true;
+    }
+    sendStandaloneJson(req, res, 200, {
+      Id: 'usersettings',
+      SortBy: 'SortName',
+      SortOrder: 'Ascending',
+      CustomPrefs: {},
+    });
+    return true;
+  }
+  if (/^\/sessions\/capabilities(?:\/full)?$/i.test(cleanPath) && method === 'POST') {
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  if (/^\/sessions$/i.test(cleanPath) && method === 'GET') {
+    sendStandaloneJson(req, res, 200, []);
+    return true;
+  }
+  if (/^\/playback\/bitratetest$/i.test(cleanPath)) {
+    const size = Math.min(2 * 1024 * 1024, Math.max(1024, Number(urlObj.searchParams.get('Size') || 65536)));
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(size));
+    res.end(Buffer.alloc(size));
+    return true;
+  }
+  if (/^\/(?:localization|plugins|devices|scheduledtasks)/i.test(cleanPath)) {
+    sendStandaloneJson(req, res, 200, []);
+    return true;
+  }
+
+  const cloudTitles = ctx.getCloudTitles();
+  const watchStates = ctx.getWatchStates();
+
+  // --------------------------------------------------------------------------
+  // 4. Views (115 Cloud Library Views + Enabled Virtual Discovery Views)
+  // --------------------------------------------------------------------------
+  if (/^\/users\/[^/?]+\/views$/i.test(cleanPath) && method === 'GET') {
+    const items: Array<Record<string, unknown>> = [];
+    for (const v of CLOUD_LIBRARY_VIEWS) {
+      const cnt = cloudTitles.filter((t) => t.category === v.category).length;
+      if (cnt > 0 || v.category === '电影' || v.category === '剧集') {
+        items.push(buildCloudViewFolderDto(v, ctx.serverId, cnt));
+      }
+    }
+    if (ctx.virtualLibsEnable) {
+      const cat =
+        params.virtualCatalog ||
+        (await getVirtualLibraryCatalogCached({
+          base: ctx.tmdbBase,
+          apiKey: ctx.tmdbApiKey,
+          sourceMode: ctx.virtualSource,
+          fallbackItems: ctx.fallbackRankings,
+          enabledViews: ctx.virtualLibs,
+          maxPerView: ctx.virtualLibSize,
+          refreshHours: ctx.virtualRefreshHours,
+        }));
+      const vCounts: Record<VirtualViewKey, number> = {
+        movie: cat.views.movie.length,
+        tv: cat.views.tv.length,
+        anime: cat.views.anime.length,
+        chinese: cat.views.chinese.length,
+        top_rated: cat.views.top_rated.length,
+        documentary: cat.views.documentary.length,
+        upcoming: cat.views.upcoming.length,
+      };
+      items.push(...buildVirtualViewDtos(ctx.serverId, vCounts, ctx.virtualLibs));
+    }
+    sendStandaloneJson(req, res, 200, { Items: items, TotalRecordCount: items.length });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 5. Continue Watching (`Users/:uid/Items/Resume`)
+  // --------------------------------------------------------------------------
+  if (/^\/users\/[^/?]+\/items\/resume$/i.test(cleanPath) && method === 'GET') {
+    const limit = Math.max(1, Math.min(50, Number(urlObj.searchParams.get('Limit') || 12)));
+    const resumable = Object.values(watchStates)
+      .filter((s) => !s.played && s.positionTicks > 0)
+      .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
+    const items: Array<Record<string, unknown>> = [];
+    for (const st of resumable) {
+      const found = findCloudTitleOrEpisode(cloudTitles, st.itemId);
+      if (found.title && found.episode) {
+        items.push(
+          found.title.mediaType === 'movie'
+            ? buildCloudTitleDto(found.title, ctx.serverId, watchStates)
+            : buildCloudEpisodeDto(found.title, found.episode, ctx.serverId, watchStates, token)
+        );
+      }
+      if (items.length >= limit) break;
+    }
+    sendStandaloneJson(req, res, 200, { Items: items, TotalRecordCount: items.length });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 6. Latest Items (`Users/:uid/Items/Latest`) — returns BARE JSON ARRAY
+  // --------------------------------------------------------------------------
+  if (/^\/users\/[^/?]+\/items\/latest$/i.test(cleanPath) && method === 'GET') {
+    const parentId = (urlObj.searchParams.get('ParentId') || '').trim();
+    const limit = Math.max(1, Math.min(60, Number(urlObj.searchParams.get('Limit') || 20)));
+    const view = CLOUD_LIBRARY_VIEWS.find((v) => v.id === parentId);
+    const list = view
+      ? cloudTitles.filter((t) => t.category === view.category)
+      : cloudTitles;
+    const dtos = list
+      .slice()
+      .sort((a, b) => b.addedAt - a.addedAt)
+      .slice(0, limit)
+      .map((t) => buildCloudTitleDto(t, ctx.serverId, watchStates));
+    sendStandaloneJson(req, res, 200, dtos);
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. Cloud Item Direct Stream / Download (302 -> 115 CDN)
+  // --------------------------------------------------------------------------
+  const streamMatch = cleanPath.match(/^\/videos\/([^/?]+)\/(stream|original|master|main)(?:\.[^/?]+)?$/i);
+  const dlMatch = !streamMatch ? cleanPath.match(/^\/items\/([^/?]+)\/download$/i) : null;
+  if ((streamMatch || dlMatch) && (method === 'GET' || method === 'HEAD')) {
+    const rawId = decodeURIComponent((streamMatch?.[1] || dlMatch?.[1] || '').trim());
+    const found = findCloudTitleOrEpisode(cloudTitles, rawId);
+    if (found.episode && ctx.cookie115.trim()) {
+      const clientUa = sanitizeClientUserAgent(
+        typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+      );
+      const pro = await resolve115ProDirectUrlReal({
+        cookie: ctx.cookie115,
+        pickCode: found.episode.pickCode,
+        userAgent: clientUa,
+        cacheMin: ctx.strmCacheMin,
+      });
+      const resolvedUrl =
+        pro.ok && pro.url
+          ? pro.url
+          : (
+              await resolve115DirectUrlReal({
+                cookie: ctx.cookie115,
+                pickCode: found.episode.pickCode,
+                userAgent: clientUa,
+                cacheMin: ctx.strmCacheMin,
+              })
+            ).url;
+      if (resolvedUrl && isSafeRedirectCdnUrl(resolvedUrl)) {
+        params.onRedirect302?.();
+        res.statusCode = 302;
+        res.setHeader('Location', resolvedUrl);
+        res.setHeader('Cache-Control', 'no-store');
+        res.end();
+        return true;
+      }
+      sendStandaloneJson(req, res, 502, { error: '获取 115 直链失败，请检查 115 Cookie 是否有效' });
+      return true;
+    }
+  }
+
+  // External Subtitle 302 Stream: GET /Videos/:id/:mediaSourceId/Subtitles/:idx/Stream.:ext
+  const subMatch = cleanPath.match(/^\/videos\/([^/?]+)\/([^/?]+)\/subtitles\/(\d+)\/stream\.([a-z0-9]+)$/i);
+  if (subMatch && (method === 'GET' || method === 'HEAD')) {
+    const rawId = decodeURIComponent(subMatch[1] || '');
+    const streamIdx = Number(subMatch[3] || 0);
+    const found = findCloudTitleOrEpisode(cloudTitles, rawId);
+    const sub = found.episode?.subtitles[streamIdx - 2];
+    if (sub && ctx.cookie115.trim()) {
+      const clientUa = sanitizeClientUserAgent(
+        typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+      );
+      const r = await resolve115ProDirectUrlReal({
+        cookie: ctx.cookie115,
+        pickCode: sub.pickCode,
+        userAgent: clientUa,
+        cacheMin: ctx.strmCacheMin,
+      });
+      if (r.ok && r.url && isSafeRedirectCdnUrl(r.url)) {
+        res.statusCode = 302;
+        res.setHeader('Location', r.url);
+        res.setHeader('Cache-Control', 'no-store');
+        res.end();
+        return true;
+      }
+    }
+    res.statusCode = 404;
+    res.end();
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 8. PlaybackInfo for Cloud Items
+  // --------------------------------------------------------------------------
+  const pbMatch = cleanPath.match(/^\/items\/([^/?]+)\/playbackinfo$/i);
+  if (pbMatch) {
+    const rawId = decodeURIComponent(pbMatch[1] || '');
+    const found = findCloudTitleOrEpisode(cloudTitles, rawId);
+    if (found.title && found.episode) {
+      sendStandaloneJson(req, res, 200, {
+        MediaSources: [buildCloudMediaSource(rawId, found.episode, found.episode.fileName, token)],
+        PlaySessionId: `cs_cplay_${Date.now().toString(36)}`,
+      });
+      return true;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 9. Seasons / Episodes / NextUp for Cloud Series
+  // --------------------------------------------------------------------------
+  const seasonsMatch = cleanPath.match(/^\/shows\/([^/?]+)\/seasons$/i);
+  if (seasonsMatch && method === 'GET') {
+    const rawId = decodeURIComponent(seasonsMatch[1] || '');
+    const found = findCloudTitleOrEpisode(cloudTitles, rawId);
+    if (found.title) {
+      const seasons = buildCloudSeasonDtos(found.title, ctx.serverId);
+      sendStandaloneJson(req, res, 200, { Items: seasons, TotalRecordCount: seasons.length });
+      return true;
+    }
+  }
+
+  const epsMatch = cleanPath.match(/^\/shows\/([^/?]+)\/episodes$/i);
+  if (epsMatch && method === 'GET') {
+    const rawId = decodeURIComponent(epsMatch[1] || '');
+    const found = findCloudTitleOrEpisode(cloudTitles, rawId);
+    if (found.title) {
+      const seasonParam = urlObj.searchParams.get('Season');
+      const seasonIdParam = urlObj.searchParams.get('SeasonId') || '';
+      let filterSeason: number | null = null;
+      if (seasonParam !== null && seasonParam !== '') filterSeason = Number(seasonParam);
+      else if (seasonIdParam.startsWith('cs_cloud_season_')) {
+        const idx = seasonIdParam.lastIndexOf('_');
+        if (idx > 0) filterSeason = Number(seasonIdParam.slice(idx + 1));
+      }
+      const eps = found.title.episodes
+        .filter((e) => filterSeason === null || e.seasonNumber === filterSeason)
+        .map((e) => buildCloudEpisodeDto(found.title!, e, ctx.serverId, watchStates, token));
+      sendStandaloneJson(req, res, 200, { Items: eps, TotalRecordCount: eps.length });
+      return true;
+    }
+  }
+
+  if (/^\/shows\/nextup$/i.test(cleanPath) && method === 'GET') {
+    const seriesId = (urlObj.searchParams.get('SeriesId') || '').trim();
+    const limit = Math.max(1, Math.min(30, Number(urlObj.searchParams.get('Limit') || 12)));
+    const pool = seriesId ? cloudTitles.filter((t) => t.id === seriesId) : cloudTitles.filter((t) => t.mediaType === 'tv');
+    const items: Array<Record<string, unknown>> = [];
+    for (const t of pool) {
+      const nextEp = t.episodes.find((ep) => !watchStates[ep.id]?.played) || t.episodes[0];
+      if (nextEp) items.push(buildCloudEpisodeDto(t, nextEp, ctx.serverId, watchStates, token));
+      if (items.length >= limit) break;
+    }
+    sendStandaloneJson(req, res, 200, { Items: items, TotalRecordCount: items.length });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 10. Search Hints (Cloud 115 Library + Virtual Discovery)
+  // --------------------------------------------------------------------------
+  if (/^\/search\/hints$/i.test(cleanPath) && method === 'GET') {
+    const kw = (urlObj.searchParams.get('SearchTerm') || '').trim();
+    const limit = Math.max(1, Math.min(50, Number(urlObj.searchParams.get('Limit') || 24)));
+    const hints: Array<Record<string, unknown>> = [];
+    const existingDtos: Array<Record<string, unknown>> = [];
+
+    if (kw) {
+      const kwLower = kw.toLowerCase();
+      for (const t of cloudTitles) {
+        if (t.title.toLowerCase().includes(kwLower) || t.folderPath.toLowerCase().includes(kwLower)) {
+          existingDtos.push({ Name: t.title, ProductionYear: Number(t.year) || undefined, ProviderIds: t.tmdbId ? { Tmdb: String(t.tmdbId) } : {} });
+          hints.push({
+            ItemId: t.id,
+            Id: t.id,
+            Name: t.title,
+            Type: t.mediaType === 'movie' ? 'Movie' : 'Series',
+            ProductionYear: /^\d{4}$/.test(t.year) ? Number(t.year) : undefined,
+            PrimaryImageTag: t.poster ? `c_${stableIdHash(t.poster).slice(0, 8)}` : undefined,
+            MediaType: t.mediaType === 'movie' ? 'Video' : undefined,
+            RunTimeTicks: (t.mediaType === 'movie' ? 115 : 45) * 60 * 10_000_000,
+          });
+        }
+      }
+
+      if (kw.length >= 2) {
+        const vResults = await searchTmdbForVirtualCached({
+          base: ctx.tmdbBase,
+          apiKey: ctx.tmdbApiKey,
+          kw,
+          kind: 'multi',
+        });
+        const fresh = filterNewVirtualCandidates({
+          tmdbItems: vResults,
+          existingEmbyItems: existingDtos,
+          limit: Math.max(4, limit - hints.length),
+        });
+        for (const v of fresh) {
+          hints.push(buildEmbySearchHintDto(v, ctx.serverId, Boolean(ctx.isSubscribed?.(v.tmdb_id, v.media_type))));
+        }
+      }
+    }
+
+    const finalHints = hints.slice(0, limit);
+    sendStandaloneJson(req, res, 200, { SearchHints: finalHints, TotalRecordCount: finalHints.length });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 11. Single Item Detail & Items List Query
+  // --------------------------------------------------------------------------
+  const detailMatch = cleanPath.match(/^\/users\/[^/?]+\/items\/([^/?]+)$/i);
+  if (detailMatch && method === 'GET') {
+    const rawId = decodeURIComponent(detailMatch[1] || '');
+    const view = CLOUD_LIBRARY_VIEWS.find((v) => v.id === rawId);
+    if (view) {
+      const cnt = cloudTitles.filter((t) => t.category === view.category).length;
+      sendStandaloneJson(req, res, 200, buildCloudViewFolderDto(view, ctx.serverId, cnt));
+      return true;
+    }
+    const found = findCloudTitleOrEpisode(cloudTitles, rawId);
+    if (found.title) {
+      if (found.seasonNumber !== undefined) {
+        const seasons = buildCloudSeasonDtos(found.title, ctx.serverId);
+        const s = seasons.find((x) => x.IndexNumber === found.seasonNumber);
+        if (s) {
+          sendStandaloneJson(req, res, 200, s);
+          return true;
+        }
+      }
+      if (found.episode && found.title.mediaType === 'tv' && rawId === found.episode.id) {
+        sendStandaloneJson(req, res, 200, buildCloudEpisodeDto(found.title, found.episode, ctx.serverId, watchStates, token));
+        return true;
+      }
+      sendStandaloneJson(req, res, 200, buildCloudTitleDto(found.title, ctx.serverId, watchStates));
+      return true;
+    }
+  }
+
+  if (/^\/(?:users\/[^/?]+\/)?items$/i.test(cleanPath) && method === 'GET') {
+    const parentId = (urlObj.searchParams.get('ParentId') || '').trim();
+    const idsParam = (urlObj.searchParams.get('Ids') || '').trim();
+    const includeTypes = (urlObj.searchParams.get('IncludeItemTypes') || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const searchTerm = (urlObj.searchParams.get('SearchTerm') || '').trim().toLowerCase();
+    const isFav = urlObj.searchParams.get('IsFavorite') === 'true';
+    const genreFilter = (urlObj.searchParams.get('Genres') || '').trim().toLowerCase();
+    const yearsFilter = (urlObj.searchParams.get('Years') || '').trim();
+    const sortBy = (urlObj.searchParams.get('SortBy') || '').toLowerCase();
+    const asc = (urlObj.searchParams.get('SortOrder') || 'Descending').toLowerCase() === 'ascending';
+    const startIndex = Math.max(0, Number(urlObj.searchParams.get('StartIndex') || 0));
+    const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('Limit') || 60)));
+
+    if (idsParam) {
+      const ids = idsParam.split(',').map((s) => s.trim()).filter(Boolean);
+      const out: Array<Record<string, unknown>> = [];
+      for (const id of ids) {
+        const found = findCloudTitleOrEpisode(cloudTitles, id);
+        if (found.title) {
+          if (found.episode && found.title.mediaType === 'tv' && id === found.episode.id) {
+            out.push(buildCloudEpisodeDto(found.title, found.episode, ctx.serverId, watchStates, token));
+          } else {
+            out.push(buildCloudTitleDto(found.title, ctx.serverId, watchStates));
+          }
+        }
+      }
+      sendStandaloneJson(req, res, 200, { Items: out, TotalRecordCount: out.length });
+      return true;
+    }
+
+    let list = [...cloudTitles];
+    const view = CLOUD_LIBRARY_VIEWS.find((v) => v.id === parentId);
+    if (view) {
+      list = list.filter((t) => t.category === view.category);
+    } else if (parentId) {
+      // Check if ParentId is a Series or Season
+      const found = findCloudTitleOrEpisode(cloudTitles, parentId);
+      if (found.title && found.title.mediaType === 'tv') {
+        if (found.seasonNumber !== undefined) {
+          const eps = found.title.episodes
+            .filter((e) => e.seasonNumber === found.seasonNumber)
+            .map((e) => buildCloudEpisodeDto(found.title!, e, ctx.serverId, watchStates, token));
+          sendStandaloneJson(req, res, 200, { Items: eps, TotalRecordCount: eps.length });
+          return true;
+        }
+        const seasons = buildCloudSeasonDtos(found.title, ctx.serverId);
+        sendStandaloneJson(req, res, 200, { Items: seasons, TotalRecordCount: seasons.length });
+        return true;
+      }
+    }
+
+    if (includeTypes.length > 0) {
+      list = list.filter((t) => {
+        const embyType = t.mediaType === 'movie' ? 'movie' : 'series';
+        return includeTypes.includes(embyType);
+      });
+    }
+    if (searchTerm) {
+      list = list.filter(
+        (t) =>
+          t.title.toLowerCase().includes(searchTerm) ||
+          t.folderPath.toLowerCase().includes(searchTerm)
+      );
+    }
+    if (isFav) {
+      list = list.filter((t) => Boolean(watchStates[t.id]?.isFavorite));
+    }
+    if (genreFilter) {
+      const wanted = genreFilter.split(/[|,]/).map((s) => s.trim()).filter(Boolean);
+      list = list.filter((t) => t.genres.some((g) => wanted.includes(g.toLowerCase())));
+    }
+    if (yearsFilter) {
+      const yrs = new Set(yearsFilter.split(',').map((s) => s.trim()));
+      list = list.filter((t) => t.year && yrs.has(t.year));
+    }
+
+    if (sortBy.includes('sortname') || sortBy.includes('name')) {
+      list.sort((a, b) =>
+        asc ? a.title.localeCompare(b.title, 'zh-CN') : b.title.localeCompare(a.title, 'zh-CN')
+      );
+    } else if (sortBy.includes('communityrating')) {
+      list.sort((a, b) => (asc ? a.vote - b.vote : b.vote - a.vote));
+    } else if (sortBy.includes('productionyear') || sortBy.includes('premieredate')) {
+      list.sort((a, b) => (asc ? (Number(a.year) || 0) - (Number(b.year) || 0) : (Number(b.year) || 0) - (Number(a.year) || 0)));
+    } else {
+      list.sort((a, b) => (asc ? a.addedAt - b.addedAt : b.addedAt - a.addedAt));
+    }
+
+    const total = list.length;
+    const sliced = list.slice(startIndex, startIndex + limit).map((t) => buildCloudTitleDto(t, ctx.serverId, watchStates));
+    sendStandaloneJson(req, res, 200, { Items: sliced, TotalRecordCount: total });
+    return true;
+  }
+
+  // Genres & Years for Cloud Views
+  if (/^\/genres$/i.test(cleanPath) && method === 'GET') {
+    const parentId = (urlObj.searchParams.get('ParentId') || '').trim();
+    const view = CLOUD_LIBRARY_VIEWS.find((v) => v.id === parentId);
+    const pool = view ? cloudTitles.filter((t) => t.category === view.category) : cloudTitles;
+    const counts = new Map<string, number>();
+    for (const t of pool) {
+      for (const g of t.genres || []) counts.set(g, (counts.get(g) || 0) + 1);
+    }
+    const items = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, count], idx) => ({
+        Name: name,
+        Id: `cs_cgenre_${idx + 1}_${encodeURIComponent(name)}`,
+        ServerId: ctx.serverId,
+        Type: 'Genre',
+        ChildCount: count,
+      }));
+    sendStandaloneJson(req, res, 200, { Items: items, TotalRecordCount: items.length });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // 12. Watch Progress, Played & Favorite Mutations (Persisted in SQLite)
+  // --------------------------------------------------------------------------
+  const playEvtMatch = cleanPath.match(/^\/sessions\/playing(?:\/(progress|stopped))?$/i);
+  if (playEvtMatch && method === 'POST') {
+    const body = await readJsonBody(req);
+    const itemId = String(body.ItemId || (body.Item as { Id?: string } | undefined)?.Id || '').trim();
+    const posTicks = Math.max(0, Number(body.PositionTicks || 0));
+    const runtimeTicks = Math.max(
+      0,
+      Number(body.RunTimeTicks || (body.Item as { RunTimeTicks?: number } | undefined)?.RunTimeTicks || 0)
+    );
+    if (itemId) {
+      const isComplete = runtimeTicks > 0 && posTicks / runtimeTicks >= 0.9;
+      const prev = watchStates[itemId];
+      ctx.saveWatchState(itemId, {
+        positionTicks: isComplete ? 0 : posTicks,
+        runtimeTicks: runtimeTicks || prev?.runtimeTicks || 0,
+        played: isComplete ? true : Boolean(prev?.played),
+        playCount: isComplete ? (prev?.playCount || 0) + 1 : prev?.playCount || 0,
+        lastPlayedAt: Math.floor(Date.now() / 1000),
+      });
+    }
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+
+  const playedMatch = cleanPath.match(/^\/users\/[^/?]+\/playeditems\/([^/?]+)$/i);
+  if (playedMatch && (method === 'POST' || method === 'DELETE')) {
+    const itemId = decodeURIComponent(playedMatch[1] || '');
+    const wantPlayed = method === 'POST';
+    const updated = ctx.saveWatchState(itemId, {
+      played: wantPlayed,
+      positionTicks: wantPlayed ? 0 : watchStates[itemId]?.positionTicks || 0,
+      playCount: wantPlayed ? Math.max(1, (watchStates[itemId]?.playCount || 0) + 1) : 0,
+      lastPlayedAt: Math.floor(Date.now() / 1000),
+    });
+    sendStandaloneJson(req, res, 200, buildCloudUserData(updated));
+    return true;
+  }
+
+  const favMatch = cleanPath.match(/^\/users\/[^/?]+\/favoriteitems\/([^/?]+)$/i);
+  if (favMatch && (method === 'POST' || method === 'DELETE')) {
+    const itemId = decodeURIComponent(favMatch[1] || '');
+    const wantFav = method === 'POST';
+    const updated = ctx.saveWatchState(itemId, { isFavorite: wantFav });
+    sendStandaloneJson(req, res, 200, buildCloudUserData(updated));
+    return true;
+  }
+
+  // Aux endpoints (Similar, ThemeMedia, Intros, SpecialFeatures, LocalTrailers, Ancestors)
+  if (
+    /^\/(?:users\/[^/?]+\/)?items\/[^/?]+\/(similar|thememedia|themesongs|themevideos|specialfeatures|intros|localtrailers|criticreviews|ancestors)$/i.test(
+      cleanPath
+    )
+  ) {
+    if (cleanPath.toLowerCase().endsWith('/thememedia')) {
+      sendStandaloneJson(req, res, 200, {
+        ThemeVideosResult: { Items: [], TotalRecordCount: 0 },
+        ThemeSongsResult: { Items: [], TotalRecordCount: 0 },
+        SoundtrackSongsResult: { Items: [], TotalRecordCount: 0 },
+      });
+      return true;
+    }
+    if (cleanPath.toLowerCase().endsWith('/ancestors')) {
+      sendStandaloneJson(req, res, 200, []);
+      return true;
+    }
+    sendStandaloneJson(req, res, 200, { Items: [], TotalRecordCount: 0 });
+    return true;
+  }
+
+  // Graceful fallback for unimplemented optional Emby client probes
+  sendStandaloneJson(req, res, 200, { Items: [], TotalRecordCount: 0 });
+  return true;
+}

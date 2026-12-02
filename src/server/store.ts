@@ -7,8 +7,10 @@ import type {
   CategoryDirConfig,
   CloudDirItem,
   CloudKind,
+  CloudMediaTitle,
   DiagnosticCheckItem,
   DiscoveredSeriesCandidate,
+  EmbyServerMode,
   FoundRecord,
   IngestedItem,
   InstantIngestTask,
@@ -26,8 +28,10 @@ import type {
   MediaType,
   PanSouItem,
   PendingItem,
+  PosterDeliveryMode,
   RankingItem,
   SafeConfig,
+  StandaloneWatchState,
   SubSource,
   Subscription,
   SuspectCandidateSample,
@@ -37,6 +41,11 @@ import type {
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
+import {
+  scan115CloudLibraryReal,
+  upsertCloudLibraryEntry,
+  type StandaloneSessionRecord,
+} from './embyStandalone.ts';
 import {
   apply115LibraryRectifyReal,
   archive115StagingReal,
@@ -121,6 +130,7 @@ interface InternalSecrets {
   ali_refresh_token: string;
   ext_tokens: string[];
   strm_secret: string;
+  emby_standalone_password_hash: string;
 }
 
 export interface InternalConfig {
@@ -143,8 +153,12 @@ export interface InternalConfig {
   emby_truth: boolean;
   emby_auto_refresh: boolean;
   emby_url: string;
+  emby_server_mode: EmbyServerMode;
   emby_proxy_enable: boolean;
   emby_proxy_port: number;
+  emby_standalone_server_name: string;
+  emby_standalone_username: string;
+  poster_delivery_mode: PosterDeliveryMode;
   instant_enable: boolean;
   instant_search_prefix: string;
   instant_search_delay_sec: number;
@@ -320,6 +334,11 @@ export class CloudSubStore {
   private rectifyCancelRequested = false;
   private virtualPlayInFlight = new Map<string, Promise<VirtualPlayOutcome>>();
   private promotingVirtualKeys = new Set<string>();
+  private standaloneServerIdCache = '';
+  private standaloneCloudTitlesCache: CloudMediaTitle[] | null = null;
+  private standaloneWatchStatesCache: Record<string, StandaloneWatchState> | null = null;
+  private standaloneSessionsCache: StandaloneSessionRecord[] | null = null;
+  private standaloneLastScanAt = 0;
 
   constructor() {
     const t = nowSec();
@@ -339,6 +358,7 @@ export class CloudSubStore {
       ali_refresh_token: '',
       ext_tokens: envExtTokens,
       strm_secret: process.env.CLOUDSUB_STRM_SECRET || crypto.randomBytes(24).toString('hex'),
+      emby_standalone_password_hash: '',
     };
 
     const defaultStrmDir = process.env.CLOUDSUB_STRM_DIR || path.join(path.dirname(this.db.dbPath), 'strm');
@@ -369,8 +389,12 @@ export class CloudSubStore {
       emby_truth: true,
       emby_auto_refresh: true,
       emby_url: process.env.EMBY_URL || '',
+      emby_server_mode: 'proxy',
       emby_proxy_enable: envProxyPort > 0,
       emby_proxy_port: envProxyPort > 0 ? envProxyPort : 8095,
+      emby_standalone_server_name: 'CloudSub Emby',
+      emby_standalone_username: 'admin',
+      poster_delivery_mode: 'smart_302',
       instant_enable: true,
       instant_search_prefix: '@',
       instant_search_delay_sec: 5,
@@ -1705,6 +1729,9 @@ export class CloudSubStore {
       has_ali: Boolean(this.secrets.ali_refresh_token),
       has_tmdb_key: Boolean(this.secrets.tmdb_api_key),
       has_emby_key: Boolean(this.secrets.emby_api_key),
+      has_emby_standalone_password: Boolean(
+        this.secrets.emby_standalone_password_hash || (process.env.CLOUDSUB_EMBY_PASSWORD || '').trim()
+      ),
       has_llm_key: Boolean(this.secrets.llm_api_key),
       has_wecom_secret: Boolean(this.secrets.wecom_secret),
       ext_token_count: this.secrets.ext_tokens.length,
@@ -1712,6 +1739,180 @@ export class CloudSubStore {
       strm_count: countStrmFiles(this.cfg.strm_dir, [this.cfg.instant_temp_subdir || '_temp']),
       emby_proxy_status: embyProxyManager.getStatus(),
       web_auth_enabled: Boolean((process.env.CLOUDSUB_WEB_PASSWORD || '').trim()),
+    };
+  }
+
+  getStandaloneServerId(): string {
+    if (this.standaloneServerIdCache) return this.standaloneServerIdCache;
+    const saved = this.db.getKv<string>('standalone_emby_server_id');
+    if (typeof saved === 'string' && /^[a-f0-9]{16,64}$/i.test(saved)) {
+      this.standaloneServerIdCache = saved;
+      return saved;
+    }
+    const created = crypto.randomBytes(16).toString('hex');
+    this.standaloneServerIdCache = created;
+    this.db.setKv('standalone_emby_server_id', created);
+    return created;
+  }
+
+  getStandaloneCloudTitles(): CloudMediaTitle[] {
+    if (this.standaloneCloudTitlesCache) return this.standaloneCloudTitlesCache;
+    const saved = this.db.getKv<CloudMediaTitle[]>('standalone_cloud_library');
+    this.standaloneCloudTitlesCache = Array.isArray(saved) ? saved : [];
+    const lastScan = this.db.getKv<number>('standalone_cloud_last_scan_at');
+    if (typeof lastScan === 'number' && Number.isFinite(lastScan)) {
+      this.standaloneLastScanAt = lastScan;
+    }
+    return this.standaloneCloudTitlesCache;
+  }
+
+  saveStandaloneCloudTitles(titles: CloudMediaTitle[]): void {
+    this.standaloneCloudTitlesCache = titles;
+    this.db.setKv('standalone_cloud_library', titles);
+  }
+
+  getStandaloneWatchStates(): Record<string, StandaloneWatchState> {
+    if (this.standaloneWatchStatesCache) return this.standaloneWatchStatesCache;
+    const saved = this.db.getKv<Record<string, StandaloneWatchState>>('standalone_watch_states');
+    this.standaloneWatchStatesCache = saved && typeof saved === 'object' ? saved : {};
+    return this.standaloneWatchStatesCache;
+  }
+
+  saveStandaloneWatchState(itemId: string, patch: Partial<StandaloneWatchState>): StandaloneWatchState {
+    const map = this.getStandaloneWatchStates();
+    const prev: StandaloneWatchState = map[itemId] || {
+      itemId,
+      positionTicks: 0,
+      runtimeTicks: 0,
+      played: false,
+      playCount: 0,
+      isFavorite: false,
+      lastPlayedAt: 0,
+    };
+    const next: StandaloneWatchState = {
+      ...prev,
+      ...patch,
+      itemId,
+    };
+    map[itemId] = next;
+    this.standaloneWatchStatesCache = map;
+    this.db.setKv('standalone_watch_states', map);
+    return next;
+  }
+
+  getStandaloneSessions(): StandaloneSessionRecord[] {
+    if (this.standaloneSessionsCache) return this.standaloneSessionsCache;
+    const saved = this.db.getKv<StandaloneSessionRecord[]>('standalone_emby_sessions');
+    this.standaloneSessionsCache = Array.isArray(saved) ? saved : [];
+    return this.standaloneSessionsCache;
+  }
+
+  saveStandaloneSessions(sessions: StandaloneSessionRecord[]): void {
+    this.standaloneSessionsCache = sessions;
+    this.db.setKv('standalone_emby_sessions', sessions);
+  }
+
+  getStandaloneStatusSummary(): {
+    serverId: string;
+    titleCount: number;
+    episodeCount: number;
+    sessionCount: number;
+    watchStateCount: number;
+    lastScanAt: number;
+  } {
+    const titles = this.getStandaloneCloudTitles();
+    const now = Date.now();
+    const sessions = this.getStandaloneSessions().filter((s) => s.expiresAt > now);
+    const watchStates = this.getStandaloneWatchStates();
+    let episodeCount = 0;
+    for (const t of titles) episodeCount += t.episodes.length;
+    return {
+      serverId: this.getStandaloneServerId(),
+      titleCount: titles.length,
+      episodeCount,
+      sessionCount: sessions.length,
+      watchStateCount: Object.keys(watchStates).length,
+      lastScanAt: this.standaloneLastScanAt,
+    };
+  }
+
+  recordStandaloneArchivedFiles(params: {
+    title: string;
+    year: string;
+    tmdbId?: number;
+    mediaType: MediaType;
+    category: MediaCategory;
+    subCategory?: string;
+    poster?: string;
+    overview?: string;
+    genres?: string[];
+    folderPath: string;
+    files: Array<{
+      pickCode: string;
+      fid?: string;
+      fileName: string;
+      relPath?: string;
+      sizeBytes?: number;
+    }>;
+  }): void {
+    if (!params.files.length) return;
+    const current = this.getStandaloneCloudTitles();
+    const updated = upsertCloudLibraryEntry(current, {
+      ...params,
+      subCategory: params.subCategory || '',
+    });
+    this.saveStandaloneCloudTitles(updated);
+  }
+
+  async scanStandaloneCloudLibrary(): Promise<{
+    ok: boolean;
+    titleCount: number;
+    episodeCount: number;
+    totalFiles: number;
+    msg: string;
+  }> {
+    if (!this.secrets.cookie115.trim()) {
+      return {
+        ok: false,
+        titleCount: 0,
+        episodeCount: 0,
+        totalFiles: 0,
+        msg: '请先在「网盘与分类路径」中登录 115 网盘后再扫描云端片库',
+      };
+    }
+    const rootCid = (this.cfg.library_root_cid || '0').trim() || '0';
+    const res = await scan115CloudLibraryReal({
+      cookie115: this.secrets.cookie115,
+      rootCid,
+      categoryDirs: this.cfg.category_dirs,
+      subs: this.subs,
+      rankings: this.rankings,
+      existingTitles: this.getStandaloneCloudTitles(),
+    });
+    if (!res.ok) {
+      this.addLog('WARN', '独立Emby', `115 云端片库扫描失败：${res.msg || '未知错误'}`);
+      return {
+        ok: false,
+        titleCount: this.getStandaloneCloudTitles().length,
+        episodeCount: 0,
+        totalFiles: 0,
+        msg: res.msg || '扫描失败',
+      };
+    }
+    this.saveStandaloneCloudTitles(res.titles);
+    this.standaloneLastScanAt = nowSec();
+    this.db.setKv('standalone_cloud_last_scan_at', this.standaloneLastScanAt);
+    let episodeCount = 0;
+    for (const t of res.titles) episodeCount += t.episodes.length;
+    const msg = `115 云端片库索引完成：共收录 ${res.titles.length} 部影视（${episodeCount} 个视频文件，免 STRM 直连播放）`;
+    this.addLog('INFO', '独立Emby', msg);
+    this.persist();
+    return {
+      ok: true,
+      titleCount: res.titles.length,
+      episodeCount,
+      totalFiles: res.totalFiles,
+      msg,
     };
   }
 
@@ -2660,6 +2861,35 @@ export class CloudSubStore {
             dir: this.cfg.strm_dir,
             baseUrl: this.cfg.strm_base_url,
             secret: this.secrets.strm_secret,
+          },
+          onVideosReady: ({ archivePath, videos }) => {
+            if (!videos.length) return;
+            const cat: MediaCategory =
+              sub?.category_override ||
+              (genres.some((g) => /纪录|documentary/i.test(g))
+                ? '纪录片'
+                : genres.some((g) => /动画|动漫|animation/i.test(g))
+                  ? '动漫'
+                  : mediaType === 'movie'
+                    ? '电影'
+                    : '剧集');
+            this.recordStandaloneArchivedFiles({
+              title: params.subTitle,
+              year,
+              tmdbId: tmdbId || undefined,
+              mediaType,
+              category: cat,
+              poster: sub?.poster || rank?.poster || '',
+              overview: sub?.overview || rank?.overview || '',
+              genres,
+              folderPath: archivePath || params.subTitle,
+              files: videos.map((v) => ({
+                pickCode: v.pickCode,
+                fid: v.fid,
+                fileName: v.finalName,
+                relPath: v.seasonDir ? `${archivePath}/${v.seasonDir}/${v.finalName}` : `${archivePath}/${v.finalName}`,
+              })),
+            });
           },
         });
         if (!realRes.ok) {
@@ -3911,6 +4141,34 @@ export class CloudSubStore {
                 if (!streamSignaled) {
                   emitStreamIfMatched(videos[0].pickCode, videos[0].finalName, videos[0].seasonDir, true);
                 }
+              }
+
+              // Auto-index into Standalone 115 Cloud Library when archiving formally
+              if (videos.length > 0 && !opts?.trialOnly) {
+                const cat: MediaCategory = genres.some((g) => /纪录|documentary/i.test(g))
+                  ? '纪录片'
+                  : genres.some((g) => /动画|动漫|animation/i.test(g))
+                    ? '动漫'
+                    : mediaType === 'movie'
+                      ? '电影'
+                      : '剧集';
+                this.recordStandaloneArchivedFiles({
+                  title,
+                  year,
+                  tmdbId: tmdbId || undefined,
+                  mediaType,
+                  category: cat,
+                  poster,
+                  overview,
+                  genres,
+                  folderPath: archivePath || showDirName,
+                  files: videos.map((v) => ({
+                    pickCode: v.pickCode,
+                    fid: v.fid,
+                    fileName: v.finalName,
+                    relPath: v.seasonDir ? `${archivePath}/${v.seasonDir}/${v.finalName}` : `${archivePath}/${v.finalName}`,
+                  })),
+                });
               }
 
               const safeShowDir = sanitizeFsSegment(showDirName);
@@ -6352,6 +6610,12 @@ export class CloudSubStore {
       ) {
         this.cfg.instant_virtual_source = incomingCfg.instant_virtual_source;
       }
+      if (incomingCfg.emby_server_mode === 'proxy' || incomingCfg.emby_server_mode === 'standalone') {
+        this.cfg.emby_server_mode = incomingCfg.emby_server_mode;
+      }
+      if (incomingCfg.poster_delivery_mode === 'smart_302' || incomingCfg.poster_delivery_mode === 'proxy_cache') {
+        this.cfg.poster_delivery_mode = incomingCfg.poster_delivery_mode;
+      }
 
       const strKeys = [
         'cdir_cid',
@@ -6361,6 +6625,8 @@ export class CloudSubStore {
         'ali_parent_id',
         'ali_path',
         'emby_url',
+        'emby_standalone_server_name',
+        'emby_standalone_username',
         'instant_search_prefix',
         'instant_temp_subdir',
         'strm_dir',

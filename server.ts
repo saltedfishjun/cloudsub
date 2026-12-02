@@ -32,6 +32,7 @@ import {
   verifyShareLinkAliveReal,
 } from './src/server/drivers.ts';
 import { embyProxyManager } from './src/server/embyProxy.ts';
+import { hashStandalonePassword } from './src/server/embyStandalone.ts';
 import {
   fetchTmdbRichDetailCached,
   getVirtualLibraryCatalogStatus,
@@ -41,13 +42,17 @@ import {
 } from './src/server/embyVirtual.ts';
 import {
   clearExternalRankingsCache,
-  fetchAllowlistedPosterImage,
   fetchUnifiedRankingsPage,
   isSyntheticExternalId,
   resolveExternalToTmdb,
   searchDomesticExternal,
   wrapPosterForWebProxy,
 } from './src/server/externalRankings.ts';
+import {
+  clearPosterCache,
+  getPosterCacheStats,
+  serveOptimizedPosterResponse,
+} from './src/server/posterCache.ts';
 import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
@@ -464,7 +469,7 @@ async function startServer() {
 
   const prepareForWebRanking = (item: RankingItem): RankingItem => ({
     ...item,
-    poster: wrapPosterForWebProxy(item.poster),
+    poster: wrapPosterForWebProxy(item.poster, store.cfg.poster_delivery_mode),
   });
 
   app.get('/api/rankings', async (req, res) => {
@@ -580,7 +585,7 @@ async function startServer() {
           media_type: ref.media_type,
           title: (sub?.official || ref.title || '').trim() || `TMDB #${ref.tmdb_id}`,
           year: ref.year,
-          poster: wrapPosterForWebProxy(ref.poster),
+          poster: wrapPosterForWebProxy(ref.poster, store.cfg.poster_delivery_mode),
           vote: 8.5,
           popularity: 75,
           overview: sub?.overview || `Emby 媒体库已收录条目（归档目录：${lib?.library_path || '—'}）。`,
@@ -750,7 +755,7 @@ async function startServer() {
       media_type,
       title,
       year,
-      poster: wrapPosterForWebProxy(poster),
+      poster: wrapPosterForWebProxy(poster, store.cfg.poster_delivery_mode),
       overview,
       alias,
       genres: Array.isArray(req.body?.genres) && req.body.genres.length > 0 ? req.body.genres : undefined,
@@ -1080,7 +1085,7 @@ async function startServer() {
     }
   });
 
-  // Strictly allowlisted poster image proxy (TMDB + configured mirror + Douban CDN + Bangumi CDN)
+  // Strictly allowlisted poster image proxy with persistent disk cache + ETag / 304
   app.get('/api/emby/poster-proxy', async (req, res) => {
     const rawUrl = String(req.query.url || '').trim();
     if (!rawUrl) {
@@ -1094,7 +1099,7 @@ async function startServer() {
         const relPath = extractTmdbImageRelPathSafe(parsed.pathname);
         const sizeMatch = parsed.pathname.match(/^\/t\/p\/([A-Za-z0-9_]+)\//);
         if (relPath) {
-          rewrittenUrl = buildTmdbImageUrl(sizeMatch?.[1] || 'w500', relPath);
+          rewrittenUrl = buildTmdbImageUrl(sizeMatch?.[1] || 'w342', relPath);
         }
       }
     } catch {
@@ -1102,14 +1107,33 @@ async function startServer() {
       return;
     }
 
-    const fetched = await fetchAllowlistedPosterImage(rewrittenUrl);
-    if (!fetched.ok || !fetched.data) {
-      res.status(fetched.status || 502).end();
-      return;
-    }
-    res.setHeader('Content-Type', fetched.contentType || 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.send(fetched.data);
+    const rawPreset = String(req.query.preset || 'thumb').trim().toLowerCase();
+    const preset: 'thumb' | 'poster' | 'backdrop' =
+      rawPreset === 'backdrop' ? 'backdrop' : rawPreset === 'poster' ? 'poster' : 'thumb';
+
+    await serveOptimizedPosterResponse({
+      rawUrl: rewrittenUrl,
+      preset,
+      deliveryMode: 'proxy_cache',
+      allow302: false,
+      req,
+      res,
+    });
+  });
+
+  app.get('/api/poster-cache/stats', (_req, res) => {
+    res.json({ ok: true, stats: getPosterCacheStats() });
+  });
+
+  app.post('/api/poster-cache/clear', (_req, res) => {
+    const cleared = clearPosterCache();
+    store.addLog(
+      'INFO',
+      '海报缓存',
+      `已清空本地海报磁盘缓存（共释放 ${cleared.removedFiles} 张，${Math.round((cleared.freedBytes / 1024 / 1024) * 10) / 10} MB）`
+    );
+    store.persist();
+    res.json({ ok: true, ...cleared, stats: getPosterCacheStats() });
   });
 
   app.get('/api/emby/covers/views', async (req, res) => {
@@ -1741,6 +1765,39 @@ async function startServer() {
       port: Number(store.cfg.emby_proxy_port || 8095),
       mainPort: PORT,
       getContext: () => ({
+        serverMode: store.cfg.emby_server_mode === 'standalone' ? 'standalone' : 'proxy',
+        posterDeliveryMode: store.cfg.poster_delivery_mode === 'proxy_cache' ? 'proxy_cache' : 'smart_302',
+        standalone: {
+          serverId: store.getStandaloneServerId(),
+          serverName: store.cfg.emby_standalone_server_name || 'CloudSub Emby',
+          username: store.cfg.emby_standalone_username || 'admin',
+          passwordHash: store.secrets.emby_standalone_password_hash || '',
+          envPasswordOverride: (process.env.CLOUDSUB_EMBY_PASSWORD || '').trim() || undefined,
+          apiKey: store.secrets.emby_api_key || '',
+          cookie115: store.secrets.cookie115,
+          strmCacheMin: store.cfg.strm_cache_min,
+          posterDeliveryMode: store.cfg.poster_delivery_mode === 'proxy_cache' ? 'proxy_cache' : 'smart_302',
+          virtualLibsEnable: Boolean(store.cfg.instant_virtual_libs_enable),
+          virtualSource: store.cfg.instant_virtual_source || 'douban',
+          virtualLibs: normalizeVirtualViewKeys(store.cfg.instant_virtual_libs),
+          virtualLibSize: Math.max(60, Math.min(300, Number(store.cfg.instant_virtual_lib_size || 200))),
+          virtualRefreshHours: Math.max(1, Math.min(72, Number(store.cfg.instant_virtual_refresh_hours || 6))),
+          tmdbBase: store.cfg.tmdb_base,
+          tmdbApiKey: store.secrets.tmdb_api_key,
+          fallbackRankings: store.rankings,
+          getCloudTitles: () => store.getStandaloneCloudTitles(),
+          getWatchStates: () => store.getStandaloneWatchStates(),
+          saveWatchState: (itemId, patch) => store.saveStandaloneWatchState(itemId, patch),
+          getSessions: () => store.getStandaloneSessions(),
+          saveSessions: (sessions) => store.saveStandaloneSessions(sessions),
+          isSubscribed: (tmdbId, mediaType) =>
+            store.subs.some((s) => s.tmdb_id === tmdbId && s.media_type === mediaType),
+          getSubscriptionInfo: (tmdbId, mediaType) => {
+            const found = store.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType);
+            return { subscribed: Boolean(found), subSource: found?.sub_source };
+          },
+          onLog: (level, stage, msg) => store.addLog(level, stage, msg),
+        },
         embyUrl: store.cfg.emby_url,
         embyApiKey: store.secrets.emby_api_key,
         cookie115: store.secrets.cookie115,
@@ -1791,7 +1848,29 @@ async function startServer() {
   app.head('/api/strm/hls', handleStrmHls);
 
   app.get('/api/emby-proxy/status', (_req, res) => {
-    res.json({ ok: true, status: embyProxyManager.getStatus() });
+    res.json({
+      ok: true,
+      status: embyProxyManager.getStatus(),
+      standalone: store.getStandaloneStatusSummary(),
+      poster_cache: getPosterCacheStats(),
+    });
+  });
+
+  app.get('/api/emby/standalone/status', (_req, res) => {
+    res.json({
+      ok: true,
+      mode: store.cfg.emby_server_mode,
+      proxy_status: embyProxyManager.getStatus(),
+      standalone: store.getStandaloneStatusSummary(),
+    });
+  });
+
+  app.post('/api/emby/standalone/scan-115', async (_req, res) => {
+    const r = await store.scanStandaloneCloudLibrary();
+    res.json({
+      ...r,
+      standalone: store.getStandaloneStatusSummary(),
+    });
   });
 
   app.get('/api/instant/tasks', (_req, res) => {
@@ -2489,6 +2568,23 @@ async function startServer() {
     ) {
       store.cfg.instant_virtual_source = body.instant_virtual_source;
     }
+    if (body.emby_server_mode === 'proxy' || body.emby_server_mode === 'standalone') {
+      store.cfg.emby_server_mode = body.emby_server_mode;
+    }
+    if (body.poster_delivery_mode === 'smart_302' || body.poster_delivery_mode === 'proxy_cache') {
+      store.cfg.poster_delivery_mode = body.poster_delivery_mode;
+    }
+    if (typeof body.emby_standalone_server_name === 'string' && body.emby_standalone_server_name.trim()) {
+      store.cfg.emby_standalone_server_name = body.emby_standalone_server_name.trim().slice(0, 60);
+    }
+    if (typeof body.emby_standalone_username === 'string' && body.emby_standalone_username.trim()) {
+      const uname = body.emby_standalone_username.trim();
+      if (!/^[A-Za-z0-9._-]{2,32}$/.test(uname)) {
+        res.status(400).json({ ok: false, msg: '独立 Emby 用户名需为 2-32 位字母、数字或 ._- 字符' });
+        return;
+      }
+      store.cfg.emby_standalone_username = uname;
+    }
 
     if (typeof body.checkin_115_at === 'string' && body.checkin_115_at.trim() !== '') {
       const hm = body.checkin_115_at.trim();
@@ -2615,6 +2711,16 @@ async function startServer() {
     }
     if (typeof body.emby_api_key === 'string' && body.emby_api_key.trim()) {
       store.secrets.emby_api_key = body.emby_api_key.trim();
+    }
+    if (typeof body.emby_standalone_password === 'string' && body.emby_standalone_password.trim()) {
+      const rawPwd = body.emby_standalone_password.trim();
+      if (rawPwd.length < 4 || rawPwd.length > 128) {
+        res.status(400).json({ ok: false, msg: '独立 Emby 登录密码长度需在 4-128 位之间' });
+        return;
+      }
+      store.secrets.emby_standalone_password_hash = hashStandalonePassword(rawPwd);
+      // Invalidate old sessions when password changes
+      store.saveStandaloneSessions([]);
     }
     if (typeof body.llm_api_key === 'string' && body.llm_api_key.trim()) {
       store.secrets.llm_api_key = body.llm_api_key.trim();

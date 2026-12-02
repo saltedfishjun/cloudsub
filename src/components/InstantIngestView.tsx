@@ -429,7 +429,7 @@ export function InstantIngestView({
 
         <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-slate-100 pt-3.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           <span>
-            反代监听：
+            {cfg.emby_server_mode === 'standalone' ? '独立 Emby 端口：' : '反代监听：'}
             <strong
               className={
                 proxyStatus?.listening
@@ -437,7 +437,11 @@ export function InstantIngestView({
                   : 'text-amber-600 dark:text-amber-400'
               }
             >
-              {proxyStatus?.listening ? `已开启 :${proxyStatus.port}` : '未开启（仅面板/API可用）'}
+              {proxyStatus?.listening
+                ? cfg.emby_server_mode === 'standalone'
+                  ? `独立运行 :${proxyStatus.port}（免 STRM）`
+                  : `已开启 :${proxyStatus.port}`
+                : '未开启（仅面板/API可用）'}
             </strong>
           </span>
           <span aria-hidden="true">·</span>
@@ -446,6 +450,13 @@ export function InstantIngestView({
             <strong className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
               {virtualLibsEnable ? `${selectedLibs.length} 个` : '已关闭'}
               {catalogStatus?.cached && virtualLibsEnable ? `（共缓存 ${totalCachedItems} 部）` : ''}
+            </strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            海报分发：
+            <strong className="text-slate-800 dark:text-slate-200">
+              {cfg.poster_delivery_mode === 'proxy_cache' ? '磁盘缓存中转' : '智能 302 直连'}
             </strong>
           </span>
           <span aria-hidden="true">·</span>
@@ -460,14 +471,14 @@ export function InstantIngestView({
         {!proxyStatus?.listening && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
             <span>
-              如需在 Emby 首页展示虚拟片库并使用试看转正与 ❤️ 收藏订阅，请先启用 Emby 302 反代端口。
+              如需在 Emby 客户端展示虚拟片库、独立直连 115 云端片库并使用试看转正与 ❤️ 收藏订阅，请先启用 Emby 服务端口。
             </span>
             <button
               type="button"
               onClick={onGoToEmbyProxySettings}
               className="font-medium underline underline-offset-2 hover:opacity-80 whitespace-nowrap"
             >
-              去开启反代端口
+              去配置 Emby 端口
             </button>
           </div>
         )}
