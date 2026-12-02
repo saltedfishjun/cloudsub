@@ -11,6 +11,7 @@ let lastCheckinAttemptAt = 0;
 let lastAiReviewAt = 0;
 let lastDailyAttemptAt = 0;
 let lastStrmSyncAt = 0;
+let lastCloudScanAt = 0;
 let lastInstantCleanupAt = 0;
 
 function getShanghaiNow(): { ymd: string; hm: string } {
@@ -58,9 +59,13 @@ export async function runScheduledTick(): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
 
   try {
-    // 1. Periodic Emby Library Sync
+    // 1. Periodic Emby Library Sync (external Emby in proxy/standalone; skipped in pure_standalone where cloud_scan is truth)
+    const isPureStandalone = store.cfg.emby_server_mode === 'pure_standalone';
+    const isStandaloneAny =
+      store.cfg.emby_server_mode === 'standalone' || isPureStandalone;
     const embyInterval = Math.max(5, store.cfg.job_emby_sync_min || 30) * 60;
     if (
+      !isPureStandalone &&
       store.cfg.emby_url &&
       store.secrets.emby_api_key &&
       now - lastEmbySyncAt >= embyInterval
@@ -73,6 +78,35 @@ export async function runScheduledTick(): Promise<void> {
           job.last_run_at = now;
           job.last_status = syncRes.live ? 'ok' : 'warn';
           job.last_summary = syncRes.msg;
+        }
+        store.persist();
+      });
+    }
+
+    // 1b. Periodic 115 Cloud Library Scan + Low-Frequency Metadata Auto-Enrichment (standalone & pure_standalone)
+    const cloudScanInterval = Math.max(1, store.cfg.job_cloud_scan_hours || 6) * 3600;
+    if (
+      isStandaloneAny &&
+      store.secrets.cookie115.trim() &&
+      now - lastCloudScanAt >= cloudScanInterval
+    ) {
+      lastCloudScanAt = now;
+      await runStep('115 云端片库巡检与补刮', async () => {
+        const scanRes = await store.scanStandaloneCloudLibrary();
+        let enrichNote = '';
+        if (scanRes.ok && store.cfg.cloud_auto_enrich) {
+          const enr = await store.enrichStandaloneCloudTitles(10);
+          if (enr.enriched > 0) {
+            enrichNote = `；补刮 ${enr.enriched} 部海报/简介`;
+          }
+        }
+        const job = store.jobs.find((j) => j.key === 'cloud_scan');
+        if (job) {
+          job.enabled = true;
+          job.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
+          job.last_run_at = now;
+          job.last_status = scanRes.ok ? 'ok' : 'warn';
+          job.last_summary = `${scanRes.msg}${enrichNote}`;
         }
         store.persist();
       });
@@ -230,9 +264,14 @@ export async function runScheduledTick(): Promise<void> {
       });
     }
 
-    // 7. Periodic STRM Library Full Sync (independent configurable interval in hours)
+    // 7. Periodic STRM Library Full Sync (skipped in pure_standalone mode)
     const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
-    if (store.cfg.strm_enable && store.secrets.cookie115.trim() && now - lastStrmSyncAt >= strmInterval) {
+    if (
+      !isPureStandalone &&
+      store.cfg.strm_enable &&
+      store.secrets.cookie115.trim() &&
+      now - lastStrmSyncAt >= strmInterval
+    ) {
       lastStrmSyncAt = now;
       await runStep('STRM 全量对账同步', async () => {
         const strmRes = await store.syncStrmLibraryReal();

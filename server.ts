@@ -44,6 +44,7 @@ import {
   clearExternalRankingsCache,
   fetchUnifiedRankingsPage,
   isSyntheticExternalId,
+  normalizeCompareTitle,
   resolveExternalToTmdb,
   searchDomesticExternal,
   wrapPosterForWebProxy,
@@ -70,10 +71,13 @@ import {
   rewrite115M3u8ToProxy,
   sanitizeClientUserAgent,
   sanitizeFsSegment,
+  signHlsTargetUrl,
+  signPickCode,
   UA_115_PLAY,
   verifyHlsTargetUrl,
   verifyPickCodeSig,
 } from './src/server/strm.ts';
+import { convertSubtitleToWebVtt } from './src/server/subtitleVtt.ts';
 import {
   buildTmdbImageUrl,
   extractTmdbImageRelPathSafe,
@@ -1765,7 +1769,12 @@ async function startServer() {
       port: Number(store.cfg.emby_proxy_port || 8095),
       mainPort: PORT,
       getContext: () => ({
-        serverMode: store.cfg.emby_server_mode === 'standalone' ? 'standalone' : 'proxy',
+        serverMode:
+          store.cfg.emby_server_mode === 'pure_standalone'
+            ? 'pure_standalone'
+            : store.cfg.emby_server_mode === 'standalone'
+              ? 'standalone'
+              : 'proxy',
         posterDeliveryMode: store.cfg.poster_delivery_mode === 'proxy_cache' ? 'proxy_cache' : 'smart_302',
         standalone: {
           serverId: store.getStandaloneServerId(),
@@ -1870,6 +1879,399 @@ async function startServer() {
     res.json({
       ...r,
       standalone: store.getStandaloneStatusSummary(),
+    });
+  });
+
+  app.post('/api/emby/standalone/enrich', async (req, res) => {
+    const limit = Math.max(1, Math.min(30, Number((req.body as { limit?: number })?.limit || 12)));
+    const r = await store.enrichStandaloneCloudTitles(limit);
+    res.json({
+      ...r,
+      standalone: store.getStandaloneStatusSummary(),
+    });
+  });
+
+  app.get('/api/emby/standalone/sessions', (_req, res) => {
+    res.json({
+      ok: true,
+      sessions: store.listStandaloneSessionsSafe(),
+    });
+  });
+
+  app.post('/api/emby/standalone/sessions/revoke', (req, res) => {
+    const sessionId = String((req.body as { session_id?: string })?.session_id || '').trim();
+    const r = store.revokeStandaloneSession(sessionId);
+    res.status(r.ok ? 200 : 404).json({
+      ...r,
+      sessions: store.listStandaloneSessionsSafe(),
+    });
+  });
+
+  // ============================================================================
+  // Web Cinema Direct Playback, Subtitle WebVTT Proxy & External Player Launcher
+  // ============================================================================
+  const buildExternalBaseOrigin = (req: express.Request): string => {
+    const cfgPub = (store.cfg.public_url || '').trim().replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(cfgPub)) return cfgPub;
+    const cfgStrm = (store.cfg.strm_base_url || '').trim().replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(cfgStrm) && !cfgStrm.includes('127.0.0.1')) return cfgStrm;
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
+    return `${proto}://${host}`;
+  };
+
+  app.get('/api/web-play/context', (req, res) => {
+    const cloudId = String(req.query.cloud_id || '').trim();
+    const tmdbId = Number(req.query.tmdb_id || 0);
+    const mediaType = String(req.query.media_type || '') === 'movie' ? 'movie' : String(req.query.media_type || '') === 'tv' ? 'tv' : '';
+    const rawTitle = String(req.query.title || '').trim();
+    const rawYear = String(req.query.year || '').trim();
+    const normQuery = normalizeCompareTitle(rawTitle);
+
+    const cloudTitles = store.getStandaloneCloudTitles();
+    const watchStates = store.getStandaloneWatchStates();
+    const secret = store.secrets.strm_secret;
+
+    let matched = cloudId ? cloudTitles.find((t) => t.id === cloudId) : undefined;
+    if (!matched && tmdbId > 0) {
+      matched = cloudTitles.find(
+        (t) => t.tmdbId === tmdbId && (!mediaType || t.mediaType === mediaType)
+      );
+    }
+    if (!matched && normQuery) {
+      matched = cloudTitles.find(
+        (t) =>
+          (!mediaType || t.mediaType === mediaType) &&
+          (normalizeCompareTitle(t.title) === normQuery ||
+            (t.aliases || []).some((a) => normalizeCompareTitle(a) === normQuery))
+      );
+    }
+
+    const deliveryMode = store.cfg.poster_delivery_mode === 'proxy_cache' ? 'proxy_cache' : 'smart_302';
+    const has115Cookie = Boolean(store.secrets.cookie115.trim());
+
+    if (matched) {
+      const episodes = matched.episodes.map((ep) => {
+        const stateKey = matched!.mediaType === 'movie' ? matched!.id : ep.id;
+        const st = watchStates[stateKey] || watchStates[ep.id];
+        const positionSec = st ? Math.floor((st.positionTicks || 0) / 10_000_000) : 0;
+        const runtimeSec = st ? Math.floor((st.runtimeTicks || 0) / 10_000_000) : 0;
+        const subs = (ep.subtitles || [])
+          .filter((s) => s.ext !== 'sup' && s.ext !== 'sub')
+          .map((s) => {
+            const sig = signPickCode(s.pickCode, secret);
+            return {
+              pickCode: s.pickCode,
+              fileName: s.fileName,
+              ext: s.ext,
+              language: s.language,
+              title: s.title,
+              vttUrl: `/api/web-play/subtitle?pc=${encodeURIComponent(s.pickCode)}&sign=${encodeURIComponent(sig)}&ext=${encodeURIComponent(s.ext)}`,
+            };
+          });
+        const versions =
+          ep.versions && ep.versions.length > 0
+            ? ep.versions.map((v) => ({
+                pickCode: v.pickCode,
+                fileName: v.fileName,
+                quality: v.quality,
+                sizeBytes: v.sizeBytes,
+              }))
+            : [
+                {
+                  pickCode: ep.pickCode,
+                  fileName: ep.fileName,
+                  quality: ep.quality,
+                  sizeBytes: ep.sizeBytes,
+                },
+              ];
+        return {
+          id: stateKey,
+          pickCode: ep.pickCode,
+          seasonNumber: ep.seasonNumber,
+          episodeNumber: ep.episodeNumber,
+          title: ep.title,
+          fileName: ep.fileName,
+          quality: ep.quality,
+          sizeBytes: ep.sizeBytes,
+          positionSec,
+          runtimeSec,
+          played: Boolean(st?.played),
+          subtitles: subs,
+          versions,
+        };
+      });
+
+      // Pick best episode to resume (most recently played unfinished, or first unplayed, or first)
+      let resumeEp = episodes[0];
+      let latestPlayedAt = 0;
+      for (const ep of episodes) {
+        const st = watchStates[ep.id];
+        if (st && !st.played && st.positionTicks > 0 && st.lastPlayedAt > latestPlayedAt) {
+          latestPlayedAt = st.lastPlayedAt;
+          resumeEp = ep;
+        }
+      }
+      if (latestPlayedAt === 0) {
+        const firstUnplayed = episodes.find((e) => !e.played);
+        if (firstUnplayed) resumeEp = firstUnplayed;
+      }
+
+      res.json({
+        ok: true,
+        found: true,
+        source: 'cloud_library',
+        titleId: matched.id,
+        title: matched.title,
+        year: matched.year,
+        mediaType: matched.mediaType,
+        poster: matched.poster ? wrapPosterForWebProxy(matched.poster, deliveryMode) : '',
+        backdrop: matched.backdrop ? wrapPosterForWebProxy(matched.backdrop, deliveryMode) : '',
+        overview: matched.overview,
+        tmdbId: matched.tmdbId,
+        episodes,
+        resumeEpisodeId: resumeEp?.id,
+        resumePositionSec: resumeEp?.positionSec || 0,
+        canTrialPlay: false,
+        has115Cookie,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      found: false,
+      source: 'none',
+      title: rawTitle || (tmdbId ? `TMDB #${tmdbId}` : '未知影片'),
+      year: rawYear,
+      mediaType: mediaType || 'movie',
+      poster: '',
+      tmdbId: tmdbId > 0 ? tmdbId : undefined,
+      episodes: [],
+      canTrialPlay: Boolean(has115Cookie && store.cfg.pansou_url.trim() && tmdbId > 0),
+      has115Cookie,
+    });
+  });
+
+  app.post('/api/web-play/stream', async (req, res) => {
+    const body = (req.body || {}) as { pick_code?: string; quality?: string };
+    const pickCode = String(body.pick_code || '').trim();
+    if (!pickCode) {
+      res.status(400).json({ ok: false, error: '缺少 pick_code 参数' });
+      return;
+    }
+    if (!store.secrets.cookie115.trim()) {
+      res.status(400).json({ ok: false, error: '尚未登录 115 网盘，无法解析播放地址' });
+      return;
+    }
+
+    // Security check: only allow pickCodes indexed in Cloud Library or active instant-ingest tasks
+    const authz = store.findAuthorizedPlayPickCode(pickCode);
+    if (!authz.allowed || authz.kind === 'subtitle') {
+      res.status(403).json({ ok: false, error: '该文件不在当前 115 片库索引或即时点播任务中，拒绝访问' });
+      return;
+    }
+
+    const secret = store.secrets.strm_secret;
+    const pcSig = signPickCode(pickCode, secret);
+    const origin = buildExternalBaseOrigin(req);
+    const directPlayUrl = `${origin}/api/strm/play?pc=${encodeURIComponent(pickCode)}&sign=${encodeURIComponent(pcSig)}`;
+
+    const externalPlayers = {
+      infuse: `infuse://x-callback-url/play?url=${encodeURIComponent(directPlayUrl)}`,
+      iina: `iina://weblink?url=${encodeURIComponent(directPlayUrl)}`,
+      potplayer: `potplayer://${directPlayUrl}`,
+      vlc: `vlc://${directPlayUrl}`,
+      mpv: `mpv://${directPlayUrl}`,
+    };
+
+    const hlsInfo = await resolve115VideoPlayReal({
+      cookie: store.secrets.cookie115,
+      pickCode,
+      cacheMin: store.cfg.strm_cache_min,
+    });
+
+    const wrapSignedHls = (rawHlsUrl: string): string => {
+      if (!rawHlsUrl || !isAllowed115HlsHost(rawHlsUrl)) return '';
+      const tsign = signHlsTargetUrl(pickCode, rawHlsUrl, secret);
+      return `/api/strm/hls?pc=${encodeURIComponent(pickCode)}&sign=${encodeURIComponent(pcSig)}&target=${encodeURIComponent(rawHlsUrl)}&tsign=${encodeURIComponent(tsign)}`;
+    };
+
+    const defLabels: Record<string, string> = {
+      '100': '原画转码',
+      '5': '4K 超清',
+      '4': '1080P 蓝光',
+      '3': '720P 超清',
+      '2': '标清',
+      '1': '流畅',
+    };
+
+    const qualities: Array<{ key: string; label: string; url: string }> = [];
+    if (hlsInfo.ok && hlsInfo.definitions) {
+      const sortedKeys = Object.keys(hlsInfo.definitions).sort((a, b) => Number(b) - Number(a));
+      for (const k of sortedKeys) {
+        const signed = wrapSignedHls(hlsInfo.definitions[k]);
+        if (signed) {
+          qualities.push({ key: k, label: defLabels[k] || `清晰度 ${k}`, url: signed });
+        }
+      }
+    }
+
+    let primaryHlsUrl = '';
+    if (body.quality && qualities.length > 0) {
+      primaryHlsUrl = qualities.find((q) => q.key === body.quality)?.url || '';
+    }
+    if (!primaryHlsUrl && hlsInfo.ok && hlsInfo.videoUrl) {
+      primaryHlsUrl = wrapSignedHls(hlsInfo.videoUrl);
+    }
+    if (!primaryHlsUrl && qualities.length > 0) {
+      primaryHlsUrl = qualities[0].url;
+    }
+
+    res.json({
+      ok: true,
+      pickCode,
+      fileName: hlsInfo.fileName || authz.fileName || '',
+      fileSize: hlsInfo.fileSize || authz.sizeBytes || 0,
+      hlsUrl: primaryHlsUrl || undefined,
+      qualities,
+      directPlayUrl,
+      externalPlayers,
+      notTranscoded: Boolean(hlsInfo.notTranscoded || (!primaryHlsUrl && !hlsInfo.ok)),
+      error: !primaryHlsUrl ? hlsInfo.error || '115 云端转码流暂不可用，可使用本地播放器原画直连' : undefined,
+    });
+  });
+
+  app.get('/api/web-play/subtitle', async (req, res) => {
+    const pc = String(req.query.pc || '').trim();
+    const sig = String(req.query.sign || '').trim();
+    const ext = String(req.query.ext || 'srt').trim().toLowerCase();
+    if (!pc || !sig || !verifyPickCodeSig(pc, sig, store.secrets.strm_secret)) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+    const authz = store.findAuthorizedPlayPickCode(pc);
+    if (!authz.allowed || authz.kind !== 'subtitle') {
+      res.status(403).send('Forbidden subtitle');
+      return;
+    }
+    if (!store.secrets.cookie115.trim()) {
+      res.status(503).send('115 not configured');
+      return;
+    }
+    try {
+      const r = await resolve115ProDirectUrlReal({
+        cookie: store.secrets.cookie115,
+        pickCode: pc,
+        userAgent: UA_115_PLAY,
+        cacheMin: store.cfg.strm_cache_min,
+      });
+      const subUrl =
+        r.ok && r.url
+          ? r.url
+          : (
+              await resolve115DirectUrlReal({
+                cookie: store.secrets.cookie115,
+                pickCode: pc,
+                userAgent: UA_115_PLAY,
+                cacheMin: store.cfg.strm_cache_min,
+              })
+            ).url;
+      if (!subUrl || !isSafeRedirectCdnUrl(subUrl)) {
+        res.status(502).send('Failed to resolve subtitle');
+        return;
+      }
+      const upstream = await fetch(subUrl, {
+        headers: { 'User-Agent': UA_115_PLAY },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!upstream.ok) {
+        res.status(502).send('Upstream subtitle error');
+        return;
+      }
+      const len = Number(upstream.headers.get('content-length') || 0);
+      if (len > 5 * 1024 * 1024) {
+        res.status(413).send('Subtitle too large');
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length > 5 * 1024 * 1024) {
+        res.status(413).send('Subtitle too large');
+        return;
+      }
+      const vtt = convertSubtitleToWebVtt(buf.toString('utf8'), ext);
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(vtt);
+    } catch {
+      res.status(502).send('Subtitle conversion failed');
+    }
+  });
+
+  app.post('/api/web-play/progress', (req, res) => {
+    const body = (req.body || {}) as {
+      item_id?: string;
+      position_sec?: number;
+      runtime_sec?: number;
+      played?: boolean;
+    };
+    const itemId = String(body.item_id || '').trim();
+    if (!itemId || itemId.length > 120) {
+      res.status(400).json({ ok: false, error: '无效的 item_id' });
+      return;
+    }
+    const posSec = Math.max(0, Number(body.position_sec || 0));
+    const rtSec = Math.max(0, Number(body.runtime_sec || 0));
+    const posTicks = Math.round(posSec * 10_000_000);
+    const rtTicks = Math.round(rtSec * 10_000_000);
+    const isComplete = body.played === true || (rtTicks > 0 && posTicks / rtTicks >= 0.9);
+    const prev = store.getStandaloneWatchStates()[itemId];
+    const saved = store.saveStandaloneWatchState(itemId, {
+      positionTicks: isComplete ? 0 : posTicks,
+      runtimeTicks: rtTicks || prev?.runtimeTicks || 0,
+      played: isComplete ? true : body.played === false ? false : Boolean(prev?.played),
+      playCount: isComplete ? (prev?.playCount || 0) + 1 : prev?.playCount || 0,
+      lastPlayedAt: Math.floor(Date.now() / 1000),
+    });
+    res.json({ ok: true, state: saved });
+  });
+
+  app.post('/api/web-play/trial', async (req, res) => {
+    const body = (req.body || {}) as {
+      tmdb_id?: number;
+      media_type?: 'movie' | 'tv';
+      season?: number;
+      episode?: number;
+    };
+    const tmdbId = Number(body.tmdb_id || 0);
+    const mediaType = body.media_type === 'tv' ? 'tv' : 'movie';
+    if (!tmdbId) {
+      res.status(400).json({ ok: false, msg: '缺少影片 TMDB / 豆瓣 ID' });
+      return;
+    }
+    const outcome = await store.resolveVirtualEmbyPlayReal({
+      mediaType,
+      tmdbId,
+      season: body.season ? Number(body.season) : undefined,
+      episode: body.episode ? Number(body.episode) : undefined,
+    });
+    if (outcome.outcome === 'stream' && outcome.pickCode) {
+      const trialItemId = `cs_tmdb_${mediaType}_${tmdbId}${body.season ? `_s${body.season}` : ''}${body.episode ? `_e${body.episode}` : ''}`;
+      store.registerAuthorizedTempPickCode(outcome.pickCode, outcome.fileName || '', trialItemId);
+      res.json({
+        ok: true,
+        status: 'ready',
+        itemId: trialItemId,
+        pickCode: outcome.pickCode,
+        fileName: outcome.fileName || '',
+        msg: outcome.message,
+      });
+      return;
+    }
+    res.json({
+      ok: false,
+      status: outcome.outcome,
+      msg: outcome.message || '未找到可用网盘片源，已按规则处理',
     });
   });
 
@@ -2498,6 +2900,7 @@ async function startServer() {
       'job_clean_empty_min',
       'job_emby_sync_min',
       'job_strm_sync_hours',
+      'job_cloud_scan_hours',
       'job_ai_review_min',
       'job_lookback_min',
     ] as const;
@@ -2531,6 +2934,10 @@ async function startServer() {
       1,
       Math.min(72, Math.round(Number(store.cfg.instant_virtual_refresh_hours || 6)))
     );
+    store.cfg.job_cloud_scan_hours = Math.max(
+      1,
+      Math.min(168, Math.round(Number(store.cfg.job_cloud_scan_hours || 6)))
+    );
 
     const boolFields = [
       'auto_transfer',
@@ -2548,6 +2955,7 @@ async function startServer() {
       'strm_prune_orphans',
       'strm_sync_subtitles',
       'strm_delete_cloud_on_missing',
+      'cloud_auto_enrich',
       'upgrade_delete_old',
       'checkin_115_enable',
       'jobs_enable',
@@ -2568,8 +2976,15 @@ async function startServer() {
     ) {
       store.cfg.instant_virtual_source = body.instant_virtual_source;
     }
-    if (body.emby_server_mode === 'proxy' || body.emby_server_mode === 'standalone') {
+    if (
+      body.emby_server_mode === 'proxy' ||
+      body.emby_server_mode === 'standalone' ||
+      body.emby_server_mode === 'pure_standalone'
+    ) {
       store.cfg.emby_server_mode = body.emby_server_mode;
+      if (body.emby_server_mode === 'pure_standalone' && store.getStandaloneCloudTitles().length > 0) {
+        store.syncCloudLibraryAsTruthSource();
+      }
     }
     if (body.poster_delivery_mode === 'smart_302' || body.poster_delivery_mode === 'proxy_cache') {
       store.cfg.poster_delivery_mode = body.poster_delivery_mode;
@@ -2602,8 +3017,14 @@ async function startServer() {
     }
     const strmJob = store.jobs.find((j) => j.key === 'strm_sync');
     if (strmJob) {
-      strmJob.enabled = Boolean(store.cfg.strm_enable);
+      strmJob.enabled = Boolean(store.cfg.strm_enable) && store.cfg.emby_server_mode !== 'pure_standalone';
       strmJob.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
+    }
+    const cloudScanJob = store.jobs.find((j) => j.key === 'cloud_scan');
+    if (cloudScanJob) {
+      cloudScanJob.enabled =
+        store.cfg.emby_server_mode === 'standalone' || store.cfg.emby_server_mode === 'pure_standalone';
+      cloudScanJob.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
     }
     const instantCleanJob = store.jobs.find((j) => j.key === 'instant_cleanup');
     if (instantCleanJob) {

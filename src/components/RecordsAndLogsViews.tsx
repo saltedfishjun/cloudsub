@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, Palette, RefreshCw, ScanSearch, Search, Sparkles } from 'lucide-react';
+import { ExternalLink, Palette, Play, RefreshCw, ScanSearch, Search, Sparkles } from 'lucide-react';
 import { apiRequest, formatDateTime, formatRelative, formatTime, isSafeHttpHref } from '../lib/api';
 import type {
   FoundRecord,
@@ -14,6 +14,7 @@ import type {
 import { EmbyCoverStudioView } from './EmbyCoverStudioView';
 import { LibraryRectifyPanel } from './LibraryRectifyPanel';
 import { PosterArtwork } from './PosterArtwork';
+import type { WebPlayTarget } from './WebPlayerModal';
 
 interface FoundViewProps {
   subs: Subscription[];
@@ -216,6 +217,7 @@ interface EmbyLibraryViewProps {
     year: string;
     poster?: string;
   }) => void;
+  onPlayMedia?: (target: WebPlayTarget) => void;
   onSyncLibrary: () => Promise<void>;
   onRefreshEmby: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
@@ -225,6 +227,7 @@ export function EmbyLibraryView({
   subs,
   ingestedItems,
   onOpenDetail,
+  onPlayMedia,
   onSyncLibrary,
   onRefreshEmby,
   onToast,
@@ -578,8 +581,32 @@ export function EmbyLibraryView({
                           <span className="text-slate-400">未订阅（点击管理）</span>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap dark:text-slate-400">
-                        {formatRelative(item.updated_at)}
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-2">
+                          {onPlayMedia && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPlayMedia({
+                                  cloudId: item.id.startsWith('cs_cloud_') ? item.id : undefined,
+                                  tmdbId: item.tmdb_id || undefined,
+                                  mediaType: item.media_type,
+                                  title: item.title,
+                                  year: item.year,
+                                  poster: item.poster,
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 whitespace-nowrap shrink-0 dark:border-sky-800/60 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-900/60"
+                            >
+                              <Play className="h-3 w-3" />
+                              播放
+                            </button>
+                          )}
+                          <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                            {formatRelative(item.updated_at)}
+                          </span>
+                        </div>
                       </td>
                     </tr>
                   );

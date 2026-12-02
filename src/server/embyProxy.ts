@@ -73,6 +73,11 @@ import {
   resolvePickCodeFromEmbyMediaPath,
   sanitizeClientUserAgent,
 } from './strm.ts';
+import { hasFuzzyMinimumQuery } from './fuzzySearch.ts';
+
+export function isStandaloneEmbyMode(mode?: EmbyServerMode): boolean {
+  return mode === 'standalone' || mode === 'pure_standalone';
+}
 
 export interface EmbyProxyContext {
   serverMode?: EmbyServerMode;
@@ -266,8 +271,13 @@ export class Emby302ProxyManager {
 
   getStatus(): EmbyProxyStatusSnapshot {
     const ctx = this.getContext?.();
-    const mode: EmbyServerMode = ctx?.serverMode === 'standalone' ? 'standalone' : 'proxy';
-    const target = mode === 'standalone' ? 'standalone://115-cloud' : ctx?.embyUrl.trim() || '';
+    const mode: EmbyServerMode =
+      ctx?.serverMode === 'pure_standalone'
+        ? 'pure_standalone'
+        : ctx?.serverMode === 'standalone'
+          ? 'standalone'
+          : 'proxy';
+    const target = isStandaloneEmbyMode(mode) ? 'standalone://115-cloud' : ctx?.embyUrl.trim() || '';
     return {
       enabled: this.enabled,
       listening: this.listening,
@@ -402,17 +412,18 @@ export class Emby302ProxyManager {
         this.listening = true;
         this.lastError = '';
         const ctx = this.getContext?.();
-        const isStandalone = ctx?.serverMode === 'standalone';
+        const isStandalone = isStandaloneEmbyMode(ctx?.serverMode);
+        const modeLabel = ctx?.serverMode === 'pure_standalone' ? '纯独立模式' : '独立内置 Emby 模式';
         console.log(
           isStandalone
-            ? `[CloudSub] Standalone Emby Server listening on http://0.0.0.0:${desiredPort} (115 Direct 302 + Virtual Discovery)`
+            ? `[CloudSub] Standalone Emby Server (${ctx?.serverMode}) listening on http://0.0.0.0:${desiredPort} (115 Direct 302 + Virtual Discovery)`
             : `[CloudSub] Emby 302 Reverse Proxy listening on http://0.0.0.0:${desiredPort} -> ${ctx?.embyUrl || '(Emby URL not set)'}`
         );
         ctx?.onLog?.(
           'INFO',
           isStandalone ? '独立Emby' : 'Emby反代',
           isStandalone
-            ? `独立内置 Emby 协议服务已启动：0.0.0.0:${desiredPort}（免真 Emby / 免 STRM，115 原画 302 直连）`
+            ? `${modeLabel}已启动：0.0.0.0:${desiredPort}（免真 Emby / 免 STRM，115 原画 302 直连）`
             : `Emby 302 反代入口已启动：0.0.0.0:${desiredPort} → ${ctx?.embyUrl || '待配置 Emby 地址'}`
         );
         resolve();
@@ -436,7 +447,7 @@ export class Emby302ProxyManager {
 
   private async ensureServerId(targetUrl: URL): Promise<string> {
     const ctx = this.getContext?.();
-    if (ctx?.serverMode === 'standalone' && ctx.standalone?.serverId) {
+    if (isStandaloneEmbyMode(ctx?.serverMode) && ctx?.standalone?.serverId) {
       return ctx.standalone.serverId;
     }
     if (this.cachedServerId) return this.cachedServerId;
@@ -1116,7 +1127,7 @@ export class Emby302ProxyManager {
       }
 
       // Not a virtual item:
-      if (ctx.serverMode === 'standalone' && ctx.standalone) {
+      if (isStandaloneEmbyMode(ctx.serverMode) && ctx.standalone) {
         // Persist Cloud Library watch progress directly in SQLite (body was already read)
         if (itemId) {
           const posTicks = Math.round(positionSec * 10_000_000);
@@ -1429,7 +1440,8 @@ export class Emby302ProxyManager {
       apiKey: ctx.tmdbApiKey || '',
       kw: cleanQuery,
       kind: tmdbKind,
-      timeoutMs: 2800,
+      timeoutMs: 3000,
+      localPool: ctx.fallbackRankings,
     });
 
     const upstreamPromise = new Promise<{
@@ -1509,7 +1521,7 @@ export class Emby302ProxyManager {
             tmdbItems,
             existingEmbyItems: existingArr,
             allowedTypes,
-            limit: isHintsEndpoint ? 8 : 6,
+            limit: isHintsEndpoint ? 10 : 8,
           });
 
           if (newCandidates.length > 0) {
@@ -1592,8 +1604,8 @@ export class Emby302ProxyManager {
       return;
     }
 
-    // 2.5 Standalone Emby Protocol Server Mode (No upstream Emby server required!)
-    if (ctx.serverMode === 'standalone' && ctx.standalone) {
+    // 2.5 Standalone / Pure Standalone Emby Protocol Server Mode (No upstream Emby server required!)
+    if (isStandaloneEmbyMode(ctx.serverMode) && ctx.standalone) {
       const dummyTarget = new URL('http://127.0.0.1');
       const imgMatch = pathname.match(EMBY_ITEM_IMAGE_RE);
       const isVirtualImgReq =
@@ -1716,11 +1728,10 @@ export class Emby302ProxyManager {
       return;
     }
 
-    // 5.5 Normal Emby Search -> Inject TMDB Virtual Items directly into Search results (no prefix required!)
+    // 5.5 Normal Emby Search -> Inject Universal Fuzzy Virtual Items directly into Search results (works even without TMDB key!)
     if (
       req.method === 'GET' &&
       ctx.instantEnable &&
-      ctx.tmdbApiKey?.trim() &&
       (EMBY_SEARCH_HINTS_RE.test(pathname) || EMBY_ITEMS_LIST_RE.test(pathname))
     ) {
       const searchParamKey = urlObj.searchParams.has('SearchTerm')
@@ -1734,7 +1745,7 @@ export class Emby302ProxyManager {
         // Gracefully strip an accidental leading "@" if user typed it out of old habit
         const cleanQuery = rawTerm.replace(/^@+/, '').trim();
         const clientAuth = extractEmbyAuthToken(req, urlObj, '');
-        if (clientAuth && cleanQuery.length >= 2 && cleanQuery.length <= 80) {
+        if (clientAuth && hasFuzzyMinimumQuery(cleanQuery)) {
           if (cleanQuery !== rawTerm) {
             urlObj.searchParams.set(searchParamKey, cleanQuery);
             req.url = `${urlObj.pathname}${urlObj.search}`;
@@ -1984,7 +1995,7 @@ export class Emby302ProxyManager {
 
   private handleWebSocketUpgrade(req: IncomingMessage, clientSocket: net.Socket, head: Buffer): void {
     const ctx = this.getContext?.();
-    if (ctx?.serverMode === 'standalone') {
+    if (isStandaloneEmbyMode(ctx?.serverMode)) {
       clientSocket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       clientSocket.destroy();
       return;

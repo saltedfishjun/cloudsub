@@ -31,6 +31,7 @@ import type {
   PosterDeliveryMode,
   RankingItem,
   SafeConfig,
+  StandaloneSessionInfo,
   StandaloneWatchState,
   SubSource,
   Subscription,
@@ -42,7 +43,10 @@ import type {
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
 import {
+  computeStandaloneSessionId,
+  enrichCloudTitlesMetadataReal,
   scan115CloudLibraryReal,
+  toSafeStandaloneSessions,
   upsertCloudLibraryEntry,
   type StandaloneSessionRecord,
 } from './embyStandalone.ts';
@@ -205,6 +209,8 @@ export interface InternalConfig {
   job_clean_empty_min: number;
   job_emby_sync_min: number;
   job_strm_sync_hours: number;
+  job_cloud_scan_hours: number;
+  cloud_auto_enrich: boolean;
   job_daily_at: string;
   daily_report_last_date: string;
   job_ai_review_min: number;
@@ -446,6 +452,8 @@ export class CloudSubStore {
       job_clean_empty_min: 60,
       job_emby_sync_min: 30,
       job_strm_sync_hours: 6,
+      job_cloud_scan_hours: 6,
+      cloud_auto_enrich: true,
       job_daily_at: '09:00',
       daily_report_last_date: '',
       job_ai_review_min: 180,
@@ -1499,8 +1507,19 @@ export class CloudSubStore {
       }
       const strmJob = this.jobs.find((j) => j.key === 'strm_sync');
       if (strmJob) {
-        strmJob.enabled = Boolean(this.cfg.strm_enable);
+        strmJob.enabled = Boolean(this.cfg.strm_enable) && this.cfg.emby_server_mode !== 'pure_standalone';
         strmJob.interval_label = `每 ${Math.max(1, this.cfg.job_strm_sync_hours || 6)} 小时`;
+      }
+      if (!this.jobs.some((j) => j.key === 'cloud_scan')) {
+        this.jobs.push({
+          key: 'cloud_scan',
+          name: '115 云端片库巡检与补刮',
+          interval_label: `每 ${Math.max(1, this.cfg.job_cloud_scan_hours || 6)} 小时`,
+          enabled: this.cfg.emby_server_mode === 'standalone' || this.cfg.emby_server_mode === 'pure_standalone',
+          last_run_at: 0,
+          last_status: 'ok',
+          last_summary: '独立/纯独立模式下自动巡检 115 片库索引并低频补刮老片海报与背景图',
+        });
       }
       if (!this.jobs.some((j) => j.key === 'instant_cleanup')) {
         this.jobs.push({
@@ -1812,6 +1831,196 @@ export class CloudSubStore {
     this.db.setKv('standalone_emby_sessions', sessions);
   }
 
+  listStandaloneSessionsSafe(): StandaloneSessionInfo[] {
+    return toSafeStandaloneSessions(this.getStandaloneSessions());
+  }
+
+  revokeStandaloneSession(sessionId: string): { ok: boolean; removed: number; msg: string } {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) return { ok: false, removed: 0, msg: '缺少会话 ID' };
+    const before = this.getStandaloneSessions();
+    const after = before.filter((s) => computeStandaloneSessionId(s.token) !== cleanId);
+    const removed = before.length - after.length;
+    if (removed > 0) {
+      this.saveStandaloneSessions(after);
+      this.addLog('INFO', '独立Emby', `已踢下线 1 台 Emby 客户端设备会话 (${cleanId})`);
+      this.persist();
+      return { ok: true, removed, msg: '已强制下线该设备，其原有访问令牌已立即失效' };
+    }
+    return { ok: false, removed: 0, msg: '未找到对应的活跃设备会话' };
+  }
+
+  private authorizedTempPickCodes = new Map<
+    string,
+    { expiresAt: number; fileName: string; itemId: string }
+  >();
+
+  registerAuthorizedTempPickCode(pickCode: string, fileName: string, itemId: string, ttlMs = 6 * 3600 * 1000): void {
+    const pc = String(pickCode || '').trim();
+    if (!pc || !/^[a-zA-Z0-9_-]{4,64}$/.test(pc)) return;
+    this.authorizedTempPickCodes.set(pc, {
+      expiresAt: Date.now() + ttlMs,
+      fileName: fileName || '',
+      itemId: itemId || `cs_trial_${pc}`,
+    });
+    if (this.authorizedTempPickCodes.size > 300) {
+      const oldest = this.authorizedTempPickCodes.keys().next().value;
+      if (oldest) this.authorizedTempPickCodes.delete(oldest);
+    }
+  }
+
+  /**
+   * Verify that a requested pickCode belongs to an indexed 115 Cloud Library item
+   * (video, multi-version, or subtitle) OR an active instant-ingest temporary playback item.
+   * Never resolves arbitrary unindexed pickCodes from user input.
+   */
+  findAuthorizedPlayPickCode(pickCode: string): {
+    allowed: boolean;
+    kind?: 'video' | 'subtitle' | 'instant_temp';
+    itemId?: string;
+    fileName?: string;
+    sizeBytes?: number;
+  } {
+    const pc = String(pickCode || '').trim();
+    if (!pc || !/^[a-zA-Z0-9_-]{4,64}$/.test(pc)) return { allowed: false };
+    const tempReg = this.authorizedTempPickCodes.get(pc);
+    if (tempReg && tempReg.expiresAt > Date.now()) {
+      return { allowed: true, kind: 'instant_temp', itemId: tempReg.itemId, fileName: tempReg.fileName };
+    }
+    const titles = this.getStandaloneCloudTitles();
+    for (const t of titles) {
+      for (const ep of t.episodes) {
+        if (ep.pickCode === pc) {
+          return { allowed: true, kind: 'video', itemId: t.mediaType === 'movie' ? t.id : ep.id, fileName: ep.fileName, sizeBytes: ep.sizeBytes };
+        }
+        if (ep.versions?.length) {
+          const ver = ep.versions.find((v) => v.pickCode === pc);
+          if (ver) {
+            return { allowed: true, kind: 'video', itemId: t.mediaType === 'movie' ? t.id : ep.id, fileName: ver.fileName, sizeBytes: ver.sizeBytes };
+          }
+        }
+        if (ep.subtitles?.length) {
+          const sub = ep.subtitles.find((s) => s.pickCode === pc);
+          if (sub) {
+            return { allowed: true, kind: 'subtitle', itemId: ep.id, fileName: sub.fileName };
+          }
+        }
+      }
+    }
+    // Check active instant-ingest temp tasks (pickCode embedded in temp_strm_paths or temp_cloud_fids)
+    for (const task of this.instantTasks) {
+      if (task.status !== 'temp_ready' && task.status !== 'archived' && task.status !== 'subscribed') continue;
+      if (task.temp_cloud_fids?.includes(pc)) {
+        return { allowed: true, kind: 'instant_temp', itemId: `cs_instant_${task.id}`, fileName: task.title };
+      }
+      if (task.temp_strm_paths?.some((p) => p.includes(pc))) {
+        return { allowed: true, kind: 'instant_temp', itemId: `cs_instant_${task.id}`, fileName: task.title };
+      }
+    }
+    return { allowed: false };
+  }
+
+  /**
+   * Synchronize `this.library` directly from the 115 Cloud Library index (Pure Standalone truth source)
+   * and reconcile subscription have_eps / missing_eps / completion state without needing external Emby.
+   */
+  syncCloudLibraryAsTruthSource(): { items: number; files: number; reopened: number; msg: string } {
+    const cloudTitles = this.getStandaloneCloudTitles();
+    const t = nowSec();
+    const mapped: LibraryItem[] = cloudTitles.map((ct) => {
+      const regularEps = ct.episodes.filter((e) => e.seasonNumber > 0);
+      const specialEps = ct.episodes.filter((e) => e.seasonNumber === 0);
+      const totalBytes = ct.episodes.reduce((acc, e) => acc + Number(e.sizeBytes || 0), 0);
+      const primaryQuality = ct.episodes[0]?.quality || '1080P';
+      return {
+        id: ct.id,
+        tmdb_id: ct.tmdbId || 0,
+        title: ct.title,
+        year: ct.year,
+        media_type: ct.mediaType,
+        category: ct.category,
+        sub_category: ct.subCategory,
+        poster: ct.poster,
+        library_path: ct.folderPath,
+        quality: primaryQuality,
+        have_eps: ct.mediaType === 'movie' ? (ct.episodes.length > 0 ? 1 : 0) : regularEps.length,
+        total_eps: ct.mediaType === 'movie' ? 1 : Math.max(regularEps.length, 1),
+        special_eps: specialEps.length,
+        file_count: ct.episodes.reduce((acc, e) => acc + Math.max(1, e.versions?.length || 1), 0),
+        size_gb: Math.round((totalBytes / (1024 * 1024 * 1024)) * 100) / 100,
+        emby_item_id: ct.id,
+        updated_at: ct.updatedAt || t,
+      };
+    });
+
+    this.library = mapped;
+
+    let reopenedCount = 0;
+    const subsSnapshot = this.subs.slice();
+    for (const sub of subsSnapshot) {
+      const subTitleLower = (sub.official || sub.title).toLowerCase();
+      const lib =
+        this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
+        this.library.find(
+          (l) => l.media_type === sub.media_type && l.title.toLowerCase() === subTitleLower
+        );
+      const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
+      if (lib) {
+        sub.have_eps = lib.have_eps;
+        sub.special_eps = lib.special_eps;
+        sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - lib.have_eps) : 0;
+        lib.total_eps = Math.max(lib.total_eps, effTotal);
+      } else {
+        sub.have_eps = 0;
+        sub.special_eps = 0;
+        sub.missing_eps = effTotal > 0 ? effTotal : 1;
+      }
+      const pol = this.applyCompletionPolicy(sub);
+      if (pol.reopened) reopenedCount += 1;
+    }
+
+    const files = this.getLibraryFileTotal();
+    const reopenNote =
+      reopenedCount > 0 ? `，已将 ${reopenedCount} 个库内缺失的已完成订阅恢复为追更中` : '';
+    const msg = `已基于 115 云端片库完成纯独立查重对账：${this.library.length} 部影视（${files} 个视频）${reopenNote}`;
+    this.addLog('INFO', '115片库对账', msg);
+    this.persist();
+    return { items: this.library.length, files, reopened: reopenedCount, msg };
+  }
+
+  async enrichStandaloneCloudTitles(limit = 10): Promise<{
+    ok: boolean;
+    attempted: number;
+    enriched: number;
+    msg: string;
+  }> {
+    const current = this.getStandaloneCloudTitles();
+    if (current.length === 0) {
+      return { ok: true, attempted: 0, enriched: 0, msg: '当前 115 云端片库为空，请先扫描云端片库' };
+    }
+    const res = await enrichCloudTitlesMetadataReal({
+      titles: current,
+      tmdbBase: this.cfg.tmdb_base,
+      tmdbApiKey: this.secrets.tmdb_api_key,
+      maxCount: limit,
+    });
+    if (res.attempted > 0) {
+      this.saveStandaloneCloudTitles(res.titles);
+      if (this.cfg.emby_server_mode === 'pure_standalone') {
+        this.syncCloudLibraryAsTruthSource();
+      }
+    }
+    const msg =
+      res.attempted === 0
+        ? '云端片库海报与简介均已完整，无需补刮'
+        : `云端片库元数据补刮完成：本轮检测 ${res.attempted} 部，成功补全 ${res.enrichedCount} 部海报/背景图与简介`;
+    if (res.enrichedCount > 0) {
+      this.addLog('INFO', '独立Emby', msg);
+      this.persist();
+    }
+    return { ok: true, attempted: res.attempted, enriched: res.enrichedCount, msg };
+  }
+
   getStandaloneStatusSummary(): {
     serverId: string;
     titleCount: number;
@@ -1862,6 +2071,9 @@ export class CloudSubStore {
       subCategory: params.subCategory || '',
     });
     this.saveStandaloneCloudTitles(updated);
+    if (this.cfg.emby_server_mode === 'pure_standalone') {
+      this.syncCloudLibraryAsTruthSource();
+    }
   }
 
   async scanStandaloneCloudLibrary(): Promise<{
@@ -1902,6 +2114,9 @@ export class CloudSubStore {
     this.saveStandaloneCloudTitles(res.titles);
     this.standaloneLastScanAt = nowSec();
     this.db.setKv('standalone_cloud_last_scan_at', this.standaloneLastScanAt);
+    if (this.cfg.emby_server_mode === 'pure_standalone') {
+      this.syncCloudLibraryAsTruthSource();
+    }
     let episodeCount = 0;
     for (const t of res.titles) episodeCount += t.episodes.length;
     const msg = `115 云端片库索引完成：共收录 ${res.titles.length} 部影视（${episodeCount} 个视频文件，免 STRM 直连播放）`;
@@ -4591,6 +4806,24 @@ export class CloudSubStore {
   }
 
   async syncEmbyLibraryReal(): Promise<{ items: number; files: number; live: boolean; msg: string }> {
+    // Pure Standalone Mode: 115 Cloud Library is the authoritative truth source (no external Emby required)
+    if (this.cfg.emby_server_mode === 'pure_standalone') {
+      if (this.secrets.cookie115.trim()) {
+        const scanned = await this.scanStandaloneCloudLibrary();
+        if (scanned.ok) {
+          return {
+            items: this.library.length,
+            files: this.getLibraryFileTotal(),
+            live: true,
+            msg: `纯独立模式：已同步 115 云端片库（${this.library.length} 部影视，${this.getLibraryFileTotal()} 个视频），订阅缺集对账完成`,
+          };
+        }
+      }
+      const synced = this.syncCloudLibraryAsTruthSource();
+      return { items: synced.items, files: synced.files, live: this.getStandaloneCloudTitles().length > 0, msg: synced.msg };
+    }
+
+    // Proxy / Hybrid Mode: external Emby library remains the authoritative truth source!
     if (this.cfg.emby_url && this.secrets.emby_api_key) {
       const real = await fetchEmbyLibraryReal({
         embyUrl: this.cfg.emby_url,
@@ -6564,6 +6797,7 @@ export class CloudSubStore {
         'job_clean_empty_min',
         'job_emby_sync_min',
         'job_strm_sync_hours',
+        'job_cloud_scan_hours',
         'job_ai_review_min',
         'job_lookback_min',
       ] as const;
@@ -6588,6 +6822,7 @@ export class CloudSubStore {
         'strm_enable',
         'strm_prune_orphans',
         'strm_sync_subtitles',
+        'cloud_auto_enrich',
         'upgrade_delete_old',
         'checkin_115_enable',
         'jobs_enable',
@@ -6610,7 +6845,11 @@ export class CloudSubStore {
       ) {
         this.cfg.instant_virtual_source = incomingCfg.instant_virtual_source;
       }
-      if (incomingCfg.emby_server_mode === 'proxy' || incomingCfg.emby_server_mode === 'standalone') {
+      if (
+        incomingCfg.emby_server_mode === 'proxy' ||
+        incomingCfg.emby_server_mode === 'standalone' ||
+        incomingCfg.emby_server_mode === 'pure_standalone'
+      ) {
         this.cfg.emby_server_mode = incomingCfg.emby_server_mode;
       }
       if (incomingCfg.poster_delivery_mode === 'smart_302' || incomingCfg.poster_delivery_mode === 'proxy_cache') {

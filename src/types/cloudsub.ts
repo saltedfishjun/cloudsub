@@ -28,7 +28,7 @@ export type RankingCategoryKey =
   | 'upcoming';
 export type VirtualLibSourceMode = 'douban' | 'hybrid' | 'tmdb';
 export type PosterDeliveryMode = 'smart_302' | 'proxy_cache';
-export type EmbyServerMode = 'proxy' | 'standalone';
+export type EmbyServerMode = 'proxy' | 'standalone' | 'pure_standalone';
 
 export interface CloudMediaSubtitle {
   pickCode: string;
@@ -36,6 +36,16 @@ export interface CloudMediaSubtitle {
   ext: string;
   language: string;
   title: string;
+}
+
+export interface CloudMediaVersion {
+  pickCode: string;
+  fid: string;
+  fileName: string;
+  relPath: string;
+  sizeBytes: number;
+  quality: string;
+  subtitles?: CloudMediaSubtitle[];
 }
 
 export interface CloudMediaEpisode {
@@ -50,6 +60,7 @@ export interface CloudMediaEpisode {
   title: string;
   quality: string;
   subtitles: CloudMediaSubtitle[];
+  versions?: CloudMediaVersion[];
   addedAt: number;
 }
 
@@ -66,11 +77,92 @@ export interface CloudMediaTitle {
   overview: string;
   genres: string[];
   vote: number;
+  actors?: string[];
+  aliases?: string[];
+  enrichedAt?: number;
   folderPath: string;
-  // For movies: single primary episode entry (episodes[0]) holds the pickCode
+  // For movies: single primary episode entry (episodes[0]) holds the pickCode (plus optional multi-version list)
   episodes: CloudMediaEpisode[];
   addedAt: number;
   updatedAt: number;
+}
+
+export interface StandaloneSessionInfo {
+  id: string;
+  username: string;
+  clientName: string;
+  deviceName: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface WebPlaySubtitleOption {
+  pickCode: string;
+  fileName: string;
+  ext: string;
+  language: string;
+  title: string;
+  vttUrl: string;
+}
+
+export interface WebPlayEpisodeOption {
+  id: string;
+  pickCode: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  title: string;
+  fileName: string;
+  quality: string;
+  sizeBytes: number;
+  positionSec: number;
+  runtimeSec: number;
+  played: boolean;
+  subtitles: WebPlaySubtitleOption[];
+  versions: Array<{
+    pickCode: string;
+    fileName: string;
+    quality: string;
+    sizeBytes: number;
+  }>;
+}
+
+export interface WebPlaybackContextPayload {
+  ok: boolean;
+  found: boolean;
+  source: 'cloud_library' | 'instant_temp' | 'none';
+  titleId?: string;
+  title: string;
+  year: string;
+  mediaType: MediaType;
+  poster: string;
+  backdrop?: string;
+  overview?: string;
+  tmdbId?: number;
+  episodes: WebPlayEpisodeOption[];
+  resumeEpisodeId?: string;
+  resumePositionSec?: number;
+  canTrialPlay: boolean;
+  has115Cookie: boolean;
+  error?: string;
+}
+
+export interface WebPlayStreamPayload {
+  ok: boolean;
+  pickCode?: string;
+  fileName?: string;
+  fileSize?: number;
+  hlsUrl?: string;
+  qualities?: Array<{ key: string; label: string; url: string }>;
+  directPlayUrl?: string;
+  externalPlayers?: {
+    infuse: string;
+    iina: string;
+    potplayer: string;
+    vlc: string;
+    mpv: string;
+  };
+  notTranscoded?: boolean;
+  error?: string;
 }
 
 export interface StandaloneWatchState {
@@ -461,6 +553,8 @@ export interface SafeConfig {
   job_clean_empty_min: number;
   job_emby_sync_min: number;
   job_strm_sync_hours: number;
+  job_cloud_scan_hours: number;
+  cloud_auto_enrich: boolean;
   job_daily_at: string;
   job_ai_review_min: number;
   job_lookback_min: number;

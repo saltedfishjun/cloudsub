@@ -40,6 +40,7 @@ import {
 } from './externalRankings.ts';
 import { serveOptimizedPosterResponse } from './posterCache.ts';
 import { buildTmdbImageUrl, extractTmdbImageRelPathSafe, tmdbFetch } from './tmdbHttp.ts';
+import { hasFuzzyMinimumQuery, scoreMediaFuzzyMatch } from './fuzzySearch.ts';
 
 const execFileAsync = promisify(execFile);
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1083,17 +1084,46 @@ export async function fetchDynamicDiscoverForViewCached(params: {
   return fetched;
 }
 
+function collectLocalVirtualSearchPool(
+  extraItems?: RankingItem[]
+): RankingItem[] {
+  const pool: RankingItem[] = [];
+  const seen = new Set<string>();
+  const push = (it: RankingItem) => {
+    const key = `${it.media_type}:${it.tmdb_id || normalizeCompareTitle(it.title)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    pool.push(it);
+  };
+  if (extraItems) {
+    for (const it of extraItems) push(it);
+  }
+  if (!catalogMemoryCache) {
+    catalogMemoryCache = loadCatalogFromDisk();
+  }
+  if (catalogMemoryCache) {
+    for (const vk of ALL_VIRTUAL_VIEW_KEYS) {
+      for (const e of catalogMemoryCache.views[vk] || []) {
+        push(e.item);
+      }
+    }
+  }
+  return pool;
+}
+
 export async function searchTmdbForVirtualCached(params: {
   base: string;
   apiKey: string;
   kw: string;
   kind: 'multi' | 'tv' | 'movie';
   timeoutMs?: number;
+  localPool?: RankingItem[];
 }): Promise<RankingItem[]> {
-  const kw = String(params.kw || '').trim();
-  if (kw.length < 2) return [];
+  const kw = String(params.kw || '').replace(/^@+/, '').trim();
+  if (!hasFuzzyMinimumQuery(kw)) return [];
 
-  const cacheKey = `${params.kind}::${params.apiKey.trim() ? 'tmdb' : 'dom'}::${kw.toLowerCase()}`;
+  const hasTmdb = Boolean(params.apiKey.trim());
+  const cacheKey = `u2::${params.kind}::${hasTmdb ? 'all' : 'dom'}::${kw.toLowerCase()}`;
   const now = Date.now();
   const hit = searchCache.get(cacheKey);
   if (hit && hit.expiresAt > now) {
@@ -1105,23 +1135,110 @@ export async function searchTmdbForVirtualCached(params: {
 
   const p = (async () => {
     try {
-      const timeoutMs = params.timeoutMs ?? 2800;
-      const fetcher = params.apiKey.trim()
-        ? searchTmdb({
-            base: params.base,
-            apiKey: params.apiKey,
-            kw,
-            kind: params.kind,
-          })
-        : searchDomesticExternal({ kw, kind: params.kind });
-      const race = await Promise.race([
-        fetcher,
-        new Promise<{ ok: false; items: RankingItem[] }>((resolve) =>
-          setTimeout(() => resolve({ ok: false, items: [] }), timeoutMs)
-        ),
-      ]);
-      const items = race.ok ? race.items.slice(0, 12) : [];
-      if (race.ok) {
+      const timeoutMs = params.timeoutMs ?? 3000;
+
+      // 1. Instant local fuzzy match across cached virtual catalog + fallback rankings (supports pinyin, initials, typos, genres, actors, 1-char CJK)
+      const localPool = collectLocalVirtualSearchPool(params.localPool);
+      const localScored: Array<{ item: RankingItem; score: number }> = [];
+      for (const it of localPool) {
+        if (params.kind !== 'multi' && it.media_type !== params.kind) continue;
+        const sc = scoreMediaFuzzyMatch(kw, {
+          title: it.title,
+          originalTitle: it.original_title,
+          year: it.year,
+          genres: it.genres,
+          actors: it.cast,
+          overview: it.overview,
+        });
+        if (sc >= 45) {
+          localScored.push({ item: it, score: sc + Math.min(12, (it.vote || 0)) });
+        }
+      }
+
+      // 2. Concurrent remote sources: Douban Suggest + Bangumi (always, zero-key) + TMDB (when key configured)
+      const withTimeout = <T>(prom: Promise<T>, fallback: T): Promise<T> =>
+        Promise.race([
+          prom.catch(() => fallback),
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), timeoutMs)),
+        ]);
+
+      const domesticPromise = withTimeout(
+        searchDomesticExternal({ kw, kind: params.kind }),
+        { ok: false, items: [] as RankingItem[], source: 'douban' as const }
+      );
+      const tmdbPromise = hasTmdb
+        ? withTimeout(
+            searchTmdb({
+              base: params.base,
+              apiKey: params.apiKey,
+              kw,
+              kind: params.kind,
+            }),
+            { ok: false, items: [] as RankingItem[] }
+          )
+        : Promise.resolve({ ok: false, items: [] as RankingItem[] });
+
+      const [domesticRes, tmdbRes] = await Promise.all([domesticPromise, tmdbPromise]);
+
+      // 3. Fuse & deduplicate (prefer real TMDB IDs when titles collide, boost relevance score)
+      const fused = new Map<string, { item: RankingItem; score: number }>();
+
+      const ingestCandidate = (it: RankingItem, sourceBonus: number) => {
+        if (!it || !it.title) return;
+        if (params.kind !== 'multi' && it.media_type !== params.kind) return;
+        const normKey = `${it.media_type}:${normalizeCompareTitle(it.title)}:${it.year || ''}`;
+        const fuzzyScore = scoreMediaFuzzyMatch(kw, {
+          title: it.title,
+          originalTitle: it.original_title,
+          year: it.year,
+          genres: it.genres,
+          actors: it.cast,
+          overview: it.overview,
+        });
+        const totalScore =
+          (fuzzyScore > 0 ? fuzzyScore : 42) +
+          sourceBonus +
+          Math.min(10, Number(it.vote || 0));
+
+        const prev = fused.get(normKey);
+        if (!prev) {
+          fused.set(normKey, { item: it, score: totalScore });
+          return;
+        }
+        // Prefer real TMDB ID over synthetic Douban/Bangumi ID when same title
+        const prevSyn = isSyntheticExternalId(prev.item.tmdb_id);
+        const curSyn = isSyntheticExternalId(it.tmdb_id);
+        if (prevSyn && !curSyn) {
+          fused.set(normKey, {
+            item: {
+              ...it,
+              poster: it.poster || prev.item.poster,
+              overview: it.overview || prev.item.overview,
+            },
+            score: Math.max(prev.score, totalScore) + 4,
+          });
+        } else if (totalScore > prev.score) {
+          fused.set(normKey, { item: it, score: totalScore });
+        }
+      };
+
+      // TMDB results get slight metadata completeness bonus; Douban gets strong Chinese fuzzy/suggest bonus
+      if (tmdbRes.ok) {
+        tmdbRes.items.forEach((it, idx) => ingestCandidate(it, Math.max(2, 16 - idx)));
+      }
+      if (domesticRes.ok) {
+        domesticRes.items.forEach((it, idx) => ingestCandidate(it, Math.max(2, 18 - idx)));
+      }
+      for (const ls of localScored) {
+        ingestCandidate(ls.item, 6);
+      }
+
+      const items = Array.from(fused.values())
+        .sort((a, b) => b.score - a.score || (b.item.popularity || 0) - (a.item.popularity || 0))
+        .map((x) => x.item)
+        .slice(0, 16);
+
+      if (items.length > 0) {
         searchCache.set(cacheKey, { expiresAt: Date.now() + 5 * 60 * 1000, items });
         trimMapOldest(searchCache, 300);
         for (const it of items) {

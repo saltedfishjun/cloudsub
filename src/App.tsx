@@ -29,6 +29,7 @@ import { EmbyLibraryView, FoundView, LogsView } from './components/RecordsAndLog
 import { PendingView, SuspectView } from './components/ReviewQueueViews';
 import { SettingsView } from './components/SettingsView';
 import { SubscriptionsView } from './components/SubscriptionsView';
+import { WebPlayerModal, type WebPlayTarget } from './components/WebPlayerModal';
 import { apiRequest, setAuthToken } from './lib/api';
 import type {
   AppStatePayload,
@@ -148,6 +149,7 @@ export default function App() {
     poster?: string;
     overview?: string;
   } | null>(null);
+  const [playTarget, setPlayTarget] = useState<WebPlayTarget | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -733,6 +735,15 @@ export default function App() {
                   overview: sub.overview,
                 })
               }
+              onPlaySub={(sub) =>
+                setPlayTarget({
+                  tmdbId: sub.tmdb_id,
+                  mediaType: sub.media_type,
+                  title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                  year: sub.year,
+                  poster: sub.poster,
+                })
+              }
               onPollSub={handlePollSub}
               onTogglePause={handleTogglePause}
               onSyncLibrary={handleSyncLibrary}
@@ -764,6 +775,7 @@ export default function App() {
               subs={subs}
               ingestedItems={ingestedItems}
               onOpenDetail={(media) => setDetailTarget(media)}
+              onPlayMedia={(item) => setPlayTarget(item)}
               onSyncLibrary={handleSyncLibrary}
               onRefreshEmby={handleRefreshEmby}
               onToast={pushToast}
@@ -796,7 +808,17 @@ export default function App() {
         media={detailTarget}
         subscription={selectedSubscription}
         onClose={() => setDetailTarget(null)}
+        onPlayMedia={(target) => {
+          setDetailTarget(null);
+          setPlayTarget(target);
+        }}
         onRefresh={refreshAll}
+        onToast={pushToast}
+      />
+
+      <WebPlayerModal
+        target={playTarget}
+        onClose={() => setPlayTarget(null)}
         onToast={pushToast}
       />
 

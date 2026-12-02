@@ -8,6 +8,7 @@ interface SubscriptionsViewProps {
   mode: 'active' | 'done';
   subs: Subscription[];
   onSelectSub: (sub: Subscription) => void;
+  onPlaySub?: (sub: Subscription) => void;
   onPollSub: (id: number) => Promise<void>;
   onTogglePause: (sub: Subscription) => Promise<void>;
   onSyncLibrary: () => Promise<void>;
@@ -41,6 +42,7 @@ export function SubscriptionsView({
   mode,
   subs,
   onSelectSub,
+  onPlaySub,
   onPollSub,
   onTogglePause,
   onSyncLibrary,
@@ -350,6 +352,19 @@ export function SubscriptionsView({
 
                   {/* Row Actions */}
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onPlaySub && sub.have_eps > 0 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onPlaySub(sub);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 whitespace-nowrap shrink-0 dark:border-sky-800/60 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-900/60"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        播放
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={pollingId === sub.id}

@@ -429,7 +429,11 @@ export function InstantIngestView({
 
         <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-slate-100 pt-3.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           <span>
-            {cfg.emby_server_mode === 'standalone' ? '独立 Emby 端口：' : '反代监听：'}
+            {cfg.emby_server_mode === 'pure_standalone'
+              ? '纯独立 Emby 端口：'
+              : cfg.emby_server_mode === 'standalone'
+                ? '独立 Emby 端口：'
+                : '反代监听：'}
             <strong
               className={
                 proxyStatus?.listening
@@ -438,9 +442,11 @@ export function InstantIngestView({
               }
             >
               {proxyStatus?.listening
-                ? cfg.emby_server_mode === 'standalone'
-                  ? `独立运行 :${proxyStatus.port}（免 STRM）`
-                  : `已开启 :${proxyStatus.port}`
+                ? cfg.emby_server_mode === 'pure_standalone'
+                  ? `纯独立运行 :${proxyStatus.port}（免 Emby · 免 STRM）`
+                  : cfg.emby_server_mode === 'standalone'
+                    ? `独立运行 :${proxyStatus.port}（免 STRM）`
+                    : `已开启 :${proxyStatus.port}`
                 : '未开启（仅面板/API可用）'}
             </strong>
           </span>

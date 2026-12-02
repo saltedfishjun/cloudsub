@@ -30,10 +30,12 @@ import type {
   CloudMediaEpisode,
   CloudMediaSubtitle,
   CloudMediaTitle,
+  CloudMediaVersion,
   MediaCategory,
   MediaType,
   PosterDeliveryMode,
   RankingItem,
+  StandaloneSessionInfo,
   StandaloneWatchState,
   SubSource,
   Subscription,
@@ -42,14 +44,22 @@ import type {
 } from '../types/cloudsub.ts';
 import { list115AllFilesReal, type P115FileEntry } from './drivers.ts';
 import {
+  buildEmbyBaseItemDto,
   buildEmbySearchHintDto,
   buildVirtualViewDtos,
+  fetchTmdbRichDetailCached,
   filterNewVirtualCandidates,
   getVirtualLibraryCatalogCached,
   searchTmdbForVirtualCached,
   type VirtualLibraryCatalog,
 } from './embyVirtual.ts';
-import { normalizeCompareTitle } from './externalRankings.ts';
+import {
+  isSyntheticExternalId,
+  normalizeCompareTitle,
+  resolveExternalToTmdb,
+  searchDomesticExternal,
+} from './externalRankings.ts';
+import { hasFuzzyMinimumQuery, scoreMediaFuzzyMatch } from './fuzzySearch.ts';
 import { serveOptimizedPosterResponse } from './posterCache.ts';
 import {
   isSafeRedirectCdnUrl,
@@ -57,6 +67,7 @@ import {
   resolve115ProDirectUrlReal,
   sanitizeClientUserAgent,
 } from './strm.ts';
+import { buildTmdbImageUrl } from './tmdbHttp.ts';
 
 export const STANDALONE_ADMIN_USER_ID = '00000000000000000000000000000001';
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
@@ -72,6 +83,25 @@ export interface StandaloneSessionRecord {
   clientName: string;
   createdAt: number;
   expiresAt: number;
+}
+
+export function computeStandaloneSessionId(token: string): string {
+  return `sess_${crypto.createHash('sha256').update(String(token || '')).digest('hex').slice(0, 16)}`;
+}
+
+export function toSafeStandaloneSessions(sessions: StandaloneSessionRecord[]): StandaloneSessionInfo[] {
+  const now = Date.now();
+  return sessions
+    .filter((s) => s.expiresAt > now)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((s) => ({
+      id: computeStandaloneSessionId(s.token),
+      username: s.username,
+      clientName: s.clientName,
+      deviceName: s.deviceName,
+      createdAt: s.createdAt,
+      expiresAt: s.expiresAt,
+    }));
 }
 
 export interface CloudViewDef {
@@ -414,32 +444,54 @@ export async function scan115CloudLibraryReal(params: {
     };
 
     if (!isSeries) {
-      // Each video file in a movie folder (or root) becomes a Movie item
-      for (const v of videos) {
-        const meta = parseFolderTitleMeta(
-          videos.length === 1 && titleFolderName && titleFolderParts.length >= 2
-            ? titleFolderName
-            : v.name
+      // Multi-version movie merging: if a dedicated movie folder (depth >= 2) has multiple versions
+      // (e.g., 4K REMUX + 1080p) of the same movie, merge them into one Movie with selectable MediaSources.
+      const qualityRank = (q: string) =>
+        q === '4K' ? 4 : q === '1080P' ? 3 : q === '720P' ? 2 : 1;
+      const shouldMergeFolderVersions =
+        videos.length > 1 &&
+        videos.length <= 6 &&
+        Boolean(titleFolderName) &&
+        titleFolderParts.length >= 2;
+
+      if (shouldMergeFolderVersions) {
+        const sortedVersions = [...videos].sort(
+          (a, b) =>
+            qualityRank(detectQualityFromName(b.name)) - qualityRank(detectQualityFromName(a.name)) ||
+            Number(b.size || 0) - Number(a.size || 0)
         );
+        const primary = sortedVersions[0];
+        const meta = parseFolderTitleMeta(titleFolderName);
         const norm = normalizeCompareTitle(meta.title);
         const subMatch = (meta.tmdbId ? subByTmdb.get(meta.tmdbId) : undefined) || subByNorm.get(norm);
         const rankMatch = rankByNorm.get(norm);
-        const id = `cs_cloud_movie_${stableIdHash(`${relParts.join('/')}/${v.pickCode}`)}`;
+        const id = `cs_cloud_movie_${stableIdHash(relParts.join('/'))}`;
         const prev = prevByKey.get(id);
 
-        const ep: CloudMediaEpisode = {
-          id: `cs_cloud_ep_${v.pickCode}`,
+        const versions: CloudMediaVersion[] = sortedVersions.map((v) => ({
           pickCode: v.pickCode,
           fid: v.fid,
           fileName: v.name,
           relPath: [...relParts, v.name].join('/'),
           sizeBytes: Number(v.size || 0),
+          quality: detectQualityFromName(v.name),
+          subtitles: matchSubtitles(v.name),
+        }));
+
+        const ep: CloudMediaEpisode = {
+          id: `cs_cloud_ep_${primary.pickCode}`,
+          pickCode: primary.pickCode,
+          fid: primary.fid,
+          fileName: primary.name,
+          relPath: [...relParts, primary.name].join('/'),
+          sizeBytes: Number(primary.size || 0),
           seasonNumber: 1,
           episodeNumber: 1,
           title: subMatch?.official || subMatch?.title || meta.title,
-          quality: detectQualityFromName(v.name),
-          subtitles: matchSubtitles(v.name),
-          addedAt: v.updatedAt || now,
+          quality: detectQualityFromName(primary.name),
+          subtitles: matchSubtitles(primary.name),
+          versions,
+          addedAt: primary.updatedAt || now,
         };
 
         titleMap.set(id, {
@@ -459,11 +511,69 @@ export async function scan115CloudLibraryReal(params: {
             prev?.genres ||
             [catInfo.category],
           vote: rankMatch?.vote || prev?.vote || 0,
+          actors: prev?.actors || rankMatch?.cast,
+          aliases: prev?.aliases || (subMatch?.alias ? subMatch.alias.split(/[,，/|]+/).map((x) => x.trim()).filter(Boolean) : undefined),
+          enrichedAt: prev?.enrichedAt,
           folderPath: relParts.join('/'),
           episodes: [ep],
-          addedAt: v.updatedAt || prev?.addedAt || now,
+          addedAt: primary.updatedAt || prev?.addedAt || now,
           updatedAt: now,
         });
+      } else {
+        // Each video file in a flat folder or single-file folder becomes a Movie item
+        for (const v of videos) {
+          const meta = parseFolderTitleMeta(
+            videos.length === 1 && titleFolderName && titleFolderParts.length >= 2
+              ? titleFolderName
+              : v.name
+          );
+          const norm = normalizeCompareTitle(meta.title);
+          const subMatch = (meta.tmdbId ? subByTmdb.get(meta.tmdbId) : undefined) || subByNorm.get(norm);
+          const rankMatch = rankByNorm.get(norm);
+          const id = `cs_cloud_movie_${stableIdHash(`${relParts.join('/')}/${v.pickCode}`)}`;
+          const prev = prevByKey.get(id);
+
+          const ep: CloudMediaEpisode = {
+            id: `cs_cloud_ep_${v.pickCode}`,
+            pickCode: v.pickCode,
+            fid: v.fid,
+            fileName: v.name,
+            relPath: [...relParts, v.name].join('/'),
+            sizeBytes: Number(v.size || 0),
+            seasonNumber: 1,
+            episodeNumber: 1,
+            title: subMatch?.official || subMatch?.title || meta.title,
+            quality: detectQualityFromName(v.name),
+            subtitles: matchSubtitles(v.name),
+            addedAt: v.updatedAt || now,
+          };
+
+          titleMap.set(id, {
+            id,
+            mediaType: 'movie',
+            category: catInfo.category === '剧集' ? '电影' : catInfo.category,
+            subCategory: catInfo.subCategory,
+            title: subMatch?.official || subMatch?.title || meta.title,
+            year: meta.year || subMatch?.year || rankMatch?.year || prev?.year || '',
+            tmdbId: meta.tmdbId || subMatch?.tmdb_id || rankMatch?.tmdb_id || prev?.tmdbId,
+            poster: subMatch?.poster || rankMatch?.poster || prev?.poster || '',
+            backdrop: prev?.backdrop || '',
+            overview: subMatch?.overview || rankMatch?.overview || prev?.overview || '',
+            genres:
+              (subMatch?.genres && subMatch.genres.length > 0 ? subMatch.genres : undefined) ||
+              (rankMatch?.genres && rankMatch.genres.length > 0 ? rankMatch.genres : undefined) ||
+              prev?.genres ||
+              [catInfo.category],
+            vote: rankMatch?.vote || prev?.vote || 0,
+            actors: prev?.actors || rankMatch?.cast,
+            aliases: prev?.aliases || (subMatch?.alias ? subMatch.alias.split(/[,，/|]+/).map((x) => x.trim()).filter(Boolean) : undefined),
+            enrichedAt: prev?.enrichedAt,
+            folderPath: relParts.join('/'),
+            episodes: [ep],
+            addedAt: v.updatedAt || prev?.addedAt || now,
+            updatedAt: now,
+          });
+        }
       }
     } else {
       // Series / Anime: group all seasons under the show's folder path
@@ -688,6 +798,154 @@ export function upsertCloudLibraryEntry(
   if (existingIdx >= 0) next[existingIdx] = target;
   else next.unshift(target);
   return next;
+}
+
+/**
+ * Low-frequency background metadata auto-enricher for unscraped 115 Cloud Library titles.
+ * Uses zero-key Douban/Bangumi first, and enriches Backdrop / TMDB ID / actors when TMDB key is configured.
+ */
+export async function enrichCloudTitlesMetadataReal(params: {
+  titles: CloudMediaTitle[];
+  tmdbBase: string;
+  tmdbApiKey: string;
+  maxCount?: number;
+}): Promise<{ titles: CloudMediaTitle[]; enrichedCount: number; attempted: number }> {
+  const maxCount = Math.max(1, Math.min(30, params.maxCount ?? 10));
+  const now = Math.floor(Date.now() / 1000);
+  const next = params.titles.map((t) => ({ ...t }));
+  const hasTmdb = Boolean(params.tmdbApiKey.trim());
+
+  let attempted = 0;
+  let enrichedCount = 0;
+
+  for (const t of next) {
+    if (attempted >= maxCount) break;
+    const needsPoster = !t.poster;
+    const needsOverview = !t.overview;
+    const needsBackdrop = hasTmdb && !t.backdrop;
+    const stale = !t.enrichedAt || now - t.enrichedAt > 7 * 86400;
+    if (!needsPoster && !needsOverview && !needsBackdrop) continue;
+    if (!stale && t.enrichedAt) continue;
+
+    attempted += 1;
+    let updated = false;
+
+    try {
+      // 1. Try TMDB first if API key is configured (gives poster + backdrop + overview + cast + real tmdbId)
+      if (hasTmdb) {
+        let resolvedTmdbId = t.tmdbId && !isSyntheticExternalId(t.tmdbId) ? t.tmdbId : 0;
+        if (!resolvedTmdbId) {
+          const bridge = await resolveExternalToTmdb({
+            title: t.title,
+            year: t.year,
+            mediaType: t.mediaType,
+            tmdbBase: params.tmdbBase,
+            tmdbApiKey: params.tmdbApiKey,
+          });
+          if (bridge.resolved && bridge.tmdbId) {
+            resolvedTmdbId = bridge.tmdbId;
+            t.tmdbId = bridge.tmdbId;
+            if (bridge.item) {
+              if (!t.poster && bridge.item.poster) t.poster = bridge.item.poster;
+              if (!t.overview && bridge.item.overview) t.overview = bridge.item.overview;
+              if (!t.year && bridge.item.year) t.year = bridge.item.year;
+              if (!t.vote && bridge.item.vote) t.vote = bridge.item.vote;
+              if (bridge.item.genres?.length) t.genres = bridge.item.genres;
+              if (bridge.item.original_title && bridge.item.original_title !== t.title) {
+                t.aliases = Array.from(new Set([...(t.aliases || []), bridge.item.original_title]));
+              }
+              updated = true;
+            }
+          }
+        }
+        if (resolvedTmdbId > 0) {
+          const rich = await fetchTmdbRichDetailCached({
+            base: params.tmdbBase,
+            apiKey: params.tmdbApiKey,
+            mediaType: t.mediaType,
+            tmdbId: resolvedTmdbId,
+          });
+          if (rich) {
+            if (!t.poster && rich.item.poster) {
+              t.poster = rich.item.poster;
+              updated = true;
+            }
+            if (!t.backdrop && rich.backdropPath) {
+              t.backdrop = buildTmdbImageUrl(rich.backdropPath, 'w1280');
+              updated = true;
+            }
+            if (!t.overview && rich.item.overview) {
+              t.overview = rich.item.overview;
+              updated = true;
+            }
+            if (!t.vote && rich.item.vote) {
+              t.vote = rich.item.vote;
+              updated = true;
+            }
+            if (rich.item.cast?.length) {
+              t.actors = rich.item.cast.slice(0, 8);
+              updated = true;
+            }
+            if (rich.item.genres?.length && t.genres.length <= 1) {
+              t.genres = rich.item.genres;
+              updated = true;
+            }
+          }
+        }
+      }
+
+      // 2. Zero-key Douban / Bangumi fallback for poster, year, genres, overview
+      if (!t.poster || !t.overview) {
+        const dom = await searchDomesticExternal({
+          kw: t.title,
+          kind: t.mediaType,
+        });
+        if (dom.ok && dom.items.length > 0) {
+          const normTitle = normalizeCompareTitle(t.title);
+          const best =
+            dom.items.find((x) => normalizeCompareTitle(x.title) === normTitle) ||
+            dom.items.find((x) => !t.year || !x.year || x.year === t.year) ||
+            dom.items[0];
+          if (best) {
+            if (!t.poster && best.poster) {
+              t.poster = best.poster;
+              updated = true;
+            }
+            if (!t.overview && best.overview) {
+              t.overview = best.overview;
+              updated = true;
+            }
+            if (!t.year && best.year) {
+              t.year = best.year;
+              updated = true;
+            }
+            if (!t.vote && best.vote) {
+              t.vote = best.vote;
+              updated = true;
+            }
+            if (best.original_title && best.original_title !== t.title) {
+              t.aliases = Array.from(new Set([...(t.aliases || []), best.original_title]));
+            }
+          }
+        }
+      }
+    } catch {
+      // non-fatal per item
+    }
+
+    t.enrichedAt = now;
+    if (updated) {
+      t.updatedAt = now;
+      enrichedCount += 1;
+    }
+
+    // Polite rate-limit spacing between upstream queries
+    if (attempted < maxCount) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
+  return { titles: next, enrichedCount, attempted };
 }
 
 // ============================================================================
@@ -924,7 +1182,7 @@ function buildCloudTitleDto(
     UserData: buildCloudUserData(state),
   };
   if (isMovie && primaryEp) {
-    dto.MediaSources = [buildCloudMediaSource(t.id, primaryEp, t.title)];
+    dto.MediaSources = buildCloudMediaSourcesForItem(t.id, primaryEp, t.title);
   }
   return dto;
 }
@@ -1027,6 +1285,35 @@ function buildCloudMediaSource(
     MediaStreams: mediaStreams,
     DefaultAudioStreamIndex: 1,
   };
+}
+
+function buildCloudMediaSourcesForItem(
+  itemId: string,
+  ep: CloudMediaEpisode,
+  displayName: string,
+  token?: string
+): Array<Record<string, unknown>> {
+  if (ep.versions && ep.versions.length > 1) {
+    return ep.versions.map((v) =>
+      buildCloudMediaSource(
+        itemId,
+        {
+          ...ep,
+          id: `cs_cloud_ep_${v.pickCode}`,
+          pickCode: v.pickCode,
+          fid: v.fid,
+          fileName: v.fileName,
+          relPath: v.relPath,
+          sizeBytes: v.sizeBytes,
+          quality: v.quality,
+          subtitles: v.subtitles && v.subtitles.length > 0 ? v.subtitles : ep.subtitles,
+        },
+        `${v.quality} · ${v.fileName}`,
+        token
+      )
+    );
+  }
+  return [buildCloudMediaSource(itemId, ep, displayName, token)];
 }
 
 function buildCloudEpisodeDto(
@@ -1496,14 +1783,27 @@ export async function handleStandaloneEmbyRequest(params: {
   const dlMatch = !streamMatch ? cleanPath.match(/^\/items\/([^/?]+)\/download$/i) : null;
   if ((streamMatch || dlMatch) && (method === 'GET' || method === 'HEAD')) {
     const rawId = decodeURIComponent((streamMatch?.[1] || dlMatch?.[1] || '').trim());
+    const mediaSourceId = (
+      urlObj.searchParams.get('MediaSourceId') ||
+      urlObj.searchParams.get('mediaSourceId') ||
+      ''
+    ).trim();
     const found = findCloudTitleOrEpisode(cloudTitles, rawId);
     if (found.episode && ctx.cookie115.trim()) {
+      // Honor selected multi-version MediaSourceId ONLY if it matches an indexed version of this item
+      let targetPickCode = found.episode.pickCode;
+      if (mediaSourceId && found.episode.versions?.length) {
+        const matchedVer = found.episode.versions.find(
+          (v) => `cs_cloud_ep_${v.pickCode}` === mediaSourceId || v.pickCode === mediaSourceId
+        );
+        if (matchedVer) targetPickCode = matchedVer.pickCode;
+      }
       const clientUa = sanitizeClientUserAgent(
         typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
       );
       const pro = await resolve115ProDirectUrlReal({
         cookie: ctx.cookie115,
-        pickCode: found.episode.pickCode,
+        pickCode: targetPickCode,
         userAgent: clientUa,
         cacheMin: ctx.strmCacheMin,
       });
@@ -1513,7 +1813,7 @@ export async function handleStandaloneEmbyRequest(params: {
           : (
               await resolve115DirectUrlReal({
                 cookie: ctx.cookie115,
-                pickCode: found.episode.pickCode,
+                pickCode: targetPickCode,
                 userAgent: clientUa,
                 cacheMin: ctx.strmCacheMin,
               })
@@ -1562,7 +1862,7 @@ export async function handleStandaloneEmbyRequest(params: {
   }
 
   // --------------------------------------------------------------------------
-  // 8. PlaybackInfo for Cloud Items
+  // 8. PlaybackInfo for Cloud Items (Multi-Version MediaSources supported)
   // --------------------------------------------------------------------------
   const pbMatch = cleanPath.match(/^\/items\/([^/?]+)\/playbackinfo$/i);
   if (pbMatch) {
@@ -1570,7 +1870,7 @@ export async function handleStandaloneEmbyRequest(params: {
     const found = findCloudTitleOrEpisode(cloudTitles, rawId);
     if (found.title && found.episode) {
       sendStandaloneJson(req, res, 200, {
-        MediaSources: [buildCloudMediaSource(rawId, found.episode, found.episode.fileName, token)],
+        MediaSources: buildCloudMediaSourcesForItem(rawId, found.episode, found.episode.fileName, token),
         PlaySessionId: `cs_cplay_${Date.now().toString(36)}`,
       });
       return true;
@@ -1627,47 +1927,65 @@ export async function handleStandaloneEmbyRequest(params: {
   }
 
   // --------------------------------------------------------------------------
-  // 10. Search Hints (Cloud 115 Library + Virtual Discovery)
+  // 10. Search Hints (Universal Fuzzy: 115 Cloud Library + Virtual Discovery)
   // --------------------------------------------------------------------------
   if (/^\/search\/hints$/i.test(cleanPath) && method === 'GET') {
-    const kw = (urlObj.searchParams.get('SearchTerm') || '').trim();
+    const kw = (urlObj.searchParams.get('SearchTerm') || urlObj.searchParams.get('searchTerm') || '')
+      .replace(/^@+/, '')
+      .trim();
     const limit = Math.max(1, Math.min(50, Number(urlObj.searchParams.get('Limit') || 24)));
     const hints: Array<Record<string, unknown>> = [];
     const existingDtos: Array<Record<string, unknown>> = [];
 
-    if (kw) {
-      const kwLower = kw.toLowerCase();
-      for (const t of cloudTitles) {
-        if (t.title.toLowerCase().includes(kwLower) || t.folderPath.toLowerCase().includes(kwLower)) {
-          existingDtos.push({ Name: t.title, ProductionYear: Number(t.year) || undefined, ProviderIds: t.tmdbId ? { Tmdb: String(t.tmdbId) } : {} });
-          hints.push({
-            ItemId: t.id,
-            Id: t.id,
-            Name: t.title,
-            Type: t.mediaType === 'movie' ? 'Movie' : 'Series',
-            ProductionYear: /^\d{4}$/.test(t.year) ? Number(t.year) : undefined,
-            PrimaryImageTag: t.poster ? `c_${stableIdHash(t.poster).slice(0, 8)}` : undefined,
-            MediaType: t.mediaType === 'movie' ? 'Video' : undefined,
-            RunTimeTicks: (t.mediaType === 'movie' ? 115 : 45) * 60 * 10_000_000,
-          });
-        }
+    if (kw && hasFuzzyMinimumQuery(kw)) {
+      const scoredCloud = cloudTitles
+        .map((t) => ({
+          t,
+          score: scoreMediaFuzzyMatch(kw, {
+            title: t.title,
+            aliases: t.aliases,
+            year: t.year,
+            genres: t.genres,
+            actors: t.actors,
+            overview: t.overview,
+            folderPath: t.folderPath,
+          }),
+        }))
+        .filter((x) => x.score >= 45)
+        .sort((a, b) => b.score - a.score || b.t.addedAt - a.t.addedAt);
+
+      for (const { t } of scoredCloud) {
+        existingDtos.push({
+          Name: t.title,
+          ProductionYear: Number(t.year) || undefined,
+          ProviderIds: t.tmdbId ? { Tmdb: String(t.tmdbId) } : {},
+        });
+        hints.push({
+          ItemId: t.id,
+          Id: t.id,
+          Name: t.title,
+          Type: t.mediaType === 'movie' ? 'Movie' : 'Series',
+          ProductionYear: /^\d{4}$/.test(t.year) ? Number(t.year) : undefined,
+          PrimaryImageTag: t.poster ? `c_${stableIdHash(t.poster).slice(0, 8)}` : undefined,
+          MediaType: t.mediaType === 'movie' ? 'Video' : undefined,
+          RunTimeTicks: (t.mediaType === 'movie' ? 115 : 45) * 60 * 10_000_000,
+        });
       }
 
-      if (kw.length >= 2) {
-        const vResults = await searchTmdbForVirtualCached({
-          base: ctx.tmdbBase,
-          apiKey: ctx.tmdbApiKey,
-          kw,
-          kind: 'multi',
-        });
-        const fresh = filterNewVirtualCandidates({
-          tmdbItems: vResults,
-          existingEmbyItems: existingDtos,
-          limit: Math.max(4, limit - hints.length),
-        });
-        for (const v of fresh) {
-          hints.push(buildEmbySearchHintDto(v, ctx.serverId, Boolean(ctx.isSubscribed?.(v.tmdb_id, v.media_type))));
-        }
+      const vResults = await searchTmdbForVirtualCached({
+        base: ctx.tmdbBase,
+        apiKey: ctx.tmdbApiKey,
+        kw,
+        kind: 'multi',
+        localPool: ctx.fallbackRankings,
+      });
+      const fresh = filterNewVirtualCandidates({
+        tmdbItems: vResults,
+        existingEmbyItems: existingDtos,
+        limit: Math.max(6, limit - hints.length),
+      });
+      for (const v of fresh) {
+        hints.push(buildEmbySearchHintDto(v, ctx.serverId, Boolean(ctx.isSubscribed?.(v.tmdb_id, v.media_type))));
       }
     }
 
@@ -1714,8 +2032,22 @@ export async function handleStandaloneEmbyRequest(params: {
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
-    const searchTerm = (urlObj.searchParams.get('SearchTerm') || '').trim().toLowerCase();
-    const isFav = urlObj.searchParams.get('IsFavorite') === 'true';
+    const rawSearchTerm = (
+      urlObj.searchParams.get('SearchTerm') ||
+      urlObj.searchParams.get('searchTerm') ||
+      ''
+    )
+      .replace(/^@+/, '')
+      .trim();
+    const filtersSet = new Set(
+      (urlObj.searchParams.get('Filters') || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const isFav = urlObj.searchParams.get('IsFavorite') === 'true' || filtersSet.has('isfavorite');
+    const wantUnplayed = filtersSet.has('isunplayed') || urlObj.searchParams.get('IsPlayed') === 'false';
+    const wantPlayed = filtersSet.has('isplayed') || urlObj.searchParams.get('IsPlayed') === 'true';
     const genreFilter = (urlObj.searchParams.get('Genres') || '').trim().toLowerCase();
     const yearsFilter = (urlObj.searchParams.get('Years') || '').trim();
     const sortBy = (urlObj.searchParams.get('SortBy') || '').toLowerCase();
@@ -1767,15 +2099,46 @@ export async function handleStandaloneEmbyRequest(params: {
         return includeTypes.includes(embyType);
       });
     }
-    if (searchTerm) {
-      list = list.filter(
-        (t) =>
-          t.title.toLowerCase().includes(searchTerm) ||
-          t.folderPath.toLowerCase().includes(searchTerm)
-      );
+
+    let searchScoreMap: Map<string, number> | null = null;
+    if (rawSearchTerm) {
+      searchScoreMap = new Map<string, number>();
+      list = list.filter((t) => {
+        const sc = scoreMediaFuzzyMatch(rawSearchTerm, {
+          title: t.title,
+          aliases: t.aliases,
+          year: t.year,
+          genres: t.genres,
+          actors: t.actors,
+          overview: t.overview,
+          folderPath: t.folderPath,
+        });
+        if (sc >= 45) {
+          searchScoreMap!.set(t.id, sc);
+          return true;
+        }
+        return false;
+      });
     }
     if (isFav) {
       list = list.filter((t) => Boolean(watchStates[t.id]?.isFavorite));
+    }
+    if (wantUnplayed) {
+      list = list.filter((t) => {
+        if (t.mediaType === 'movie') {
+          const ep = t.episodes[0];
+          return !watchStates[t.id]?.played && !(ep && watchStates[ep.id]?.played);
+        }
+        return t.episodes.some((ep) => !watchStates[ep.id]?.played);
+      });
+    } else if (wantPlayed) {
+      list = list.filter((t) => {
+        if (t.mediaType === 'movie') {
+          const ep = t.episodes[0];
+          return Boolean(watchStates[t.id]?.played || (ep && watchStates[ep.id]?.played));
+        }
+        return t.episodes.length > 0 && t.episodes.every((ep) => Boolean(watchStates[ep.id]?.played));
+      });
     }
     if (genreFilter) {
       const wanted = genreFilter.split(/[|,]/).map((s) => s.trim()).filter(Boolean);
@@ -1786,7 +2149,9 @@ export async function handleStandaloneEmbyRequest(params: {
       list = list.filter((t) => t.year && yrs.has(t.year));
     }
 
-    if (sortBy.includes('sortname') || sortBy.includes('name')) {
+    if (searchScoreMap) {
+      list.sort((a, b) => (searchScoreMap!.get(b.id) || 0) - (searchScoreMap!.get(a.id) || 0));
+    } else if (sortBy.includes('sortname') || sortBy.includes('name')) {
       list.sort((a, b) =>
         asc ? a.title.localeCompare(b.title, 'zh-CN') : b.title.localeCompare(a.title, 'zh-CN')
       );
@@ -1798,8 +2163,51 @@ export async function handleStandaloneEmbyRequest(params: {
       list.sort((a, b) => (asc ? a.addedAt - b.addedAt : b.addedAt - a.addedAt));
     }
 
-    const total = list.length;
-    const sliced = list.slice(startIndex, startIndex + limit).map((t) => buildCloudTitleDto(t, ctx.serverId, watchStates));
+    const cloudDtos = list.map((t) => buildCloudTitleDto(t, ctx.serverId, watchStates));
+
+    // When performing a global search via `Items?SearchTerm=...` (used by Infuse/VidHub/SenPlayer/Yamby),
+    // merge universal fuzzy virtual discovery candidates right after local 115 Cloud Library matches!
+    let mergedDtos = cloudDtos;
+    if (rawSearchTerm && !parentId && startIndex === 0 && hasFuzzyMinimumQuery(rawSearchTerm)) {
+      const wantMovie = includeTypes.length === 0 || includeTypes.includes('movie');
+      const wantSeries = includeTypes.length === 0 || includeTypes.includes('series');
+      if (wantMovie || wantSeries) {
+        const searchKind: 'multi' | 'movie' | 'tv' =
+          wantMovie && wantSeries ? 'multi' : wantMovie ? 'movie' : 'tv';
+        const allowedTypes = new Set<MediaType>();
+        if (wantMovie) allowedTypes.add('movie');
+        if (wantSeries) allowedTypes.add('tv');
+
+        const vResults = await searchTmdbForVirtualCached({
+          base: ctx.tmdbBase,
+          apiKey: ctx.tmdbApiKey,
+          kw: rawSearchTerm,
+          kind: searchKind,
+          localPool: ctx.fallbackRankings,
+        });
+        const fresh = filterNewVirtualCandidates({
+          tmdbItems: vResults,
+          existingEmbyItems: cloudDtos,
+          allowedTypes,
+          limit: 10,
+        });
+        const virtualDtos = fresh.map((item) => {
+          const subInfo = ctx.getSubscriptionInfo
+            ? ctx.getSubscriptionInfo(item.tmdb_id, item.media_type)
+            : { subscribed: Boolean(ctx.isSubscribed?.(item.tmdb_id, item.media_type)) };
+          return buildEmbyBaseItemDto({
+            item,
+            serverId: ctx.serverId,
+            alreadySubscribed: subInfo.subscribed,
+            subSource: subInfo.subSource,
+          });
+        });
+        mergedDtos = [...cloudDtos, ...virtualDtos];
+      }
+    }
+
+    const total = mergedDtos.length;
+    const sliced = mergedDtos.slice(startIndex, startIndex + limit);
     sendStandaloneJson(req, res, 200, { Items: sliced, TotalRecordCount: total });
     return true;
   }

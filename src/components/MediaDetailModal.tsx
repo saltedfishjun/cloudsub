@@ -18,8 +18,10 @@ import type {
   PanSouItem,
   RankingItem,
   Subscription,
+  WebPlaybackContextPayload,
 } from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
+import type { WebPlayTarget } from './WebPlayerModal';
 
 interface MediaDetailModalProps {
   media: {
@@ -32,6 +34,7 @@ interface MediaDetailModalProps {
   } | null;
   subscription?: Subscription;
   onClose: () => void;
+  onPlayMedia?: (target: WebPlayTarget) => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -40,10 +43,12 @@ export function MediaDetailModal({
   media,
   subscription,
   onClose,
+  onPlayMedia,
   onRefresh,
   onToast,
 }: MediaDetailModalProps) {
   const [detail, setDetail] = useState<RankingItem | null>(null);
+  const [playCtx, setPlayCtx] = useState<WebPlaybackContextPayload | null>(null);
   const [candidates, setCandidates] = useState<PanSouItem[]>([]);
   const [loadingPs, setLoadingPs] = useState(false);
   const [showAllPs, setShowAllPs] = useState(false);
@@ -63,9 +68,19 @@ export function MediaDetailModal({
     if (!media) return;
     setActivePanel('resources');
     setDetail(null);
+    setPlayCtx(null);
     apiRequest<{ item: RankingItem }>(`/api/tmdb?type=${media.media_type}&id=${media.tmdb_id}`)
       .then((res) => setDetail(res.item))
       .catch(() => setDetail(null));
+    const qs = new URLSearchParams({
+      tmdb_id: String(media.tmdb_id || 0),
+      media_type: media.media_type,
+      title: media.title || '',
+      year: media.year || '',
+    });
+    apiRequest<WebPlaybackContextPayload>(`/api/web-play/context?${qs.toString()}`)
+      .then((res) => setPlayCtx(res))
+      .catch(() => setPlayCtx(null));
   }, [media]);
 
   const effectivePanSouKw =
@@ -369,12 +384,36 @@ export function MediaDetailModal({
 
               {/* Action Controls */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
+                {onPlayMedia && (playCtx?.found || playCtx?.canTrialPlay) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPlayMedia({
+                        cloudId: playCtx?.titleId,
+                        tmdbId: media.tmdb_id,
+                        mediaType: media.media_type,
+                        title,
+                        year: detail?.year || media.year,
+                        poster,
+                        autoTrial: !playCtx?.found,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-sky-500 whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {playCtx?.found
+                      ? playCtx.resumePositionSec && playCtx.resumePositionSec > 15
+                        ? `继续播放 ${Math.floor(playCtx.resumePositionSec / 60)}:${String(playCtx.resumePositionSec % 60).padStart(2, '0')}`
+                        : '立即播放'
+                      : '网页试看点播'}
+                  </button>
+                )}
                 {!subscription ? (
                   <button
                     type="button"
                     disabled={busyAction === 'sub'}
                     onClick={handleSubscribe}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-slate-800 dark:hover:bg-slate-700"
                   >
                     <Check className="h-3.5 w-3.5" />
                     {busyAction === 'sub' ? '订阅中…' : '一键订阅'}

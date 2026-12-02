@@ -9,6 +9,7 @@ import {
   Folder,
   Globe,
   KeyRound,
+  Laptop,
   Lock,
   Play,
   Plus,
@@ -16,8 +17,10 @@ import {
   Save,
   Search,
   Send,
+  Sparkles,
   Trash2,
   Upload,
+  UserX,
   X,
   Zap,
 } from 'lucide-react';
@@ -25,8 +28,10 @@ import { apiRequest, formatRelative } from '../lib/api';
 import type {
   CloudDirItem,
   DiagnosticCheckItem,
+  EmbyServerMode,
   JobStatusItem,
   SafeConfig,
+  StandaloneSessionInfo,
 } from '../types/cloudsub';
 import { CloudQrLoginPanel } from './CloudQrLoginPanel';
 
@@ -66,6 +71,9 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const [testingTmdb, setTestingTmdb] = useState(false);
   const [syncingStrm, setSyncingStrm] = useState(false);
   const [scanning115Cloud, setScanning115Cloud] = useState(false);
+  const [enrichingCloud, setEnrichingCloud] = useState(false);
+  const [standaloneSessions, setStandaloneSessions] = useState<StandaloneSessionInfo[]>([]);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
   const [clearingPosterCache, setClearingPosterCache] = useState(false);
   const [standaloneSummary, setStandaloneSummary] = useState<{
     serverId: string;
@@ -148,6 +156,9 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           if (res.poster_cache) setPosterCacheStats(res.poster_cache);
         })
         .catch(() => {});
+      apiRequest<{ items: StandaloneSessionInfo[] }>('/api/emby/standalone/sessions')
+        .then((res) => setStandaloneSessions(res.items || []))
+        .catch(() => {});
     }
   }, [tab]);
 
@@ -202,6 +213,57 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
       onToast((err as Error).message, 'error');
     } finally {
       setScanning115Cloud(false);
+    }
+  };
+
+  const handleEnrich115CloudLibrary = async () => {
+    setEnrichingCloud(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        msg: string;
+        standalone?: {
+          serverId: string;
+          titleCount: number;
+          episodeCount: number;
+          sessionCount: number;
+          watchStateCount: number;
+          lastScanAt: number;
+        };
+      }>('/api/emby/standalone/enrich', { method: 'POST', body: JSON.stringify({ limit: 15 }) });
+      if (res.standalone) setStandaloneSummary(res.standalone);
+      onToast(res.msg, res.ok ? 'info' : 'error');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setEnrichingCloud(false);
+    }
+  };
+
+  const handleRevokeSession = async (id: string) => {
+    setRevokingSessionId(id);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        msg: string;
+        items?: StandaloneSessionInfo[];
+      }>('/api/emby/standalone/sessions/revoke', {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      });
+      if (Array.isArray(res.items)) {
+        setStandaloneSessions(res.items);
+        setStandaloneSummary((prev) =>
+          prev ? { ...prev, sessionCount: res.items!.length } : prev
+        );
+      } else {
+        setStandaloneSessions((prev) => prev.filter((item) => item.id !== id));
+      }
+      onToast(res.msg || '已将设备踢下线', res.ok ? 'info' : 'error');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setRevokingSessionId(null);
     }
   };
 
@@ -1013,99 +1075,126 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           </div>
         )}
 
-        {tab === 'emby' && (
+        {tab === 'emby' && (() => {
+          const isPureStandalone = form.emby_server_mode === 'pure_standalone';
+          const isAnyStandalone = form.emby_server_mode === 'standalone' || isPureStandalone;
+          return (
           <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Emby 媒体库直读与自动刷新联动
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  直接读取 Emby 现有库存作为查重和补集事实源，归档完成后自动触发 Emby 增量扫描并写入入库记录。
-                </p>
+            {isPureStandalone ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-4 py-3 dark:border-emerald-900/50 dark:bg-emerald-950/25">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                    纯独立模式已启用 · 已自动精简隐藏外部 Emby 与 STRM 配置
+                  </div>
+                  <p className="text-xs text-emerald-800/80 dark:text-emerald-300/80">
+                    订阅查重与缺集对账直接以 115 云端片库索引为准，无需部署真 Emby 服务器，也无需生成本地 .strm 文件。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, emby_server_mode: 'proxy' })}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-50 whitespace-nowrap shrink-0 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-slate-800"
+                >
+                  切回反代模式
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={testingEmby}
-                onClick={handleTestEmbyRead}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${testingEmby ? 'animate-spin' : ''}`} />
-                测试读取并刷新 Emby 库
-              </button>
-            </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Emby 媒体库直读与自动刷新联动
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      直接读取 Emby 现有库存作为查重和补集事实源，归档完成后自动触发 Emby 增量扫描并写入入库记录。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={testingEmby}
+                    onClick={handleTestEmbyRead}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${testingEmby ? 'animate-spin' : ''}`} />
+                    测试读取并刷新 Emby 库
+                  </button>
+                </div>
 
-            <div className="grid gap-4 sm:grid-cols-3">
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 库查重拦截</span>
-                <select
-                  value={form.lib_check ? 'true' : 'false'}
-                  onChange={(e) => setForm({ ...form, lib_check: e.target.value === 'true' })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="true">开启（按分集查漏补缺）</option>
-                  <option value="false">关闭</option>
-                </select>
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">以 Emby 实况为准</span>
-                <select
-                  value={form.emby_truth ? 'true' : 'false'}
-                  onChange={(e) => setForm({ ...form, emby_truth: e.target.value === 'true' })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="true">开启（库中缺失则自动回补）</option>
-                  <option value="false">关闭（仅信转存历史）</option>
-                </select>
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">归档后自动通知 Emby 刷新</span>
-                <select
-                  value={form.emby_auto_refresh ? 'true' : 'false'}
-                  onChange={(e) => setForm({ ...form, emby_auto_refresh: e.target.value === 'true' })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="true">开启（归档完毕立刻扫库并记入库）</option>
-                  <option value="false">关闭（等待 Emby 定时扫描）</option>
-                </select>
-              </label>
-            </div>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 库查重拦截</span>
+                    <select
+                      value={form.lib_check ? 'true' : 'false'}
+                      onChange={(e) => setForm({ ...form, lib_check: e.target.value === 'true' })}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="true">开启（按分集查漏补缺）</option>
+                      <option value="false">关闭</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">以 Emby 实况为准</span>
+                    <select
+                      value={form.emby_truth ? 'true' : 'false'}
+                      onChange={(e) => setForm({ ...form, emby_truth: e.target.value === 'true' })}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="true">开启（库中缺失则自动回补）</option>
+                      <option value="false">关闭（仅信转存历史）</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">归档后自动通知 Emby 刷新</span>
+                    <select
+                      value={form.emby_auto_refresh ? 'true' : 'false'}
+                      onChange={(e) => setForm({ ...form, emby_auto_refresh: e.target.value === 'true' })}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="true">开启（归档完毕立刻扫库并记入库）</option>
+                      <option value="false">关闭（等待 Emby 定时扫描）</option>
+                    </select>
+                  </label>
+                </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 地址</span>
-                <input
-                  value={form.emby_url}
-                  onChange={(e) => setForm({ ...form, emby_url: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Emby API Key（{cfg.has_emby_key ? '服务端已配置，留空保持不变' : '未配置'}）
-                </span>
-                <input
-                  type="password"
-                  value={embyKey}
-                  onChange={(e) => setEmbyKey(e.target.value)}
-                  placeholder="输入新的 Emby API Key 以更新"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
-            </div>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 地址</span>
+                    <input
+                      value={form.emby_url}
+                      onChange={(e) => setForm({ ...form, emby_url: e.target.value })}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Emby API Key（{cfg.has_emby_key ? '服务端已配置，留空保持不变' : '未配置'}）
+                    </span>
+                    <input
+                      type="password"
+                      value={embyKey}
+                      onChange={(e) => setEmbyKey(e.target.value)}
+                      placeholder="输入新的 Emby API Key 以更新"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                </div>
+              </>
+            )}
 
-            {/* Emby Protocol Service Port: Reverse Proxy OR Built-in Standalone Emby Server */}
-            <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
+            {/* Emby Protocol Service Port: Reverse Proxy OR Built-in Standalone / Pure Standalone Emby Server */}
+            <div className={`space-y-4 ${isPureStandalone ? '' : 'border-t border-slate-200 pt-6 dark:border-slate-800'}`}>
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
                     <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                    Emby 协议入口（302 反代 / 独立内置 Emby 服务器）
+                    Emby 协议入口（302 反代 / 独立内置 Emby / 纯独立模式）
                   </h3>
                   <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                    {form.emby_server_mode === 'standalone'
-                      ? '独立内置 Emby 模式无需部署真 Emby、无需落盘 .strm 文件：CloudSub 直接模拟 Emby API，将 115 云端片库与虚拟榜单直接暴露给 Infuse / VidHub / SenPlayer / Yamby / Hills 等三方客户端，播放时 302 直连 115 原画 CDN。'
-                      : '反代模式在独立端口完整反代上方 Emby 界面、API 与 WebSocket；客户端改连此端口后，点击播放 115 STRM 影片自动透传真实 UA 并 302 直连 115 原画 CDN，不经过部署机流量。'}
+                    {isPureStandalone
+                      ? '纯独立模式彻底脱离外部 Emby 与本地 .strm：CloudSub 直接以 115 云端片库作为唯一库存事实源进行查重与补集，同时内置 Emby 协议服务供 Infuse / VidHub / SenPlayer / Yamby / Hills 直连 302 播放，并支持网页端直接流畅播放。'
+                      : form.emby_server_mode === 'standalone'
+                        ? '独立内置 Emby 模式无需部署真 Emby、无需落盘 .strm 文件，但保留外部 Emby 查重与 STRM 配置兼容：CloudSub 直接模拟 Emby API，将 115 云端片库与虚拟榜单暴露给三方客户端，播放时 302 直连 115 原画 CDN。'
+                        : '反代模式在独立端口完整反代上方 Emby 界面、API 与 WebSocket；客户端改连此端口后，点击播放 115 STRM 影片自动透传真实 UA 并 302 直连 115 原画 CDN，不经过部署机流量。'}
                   </p>
                 </div>
                 {cfg.emby_proxy_status && (
@@ -1129,7 +1218,13 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                         }`}
                       />
                       {cfg.emby_proxy_status.listening
-                        ? `${cfg.emby_proxy_status.mode === 'standalone' ? '独立 Emby' : '302 反代'} :${cfg.emby_proxy_status.port}`
+                        ? `${
+                            cfg.emby_proxy_status.mode === 'pure_standalone'
+                              ? '纯独立 Emby'
+                              : cfg.emby_proxy_status.mode === 'standalone'
+                                ? '独立 Emby'
+                                : '302 反代'
+                          } :${cfg.emby_proxy_status.port}`
                         : cfg.emby_proxy_status.lastError
                           ? '启动异常'
                           : '未开启'}
@@ -1143,16 +1238,21 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">服务运行模式</span>
                   <select
                     value={form.emby_server_mode || 'proxy'}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextMode = e.target.value as EmbyServerMode;
                       setForm({
                         ...form,
-                        emby_server_mode: e.target.value === 'standalone' ? 'standalone' : 'proxy',
-                      })
-                    }
+                        emby_server_mode:
+                          nextMode === 'pure_standalone' || nextMode === 'standalone'
+                            ? nextMode
+                            : 'proxy',
+                      });
+                    }}
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
                   >
                     <option value="proxy">反代现有 Emby（302 加速 + 虚拟片库）</option>
-                    <option value="standalone">独立内置 Emby 服务器（免真 Emby / 免 STRM）</option>
+                    <option value="standalone">独立内置 Emby（保留外部 Emby / STRM 兼容）</option>
+                    <option value="pure_standalone">纯独立模式（免真 Emby / 免 STRM · 115 云端查重）</option>
                   </select>
                 </label>
 
@@ -1182,7 +1282,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 </label>
               </div>
 
-              {form.emby_server_mode === 'standalone' ? (
+              {isAnyStandalone ? (
                 <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
                   <div className="grid gap-4 sm:grid-cols-3">
                     <label className="space-y-1.5">
@@ -1229,29 +1329,139 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                     </label>
                   </div>
 
+                  <div className="grid gap-4 border-t border-slate-200/80 pt-3.5 sm:grid-cols-2 dark:border-slate-800">
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        115 云端片库定时巡检间隔（小时）
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={168}
+                        value={form.job_cloud_scan_hours ?? 6}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            job_cloud_scan_hours: Math.max(1, Math.min(168, Number(e.target.value) || 6)),
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        自动低频补刮老片海报与背景图
+                      </span>
+                      <select
+                        value={form.cloud_auto_enrich !== false ? 'true' : 'false'}
+                        onChange={(e) =>
+                          setForm({ ...form, cloud_auto_enrich: e.target.value === 'true' })
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      >
+                        <option value="true">开启（免 Key 豆瓣 / Bangumi + 可选 TMDB 自动补全）</option>
+                        <option value="false">关闭（仅手动点击补刮）</option>
+                      </select>
+                    </label>
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3.5 dark:border-slate-800">
                     <div className="min-w-0 flex-1 space-y-0.5 text-xs text-slate-600 dark:text-slate-400">
                       <div className="font-medium text-slate-800 dark:text-slate-200">
-                        115 云端直连片库索引（免 STRM · 归档新剧自动增量入库）
+                        115 云端直连片库索引（免 STRM · 归档新剧自动增量入库 · 多版本自动合并）
                       </div>
                       <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                         已索引 {standaloneSummary?.titleCount ?? 0} 部影视 ·{' '}
                         {standaloneSummary?.episodeCount ?? 0} 个视频文件 ·{' '}
-                        {standaloneSummary?.sessionCount ?? 0} 台已登录客户端
+                        {standaloneSessions.length} 台已登录客户端
                         {standaloneSummary?.lastScanAt
                           ? ` · 上次扫描 ${formatRelative(standaloneSummary.lastScanAt)}`
                           : ' · 尚未全量扫描 115 媒体库'}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={scanning115Cloud}
-                      onClick={() => void handleScan115CloudLibrary()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${scanning115Cloud ? 'animate-spin' : ''}`} />
-                      {scanning115Cloud ? '正在扫描 115 云端…' : '扫描 115 云端片库入库'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={enrichingCloud}
+                        onClick={() => void handleEnrich115CloudLibrary()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <Sparkles className={`h-3.5 w-3.5 ${enrichingCloud ? 'animate-pulse' : ''}`} />
+                        {enrichingCloud ? '补刮中…' : '补刮缺图老片'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanning115Cloud}
+                        onClick={() => void handleScan115CloudLibrary()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${scanning115Cloud ? 'animate-spin' : ''}`} />
+                        {scanning115Cloud ? '正在扫描 115 云端…' : '扫描 115 云端片库入库'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Emby client sessions management */}
+                  <div className="space-y-2.5 border-t border-slate-200/80 pt-3.5 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                        <Laptop className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                        已登录 Emby 客户端设备
+                        <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                          ({standaloneSessions.length})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          apiRequest<{ items: StandaloneSessionInfo[] }>('/api/emby/standalone/sessions')
+                            .then((res) => setStandaloneSessions(res.items || []))
+                            .catch(() => {});
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 whitespace-nowrap shrink-0 dark:text-slate-400 dark:hover:text-slate-200"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        刷新列表
+                      </button>
+                    </div>
+
+                    {standaloneSessions.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                        暂无已登录的第三方 Emby 客户端设备（Infuse / VidHub / SenPlayer 等连接登录后将显示于此）
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+                        {standaloneSessions.map((session) => (
+                          <div
+                            key={session.id}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="font-medium text-slate-900 dark:text-slate-100">
+                                  {session.deviceName || 'Emby 客户端'}
+                                </span>
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {session.clientName || 'Emby'} · 用户 {session.username}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                                登录于 {formatRelative(session.createdAt)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={revokingSessionId === session.id}
+                              onClick={() => void handleRevokeSession(session.id)}
+                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
+                            >
+                              <UserX className="h-3 w-3" />
+                              {revokingSessionId === session.id ? '处理中…' : '踢下线'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -1288,7 +1498,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                         {cfg.emby_proxy_status.redirects302}
                       </strong>
                     </span>
-                    {cfg.emby_proxy_status.mode !== 'standalone' && (
+                    {cfg.emby_proxy_status.mode === 'proxy' && (
                       <>
                         <span>
                           缓存命中{' '}
@@ -1400,6 +1610,13 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
             </div>
 
             {/* Built-in STRM generation + 115 302 Direct-Link Playback Accelerator */}
+            {isPureStandalone ? (
+              <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                  纯独立模式下无需生成本地 <code className="font-mono">.strm</code> 文件，Emby 客户端与网页播放器直接通过 115 云端文件句柄 302 / HLS 播放，STRM 同步配置已自动精简隐藏。
+                </div>
+              </div>
+            ) : (
             <div className="space-y-4 border-t border-slate-200 pt-6 dark:border-slate-800">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0 flex-1">
@@ -1567,8 +1784,10 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 </span>
               </div>
             </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {tab === 'jobs' && (
           <div className="space-y-4">

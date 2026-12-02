@@ -1,0 +1,809 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  Copy,
+  ExternalLink,
+  Film,
+  Layers,
+  ListVideo,
+  Loader2,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Subtitles,
+  Tv,
+  X,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import type {
+  MediaType,
+  WebPlaybackContextPayload,
+  WebPlayEpisodeOption,
+  WebPlayStreamPayload,
+} from '../types/cloudsub';
+
+export interface WebPlayTarget {
+  cloudId?: string;
+  tmdbId?: number;
+  mediaType: MediaType;
+  title: string;
+  year?: string;
+  poster?: string;
+  autoTrial?: boolean;
+}
+
+interface WebPlayerModalProps {
+  target: WebPlayTarget | null;
+  onClose: () => void;
+  onToast: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+function formatTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(r).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function formatFileSize(bytes?: number): string {
+  const b = Number(bytes || 0);
+  if (b <= 0) return '';
+  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GB`;
+  return `${Math.round(b / 1024 ** 2)} MB`;
+}
+
+export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const lastSavedSecRef = useRef<number>(0);
+  const currentItemIdRef = useRef<string>('');
+  const pendingSeekRef = useRef<number>(0);
+
+  const [ctx, setCtx] = useState<WebPlaybackContextPayload | null>(null);
+  const [loadingCtx, setLoadingCtx] = useState(false);
+  const [selectedEp, setSelectedEp] = useState<WebPlayEpisodeOption | null>(null);
+  const [selectedPickCode, setSelectedPickCode] = useState<string>('');
+  const [selectedSeason, setSelectedSeason] = useState<number>(1);
+  const [selectedSubtitlePc, setSelectedSubtitlePc] = useState<string>('');
+  const [selectedQualityKey, setSelectedQualityKey] = useState<string>('');
+
+  const [stream, setStream] = useState<WebPlayStreamPayload | null>(null);
+  const [loadingStream, setLoadingStream] = useState(false);
+  const [trialLoading, setTrialLoading] = useState(false);
+  const [trialMsg, setTrialMsg] = useState('');
+  const [playerError, setPlayerError] = useState('');
+  const [resumeBannerSec, setResumeBannerSec] = useState(0);
+  const [showExternalMenu, setShowExternalMenu] = useState(false);
+  const [copiedDirect, setCopiedDirect] = useState(false);
+
+  const reportProgress = useCallback(
+    async (opts?: { force?: boolean; played?: boolean }) => {
+      const video = videoRef.current;
+      const itemId = currentItemIdRef.current;
+      if (!video || !itemId) return;
+      const pos = Math.floor(video.currentTime || 0);
+      const rt = Math.floor(Number.isFinite(video.duration) ? video.duration : 0);
+      if (!opts?.force && Math.abs(pos - lastSavedSecRef.current) < 12) return;
+      if (pos <= 0 && !opts?.played) return;
+      lastSavedSecRef.current = pos;
+      try {
+        await apiRequest('/api/web-play/progress', {
+          method: 'POST',
+          body: JSON.stringify({
+            item_id: itemId,
+            position_sec: pos,
+            runtime_sec: rt,
+            played: opts?.played,
+          }),
+        });
+      } catch {
+        // non-fatal progress sync
+      }
+    },
+    []
+  );
+
+  const loadStreamForPickCode = useCallback(
+    async (pickCode: string, itemId: string, resumeSec = 0, qualityKey = '') => {
+      if (!pickCode) return;
+      setLoadingStream(true);
+      setPlayerError('');
+      setStream(null);
+      currentItemIdRef.current = itemId;
+      pendingSeekRef.current = resumeSec > 10 ? resumeSec : 0;
+      setResumeBannerSec(resumeSec > 15 ? resumeSec : 0);
+      lastSavedSecRef.current = resumeSec;
+
+      try {
+        const res = await apiRequest<WebPlayStreamPayload>('/api/web-play/stream', {
+          method: 'POST',
+          body: JSON.stringify({ pick_code: pickCode, quality: qualityKey || undefined }),
+        });
+        setStream(res);
+        if (res.qualities && res.qualities.length > 0 && !qualityKey) {
+          const activeQ = res.qualities.find((q) => q.url === res.hlsUrl) || res.qualities[0];
+          setSelectedQualityKey(activeQ.key);
+        }
+      } catch (err) {
+        setPlayerError((err as Error).message || '解析 115 播放流失败');
+      } finally {
+        setLoadingStream(false);
+      }
+    },
+    []
+  );
+
+  const handleTriggerTrialPlay = useCallback(
+    async (tmdbId: number, mediaType: MediaType) => {
+      if (!tmdbId) return;
+      setTrialLoading(true);
+      setTrialMsg('正在 PanSou 检索并秒传至 115 临时目录，请稍候（通常 5-15 秒）...');
+      setPlayerError('');
+      try {
+        const res = await apiRequest<{
+          ok: boolean;
+          status?: string;
+          itemId?: string;
+          pickCode?: string;
+          fileName?: string;
+          msg?: string;
+        }>('/api/web-play/trial', {
+          method: 'POST',
+          body: JSON.stringify({ tmdb_id: tmdbId, media_type: mediaType }),
+        });
+        if (res.ok && res.pickCode) {
+          setTrialMsg(res.msg || '秒传就绪，正在加载播放流...');
+          const syntheticEp: WebPlayEpisodeOption = {
+            id: res.itemId || `cs_trial_${res.pickCode}`,
+            pickCode: res.pickCode,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            title: res.fileName || target?.title || '即时试看',
+            fileName: res.fileName || target?.title || '即时试看',
+            quality: '云端试看',
+            sizeBytes: 0,
+            positionSec: 0,
+            runtimeSec: 0,
+            played: false,
+            subtitles: [],
+            versions: [
+              {
+                pickCode: res.pickCode,
+                fileName: res.fileName || target?.title || '即时试看',
+                quality: '云端试看',
+                sizeBytes: 0,
+              },
+            ],
+          };
+          setSelectedEp(syntheticEp);
+          setSelectedPickCode(res.pickCode);
+          await loadStreamForPickCode(res.pickCode, syntheticEp.id, 0);
+          setTrialMsg('');
+        } else {
+          setTrialMsg('');
+          setPlayerError(res.msg || '暂未检索到可秒传的 115/阿里网盘资源');
+        }
+      } catch (err) {
+        setTrialMsg('');
+        setPlayerError((err as Error).message || '即时点播失败');
+      } finally {
+        setTrialLoading(false);
+      }
+    },
+    [loadStreamForPickCode, target?.title]
+  );
+
+  // Fetch playback context whenever modal target changes
+  useEffect(() => {
+    if (!target) return;
+    let cancelled = false;
+    setLoadingCtx(true);
+    setCtx(null);
+    setStream(null);
+    setSelectedEp(null);
+    setSelectedPickCode('');
+    setSelectedSubtitlePc('');
+    setSelectedQualityKey('');
+    setPlayerError('');
+    setTrialMsg('');
+    setShowExternalMenu(false);
+
+    const qs = new URLSearchParams();
+    if (target.cloudId) qs.set('cloud_id', target.cloudId);
+    if (target.tmdbId) qs.set('tmdb_id', String(target.tmdbId));
+    qs.set('media_type', target.mediaType);
+    qs.set('title', target.title);
+    if (target.year) qs.set('year', target.year);
+
+    apiRequest<WebPlaybackContextPayload>(`/api/web-play/context?${qs.toString()}`)
+      .then(async (res) => {
+        if (cancelled) return;
+        setCtx(res);
+        if (res.found && res.episodes.length > 0) {
+          const initialEp =
+            res.episodes.find((e) => e.id === res.resumeEpisodeId) || res.episodes[0];
+          setSelectedEp(initialEp);
+          setSelectedSeason(initialEp.seasonNumber);
+          setSelectedPickCode(initialEp.pickCode);
+          setSelectedSubtitlePc(initialEp.subtitles[0]?.pickCode || '');
+          await loadStreamForPickCode(
+            initialEp.pickCode,
+            initialEp.id,
+            initialEp.positionSec || 0
+          );
+        } else if (target.autoTrial && target.tmdbId && res.canTrialPlay) {
+          await handleTriggerTrialPlay(target.tmdbId, target.mediaType);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setPlayerError((err as Error).message || '加载播放上下文失败');
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCtx(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [target, loadStreamForPickCode, handleTriggerTrialPlay]);
+
+  // Attach hls.js or native HLS whenever stream.hlsUrl changes
+  useEffect(() => {
+    const video = videoRef.current;
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    if (!video || !stream?.hlsUrl) return;
+
+    const hlsUrl = stream.hlsUrl;
+    const seekOnReady = () => {
+      if (pendingSeekRef.current > 0 && video) {
+        const targetSec = pendingSeekRef.current;
+        pendingSeekRef.current = 0;
+        try {
+          if (!Number.isFinite(video.duration) || targetSec < video.duration - 5) {
+            video.currentTime = targetSec;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 60,
+        maxBufferLength: 30,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(hlsUrl);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        seekOnReady();
+        video.play().catch(() => {
+          // autoplay may be blocked until click
+        });
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (data.fatal) {
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            hls.startLoad();
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+          } else {
+            setPlayerError('网页 HLS 流解码中断，建议切换清晰度或使用右上角「本地播放器原画」直连播放');
+            hls.destroy();
+          }
+        }
+      });
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = hlsUrl;
+      video.addEventListener('loadedmetadata', seekOnReady, { once: true });
+      video.play().catch(() => {
+        // ignore
+      });
+    } else {
+      setPlayerError('当前浏览器不支持 HLS 播放，请使用右上角「本地播放器原画」一键唤起播放');
+    }
+
+    return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [stream?.hlsUrl]);
+
+  // Keyboard Escape close + progress save on unmount
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        void reportProgress({ force: true });
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      void reportProgress({ force: true });
+    };
+  }, [target, onClose, reportProgress]);
+
+  const seasons = useMemo(() => {
+    if (!ctx?.episodes.length) return [];
+    return Array.from(new Set(ctx.episodes.map((e) => e.seasonNumber))).sort((a, b) => a - b);
+  }, [ctx]);
+
+  const seasonEpisodes = useMemo(() => {
+    if (!ctx?.episodes.length) return [];
+    return ctx.episodes.filter((e) => e.seasonNumber === selectedSeason);
+  }, [ctx, selectedSeason]);
+
+  const activeSubtitle = useMemo(
+    () => selectedEp?.subtitles.find((s) => s.pickCode === selectedSubtitlePc) || null,
+    [selectedEp, selectedSubtitlePc]
+  );
+
+  if (!target) return null;
+
+  const handleCloseModal = () => {
+    void reportProgress({ force: true });
+    onClose();
+  };
+
+  const handleSelectEpisode = async (ep: WebPlayEpisodeOption) => {
+    await reportProgress({ force: true });
+    setSelectedEp(ep);
+    setSelectedSeason(ep.seasonNumber);
+    setSelectedPickCode(ep.pickCode);
+    setSelectedSubtitlePc(ep.subtitles[0]?.pickCode || '');
+    setSelectedQualityKey('');
+    await loadStreamForPickCode(ep.pickCode, ep.id, ep.positionSec || 0);
+  };
+
+  const handleSwitchVersion = async (verPickCode: string) => {
+    if (!selectedEp || verPickCode === selectedPickCode) return;
+    const curTime = Math.floor(videoRef.current?.currentTime || 0);
+    setSelectedPickCode(verPickCode);
+    setSelectedQualityKey('');
+    await loadStreamForPickCode(verPickCode, selectedEp.id, curTime);
+  };
+
+  const handleSwitchQuality = async (qKey: string) => {
+    if (!selectedPickCode || !selectedEp || qKey === selectedQualityKey) return;
+    const curTime = Math.floor(videoRef.current?.currentTime || 0);
+    setSelectedQualityKey(qKey);
+    await loadStreamForPickCode(selectedPickCode, selectedEp.id, curTime, qKey);
+  };
+
+  const handleCopyDirectUrl = async () => {
+    if (!stream?.directPlayUrl) return;
+    try {
+      await navigator.clipboard.writeText(stream.directPlayUrl);
+      setCopiedDirect(true);
+      onToast('已复制 115 原画直链，可粘贴至 Infuse / IINA / PotPlayer / VLC 播放');
+      setTimeout(() => setCopiedDirect(false), 2000);
+    } catch {
+      onToast('复制失败，请手动复制地址', 'error');
+    }
+  };
+
+  const hasSidebar = Boolean(ctx?.found && ctx.episodes.length > 1);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/92 p-3 sm:p-5 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`播放 ${target.title}`}
+    >
+      <div className="flex h-[92vh] w-full max-w-[1380px] flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#090D16] text-slate-100">
+        {/* Top Cinema Control Header */}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 bg-slate-950/80 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-600/20 text-sky-400">
+              {target.mediaType === 'tv' ? <Tv className="h-4 w-4" /> : <Film className="h-4 w-4" />}
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="truncate text-sm font-semibold text-white sm:text-base">
+                  {ctx?.title || target.title}
+                </h2>
+                {(ctx?.year || target.year) && (
+                  <span className="shrink-0 font-mono text-xs tabular-nums text-slate-400">
+                    {ctx?.year || target.year}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                {selectedEp ? (
+                  <>
+                    <span className="truncate">
+                      {ctx?.mediaType === 'tv'
+                        ? `S${String(selectedEp.seasonNumber).padStart(2, '0')}E${String(selectedEp.episodeNumber).padStart(2, '0')} · `
+                        : ''}
+                      {selectedEp.fileName}
+                    </span>
+                    {selectedEp.sizeBytes > 0 && (
+                      <span className="shrink-0 font-mono tabular-nums text-slate-500">
+                        {formatFileSize(selectedEp.sizeBytes)}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span>115 云端直连影院</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Quality Selector */}
+            {stream?.qualities && stream.qualities.length > 1 && (
+              <select
+                value={selectedQualityKey}
+                onChange={(e) => void handleSwitchQuality(e.target.value)}
+                aria-label="选择清晰度"
+                className="h-8 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-xs font-medium text-slate-200 focus:border-sky-500 focus:outline-none"
+              >
+                {stream.qualities.map((q) => (
+                  <option key={q.key} value={q.key}>
+                    {q.label}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {/* Multi-version Selector */}
+            {selectedEp && selectedEp.versions.length > 1 && (
+              <div className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2">
+                <Layers className="h-3.5 w-3.5 text-slate-400" />
+                <select
+                  value={selectedPickCode}
+                  onChange={(e) => void handleSwitchVersion(e.target.value)}
+                  aria-label="切换片源版本"
+                  className="h-8 bg-transparent pr-1 text-xs font-medium text-slate-200 focus:outline-none"
+                >
+                  {selectedEp.versions.map((v) => (
+                    <option key={v.pickCode} value={v.pickCode} className="bg-slate-900">
+                      {v.quality} {formatFileSize(v.sizeBytes) ? `(${formatFileSize(v.sizeBytes)})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Subtitle Track Selector */}
+            {selectedEp && selectedEp.subtitles.length > 0 && (
+              <div className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2">
+                <Subtitles className="h-3.5 w-3.5 text-slate-400" />
+                <select
+                  value={selectedSubtitlePc}
+                  onChange={(e) => setSelectedSubtitlePc(e.target.value)}
+                  aria-label="选择外挂字幕"
+                  className="h-8 bg-transparent pr-1 text-xs font-medium text-slate-200 focus:outline-none"
+                >
+                  <option value="" className="bg-slate-900">
+                    关闭字幕
+                  </option>
+                  {selectedEp.subtitles.map((s) => (
+                    <option key={s.pickCode} value={s.pickCode} className="bg-slate-900">
+                      {s.title} (.{s.ext})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* One-Click Native External Player Launcher */}
+            {stream?.externalPlayers && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowExternalMenu((v) => !v)}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-600/20 px-3 text-xs font-medium text-sky-200 hover:bg-sky-600/30 whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  本地播放器原画
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </button>
+                {showExternalMenu && (
+                  <div className="absolute right-0 top-10 z-30 w-52 rounded-xl border border-slate-700 bg-slate-900 p-1.5 shadow-xl">
+                    <div className="px-2.5 py-1.5 text-[11px] font-medium text-slate-400">
+                      原画 302 直连（支持杜比/HDR）
+                    </div>
+                    {[
+                      { label: 'Infuse (iOS / macOS / Apple TV)', href: stream.externalPlayers.infuse },
+                      { label: 'IINA (macOS)', href: stream.externalPlayers.iina },
+                      { label: 'PotPlayer (Windows)', href: stream.externalPlayers.potplayer },
+                      { label: 'VLC Media Player', href: stream.externalPlayers.vlc },
+                      { label: 'mpv 播放器', href: stream.externalPlayers.mpv },
+                    ].map((item) => (
+                      <a
+                        key={item.label}
+                        href={item.href}
+                        onClick={() => setShowExternalMenu(false)}
+                        className="flex items-center justify-between rounded-lg px-2.5 py-2 text-xs text-slate-200 hover:bg-slate-800"
+                      >
+                        <span>{item.label}</span>
+                        <ExternalLink className="h-3 w-3 text-slate-400" />
+                      </a>
+                    ))}
+                    <div className="my-1 border-t border-slate-800" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleCopyDirectUrl();
+                        setShowExternalMenu(false);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs text-sky-300 hover:bg-slate-800"
+                    >
+                      <span>{copiedDirect ? '已复制签名直链' : '复制 115 原画直链'}</span>
+                      {copiedDirect ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleCloseModal}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white"
+              aria-label="关闭播放器"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Main Cinema Stage + Optional Episode Drawer */}
+        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+          <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center bg-black">
+            {/* Resume position quick notice */}
+            {resumeBannerSec > 15 && stream?.hlsUrl && (
+              <div className="absolute left-4 top-4 z-20 flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-200">
+                <span className="font-mono tabular-nums">
+                  已从上次进度 {formatTime(resumeBannerSec)} 续播
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (videoRef.current) videoRef.current.currentTime = 0;
+                    setResumeBannerSec(0);
+                  }}
+                  className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  从头播放
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResumeBannerSec(0)}
+                  className="text-slate-500 hover:text-slate-300"
+                  aria-label="关闭续播提示"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {loadingCtx || loadingStream || trialLoading ? (
+              <div className="flex flex-col items-center gap-3 px-6 text-center">
+                <Loader2 className="h-8 w-8 animate-spin text-sky-400" />
+                <div className="text-sm font-medium text-slate-200">
+                  {trialLoading
+                    ? trialMsg || '正在秒传资源至 115...'
+                    : loadingCtx
+                      ? '正在读取 115 云端片库与续播进度...'
+                      : '正在解析 115 云端高清视频流...'}
+                </div>
+              </div>
+            ) : stream?.hlsUrl ? (
+              <video
+                ref={videoRef}
+                controls
+                playsInline
+                crossOrigin="anonymous"
+                onTimeUpdate={() => void reportProgress()}
+                onPause={() => void reportProgress({ force: true })}
+                onEnded={() => {
+                  void reportProgress({ force: true, played: true });
+                  // Auto-play next episode if available
+                  if (ctx?.episodes && selectedEp) {
+                    const idx = ctx.episodes.findIndex((e) => e.id === selectedEp.id);
+                    if (idx >= 0 && idx + 1 < ctx.episodes.length) {
+                      void handleSelectEpisode(ctx.episodes[idx + 1]);
+                    }
+                  }
+                }}
+                className="h-full w-full bg-black object-contain"
+              >
+                {activeSubtitle && (
+                  <track
+                    key={activeSubtitle.pickCode}
+                    kind="subtitles"
+                    src={activeSubtitle.vttUrl}
+                    srcLang={activeSubtitle.language || 'zh'}
+                    label={activeSubtitle.title}
+                    default
+                  />
+                )}
+              </video>
+            ) : stream?.notTranscoded && stream.externalPlayers ? (
+              <div className="max-w-lg rounded-xl border border-slate-800 bg-slate-900/90 p-6 text-center">
+                <AlertCircle className="mx-auto h-9 w-9 text-amber-400" />
+                <h3 className="mt-3 text-base font-semibold text-white">
+                  115 云端网页转码尚未完成
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  {stream.error ||
+                    '该文件可能刚入库或为高码率原盘，115 官方转码流暂未就绪。您可以直接点击下方按钮唤起本地播放器，通过 115 原画 302 满速秒播。'}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  <a
+                    href={stream.externalPlayers.infuse}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-500 whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Infuse 原画播放
+                  </a>
+                  <a
+                    href={stream.externalPlayers.iina}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    IINA
+                  </a>
+                  <a
+                    href={stream.externalPlayers.potplayer}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    PotPlayer
+                  </a>
+                  <a
+                    href={stream.externalPlayers.vlc}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    VLC
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDirectUrl()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-sky-300 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    复制直链
+                  </button>
+                </div>
+              </div>
+            ) : playerError ? (
+              <div className="max-w-md rounded-xl border border-rose-900/60 bg-slate-900/90 p-6 text-center">
+                <AlertCircle className="mx-auto h-8 w-8 text-rose-400" />
+                <p className="mt-3 text-sm font-medium text-slate-100">{playerError}</p>
+                {stream?.externalPlayers && (
+                  <div className="mt-4 flex flex-wrap justify-center gap-2">
+                    <a
+                      href={stream.externalPlayers.infuse}
+                      className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 whitespace-nowrap shrink-0"
+                    >
+                      改用 Infuse 原画播放
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDirectUrl()}
+                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    >
+                      复制直链
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : ctx && !ctx.found ? (
+              <div className="max-w-md rounded-xl border border-slate-800 bg-slate-900/90 p-6 text-center">
+                <Sparkles className="mx-auto h-9 w-9 text-sky-400" />
+                <h3 className="mt-3 text-base font-semibold text-white">
+                  115 云端片库暂未收录《{target.title}》
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  {!ctx.has115Cookie
+                    ? '请先在「系统设置 → 网盘与分类路径」中登录 115 网盘并扫描云端片库。'
+                    : ctx.canTrialPlay
+                      ? '您可以直接点击下方「即时秒传并试看」，CloudSub 将自动通过 PanSou 搜源并极速转存到 115 后直接起播。'
+                      : '请先在「系统设置 → 独立 Emby」中点击「扫描 115 云端片库」同步索引，或配置 PanSou 后启用即时点播试看。'}
+                </p>
+                {ctx.canTrialPlay && target.tmdbId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleTriggerTrialPlay(target.tmdbId!, target.mediaType)}
+                    className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    即时秒传并网页试看
+                  </button>
+                )}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Right Episode / Season Drawer */}
+          {hasSidebar && ctx && (
+            <aside className="flex h-56 shrink-0 flex-col border-t border-slate-800 bg-slate-950/90 lg:h-auto lg:w-80 lg:border-l lg:border-t-0">
+              <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                  <ListVideo className="h-4 w-4 text-sky-400" />
+                  选集列表
+                  <span className="font-mono tabular-nums text-slate-500">
+                    ({ctx.episodes.length})
+                  </span>
+                </div>
+                {seasons.length > 1 && (
+                  <select
+                    value={selectedSeason}
+                    onChange={(e) => setSelectedSeason(Number(e.target.value))}
+                    aria-label="选择季"
+                    className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 focus:outline-none"
+                  >
+                    {seasons.map((s) => (
+                      <option key={s} value={s}>
+                        {s === 0 ? '特别篇' : `第 ${s} 季`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
+                {seasonEpisodes.map((ep) => {
+                  const active = selectedEp?.id === ep.id;
+                  const pct =
+                    ep.runtimeSec > 0 ? Math.min(100, Math.round((ep.positionSec / ep.runtimeSec) * 100)) : 0;
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      onClick={() => void handleSelectEpisode(ep)}
+                      className={`w-full rounded-lg border px-3 py-2 text-left transition ${
+                        active
+                          ? 'border-sky-500/60 bg-sky-500/15 text-white'
+                          : 'border-transparent bg-slate-900/60 text-slate-300 hover:border-slate-700 hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-xs font-medium">
+                          E{String(ep.episodeNumber).padStart(2, '0')} · {ep.title}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                          {ep.quality}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                        <span className="truncate">{ep.fileName}</span>
+                        <span className="shrink-0 font-mono tabular-nums">
+                          {ep.played ? '已看完' : ep.positionSec > 10 ? formatTime(ep.positionSec) : ''}
+                        </span>
+                      </div>
+                      {pct > 0 && !ep.played && (
+                        <div className="mt-1.5 h-0.5 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div className="h-full bg-sky-500" style={{ width: `${pct}%` }} />
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </aside>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
