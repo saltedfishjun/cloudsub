@@ -33,11 +33,21 @@ import {
 } from './src/server/drivers.ts';
 import { embyProxyManager } from './src/server/embyProxy.ts';
 import {
+  fetchTmdbRichDetailCached,
   getVirtualLibraryCatalogStatus,
   normalizeVirtualViewKeys,
   refreshVirtualLibraryCatalog,
   VIRTUAL_VIEWS,
 } from './src/server/embyVirtual.ts';
+import {
+  clearExternalRankingsCache,
+  fetchAllowlistedPosterImage,
+  fetchUnifiedRankingsPage,
+  isSyntheticExternalId,
+  resolveExternalToTmdb,
+  searchDomesticExternal,
+  wrapPosterForWebProxy,
+} from './src/server/externalRankings.ts';
 import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
@@ -73,7 +83,15 @@ import {
   sendWecomRichReal,
   WECOM_STYLE_LABELS,
 } from './src/server/wecom.ts';
-import type { LogLevel, MediaCategory, MediaRegion, WecomMsgStyle } from './src/types/cloudsub.ts';
+import type {
+  LogLevel,
+  MediaCategory,
+  MediaRegion,
+  RankingCategoryKey,
+  RankingItem,
+  RankingSourceMode,
+  WecomMsgStyle,
+} from './src/types/cloudsub.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -416,50 +434,124 @@ async function startServer() {
     });
   });
 
-  app.get('/api/rankings', async (req, res) => {
-    const kindRaw = String(req.query.kind || 'all');
-    const kind = kindRaw === 'movie' || kindRaw === 'tv' ? kindRaw : 'all';
-    const feed = req.query.feed === 'popular' ? 'popular' : 'trending';
+  const VALID_RANK_CATEGORIES = new Set<RankingCategoryKey>([
+    'all',
+    'movie',
+    'tv',
+    'anime',
+    'chinese',
+    'variety',
+    'top_rated',
+    'documentary',
+    'upcoming',
+  ]);
 
-    if (store.secrets.tmdb_api_key.trim()) {
-      const live = await fetchTmdbRankings({
-        base: store.cfg.tmdb_base,
-        apiKey: store.secrets.tmdb_api_key,
-        kind,
-        feed,
-      });
-      if (live.ok && live.items.length > 0) {
-        // Cache latest TMDB items in memory so details & subscription lookup stay fast
-        for (const item of live.items) {
-          if (!store.rankings.some((r) => r.tmdb_id === item.tmdb_id && r.media_type === item.media_type)) {
-            store.rankings.push(item);
-          }
-        }
-        res.json({ items: live.items, page: 1, total_pages: 1, has_more: false, source: 'tmdb' });
-        return;
+  const cacheRankingsInStore = (items: RankingItem[]) => {
+    for (const item of items) {
+      const idx = store.rankings.findIndex(
+        (r) => r.tmdb_id === item.tmdb_id && r.media_type === item.media_type
+      );
+      if (idx < 0) {
+        store.rankings.push(item);
+      } else if (!store.rankings[idx].poster && item.poster) {
+        store.rankings[idx] = item;
       }
     }
+    if (store.rankings.length > 600) {
+      store.rankings.splice(0, store.rankings.length - 600);
+    }
+  };
 
-    let items = store.rankings.slice();
-    if (kind === 'movie' || kind === 'tv') {
-      items = items.filter((r) => r.media_type === kind);
+  const prepareForWebRanking = (item: RankingItem): RankingItem => ({
+    ...item,
+    poster: wrapPosterForWebProxy(item.poster),
+  });
+
+  app.get('/api/rankings', async (req, res) => {
+    const sourceRaw = String(req.query.source || 'domestic').trim().toLowerCase();
+    const sourceMode: RankingSourceMode = sourceRaw === 'tmdb' ? 'tmdb' : 'domestic';
+
+    const catRaw = String(req.query.category || req.query.kind || 'all').trim().toLowerCase() as RankingCategoryKey;
+    const category: RankingCategoryKey = VALID_RANK_CATEGORIES.has(catRaw) ? catRaw : 'all';
+
+    const sortRaw = String(req.query.sort || req.query.feed || 'trending').trim().toLowerCase();
+    const sort: 'trending' | 'popular' | 'rating' | 'latest' =
+      sortRaw === 'rating' || sortRaw === 'popular'
+        ? sortRaw === 'popular'
+          ? 'popular'
+          : 'rating'
+        : sortRaw === 'latest'
+          ? 'latest'
+          : 'trending';
+
+    const page = Math.max(1, Math.min(50, Math.floor(Number(req.query.page || 1) || 1)));
+    const pageSize = Math.max(12, Math.min(30, Math.floor(Number(req.query.page_size || 20) || 20)));
+    const genre = String(req.query.genre || '').trim();
+    const year = String(req.query.year || '').trim();
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    if (forceRefresh) {
+      clearExternalRankingsCache();
     }
-    if (feed === 'popular') {
-      items.sort((a, b) => b.vote - a.vote);
-    } else {
-      items.sort((a, b) => b.popularity - a.popularity);
-    }
-    res.json({ items, page: 1, total_pages: 1, has_more: false, source: 'cache' });
+
+    const result = await fetchUnifiedRankingsPage({
+      sourceMode,
+      category,
+      page,
+      pageSize,
+      genre,
+      year,
+      sort,
+      tmdbBase: store.cfg.tmdb_base,
+      tmdbApiKey: store.secrets.tmdb_api_key,
+      fallbackCacheItems: store.rankings,
+      forceRefresh,
+    });
+
+    const webItems = result.items.map(prepareForWebRanking);
+    cacheRankingsInStore(webItems);
+
+    res.json({
+      items: webItems,
+      page: result.page,
+      page_size: result.pageSize,
+      total_pages: result.totalPages,
+      has_more: result.hasMore,
+      source: result.source,
+      source_mode: sourceMode,
+      source_label: result.sourceLabel,
+      fallback_used: Boolean(result.fallbackUsed),
+    });
   });
 
   app.get('/api/tmdb', async (req, res) => {
     const tid = Number(req.query.id || 0);
     const reqType = req.query.type === 'movie' ? 'movie' : req.query.type === 'tv' ? 'tv' : null;
-    const rank = store.rankings.find((r) => r.tmdb_id === tid);
-    const sub = store.subs.find((s) => s.tmdb_id === tid);
-    const lib = store.library.find((l) => l.tmdb_id === tid);
+    const rank = store.rankings.find((r) => r.tmdb_id === tid && (!reqType || r.media_type === reqType));
+    const sub = store.subs.find((s) => s.tmdb_id === tid && (!reqType || s.media_type === reqType));
+    const lib = store.library.find((l) => l.tmdb_id === tid && (!reqType || l.media_type === reqType));
 
-    if (store.secrets.tmdb_api_key.trim() && tid > 0 && !rank) {
+    // Handle synthetic Douban/Bangumi entries gracefully without querying TMDB /{type}/{syntheticId}
+    if (isSyntheticExternalId(tid)) {
+      if (rank) {
+        res.json({ item: prepareForWebRanking(rank), source: rank.source || 'douban' });
+        return;
+      }
+      const rich = await fetchTmdbRichDetailCached({
+        base: store.cfg.tmdb_base,
+        apiKey: store.secrets.tmdb_api_key,
+        mediaType: reqType || 'tv',
+        tmdbId: tid,
+      });
+      if (rich?.item) {
+        const prepared = prepareForWebRanking(rich.item);
+        cacheRankingsInStore([prepared]);
+        res.json({ item: prepared, source: prepared.source || 'douban' });
+        return;
+      }
+    }
+
+    if (store.secrets.tmdb_api_key.trim() && tid > 0 && !isSyntheticExternalId(tid) && !rank) {
       const tryTypes: Array<'tv' | 'movie'> = reqType ? [reqType] : [sub?.media_type || 'tv', 'movie'];
       for (const mediaType of Array.from(new Set(tryTypes))) {
         const detail = await fetchTmdbDetail({
@@ -469,7 +561,7 @@ async function startServer() {
           tmdbId: tid,
         });
         if (detail.ok && detail.item) {
-          store.rankings.push(detail.item);
+          cacheRankingsInStore([detail.item]);
           res.json({ item: detail.item, source: 'tmdb' });
           return;
         }
@@ -477,7 +569,7 @@ async function startServer() {
     }
 
     if (rank) {
-      res.json({ item: rank });
+      res.json({ item: prepareForWebRanking(rank) });
       return;
     }
     if (sub || lib) {
@@ -488,7 +580,7 @@ async function startServer() {
           media_type: ref.media_type,
           title: (sub?.official || ref.title || '').trim() || `TMDB #${ref.tmdb_id}`,
           year: ref.year,
-          poster: ref.poster,
+          poster: wrapPosterForWebProxy(ref.poster),
           vote: 8.5,
           popularity: 75,
           overview: sub?.overview || `Emby 媒体库已收录条目（归档目录：${lib?.library_path || '—'}）。`,
@@ -500,7 +592,7 @@ async function startServer() {
       });
       return;
     }
-    res.status(404).json({ error: '未找到该 TMDB 条目' });
+    res.status(404).json({ error: '未找到该影视条目' });
   });
 
   app.get('/api/search', async (req, res) => {
@@ -508,12 +600,42 @@ async function startServer() {
     const kw = rawKw.toLowerCase();
     const kindRaw = String(req.query.kind || 'multi');
     const kind = kindRaw === 'movie' || kindRaw === 'tv' ? kindRaw : 'multi';
+    const sourceRaw = String(req.query.source || 'domestic').trim().toLowerCase();
 
     if (!rawKw) {
-      res.json({ items: store.rankings });
+      res.json({ items: store.rankings.slice(0, 30).map(prepareForWebRanking) });
       return;
     }
 
+    // If explicitly TMDB mode and TMDB Key is configured, search TMDB first
+    if (sourceRaw === 'tmdb' && store.secrets.tmdb_api_key.trim()) {
+      const live = await searchTmdb({
+        base: store.cfg.tmdb_base,
+        apiKey: store.secrets.tmdb_api_key,
+        kw: rawKw,
+        kind,
+      });
+      if (live.ok) {
+        cacheRankingsInStore(live.items);
+        res.json({ items: live.items, source: 'tmdb', source_label: 'TMDB 全库检索' });
+        return;
+      }
+    }
+
+    // Domestic zero-key search (Douban + Bangumi)
+    const dom = await searchDomesticExternal({ kw: rawKw, kind });
+    if (dom.ok && dom.items.length > 0) {
+      const webItems = dom.items.map(prepareForWebRanking);
+      cacheRankingsInStore(webItems);
+      res.json({
+        items: webItems,
+        source: dom.source,
+        source_label: dom.source === 'bangumi' ? 'Bangumi 检索' : '豆瓣 / 番剧检索',
+      });
+      return;
+    }
+
+    // Fallback to TMDB if key configured
     if (store.secrets.tmdb_api_key.trim()) {
       const live = await searchTmdb({
         base: store.cfg.tmdb_base,
@@ -522,12 +644,8 @@ async function startServer() {
         kind,
       });
       if (live.ok) {
-        for (const item of live.items) {
-          if (!store.rankings.some((r) => r.tmdb_id === item.tmdb_id && r.media_type === item.media_type)) {
-            store.rankings.push(item);
-          }
-        }
-        res.json({ items: live.items, source: 'tmdb' });
+        cacheRankingsInStore(live.items);
+        res.json({ items: live.items, source: 'tmdb', source_label: 'TMDB 全库检索' });
         return;
       }
     }
@@ -540,7 +658,7 @@ async function startServer() {
       items = items.filter((r) => r.media_type === kind);
     }
     if (items.length === 0) {
-      const syntheticId = 800000 + (kw.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0) % 90000);
+      const syntheticId = 800000000 + 50000000 + (kw.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0) % 900000);
       items = [
         {
           tmdb_id: syntheticId,
@@ -548,17 +666,18 @@ async function startServer() {
           title: rawKw,
           year: String(new Date().getFullYear()),
           poster: '',
-          vote: 8.0,
+          vote: 0,
           popularity: 60,
-          overview: '通过关键字快速创建的自定义影视条目（配置 TMDB API Key 后可直接检索 TMDB 实时片库）。',
+          overview: '通过关键字快速创建的自定义影视条目，可直接检索 PanSou 网盘资源并订阅追更。',
           genres: [kind === 'movie' ? '电影' : '剧集'],
           region: '华语',
           episodes: kind === 'movie' ? 1 : 24,
-          res: { total: 8, by: { '115': 5, aliyun: 3 } },
+          source: 'cache',
+          res: { total: 0, by: {} },
         },
       ];
     }
-    res.json({ items, source: 'cache' });
+    res.json({ items: items.map(prepareForWebRanking), source: 'cache', source_label: '本地缓存' });
   });
 
   app.get('/api/pansou', async (req, res) => {
@@ -594,21 +713,46 @@ async function startServer() {
 
   app.post('/api/subscriptions', async (req, res) => {
     const title = String(req.body?.title || req.body?.official || '').trim();
-    const tmdb_id = Number(req.body?.tmdb_id || 0);
-    const media_type = req.body?.media_type === 'movie' ? 'movie' : 'tv';
-    const year = String(req.body?.year || '').trim();
+    let tmdb_id = Number(req.body?.tmdb_id || 0);
+    let media_type: 'movie' | 'tv' = req.body?.media_type === 'movie' ? 'movie' : 'tv';
+    let year = String(req.body?.year || '').trim();
+    let poster = String(req.body?.poster || '');
+    let overview = String(req.body?.overview || '');
+    const alias = String(req.body?.alias || '');
     if (!title || !tmdb_id) {
-      res.status(400).json({ ok: false, msg: '缺少片名或 TMDB ID' });
+      res.status(400).json({ ok: false, msg: '缺少片名或条目标识' });
       return;
     }
+
+    // Silently bridge Douban/Bangumi synthetic ID to canonical TMDB ID when TMDB Key is configured
+    if (isSyntheticExternalId(tmdb_id) && store.secrets.tmdb_api_key.trim()) {
+      const bridged = await resolveExternalToTmdb({
+        title,
+        originalTitle: alias,
+        year,
+        mediaType: media_type,
+        tmdbBase: store.cfg.tmdb_base,
+        tmdbApiKey: store.secrets.tmdb_api_key,
+      });
+      if (bridged.resolved && bridged.tmdbId) {
+        tmdb_id = bridged.tmdbId;
+        if (bridged.mediaType) media_type = bridged.mediaType;
+        if (!year && bridged.item?.year) year = bridged.item.year;
+        if (!poster && bridged.item?.poster) poster = bridged.item.poster;
+        if ((!overview || overview.includes('来自豆瓣') || overview.includes('Bangumi')) && bridged.item?.overview) {
+          overview = bridged.item.overview;
+        }
+      }
+    }
+
     const sub = store.addSubscription({
       tmdb_id,
       media_type,
       title,
       year,
-      poster: String(req.body?.poster || ''),
-      overview: String(req.body?.overview || ''),
-      alias: String(req.body?.alias || ''),
+      poster: wrapPosterForWebProxy(poster),
+      overview,
+      alias,
       genres: Array.isArray(req.body?.genres) && req.body.genres.length > 0 ? req.body.genres : undefined,
       region: req.body?.region as MediaRegion | undefined,
     });
@@ -936,48 +1080,36 @@ async function startServer() {
     }
   });
 
-  // Strictly allowlisted TMDB image proxy for Canvas cover preview (prevents CORS taint & SSRF, honors tmdb_proxy)
+  // Strictly allowlisted poster image proxy (TMDB + configured mirror + Douban CDN + Bangumi CDN)
   app.get('/api/emby/poster-proxy', async (req, res) => {
     const rawUrl = String(req.query.url || '').trim();
-    let parsed: URL;
+    if (!rawUrl) {
+      res.status(400).end();
+      return;
+    }
+    let rewrittenUrl = rawUrl;
     try {
-      parsed = new URL(rawUrl);
+      const parsed = new URL(rawUrl);
+      if (parsed.pathname.startsWith('/t/p/')) {
+        const relPath = extractTmdbImageRelPathSafe(parsed.pathname);
+        const sizeMatch = parsed.pathname.match(/^\/t\/p\/([A-Za-z0-9_]+)\//);
+        if (relPath) {
+          rewrittenUrl = buildTmdbImageUrl(sizeMatch?.[1] || 'w500', relPath);
+        }
+      }
     } catch {
       res.status(400).end();
       return;
     }
-    const allowedHosts = new Set<string>(['image.tmdb.org']);
-    try {
-      const configuredImg = new URL(getTmdbNetworkConfig().imageBase);
-      if (configuredImg.hostname) allowedHosts.add(configuredImg.hostname.toLowerCase());
-    } catch {
-      // ignore
-    }
-    if (
-      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
-      !allowedHosts.has(parsed.hostname.toLowerCase()) ||
-      !parsed.pathname.startsWith('/t/p/')
-    ) {
-      res.status(403).end();
+
+    const fetched = await fetchAllowlistedPosterImage(rewrittenUrl);
+    if (!fetched.ok || !fetched.data) {
+      res.status(fetched.status || 502).end();
       return;
     }
-    const relPath = extractTmdbImageRelPathSafe(parsed.pathname);
-    const sizeMatch = parsed.pathname.match(/^\/t\/p\/([A-Za-z0-9_]+)\//);
-    const rewrittenUrl = relPath ? buildTmdbImageUrl(sizeMatch?.[1] || 'w500', relPath) : parsed.toString();
-    try {
-      const imgRes = await tmdbFetch(rewrittenUrl, { headers: { Accept: 'image/*' }, timeoutMs: 12000 });
-      if (!imgRes.ok) {
-        res.status(404).end();
-        return;
-      }
-      const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
-      const buf = Buffer.from(await imgRes.arrayBuffer());
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.send(buf);
-    } catch {
-      res.status(502).end();
-    }
+    res.setHeader('Content-Type', fetched.contentType || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(fetched.data);
   });
 
   app.get('/api/emby/covers/views', async (req, res) => {
@@ -1617,6 +1749,7 @@ async function startServer() {
         strmRedirectMode: store.cfg.strm_redirect_mode,
         instantEnable: Boolean(store.cfg.instant_enable),
         virtualLibsEnable: Boolean(store.cfg.instant_virtual_libs_enable),
+        virtualSource: store.cfg.instant_virtual_source || 'douban',
         virtualLibs: normalizeVirtualViewKeys(store.cfg.instant_virtual_libs),
         virtualLibSize: Math.max(60, Math.min(300, Number(store.cfg.instant_virtual_lib_size || 200))),
         virtualRefreshHours: Math.max(1, Math.min(72, Number(store.cfg.instant_virtual_refresh_hours || 6))),
@@ -1675,9 +1808,11 @@ async function startServer() {
 
   app.post('/api/instant/virtual-libs/refresh', async (_req, res) => {
     const enabledViews = normalizeVirtualViewKeys(store.cfg.instant_virtual_libs);
+    clearExternalRankingsCache();
     const catalog = await refreshVirtualLibraryCatalog({
       base: store.cfg.tmdb_base,
       apiKey: store.secrets.tmdb_api_key,
+      sourceMode: store.cfg.instant_virtual_source || 'douban',
       fallbackItems: store.rankings,
       enabledViews,
       maxPerView: store.cfg.instant_virtual_lib_size || 200,
@@ -1690,7 +1825,7 @@ async function startServer() {
     const summary = summaryParts.join(' · ');
     store.addLog(
       'INFO',
-      'TMDB虚拟片库',
+      '虚拟片库',
       `已刷新 Emby 虚拟片库缓存（${summary}，来源：${catalog.source}）`
     );
     res.json({
@@ -2346,6 +2481,13 @@ async function startServer() {
 
     if (Array.isArray(body.instant_virtual_libs)) {
       store.cfg.instant_virtual_libs = normalizeVirtualViewKeys(body.instant_virtual_libs);
+    }
+    if (
+      body.instant_virtual_source === 'douban' ||
+      body.instant_virtual_source === 'hybrid' ||
+      body.instant_virtual_source === 'tmdb'
+    ) {
+      store.cfg.instant_virtual_source = body.instant_virtual_source;
     }
 
     if (typeof body.checkin_115_at === 'string' && body.checkin_115_at.trim() !== '') {

@@ -27,10 +27,15 @@ function pickGradient(title: string): string {
   return FALLBACK_GRADIENTS[sum % FALLBACK_GRADIENTS.length];
 }
 
-function isProxyableTmdbPoster(url?: string): boolean {
+function isProxyableExternalPoster(url?: string): boolean {
   if (!url) return false;
+  if (url.startsWith('/api/')) return false;
   if (!/^https?:\/\//i.test(url)) return false;
-  return url.includes('/t/p/');
+  return (
+    url.includes('/t/p/') ||
+    /doubanio\.com/i.test(url) ||
+    /(?:lain|image)\.bgm\.tv/i.test(url)
+  );
 }
 
 export function PosterArtwork({
@@ -51,7 +56,7 @@ export function PosterArtwork({
 
   const safeTitle = (title || '').trim() || '未命名影视';
   const effectiveSrc =
-    src && useProxyFallback && isProxyableTmdbPoster(src)
+    src && useProxyFallback && isProxyableExternalPoster(src)
       ? `/api/emby/poster-proxy?url=${encodeURIComponent(src)}`
       : src;
   const showImage = Boolean(effectiveSrc && !errored);
@@ -67,7 +72,7 @@ export function PosterArtwork({
           loading="lazy"
           referrerPolicy="no-referrer"
           onError={() => {
-            if (!useProxyFallback && isProxyableTmdbPoster(src)) {
+            if (!useProxyFallback && isProxyableExternalPoster(src)) {
               setUseProxyFallback(true);
             } else {
               setErrored(true);

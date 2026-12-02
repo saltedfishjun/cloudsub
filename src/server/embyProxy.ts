@@ -23,7 +23,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import type { MediaType, RankingItem, SubSource, VirtualViewKey } from '../types/cloudsub.ts';
+import type { MediaType, RankingItem, SubSource, VirtualLibSourceMode, VirtualViewKey } from '../types/cloudsub.ts';
 import { validateServiceUrl } from './drivers.ts';
 import {
   buildEmbyBaseItemDto,
@@ -70,6 +70,7 @@ export interface EmbyProxyContext {
   strmRedirectMode: '302' | 'proxy';
   instantEnable?: boolean;
   virtualLibsEnable?: boolean;
+  virtualSource?: VirtualLibSourceMode;
   virtualLibs?: VirtualViewKey[];
   virtualLibSize?: number;
   virtualRefreshHours?: number;
@@ -649,6 +650,7 @@ export class Emby302ProxyManager {
     const catalogOpts = {
       base: tmdbBase,
       apiKey: tmdbApiKey,
+      sourceMode: ctx.virtualSource,
       fallbackItems: ctx.fallbackRankings,
       enabledViews: ctx.virtualLibs,
       maxPerView: ctx.virtualLibSize,
@@ -1223,6 +1225,7 @@ export class Emby302ProxyManager {
           void getVirtualLibraryCatalogCached({
             base: ctx.tmdbBase || 'https://api.themoviedb.org/3',
             apiKey: ctx.tmdbApiKey || '',
+            sourceMode: ctx.virtualSource,
             fallbackItems: ctx.fallbackRankings,
             enabledViews: ctx.virtualLibs,
             maxPerView: ctx.virtualLibSize,

@@ -14,6 +14,19 @@ export type VirtualViewKey =
   | 'top_rated'
   | 'documentary'
   | 'upcoming';
+export type RankingSource = 'douban' | 'bangumi' | 'tmdb' | 'cache';
+export type RankingSourceMode = 'domestic' | 'tmdb';
+export type RankingCategoryKey =
+  | 'all'
+  | 'movie'
+  | 'tv'
+  | 'anime'
+  | 'chinese'
+  | 'variety'
+  | 'top_rated'
+  | 'documentary'
+  | 'upcoming';
+export type VirtualLibSourceMode = 'douban' | 'hybrid' | 'tmdb';
 
 export interface PanCounts {
   total: number;
@@ -45,6 +58,9 @@ export interface RankingItem {
   season_map?: TmdbSeasonInfo[];
   tmdb_status?: string;
   cast?: string[];
+  source?: RankingSource;
+  external_id?: string;
+  external_url?: string;
   res: PanCounts;
 }
 
@@ -344,6 +360,7 @@ export interface SafeConfig {
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;
   instant_virtual_libs_enable: boolean;
+  instant_virtual_source: VirtualLibSourceMode;
   instant_virtual_libs: VirtualViewKey[];
   instant_virtual_lib_size: number;
   instant_virtual_refresh_hours: number;

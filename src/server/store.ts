@@ -32,6 +32,7 @@ import type {
   Subscription,
   SuspectCandidateSample,
   SuspectItem,
+  VirtualLibSourceMode,
   VirtualViewKey,
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
@@ -82,10 +83,16 @@ import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.
 import { embyProxyManager } from './embyProxy.ts';
 import {
   DEFAULT_VIRTUAL_VIEW_KEYS,
+  fetchTmdbRichDetailCached,
   normalizeVirtualViewKeys,
   type ParsedVirtualItemId,
   type VirtualPlayOutcome,
 } from './embyVirtual.ts';
+import {
+  isSyntheticExternalId,
+  resolveExternalToTmdb,
+  wrapPosterForWebProxy,
+} from './externalRankings.ts';
 import {
   cleanupTempStrmSubdir,
   countLocalArchivedEpisodesForShow,
@@ -145,6 +152,7 @@ export interface InternalConfig {
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;
   instant_virtual_libs_enable: boolean;
+  instant_virtual_source: VirtualLibSourceMode;
   instant_virtual_libs: VirtualViewKey[];
   instant_virtual_lib_size: number;
   instant_virtual_refresh_hours: number;
@@ -370,6 +378,7 @@ export class CloudSubStore {
       instant_temp_ttl_hours: 24,
       instant_auto_subscribe: true,
       instant_virtual_libs_enable: true,
+      instant_virtual_source: 'douban',
       instant_virtual_libs: [...DEFAULT_VIRTUAL_VIEW_KEYS],
       instant_virtual_lib_size: 200,
       instant_virtual_refresh_hours: 6,
@@ -1904,7 +1913,29 @@ export class CloudSubStore {
     const needsStatus = !sub.tmdb_status;
     if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus) return;
 
-    if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && sub.tmdb_id < 9000000) {
+    // Bridge synthetic Douban/Bangumi ID to canonical TMDB ID when TMDB API Key is available
+    if (this.secrets.tmdb_api_key.trim() && isSyntheticExternalId(sub.tmdb_id)) {
+      const bridged = await resolveExternalToTmdb({
+        title: sub.official || sub.title,
+        originalTitle: sub.alias,
+        year: sub.year,
+        mediaType: sub.media_type,
+        tmdbBase: this.cfg.tmdb_base,
+        tmdbApiKey: this.secrets.tmdb_api_key,
+      });
+      if (bridged.resolved && bridged.tmdbId && bridged.tmdbId > 0) {
+        const collision = this.subs.some(
+          (other) => other.id !== sub.id && other.tmdb_id === bridged.tmdbId && other.media_type === sub.media_type
+        );
+        if (!collision) {
+          sub.tmdb_id = bridged.tmdbId;
+          if (!sub.year && bridged.item?.year) sub.year = bridged.item.year;
+          if (!sub.poster && bridged.item?.poster) sub.poster = bridged.item.poster;
+        }
+      }
+    }
+
+    if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && !isSyntheticExternalId(sub.tmdb_id) && sub.tmdb_id < 9000000) {
       const detail = await fetchTmdbDetail({
         base: this.cfg.tmdb_base,
         apiKey: this.secrets.tmdb_api_key,
@@ -3007,11 +3038,21 @@ export class CloudSubStore {
       };
     }
 
-    // 2. Fetch canonical TMDB detail so title/year/metadata are 100% exact
+    // 2. Fetch canonical detail from Virtual cache (supports Douban/Bangumi without TMDB Key) or TMDB API
     let title = `TMDB #${params.tmdbId}`;
     let year = '';
     let poster = '';
-    if (this.secrets.tmdb_api_key.trim()) {
+    const cachedRich = await fetchTmdbRichDetailCached({
+      base: this.cfg.tmdb_base,
+      apiKey: this.secrets.tmdb_api_key,
+      mediaType: params.mediaType,
+      tmdbId: params.tmdbId,
+    });
+    if (cachedRich?.item) {
+      title = cachedRich.item.title || title;
+      year = cachedRich.item.year || '';
+      poster = wrapPosterForWebProxy(cachedRich.item.poster || '');
+    } else if (this.secrets.tmdb_api_key.trim() && !isSyntheticExternalId(params.tmdbId)) {
       const d = await fetchTmdbDetail({
         base: this.cfg.tmdb_base,
         apiKey: this.secrets.tmdb_api_key,
@@ -3293,20 +3334,61 @@ export class CloudSubStore {
         let seasonMap: Subscription['season_map'] = undefined;
         let tmdbStatus = '';
 
-        if (this.secrets.tmdb_api_key.trim()) {
+        const cachedRich = await fetchTmdbRichDetailCached({
+          base: this.cfg.tmdb_base,
+          apiKey: this.secrets.tmdb_api_key,
+          mediaType,
+          tmdbId,
+        });
+        if (cachedRich?.item) {
+          title = cachedRich.item.title || title;
+          year = cachedRich.item.year || year;
+          poster = wrapPosterForWebProxy(cachedRich.item.poster || poster);
+          overview = cachedRich.item.overview || overview;
+          originalTitle = cachedRich.item.original_title || originalTitle;
+          genres = cachedRich.item.genres || genres;
+          region = cachedRich.item.region || inferSmartRegion({ title, overview });
+          totalEps = cachedRich.item.episodes || totalEps;
+          seasonMap = cachedRich.item.season_map;
+          tmdbStatus = cachedRich.item.tmdb_status || '';
+        }
+
+        let effectiveTmdbId = tmdbId;
+        if (this.secrets.tmdb_api_key.trim() && isSyntheticExternalId(tmdbId) && title && !title.startsWith('TMDB #')) {
+          const bridged = await resolveExternalToTmdb({
+            title,
+            originalTitle,
+            year,
+            mediaType,
+            tmdbBase: this.cfg.tmdb_base,
+            tmdbApiKey: this.secrets.tmdb_api_key,
+          });
+          if (bridged.resolved && bridged.tmdbId) {
+            const alreadyByReal = this.subs.find(
+              (s) => s.tmdb_id === bridged.tmdbId && s.media_type === mediaType
+            );
+            if (alreadyByReal) {
+              existingSub = alreadyByReal;
+            } else {
+              effectiveTmdbId = bridged.tmdbId;
+            }
+          }
+        }
+
+        if (!existingSub && this.secrets.tmdb_api_key.trim() && !isSyntheticExternalId(effectiveTmdbId)) {
           const d = await fetchTmdbDetail({
             base: this.cfg.tmdb_base,
             apiKey: this.secrets.tmdb_api_key,
             mediaType,
-            tmdbId,
+            tmdbId: effectiveTmdbId,
           });
           if (d.ok && d.item) {
             title = d.item.title || title;
             year = d.item.year || year;
             poster = d.item.poster || poster;
-            overview = d.item.overview || '';
-            originalTitle = d.item.original_title || '';
-            genres = d.item.genres || [];
+            overview = d.item.overview || overview;
+            originalTitle = d.item.original_title || originalTitle;
+            genres = d.item.genres || genres;
             region = d.item.region || inferSmartRegion({ title, overview });
             totalEps = d.item.episodes || totalEps;
             seasonMap = d.item.season_map;
@@ -3314,39 +3396,41 @@ export class CloudSubStore {
           }
         }
 
-        const promotedSource: SubSource =
-          params.reason === 'favorite'
-            ? 'emby_favorite'
-            : params.reason === 'watch_progress'
-              ? 'emby_watch'
-              : 'instant';
-        existingSub = this.addSubscription({
-          tmdb_id: tmdbId,
-          media_type: mediaType,
-          title,
-          year,
-          poster,
-          overview,
-          alias: originalTitle,
-          genres,
-          region,
-          sub_source: promotedSource,
-        });
-        if (totalEps > 0) {
-          existingSub.total_eps = Math.max(existingSub.total_eps, totalEps);
-          existingSub.missing_eps = Math.max(0, existingSub.total_eps - existingSub.have_eps);
+        if (!existingSub) {
+          const promotedSource: SubSource =
+            params.reason === 'favorite'
+              ? 'emby_favorite'
+              : params.reason === 'watch_progress'
+                ? 'emby_watch'
+                : 'instant';
+          existingSub = this.addSubscription({
+            tmdb_id: effectiveTmdbId,
+            media_type: mediaType,
+            title,
+            year,
+            poster,
+            overview,
+            alias: originalTitle,
+            genres,
+            region,
+            sub_source: promotedSource,
+          });
+          if (totalEps > 0) {
+            existingSub.total_eps = Math.max(existingSub.total_eps, totalEps);
+            existingSub.missing_eps = Math.max(0, existingSub.total_eps - existingSub.have_eps);
+          }
+          if (seasonMap && seasonMap.length > 0) existingSub.season_map = seasonMap;
+          if (tmdbStatus) existingSub.tmdb_status = tmdbStatus;
+          existingSub.status = 'active';
+          existingSub.state = 'tracking';
+          existingSub.state_detail =
+            params.reason === 'watch_progress'
+              ? `Emby 试看满 ${Math.max(1, Math.round((params.watchedSec || 0) / 60))} 分钟 · 自动转正追更`
+              : params.reason === 'favorite'
+                ? 'Emby 收藏加入追更'
+                : '点播记录手动转正追更';
+          subCreated = true;
         }
-        if (seasonMap && seasonMap.length > 0) existingSub.season_map = seasonMap;
-        if (tmdbStatus) existingSub.tmdb_status = tmdbStatus;
-        existingSub.status = 'active';
-        existingSub.state = 'tracking';
-        existingSub.state_detail =
-          params.reason === 'watch_progress'
-            ? `Emby 试看满 ${Math.max(1, Math.round((params.watchedSec || 0) / 60))} 分钟 · 自动转正追更`
-            : params.reason === 'favorite'
-              ? 'Emby 收藏加入追更'
-              : '点播记录手动转正追更';
-        subCreated = true;
       }
 
       const reasonLabel =
@@ -6260,6 +6344,13 @@ export class CloudSubStore {
 
       if (Array.isArray(incomingCfg.instant_virtual_libs)) {
         this.cfg.instant_virtual_libs = normalizeVirtualViewKeys(incomingCfg.instant_virtual_libs);
+      }
+      if (
+        incomingCfg.instant_virtual_source === 'douban' ||
+        incomingCfg.instant_virtual_source === 'hybrid' ||
+        incomingCfg.instant_virtual_source === 'tmdb'
+      ) {
+        this.cfg.instant_virtual_source = incomingCfg.instant_virtual_source;
       }
 
       const strKeys = [

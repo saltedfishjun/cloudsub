@@ -63,12 +63,12 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
   rank: {
     group: '发现与追更',
     title: '热门榜单',
-    subtitle: 'TMDB 本周趋势与高分口碑，实时展示 PanSou 115 / 阿里云盘资源数并支持一键订阅。',
+    subtitle: '默认接入豆瓣与 Bangumi 实时热播榜单（无需 TMDB Key），支持全分类分页无限加载、一键切换 TMDB 全库并直连订阅。',
   },
   instant: {
     group: '发现与追更',
     title: 'Emby 虚拟点播',
-    subtitle: '在 Emby 反代端口展示可自选的 TMDB 虚拟片库并注入搜索，先临时试看、看满阈值自动转正订阅，支持 ❤️ 收藏防误删保护。',
+    subtitle: '在 Emby 反代端口同步展示豆瓣 / 番剧 / TMDB 虚拟片库并注入搜索，先临时试看、看满阈值自动转正订阅，支持 ❤️ 收藏防误删保护。',
   },
   subs: {
     group: '发现与追更',
@@ -266,7 +266,21 @@ export default function App() {
 
   const selectedSubscription = useMemo(() => {
     if (!detailTarget) return undefined;
-    return subs.find((s) => s.tmdb_id === detailTarget.tmdb_id);
+    const direct = subs.find(
+      (s) => s.tmdb_id === detailTarget.tmdb_id && s.media_type === detailTarget.media_type
+    );
+    if (direct) return direct;
+    const norm = (str: string) =>
+      String(str || '')
+        .toLowerCase()
+        .replace(/[\s\-_:：·•.,!！?？'"“”‘’()（）[\]【】]/g, '');
+    const targetNorm = norm(detailTarget.title);
+    if (!targetNorm) return undefined;
+    return subs.find(
+      (s) =>
+        s.media_type === detailTarget.media_type &&
+        (norm(s.official || s.title) === targetNorm || norm(s.title) === targetNorm)
+    );
   }, [detailTarget, subs]);
 
   const handleQuickSubscribe = async (item: RankingItem) => {

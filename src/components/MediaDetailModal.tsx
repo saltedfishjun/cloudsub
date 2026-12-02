@@ -106,7 +106,17 @@ export function MediaDetailModal({
 
   if (!media) return null;
 
-  const title = detail?.title || subscription?.official || subscription?.title || media.title || `TMDB #${media.tmdb_id}`;
+  const isDoubanSynthetic = media.tmdb_id >= 900_000_000;
+  const isBangumiSynthetic = media.tmdb_id >= 800_000_000 && media.tmdb_id < 900_000_000;
+  const isSyntheticId = isDoubanSynthetic || isBangumiSynthetic;
+  const sourceHeaderTag = isDoubanSynthetic
+    ? '豆瓣热播'
+    : isBangumiSynthetic
+      ? 'Bangumi 番剧'
+      : `TMDB #${media.tmdb_id}`;
+  const scoreLabelPrefix = isDoubanSynthetic ? '豆瓣' : isBangumiSynthetic ? 'BGM' : 'TMDB';
+
+  const title = detail?.title || subscription?.official || subscription?.title || media.title || sourceHeaderTag;
   const poster = detail?.poster || subscription?.poster || media.poster || '';
   const overview = detail?.overview || subscription?.overview || media.overview || '暂无剧情简介。';
 
@@ -263,7 +273,7 @@ export function MediaDetailModal({
           <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
             <span>{media.media_type === 'movie' ? '电影详情' : '剧集详情'}</span>
             <span aria-hidden="true">/</span>
-            <span className="font-mono tabular-nums">TMDB #{media.tmdb_id}</span>
+            <span className="font-mono tabular-nums">{sourceHeaderTag}</span>
           </div>
           <button
             type="button"
@@ -297,7 +307,9 @@ export function MediaDetailModal({
                   {detail?.vote ? (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">TMDB {detail.vote.toFixed(1)}</span>
+                      <span className="font-mono tabular-nums">
+                        {scoreLabelPrefix} {detail.vote.toFixed(1)}
+                      </span>
                     </>
                   ) : null}
                   {detail?.genres && detail.genres.length > 0 ? (
@@ -623,7 +635,13 @@ export function MediaDetailModal({
               </div>
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  资源标题包含 <code className="font-mono">tmdb={media.tmdb_id}</code> 时将直接命中最高优先级。
+                  {isSyntheticId
+                    ? '若已配置 TMDB API Key，加入订阅时会自动桥接并补齐标准分集与 TMDB 编号。'
+                    : (
+                      <>
+                        资源标题包含 <code className="font-mono">tmdb={media.tmdb_id}</code> 时将直接命中最高优先级。
+                      </>
+                    )}
                 </p>
                 <button
                   type="submit"

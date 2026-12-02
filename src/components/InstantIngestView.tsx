@@ -13,7 +13,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
-import type { InstantIngestTask, SafeConfig, VirtualViewKey } from '../types/cloudsub';
+import type {
+  InstantIngestTask,
+  SafeConfig,
+  VirtualLibSourceMode,
+  VirtualViewKey,
+} from '../types/cloudsub';
 
 interface InstantIngestViewProps {
   cfg: SafeConfig;
@@ -24,7 +29,7 @@ interface InstantIngestViewProps {
 
 interface VirtualCatalogStatus {
   cached: boolean;
-  source: 'tmdb' | 'fallback' | 'none';
+  source: 'douban' | 'hybrid' | 'tmdb' | 'fallback' | 'none';
   updatedAt: number;
   expiresAt: number;
   counts: Record<VirtualViewKey, number>;
@@ -40,7 +45,7 @@ const VIRTUAL_LIBRARY_OPTIONS: Array<{
   { key: 'tv', label: '📺 热播剧集', desc: '周榜热剧与正在播出剧集', core: true },
   { key: 'anime', label: '✨ 热门动漫', desc: '新番与高分动画剧集', core: true },
   { key: 'chinese', label: '🇨🇳 华语精选', desc: '国产剧与华语热门电影' },
-  { key: 'top_rated', label: '🏆 高分口碑', desc: 'TMDB 影史高分电影与神剧' },
+  { key: 'top_rated', label: '🏆 高分口碑', desc: '豆瓣 / 影史高分电影与口碑神剧' },
   { key: 'documentary', label: '📽️ 纪录片', desc: '自然 / 人文 / 历史纪录片' },
   { key: 'upcoming', label: '🆕 即将上映', desc: '近期新片与连载新剧（适合提前收藏）' },
 ];
@@ -64,6 +69,9 @@ export function InstantIngestView({
   const [instantEnable, setInstantEnable] = useState<boolean>(Boolean(cfg.instant_enable));
   const [virtualLibsEnable, setVirtualLibsEnable] = useState<boolean>(
     cfg.instant_virtual_libs_enable !== false
+  );
+  const [virtualSource, setVirtualSource] = useState<VirtualLibSourceMode>(
+    cfg.instant_virtual_source || 'douban'
   );
   const [selectedLibs, setSelectedLibs] = useState<VirtualViewKey[]>(
     cfg.instant_virtual_libs && cfg.instant_virtual_libs.length > 0
@@ -106,6 +114,7 @@ export function InstantIngestView({
   useEffect(() => {
     setInstantEnable(Boolean(cfg.instant_enable));
     setVirtualLibsEnable(cfg.instant_virtual_libs_enable !== false);
+    setVirtualSource(cfg.instant_virtual_source || 'douban');
     setSelectedLibs(
       cfg.instant_virtual_libs && cfg.instant_virtual_libs.length > 0
         ? cfg.instant_virtual_libs
@@ -124,6 +133,7 @@ export function InstantIngestView({
   }, [
     cfg.instant_enable,
     cfg.instant_virtual_libs_enable,
+    cfg.instant_virtual_source,
     cfg.instant_virtual_libs,
     cfg.instant_virtual_lib_size,
     cfg.instant_virtual_refresh_hours,
@@ -193,6 +203,7 @@ export function InstantIngestView({
         body: JSON.stringify({
           instant_enable: instantEnable,
           instant_virtual_libs_enable: virtualLibsEnable,
+          instant_virtual_source: virtualSource,
           instant_virtual_libs: selectedLibs,
           instant_virtual_lib_size: Math.max(60, Math.min(300, Math.round(Number(libSize) || 200))),
           instant_virtual_refresh_hours: Math.max(1, Math.min(72, Math.round(Number(refreshHours) || 6))),
@@ -361,10 +372,10 @@ export function InstantIngestView({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Emby TMDB 虚拟片库 · 先试看后订阅
+              Emby 虚拟片库 · 先试看后订阅
             </h2>
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              在 Emby 反代端口首页挂载可自选的 TMDB 虚拟片库（支持按类型/年份动态补拉），并在普通搜索中追加全网虚拟片源。点击「播放」先临时试看，达标自动转正订阅；点击原生「❤️ 收藏」可快速订阅，面板直接订阅默认受防误删保护。
+              在 Emby 反代端口首页挂载可自选的虚拟片库（默认使用豆瓣 / Bangumi 国内热播源，无需 TMDB Key 即可开箱展示，也可切换双源融合或 TMDB 全库），并在普通搜索中追加全网虚拟片源。点击「播放」先临时试看，达标自动转正订阅；点击原生「❤️ 收藏」可快速订阅，面板直接订阅默认受防误删保护。
             </p>
           </div>
 
@@ -449,7 +460,7 @@ export function InstantIngestView({
         {!proxyStatus?.listening && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
             <span>
-              如需在 Emby 首页展示 TMDB 虚拟片库并使用试看转正与 ❤️ 收藏订阅，请先启用 Emby 302 反代端口。
+              如需在 Emby 首页展示虚拟片库并使用试看转正与 ❤️ 收藏订阅，请先启用 Emby 302 反代端口。
             </span>
             <button
               type="button"
@@ -502,7 +513,7 @@ export function InstantIngestView({
             一、虚拟片库与展示扩充
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <label className="space-y-1.5">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                 Emby 虚拟点播总开关
@@ -519,7 +530,7 @@ export function InstantIngestView({
 
             <label className="space-y-1.5">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                首页挂载 TMDB 虚拟片库
+                首页挂载虚拟片库
               </span>
               <select
                 value={virtualLibsEnable ? 'true' : 'false'}
@@ -528,6 +539,21 @@ export function InstantIngestView({
               >
                 <option value="true">开启（按下方勾选展示）</option>
                 <option value="false">关闭（仅搜索页注入）</option>
+              </select>
+            </label>
+
+            <label className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                虚拟片库榜单源（与热门榜单同步）
+              </span>
+              <select
+                value={virtualSource}
+                onChange={(e) => setVirtualSource(e.target.value as VirtualLibSourceMode)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="douban">国内热播（豆瓣 / 番剧，免 Key 默认）</option>
+                <option value="hybrid">双源融合（国内热播 + TMDB）</option>
+                <option value="tmdb">纯 TMDB 全库</option>
               </select>
             </label>
 
@@ -580,7 +606,7 @@ export function InstantIngestView({
           {virtualLibsEnable && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span>勾选要在 Emby 首页展示的虚拟片库（在 Emby 内按类型或年份筛选时将自动向 TMDB 动态补拉更多影片）：</span>
+                <span>勾选要在 Emby 首页展示的虚拟片库（在 Emby 内按类型或年份筛选时将自动向榜单源动态补拉更多影片）：</span>
                 <span className="font-mono tabular-nums">已选 {selectedLibs.length} / {VIRTUAL_LIBRARY_OPTIONS.length}</span>
               </div>
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">

@@ -20,8 +20,24 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { MediaType, RankingItem, SubSource, TmdbSeasonInfo, VirtualViewKey } from '../types/cloudsub.ts';
+import type {
+  MediaType,
+  RankingCategoryKey,
+  RankingItem,
+  SubSource,
+  TmdbSeasonInfo,
+  VirtualLibSourceMode,
+  VirtualViewKey,
+} from '../types/cloudsub.ts';
 import { fetchTmdbDetail, searchTmdb } from './drivers.ts';
+import {
+  fetchAllowlistedPosterImage,
+  fetchDomesticPaginatedRankings,
+  isAllowedExternalPosterUrl,
+  isSyntheticExternalId,
+  normalizeCompareTitle,
+  searchDomesticExternal,
+} from './externalRankings.ts';
 import { buildTmdbImageUrl, extractTmdbImageRelPathSafe, tmdbFetch } from './tmdbHttp.ts';
 
 const execFileAsync = promisify(execFile);
@@ -177,7 +193,8 @@ export interface VirtualCatalogEntry {
 export interface VirtualLibraryCatalog {
   updatedAt: number;
   expiresAt: number;
-  source: 'tmdb' | 'fallback';
+  source: 'douban' | 'hybrid' | 'tmdb' | 'fallback';
+  sourceMode?: VirtualLibSourceMode;
   maxPerView?: number;
   views: Record<VirtualViewKey, VirtualCatalogEntry[]>;
 }
@@ -337,6 +354,20 @@ function buildTmdbApiRequest(base: string, apiKey: string, endpoint: string, ext
   return { url: u.toString(), headers };
 }
 
+function resolveEntryPosterRef(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) {
+    const check = isAllowedExternalPosterUrl(s);
+    if (check.allowed && check.kind === 'tmdb') {
+      return extractTmdbImageRelPath(s);
+    }
+    if (check.allowed) return s;
+    return '';
+  }
+  return extractTmdbImageRelPath(s);
+}
+
 function seedDetailCacheFromEntry(entry: VirtualCatalogEntry): void {
   const dk = `${entry.item.media_type}:${entry.item.tmdb_id}`;
   const existing = detailCache.get(dk);
@@ -345,13 +376,18 @@ function seedDetailCacheFromEntry(entry: VirtualCatalogEntry): void {
     expiresAt: Date.now() + 60 * 60 * 1000,
     detail: {
       item: entry.item,
-      posterPath: entry.posterPath || extractTmdbImageRelPath(entry.item.poster),
+      posterPath: entry.posterPath || resolveEntryPosterRef(entry.item.poster),
       backdropPath: entry.backdropPath || '',
-      seasons: entry.item.season_map || [],
-      fetchedAt: 0,
+      seasons:
+        entry.item.season_map && entry.item.season_map.length > 0
+          ? entry.item.season_map
+          : entry.item.media_type === 'tv'
+            ? [{ season_number: 1, episode_count: Math.max(1, entry.item.episodes || 12), name: '第 1 季' }]
+            : [],
+      fetchedAt: isSyntheticExternalId(entry.item.tmdb_id) ? Date.now() : 0,
     },
   });
-  trimMapOldest(detailCache, 600);
+  trimMapOldest(detailCache, 800);
 }
 
 interface RawTmdbListItem {
@@ -542,7 +578,7 @@ function saveCatalogToDisk(catalog: VirtualLibraryCatalog): void {
 
 export function getVirtualLibraryCatalogStatus(): {
   cached: boolean;
-  source: 'tmdb' | 'fallback' | 'none';
+  source: 'douban' | 'hybrid' | 'tmdb' | 'fallback' | 'none';
   updatedAt: number;
   expiresAt: number;
   counts: Record<VirtualViewKey, number>;
@@ -581,9 +617,65 @@ export function getVirtualLibraryCatalogStatus(): {
   };
 }
 
+async function fetchDomesticCatalogForView(
+  viewKey: VirtualViewKey,
+  maxPerView: number
+): Promise<VirtualCatalogEntry[]> {
+  const pagesToFetch = maxPerView >= 240 ? 4 : maxPerView >= 150 ? 3 : 2;
+  const pageSize = 24;
+  const category = viewKey as RankingCategoryKey;
+  const out: VirtualCatalogEntry[] = [];
+  const seen = new Set<string>();
+
+  for (let p = 1; p <= pagesToFetch; p++) {
+    const res = await fetchDomesticPaginatedRankings({
+      category,
+      page: p,
+      pageSize,
+    });
+    if (!res.ok || res.items.length === 0) break;
+    for (const item of res.items) {
+      const k = `${item.media_type}:${normalizeCompareTitle(item.title)}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const posterRef = resolveEntryPosterRef(item.poster);
+      out.push({
+        item,
+        posterPath: posterRef,
+        backdropPath: posterRef,
+        genreIds: [],
+      });
+      if (out.length >= maxPerView) break;
+    }
+    if (!res.hasMore || out.length >= maxPerView) break;
+  }
+  return out;
+}
+
+function mergeCatalogEntriesByTitle(
+  primary: VirtualCatalogEntry[],
+  secondary: VirtualCatalogEntry[],
+  limit: number
+): VirtualCatalogEntry[] {
+  const out: VirtualCatalogEntry[] = [];
+  const seenId = new Set<string>();
+  const seenTitle = new Set<string>();
+  for (const e of [...primary, ...secondary]) {
+    const idKey = `${e.item.media_type}:${e.item.tmdb_id}`;
+    const titleKey = `${e.item.media_type}:${normalizeCompareTitle(e.item.title)}`;
+    if (seenId.has(idKey) || (titleKey && seenTitle.has(titleKey))) continue;
+    seenId.add(idKey);
+    if (titleKey) seenTitle.add(titleKey);
+    out.push(e);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export async function refreshVirtualLibraryCatalog(params: {
   base: string;
   apiKey: string;
+  sourceMode?: VirtualLibSourceMode;
   fallbackItems?: RankingItem[];
   enabledViews?: VirtualViewKey[];
   maxPerView?: number;
@@ -593,53 +685,85 @@ export async function refreshVirtualLibraryCatalog(params: {
 
   const task = (async () => {
     const key = (params.apiKey || '').trim();
+    const sourceMode: VirtualLibSourceMode =
+      params.sourceMode === 'tmdb' || params.sourceMode === 'hybrid' ? params.sourceMode : 'douban';
     const maxPerView = Math.max(60, Math.min(300, Math.round(params.maxPerView || 200)));
     const refreshHours = Math.max(1, Math.min(72, Math.round(params.refreshHours || DEFAULT_CATALOG_TTL_HOURS)));
-    const enabledSet = new Set<VirtualViewKey>(normalizeVirtualViewKeys(params.enabledViews));
+    const enabledKeys = normalizeVirtualViewKeys(params.enabledViews);
+    const enabledSet = new Set<VirtualViewKey>(enabledKeys);
+    const views = makeEmptyViewsRecord();
 
-    if (!key) {
+    // Step 1: Fetch domestic zero-key lists (Douban + Bangumi) when sourceMode is 'douban' or 'hybrid'
+    const domesticViews = makeEmptyViewsRecord();
+    let domesticTotal = 0;
+    if (sourceMode === 'douban' || sourceMode === 'hybrid') {
+      await Promise.all(
+        enabledKeys.map(async (vKey) => {
+          const list = await fetchDomesticCatalogForView(vKey, maxPerView);
+          domesticViews[vKey] = list;
+          domesticTotal += list.length;
+        })
+      );
+      if (sourceMode === 'douban') {
+        for (const vKey of enabledKeys) {
+          views[vKey] = domesticViews[vKey];
+        }
+      }
+    }
+
+    // Determine whether we need TMDB fetching:
+    // - Always in 'tmdb' or 'hybrid' mode (when key exists)
+    // - In 'douban' mode ONLY for views that got 0 items (smooth fallback when Douban rate-limits)
+    const tmdbNeededKeys =
+      sourceMode === 'tmdb' || sourceMode === 'hybrid'
+        ? enabledKeys
+        : enabledKeys.filter((k) => views[k].length === 0);
+    const tmdbNeededSet = new Set<VirtualViewKey>(tmdbNeededKeys);
+
+    if (!key && domesticTotal === 0) {
       const fb = buildFallbackCatalog(params.fallbackItems, maxPerView);
       catalogMemoryCache = fb;
       return fb;
     }
 
+    const tmdbViews = makeEmptyViewsRecord();
+    if (key && tmdbNeededKeys.length > 0) {
     const pagesScale = maxPerView >= 240 ? [1, 2, 3, 4] : maxPerView >= 150 ? [1, 2, 3] : [1, 2];
     const shortPages = maxPerView >= 240 ? [1, 2, 3] : [1, 2];
-    const views = makeEmptyViewsRecord();
 
     const isAnimeEntry = (e: VirtualCatalogEntry) =>
       (e.genreIds || []).includes(16) || (e.item.genres || []).includes('动画');
 
     // Batch 1: Core movie, tv, anime (always kept warm if enabled)
     let sharedTvPool: VirtualCatalogEntry[] = [];
-    if (enabledSet.has('movie') || enabledSet.has('tv') || enabledSet.has('anime')) {
+    if (tmdbNeededSet.has('movie') || tmdbNeededSet.has('tv') || tmdbNeededSet.has('anime')) {
       const [trendMovies, popMovies, nowMovies, topMovies, trendTv, popTv, onAirTv, topTv, animeDisc] =
         await Promise.all([
-          enabledSet.has('movie')
+          tmdbNeededSet.has('movie')
             ? fetchTmdbListPages(params.base, key, '/trending/movie/week', 'movie', pagesScale)
             : Promise.resolve([]),
-          enabledSet.has('movie')
+          tmdbNeededSet.has('movie')
             ? fetchTmdbListPages(params.base, key, '/movie/popular', 'movie', pagesScale)
             : Promise.resolve([]),
-          enabledSet.has('movie')
+          tmdbNeededSet.has('movie')
             ? fetchTmdbListPages(params.base, key, '/movie/now_playing', 'movie', shortPages)
             : Promise.resolve([]),
-          enabledSet.has('movie')
+          tmdbNeededSet.has('movie')
             ? fetchTmdbListPages(params.base, key, '/movie/top_rated', 'movie', shortPages)
             : Promise.resolve([]),
-          enabledSet.has('tv') || enabledSet.has('anime')
+          tmdbNeededSet.has('tv') || tmdbNeededSet.has('anime')
             ? fetchTmdbListPages(params.base, key, '/trending/tv/week', 'tv', pagesScale)
             : Promise.resolve([]),
-          enabledSet.has('tv') || enabledSet.has('anime')
+          tmdbNeededSet.has('tv') || tmdbNeededSet.has('anime')
             ? fetchTmdbListPages(params.base, key, '/tv/popular', 'tv', pagesScale)
             : Promise.resolve([]),
-          enabledSet.has('tv')
+          tmdbNeededSet.has('tv')
             ? fetchTmdbListPages(params.base, key, '/tv/on_the_air', 'tv', shortPages)
             : Promise.resolve([]),
-          enabledSet.has('tv')
+          tmdbNeededSet.has('tv')
             ? fetchTmdbListPages(params.base, key, '/tv/top_rated', 'tv', shortPages)
             : Promise.resolve([]),
-          enabledSet.has('anime')
+          tmdbNeededSet.has('anime')
             ? fetchTmdbListPages(params.base, key, '/discover/tv', 'tv', pagesScale, {
                 with_genres: '16',
                 sort_by: 'popularity.desc',
@@ -649,25 +773,25 @@ export async function refreshVirtualLibraryCatalog(params: {
 
       sharedTvPool = [...trendTv, ...popTv, ...onAirTv, ...topTv];
 
-      if (enabledSet.has('movie')) {
-        views.movie = dedupeCatalogEntries(
+      if (tmdbNeededSet.has('movie')) {
+        tmdbViews.movie = dedupeCatalogEntries(
           [...trendMovies, ...nowMovies, ...popMovies, ...topMovies],
           maxPerView
         );
       }
-      if (enabledSet.has('tv')) {
-        views.tv = dedupeCatalogEntries(
+      if (tmdbNeededSet.has('tv')) {
+        tmdbViews.tv = dedupeCatalogEntries(
           sharedTvPool.filter((e) => !isAnimeEntry(e)),
           maxPerView
         );
       }
-      if (enabledSet.has('anime')) {
+      if (tmdbNeededSet.has('anime')) {
         const animeTop = await fetchTmdbListPages(params.base, key, '/discover/tv', 'tv', shortPages, {
           with_genres: '16',
           sort_by: 'vote_average.desc',
           'vote_count.gte': '80',
         });
-        views.anime = dedupeCatalogEntries(
+        tmdbViews.anime = dedupeCatalogEntries(
           [...sharedTvPool.filter(isAnimeEntry), ...animeDisc, ...animeTop],
           maxPerView
         );
@@ -677,7 +801,7 @@ export async function refreshVirtualLibraryCatalog(params: {
     // Batch 2: Optional extra virtual libraries (fetched only when enabled)
     const extraTasks: Array<Promise<void>> = [];
 
-    if (enabledSet.has('chinese')) {
+    if (tmdbNeededSet.has('chinese')) {
       extraTasks.push(
         (async () => {
           const [zhTv, zhMovies] = await Promise.all([
@@ -690,19 +814,18 @@ export async function refreshVirtualLibraryCatalog(params: {
               sort_by: 'popularity.desc',
             }),
           ]);
-          // Interleave Chinese TV and Chinese movies for balanced homepage browsing
           const merged: VirtualCatalogEntry[] = [];
           const maxLen = Math.max(zhTv.length, zhMovies.length);
           for (let i = 0; i < maxLen; i += 1) {
             if (zhTv[i]) merged.push(zhTv[i]);
             if (zhMovies[i]) merged.push(zhMovies[i]);
           }
-          views.chinese = dedupeCatalogEntries(merged, maxPerView);
+          tmdbViews.chinese = dedupeCatalogEntries(merged, maxPerView);
         })()
       );
     }
 
-    if (enabledSet.has('top_rated')) {
+    if (tmdbNeededSet.has('top_rated')) {
       extraTasks.push(
         (async () => {
           const [topM, topT] = await Promise.all([
@@ -715,12 +838,12 @@ export async function refreshVirtualLibraryCatalog(params: {
             if (topM[i]) merged.push(topM[i]);
             if (topT[i]) merged.push(topT[i]);
           }
-          views.top_rated = dedupeCatalogEntries(merged, maxPerView);
+          tmdbViews.top_rated = dedupeCatalogEntries(merged, maxPerView);
         })()
       );
     }
 
-    if (enabledSet.has('documentary')) {
+    if (tmdbNeededSet.has('documentary')) {
       extraTasks.push(
         (async () => {
           const [docM, docT] = await Promise.all([
@@ -739,12 +862,12 @@ export async function refreshVirtualLibraryCatalog(params: {
             if (docT[i]) merged.push(docT[i]);
             if (docM[i]) merged.push(docM[i]);
           }
-          views.documentary = dedupeCatalogEntries(merged, maxPerView);
+          tmdbViews.documentary = dedupeCatalogEntries(merged, maxPerView);
         })()
       );
     }
 
-    if (enabledSet.has('upcoming')) {
+    if (tmdbNeededSet.has('upcoming')) {
       extraTasks.push(
         (async () => {
           const [upM, onT] = await Promise.all([
@@ -757,13 +880,26 @@ export async function refreshVirtualLibraryCatalog(params: {
             if (upM[i]) merged.push(upM[i]);
             if (onT[i]) merged.push(onT[i]);
           }
-          views.upcoming = dedupeCatalogEntries(merged, maxPerView);
+          tmdbViews.upcoming = dedupeCatalogEntries(merged, maxPerView);
         })()
       );
     }
 
     if (extraTasks.length > 0) {
       await Promise.all(extraTasks);
+    }
+    }
+
+    // Merge according to sourceMode
+    for (const vKey of enabledKeys) {
+      if (sourceMode === 'hybrid') {
+        views[vKey] = mergeCatalogEntriesByTitle(domesticViews[vKey], tmdbViews[vKey], maxPerView);
+      } else if (sourceMode === 'tmdb') {
+        views[vKey] = tmdbViews[vKey];
+      } else {
+        // douban mode: domestic first, TMDB only as fallback if empty
+        views[vKey] = views[vKey].length > 0 ? views[vKey] : tmdbViews[vKey];
+      }
     }
 
     const totalFetched = ALL_VIRTUAL_VIEW_KEYS.reduce((acc, k) => acc + views[k].length, 0);
@@ -783,11 +919,25 @@ export async function refreshVirtualLibraryCatalog(params: {
       }
     }
 
+    const effectiveSource: VirtualLibraryCatalog['source'] =
+      sourceMode === 'tmdb'
+        ? 'tmdb'
+        : sourceMode === 'hybrid'
+          ? domesticTotal > 0 && key
+            ? 'hybrid'
+            : domesticTotal > 0
+              ? 'douban'
+              : 'tmdb'
+          : domesticTotal > 0
+            ? 'douban'
+            : 'tmdb';
+
     const now = Date.now();
     const catalog: VirtualLibraryCatalog = {
       updatedAt: now,
       expiresAt: now + refreshHours * 60 * 60 * 1000,
-      source: 'tmdb',
+      source: effectiveSource,
+      sourceMode,
       maxPerView,
       views,
     };
@@ -810,6 +960,7 @@ export async function refreshVirtualLibraryCatalog(params: {
 export async function getVirtualLibraryCatalogCached(params: {
   base: string;
   apiKey: string;
+  sourceMode?: VirtualLibSourceMode;
   fallbackItems?: RankingItem[];
   enabledViews?: VirtualViewKey[];
   maxPerView?: number;
@@ -822,24 +973,28 @@ export async function getVirtualLibraryCatalogCached(params: {
   if (!catalogMemoryCache) {
     catalogMemoryCache = loadCatalogFromDisk();
   }
+  const desiredMode: VirtualLibSourceMode =
+    params.sourceMode === 'tmdb' || params.sourceMode === 'hybrid' ? params.sourceMode : 'douban';
   const enabledKeys = normalizeVirtualViewKeys(params.enabledViews);
   const now = Date.now();
+  const modeChanged =
+    catalogMemoryCache !== null &&
+    catalogMemoryCache.source !== 'fallback' &&
+    catalogMemoryCache.sourceMode !== undefined &&
+    catalogMemoryCache.sourceMode !== desiredMode;
   const missingEnabledView =
-    Boolean(params.apiKey.trim()) &&
     catalogMemoryCache !== null &&
     enabledKeys.some((k) => (catalogMemoryCache?.views[k]?.length || 0) === 0);
 
-  if (catalogMemoryCache && catalogMemoryCache.expiresAt > now && !missingEnabledView) {
-    // If previously fell back while no key existed, upgrade now if key is configured
-    if (!(catalogMemoryCache.source === 'fallback' && params.apiKey.trim())) {
+  if (catalogMemoryCache && catalogMemoryCache.expiresAt > now && !missingEnabledView && !modeChanged) {
+    // Upgrade fallback cache once either domestic or TMDB source can populate
+    if (catalogMemoryCache.source !== 'fallback') {
       return catalogMemoryCache;
     }
   }
-  // If user enabled a newly selected library that has 0 cached items, refresh synchronously once
-  if (missingEnabledView) {
+  if (missingEnabledView || modeChanged) {
     return refreshVirtualLibraryCatalog(params);
   }
-  // Stale-while-revalidate: if we have stale data, serve immediately and refresh in background
   if (catalogMemoryCache && (catalogMemoryCache.views.movie.length > 0 || catalogMemoryCache.views.tv.length > 0)) {
     void refreshVirtualLibraryCatalog(params).catch(() => {});
     return catalogMemoryCache;
@@ -935,9 +1090,9 @@ export async function searchTmdbForVirtualCached(params: {
   timeoutMs?: number;
 }): Promise<RankingItem[]> {
   const kw = String(params.kw || '').trim();
-  if (!params.apiKey.trim() || kw.length < 2) return [];
+  if (kw.length < 2) return [];
 
-  const cacheKey = `${params.kind}::${kw.toLowerCase()}`;
+  const cacheKey = `${params.kind}::${params.apiKey.trim() ? 'tmdb' : 'dom'}::${kw.toLowerCase()}`;
   const now = Date.now();
   const hit = searchCache.get(cacheKey);
   if (hit && hit.expiresAt > now) {
@@ -950,13 +1105,16 @@ export async function searchTmdbForVirtualCached(params: {
   const p = (async () => {
     try {
       const timeoutMs = params.timeoutMs ?? 2800;
+      const fetcher = params.apiKey.trim()
+        ? searchTmdb({
+            base: params.base,
+            apiKey: params.apiKey,
+            kw,
+            kind: params.kind,
+          })
+        : searchDomesticExternal({ kw, kind: params.kind });
       const race = await Promise.race([
-        searchTmdb({
-          base: params.base,
-          apiKey: params.apiKey,
-          kw,
-          kind: params.kind,
-        }),
+        fetcher,
         new Promise<{ ok: false; items: RankingItem[] }>((resolve) =>
           setTimeout(() => resolve({ ok: false, items: [] }), timeoutMs)
         ),
@@ -972,13 +1130,18 @@ export async function searchTmdbForVirtualCached(params: {
               expiresAt: Date.now() + 5 * 60 * 1000,
               detail: {
                 item: it,
-                posterPath: extractTmdbImageRelPath(it.poster),
+                posterPath: resolveEntryPosterRef(it.poster),
                 backdropPath: '',
-                seasons: it.season_map || [],
-                fetchedAt: 0,
+                seasons:
+                  it.season_map && it.season_map.length > 0
+                    ? it.season_map
+                    : it.media_type === 'tv'
+                      ? [{ season_number: 1, episode_count: Math.max(1, it.episodes || 12), name: '第 1 季' }]
+                      : [],
+                fetchedAt: isSyntheticExternalId(it.tmdb_id) ? Date.now() : 0,
               },
             });
-            trimMapOldest(detailCache, 600);
+            trimMapOldest(detailCache, 800);
           }
         }
       }
@@ -1005,6 +1168,24 @@ export async function fetchTmdbRichDetailCached(params: {
   const hit = detailCache.get(key);
   if (hit && hit.expiresAt > now && hit.detail.fetchedAt > 0) {
     return hit.detail;
+  }
+
+  // Synthetic Douban / Bangumi item: never call TMDB /{type}/{syntheticId}; resolve from catalog/detail cache
+  if (isSyntheticExternalId(params.tmdbId)) {
+    if (hit?.detail) return hit.detail;
+    if (!catalogMemoryCache) catalogMemoryCache = loadCatalogFromDisk();
+    if (catalogMemoryCache) {
+      for (const vKey of ALL_VIRTUAL_VIEW_KEYS) {
+        const found = (catalogMemoryCache.views[vKey] || []).find(
+          (e) => e.item.tmdb_id === params.tmdbId && e.item.media_type === params.mediaType
+        );
+        if (found) {
+          seedDetailCacheFromEntry(found);
+          return detailCache.get(key)?.detail || null;
+        }
+      }
+    }
+    return null;
   }
 
   if (!params.apiKey.trim()) {
@@ -1089,7 +1270,7 @@ export async function fetchTmdbSeasonEpisodesCached(params: {
     }));
   };
 
-  if (!params.apiKey.trim()) {
+  if (!params.apiKey.trim() || isSyntheticExternalId(params.tmdbId)) {
     return makeFallback();
   }
 
@@ -1633,18 +1814,37 @@ async function proxyTmdbImageRelPath(
   sizePreset: 'w500' | 'w780' | 'w1280',
   res: ServerResponse
 ): Promise<void> {
-  if (!imgRel || !/^\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(imgRel)) {
+  const raw = String(imgRel || '').trim();
+  if (!raw) {
     res.statusCode = 404;
     res.end();
     return;
   }
 
-  const targetUrl = buildTmdbImageUrl(sizePreset, imgRel);
+  const isExternalFullUrl = /^https?:\/\//i.test(raw);
+  let targetUrl = '';
+  if (isExternalFullUrl) {
+    const check = isAllowedExternalPosterUrl(raw);
+    if (!check.allowed || !check.parsed) {
+      res.statusCode = 403;
+      res.end();
+      return;
+    }
+    targetUrl = check.parsed.toString();
+  } else {
+    if (!/^\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(raw)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    targetUrl = buildTmdbImageUrl(sizePreset, raw);
+  }
   if (!targetUrl) {
     res.statusCode = 404;
     res.end();
     return;
   }
+
   const now = Date.now();
   const cached = imageCache.get(targetUrl);
   if (cached && cached.expiresAt > now) {
@@ -1658,17 +1858,31 @@ async function proxyTmdbImageRelPath(
   }
 
   try {
-    const resp = await tmdbFetch(targetUrl, {
-      headers: { Accept: 'image/*' },
-      timeoutMs: 9000,
-    });
-    if (!resp.ok) {
-      res.statusCode = 404;
-      res.end();
-      return;
+    let buf: Buffer;
+    let contentType = 'image/jpeg';
+    if (isExternalFullUrl) {
+      const fetched = await fetchAllowlistedPosterImage(targetUrl);
+      if (!fetched.ok || !fetched.data) {
+        res.statusCode = fetched.status || 404;
+        res.end();
+        return;
+      }
+      buf = fetched.data;
+      contentType = fetched.contentType || 'image/jpeg';
+    } else {
+      const resp = await tmdbFetch(targetUrl, {
+        headers: { Accept: 'image/*' },
+        timeoutMs: 9000,
+      });
+      if (!resp.ok) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      buf = Buffer.from(await resp.arrayBuffer());
+      contentType = resp.headers.get('content-type') || 'image/jpeg';
     }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const contentType = resp.headers.get('content-type') || 'image/jpeg';
+
     if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
       imageCache.set(targetUrl, { expiresAt: now + 30 * 60 * 1000, contentType, data: buf });
       trimMapOldest(imageCache, 180);
