@@ -263,6 +263,7 @@ export interface InstantIngestTask {
   stage_msg: string;
   cloud?: CloudKind;
   share_url?: string;
+  share_pw?: string;
   share_note?: string;
   score?: number;
   temp_dir_rel?: string;
@@ -273,6 +274,11 @@ export interface InstantIngestTask {
   file_count: number;
   sub_id?: number;
   sub_created?: boolean;
+  trial_only?: boolean;
+  watched_sec?: number;
+  promoted_at?: number;
+  temp_cloud_cid?: string;
+  temp_cloud_fids?: string[];
   expires_at: number;
   archived_at?: number;
   cleaned_at?: number;
@@ -327,6 +333,10 @@ export interface SafeConfig {
   instant_temp_subdir: string;
   instant_temp_ttl_hours: number;
   instant_auto_subscribe: boolean;
+  instant_virtual_libs_enable: boolean;
+  instant_watch_promote_min: number;
+  instant_watch_promote_pct: number;
+  instant_no_source_auto_sub: boolean;
   strm_enable: boolean;
   strm_dir: string;
   strm_base_url: string;

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type {
   DiscoveredSeriesCandidate,
   MediaCategory,
@@ -1613,6 +1614,12 @@ export async function aliShareRapidTransferTo115Real(params: {
     baseUrl: string;
     secret: string;
   };
+  trialMode?: {
+    temp115Cid: string;
+    tempSubdir: string;
+    targetSeason?: number;
+    targetEpisode?: number;
+  };
   onFileRapidReady?: (info: { pickCode: string; fileName: string; seasonDir?: string }) => void;
 }): Promise<{
   ok: boolean;
@@ -1625,6 +1632,9 @@ export async function aliShareRapidTransferTo115Real(params: {
   excludedCount?: number;
   routedOtherCount?: number;
   discoveredSeries?: DiscoveredSeriesCandidate[];
+  tempCloudCid?: string;
+  tempStrmRelPaths?: string[];
+  tempDirRel?: string;
   msg: string;
 }> {
   if (!params.cookie115.trim()) {
@@ -1829,9 +1839,36 @@ export async function aliShareRapidTransferTo115Real(params: {
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   const localDirRankCache = new Map<string, Map<string, number>>();
   let aliCleanupResult: { ok: boolean; error?: string } = { ok: true };
+  let trialCloudCid = '';
+  const tempStrmRelPaths: string[] = [];
+  const safeTrialShowDir = showDirName.replace(/[\\/:*?"<>|]/g, '_').trim() || `tmdb_${params.tmdbId}`;
+  const trialTempDirRel = params.trialMode ? `${params.trialMode.tempSubdir}/${safeTrialShowDir}` : undefined;
+  const trialTargetEpKey =
+    params.trialMode &&
+    params.mediaType === 'tv' &&
+    params.trialMode.targetSeason !== undefined &&
+    params.trialMode.targetEpisode !== undefined
+      ? `S${String(params.trialMode.targetSeason).padStart(2, '0')}E${String(params.trialMode.targetEpisode).padStart(2, '0')}`
+      : null;
+
+  // In trialMode, prioritize the exact requested episode (if TV) and stop after 1 rapid-hit video
+  const orderedFiles = (() => {
+    if (!params.trialMode || !trialTargetEpKey) return listRes.files;
+    const exact: typeof listRes.files = [];
+    const rest: typeof listRes.files = [];
+    for (const f of listRes.files) {
+      const ep = extractEpisodeKeyFromMediaName(f.name, f.relFolders.join(' '));
+      if (ep?.key === trialTargetEpKey) exact.push(f);
+      else rest.push(f);
+    }
+    return exact.length > 0 ? [...exact, ...rest] : listRes.files;
+  })();
 
   try {
-    for (const srcFile of listRes.files) {
+    for (const srcFile of orderedFiles) {
+      if (params.trialMode && rapidCount >= 1) {
+        break;
+      }
       if (consecutiveDlFailures >= 3) {
         break;
       }
@@ -1921,11 +1958,12 @@ export async function aliShareRapidTransferTo115Real(params: {
         ext: ext.replace(/^\./, ''),
       });
 
-      const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
-      if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);
+      const targetSegments = params.trialMode
+        ? [params.trialMode.tempSubdir, safeTrialShowDir, ...(evaluated.season_dir ? [evaluated.season_dir] : [])]
+        : [effCls.categoryFolder, effCls.subCategory, effShowDir, ...(evaluated.season_dir ? [evaluated.season_dir] : [])];
 
       // Skip already-archived episodes at equal or higher quality (still allows higher-quality upgrades / 洗版)
-      if (params.strmConfig?.enable && params.strmConfig.dir) {
+      if (!params.trialMode && params.strmConfig?.enable && params.strmConfig.dir) {
         const dirKey = `${effMediaType}::${targetSegments.join('/')}`;
         let existingRanks = localDirRankCache.get(dirKey);
         if (!existingRanks) {
@@ -1985,12 +2023,21 @@ export async function aliShareRapidTransferTo115Real(params: {
         continue;
       }
 
-      const ensured = await ensure115PathReal(params.cookie115, params.libraryRootCid, targetSegments);
+      const ensured = params.trialMode
+        ? trialCloudCid
+          ? { ok: true, cid: trialCloudCid, error: undefined }
+          : await ensure115PathReal(params.cookie115, params.trialMode.temp115Cid, [
+              `_cs_try_${Date.now()}_${safeTrialShowDir.slice(0, 32)}`,
+            ])
+        : await ensure115PathReal(params.cookie115, params.libraryRootCid, targetSegments);
       if (!ensured.ok || !ensured.cid) {
         missedCount += 1;
         lastError = ensured.error || '创建 115 目标归档目录失败';
         if (get115RateLimitState().backoffRemainingSec > 0) break;
         continue;
+      }
+      if (params.trialMode && !trialCloudCid) {
+        trialCloudCid = ensured.cid;
       }
 
       // Lazy download URL fetcher — only invoked if 115 responds with status=7 sign_check!
@@ -2082,13 +2129,20 @@ export async function aliShareRapidTransferTo115Real(params: {
           if (wr.ok) {
             strmGenerated += 1;
             if (wr.strmPath) {
-              recordStrmManifestEntry({
-                strmRoot: params.strmConfig.dir,
-                strmPath: wr.strmPath,
-                fid: '',
-                pickCode: rapid.pickCode,
-                fileName: evaluated.formatted_file,
-              });
+              if (params.trialMode) {
+                const strmRootNorm = path.resolve(params.strmConfig.dir);
+                if (wr.strmPath.startsWith(strmRootNorm + path.sep)) {
+                  tempStrmRelPaths.push(path.relative(strmRootNorm, wr.strmPath).split(path.sep).join('/'));
+                }
+              } else {
+                recordStrmManifestEntry({
+                  strmRoot: params.strmConfig.dir,
+                  strmPath: wr.strmPath,
+                  fid: '',
+                  pickCode: rapid.pickCode,
+                  fileName: evaluated.formatted_file,
+                });
+              }
             }
           }
         }
@@ -2182,6 +2236,11 @@ export async function aliShareRapidTransferTo115Real(params: {
     excludedCount,
     routedOtherCount,
     discoveredSeries,
-    msg: `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
+    tempCloudCid: trialCloudCid || undefined,
+    tempStrmRelPaths: tempStrmRelPaths.length > 0 ? tempStrmRelPaths : undefined,
+    tempDirRel: trialTempDirRel,
+    msg: params.trialMode
+      ? `阿里云盘 → 115 试看秒传完成（${rapidCount} 个视频，暂存未入正式库），${cleanupNote}`
+      : `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
   };
 }

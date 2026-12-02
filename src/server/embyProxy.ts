@@ -23,7 +23,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import type { MediaType } from '../types/cloudsub.ts';
+import type { MediaType, RankingItem } from '../types/cloudsub.ts';
 import { validateServiceUrl } from './drivers.ts';
 import {
   buildEmbyBaseItemDto,
@@ -31,14 +31,22 @@ import {
   buildEmbyPlaybackInfoResponse,
   buildEmbySearchHintDto,
   buildEmbySeasonDtos,
+  buildVirtualViewDtos,
+  buildVirtualViewFolderDto,
+  buildVirtualViewGenreDtos,
   fetchTmdbRichDetailCached,
   fetchTmdbSeasonEpisodesCached,
+  filterAndSortVirtualViewEntries,
   filterNewVirtualCandidates,
+  getVirtualLibraryCatalogCached,
   isVirtualItemId,
+  isVirtualViewId,
   parseVirtualItemId,
+  parseVirtualViewId,
   searchTmdbForVirtualCached,
   serveNoticeMp4Video,
   serveVirtualTmdbImage,
+  serveVirtualViewImage,
   type ParsedVirtualItemId,
   type VirtualPlayOutcome,
 } from './embyVirtual.ts';
@@ -59,10 +67,25 @@ export interface EmbyProxyContext {
   strmCacheMin: number;
   strmRedirectMode: '302' | 'proxy';
   instantEnable?: boolean;
+  virtualLibsEnable?: boolean;
+  watchPromoteMin?: number;
+  watchPromotePct?: number;
+  noSourceAutoSub?: boolean;
   tmdbBase?: string;
   tmdbApiKey?: string;
+  fallbackRankings?: RankingItem[];
   isSubscribed?: (tmdbId: number, mediaType: MediaType) => boolean;
   onVirtualPlay?: (parsed: ParsedVirtualItemId) => Promise<VirtualPlayOutcome>;
+  onVirtualProgress?: (info: {
+    parsed: ParsedVirtualItemId;
+    positionSec: number;
+    runtimeSec?: number;
+    event: 'start' | 'progress' | 'stop';
+  }) => Promise<unknown> | void;
+  onVirtualFavorite?: (
+    parsed: ParsedVirtualItemId,
+    isFavorite: boolean
+  ) => Promise<{ ok: boolean; isFavorite: boolean; subId?: number; msg: string }>;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', stage: string, msg: string) => void;
   handleStrmPlay?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
   handleStrmHls?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
@@ -87,10 +110,13 @@ interface MediaSourceCacheEntry {
   expiresAt: number;
 }
 
-const EMBY_VIDEO_STREAM_RE = /^\/(?:emby\/)?videos\/([^/?]+)\/(stream|original|master)(?:\.[^/?]+)?$/i;
-const EMBY_ITEM_DOWNLOAD_RE = /^\/(?:emby\/)?items\/([^/?]+)\/download$/i;
+const EMBY_VIDEO_STREAM_RE = /^\/(?:emby\/){0,2}videos\/([^/?]+)\/(stream|original|master|main)(?:\.[^/?]+)?$/i;
+const EMBY_ITEM_DOWNLOAD_RE = /^\/(?:emby\/){0,2}items\/([^/?]+)\/download$/i;
 const EMBY_PLAYBACK_INFO_RE = /^\/(?:emby\/)?items\/([^/?]+)\/playbackinfo$/i;
 const EMBY_SEARCH_HINTS_RE = /^\/(?:emby\/)?search\/hints$/i;
+const EMBY_USERS_VIEWS_RE = /^\/(?:emby\/)?users\/[^/?]+\/views$/i;
+const EMBY_ITEMS_LATEST_RE = /^\/(?:emby\/)?users\/[^/?]+\/items\/latest$/i;
+const EMBY_GENRES_RE = /^\/(?:emby\/)?genres$/i;
 const EMBY_ITEMS_LIST_RE = /^\/(?:emby\/)?(?:users\/[^/?]+\/)?items$/i;
 const EMBY_ITEM_DETAIL_RE = /^\/(?:emby\/)?users\/[^/?]+\/items\/([^/?]+)$/i;
 const EMBY_ITEM_IMAGE_RE = /^\/(?:emby\/)?items\/([^/?]+)\/images\/([^/?]+)(?:\/\d+)?$/i;
@@ -100,6 +126,8 @@ const EMBY_SHOW_NEXTUP_RE = /^\/(?:emby\/)?shows\/nextup$/i;
 const EMBY_ITEM_AUX_RE =
   /^\/(?:emby\/)?(?:users\/[^/?]+\/)?items\/([^/?]+)\/(similar|thememedia|themesongs|themevideos|specialfeatures|intros|localtrailers|criticreviews)$/i;
 const EMBY_PLAYED_ITEM_RE = /^\/(?:emby\/)?users\/[^/?]+\/playeditems\/([^/?]+)$/i;
+const EMBY_FAVORITE_ITEM_RE = /^\/(?:emby\/)?users\/[^/?]+\/favoriteitems\/([^/?]+)$/i;
+const EMBY_SESSIONS_PLAYING_RE = /^\/(?:emby\/)?sessions\/playing(?:\/(progress|stopped))?$/i;
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -563,8 +591,9 @@ export class Emby302ProxyManager {
   }
 
   /**
-   * Handles all requests targeting a CloudSub TMDB Virtual Item (`cs_tmdb_*`).
-   * Returns `true` if handled, `false` if the request is for a normal upstream Emby item.
+   * Handles all requests targeting CloudSub TMDB Virtual Libraries (`cs_view_*`) and
+   * Virtual Items (`cs_tmdb_*`), plus native Emby ❤️ Favorite and playback progress hooks.
+   * Returns `true` if handled, `false` if the request should continue to upstream Emby.
    */
   private async tryHandleVirtualItemRequest(
     req: IncomingMessage,
@@ -580,15 +609,46 @@ export class Emby302ProxyManager {
     const tmdbApiKey = ctx.tmdbApiKey || '';
     const clientAuth = extractEmbyAuthToken(req, urlObj, '');
 
-    // A. Virtual Item Image Proxy: GET /(emby/)?Items/cs_tmdb_*/Images/:type
+    // 0. CORS preflight for virtual endpoints & video streams
+    if (
+      req.method === 'OPTIONS' &&
+      (pathname.includes('cs_tmdb_') ||
+        pathname.includes('cs_view_') ||
+        EMBY_VIDEO_STREAM_RE.test(pathname) ||
+        EMBY_FAVORITE_ITEM_RE.test(pathname))
+    ) {
+      res.statusCode = 204;
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Range, Authorization, X-Emby-Authorization, X-Emby-Token, Content-Type'
+      );
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+      res.end();
+      return true;
+    }
+
+    // A. Virtual Library View / Virtual Item Image Proxy: GET /(emby/)?Items/(cs_view_*|cs_tmdb_*)/Images/:type
     const imgMatch = pathname.match(EMBY_ITEM_IMAGE_RE);
     if (imgMatch && (req.method === 'GET' || req.method === 'HEAD')) {
       const rawId = decodeURIComponent(imgMatch[1] || '');
+      const imageType = decodeURIComponent(imgMatch[2] || 'Primary');
+      const viewDef = parseVirtualViewId(rawId);
+      if (viewDef) {
+        const catalog = await getVirtualLibraryCatalogCached({
+          base: tmdbBase,
+          apiKey: tmdbApiKey,
+          fallbackItems: ctx.fallbackRankings,
+        });
+        await serveVirtualViewImage({ view: viewDef, imageType, catalog, res });
+        return true;
+      }
       const parsed = parseVirtualItemId(rawId);
       if (parsed) {
         await serveVirtualTmdbImage({
           parsed,
-          imageType: decodeURIComponent(imgMatch[2] || 'Primary'),
+          imageType,
           tmdbBase,
           tmdbApiKey,
           res,
@@ -597,7 +657,7 @@ export class Emby302ProxyManager {
       }
     }
 
-    // B. Virtual Item Stream / Play: GET|HEAD /(emby/)?Videos/cs_tmdb_*/(stream|original|master).* or Items/cs_tmdb_*/Download
+    // B. Virtual Item Stream / Play: GET|HEAD /(emby/)?(emby/)?Videos/cs_tmdb_*/(stream|original|master|main).* or Items/cs_tmdb_*/Download
     if (req.method === 'GET' || req.method === 'HEAD') {
       const vMatch = pathname.match(EMBY_VIDEO_STREAM_RE);
       const dMatch = !vMatch ? pathname.match(EMBY_ITEM_DOWNLOAD_RE) : null;
@@ -616,9 +676,11 @@ export class Emby302ProxyManager {
         const noticeKind =
           outcome.outcome === 'subscribed'
             ? 'subscribed'
-            : outcome.outcome === 'processing'
-              ? 'processing'
-              : 'error';
+            : outcome.outcome === 'no_source'
+              ? 'no_source'
+              : outcome.outcome === 'processing'
+                ? 'processing'
+                : 'error';
         await serveNoticeMp4Video(req, res, noticeKind, outcome.message);
         return true;
       }
@@ -630,7 +692,7 @@ export class Emby302ProxyManager {
       const rawId = decodeURIComponent(pbMatch[1] || '');
       const parsed = parseVirtualItemId(rawId);
       if (parsed) {
-        // Pre-warm instant transfer / auto-subscribe right when PlaybackInfo fires (gives player 1-2s head start!)
+        // Pre-warm instant transfer / lookup right when PlaybackInfo fires (gives player 1-2s head start!)
         if (ctx.onVirtualPlay) {
           void ctx.onVirtualPlay(parsed).catch(() => {});
         }
@@ -656,10 +718,84 @@ export class Emby302ProxyManager {
       }
     }
 
-    // D. Virtual Item Single Detail: GET /(emby/)?Users/:uid/Items/cs_tmdb_*
+    // D. Virtual Library Home Row Latest: GET /(emby/)?Users/:uid/Items/Latest?ParentId=cs_view_*
+    // IMPORTANT: Emby /Items/Latest returns a bare JSON array [...], NOT { Items: [...] }!
+    if (EMBY_ITEMS_LATEST_RE.test(pathname) && req.method === 'GET') {
+      const parentIdParam = (
+        urlObj.searchParams.get('ParentId') ||
+        urlObj.searchParams.get('parentId') ||
+        ''
+      ).trim();
+      const viewDef = parseVirtualViewId(parentIdParam);
+      if (viewDef) {
+        const [catalog, serverId] = await Promise.all([
+          getVirtualLibraryCatalogCached({
+            base: tmdbBase,
+            apiKey: tmdbApiKey,
+            fallbackItems: ctx.fallbackRankings,
+          }),
+          this.ensureServerId(targetUrl),
+        ]);
+        const limit = Math.max(1, Math.min(40, Number(urlObj.searchParams.get('Limit') || 16) || 16));
+        const entries = (catalog.views[viewDef.key] || []).slice(0, limit);
+        const dtos = entries.map((e) =>
+          buildEmbyBaseItemDto({
+            item: e.item,
+            serverId,
+            alreadySubscribed: Boolean(ctx.isSubscribed?.(e.item.tmdb_id, e.item.media_type)),
+            posterPath: e.posterPath,
+            backdropPath: e.backdropPath,
+            parentId: viewDef.id,
+            hideBadge: true,
+            watchPromoteMin: ctx.watchPromoteMin,
+            noSourceAutoSub: ctx.noSourceAutoSub,
+          })
+        );
+        sendJson(res, 200, dtos);
+        return true;
+      }
+    }
+
+    // D2. Virtual Library Genres: GET /(emby/)?Genres?ParentId=cs_view_*
+    if (EMBY_GENRES_RE.test(pathname) && req.method === 'GET') {
+      const parentIdParam = (
+        urlObj.searchParams.get('ParentId') ||
+        urlObj.searchParams.get('parentId') ||
+        ''
+      ).trim();
+      const viewDef = parseVirtualViewId(parentIdParam);
+      if (viewDef) {
+        const [catalog, serverId] = await Promise.all([
+          getVirtualLibraryCatalogCached({
+            base: tmdbBase,
+            apiKey: tmdbApiKey,
+            fallbackItems: ctx.fallbackRankings,
+          }),
+          this.ensureServerId(targetUrl),
+        ]);
+        const items = buildVirtualViewGenreDtos(catalog.views[viewDef.key] || [], serverId);
+        sendJson(res, 200, { Items: items, TotalRecordCount: items.length });
+        return true;
+      }
+    }
+
+    // D3. Virtual Item or Virtual View Single Detail: GET /(emby/)?Users/:uid/Items/(cs_view_*|cs_tmdb_*)
     const detailMatch = pathname.match(EMBY_ITEM_DETAIL_RE);
     if (detailMatch && req.method === 'GET') {
       const rawId = decodeURIComponent(detailMatch[1] || '');
+      const viewDef = parseVirtualViewId(rawId);
+      if (viewDef) {
+        const [catalog, serverId] = await Promise.all([
+          getVirtualLibraryCatalogCached({
+            base: tmdbBase,
+            apiKey: tmdbApiKey,
+            fallbackItems: ctx.fallbackRankings,
+          }),
+          this.ensureServerId(targetUrl),
+        ]);
+        sendJson(res, 200, buildVirtualViewFolderDto(viewDef, serverId, (catalog.views[viewDef.key] || []).length));
+        return true;
+      }
       const parsed = parseVirtualItemId(rawId);
       if (parsed) {
         const dto = await this.buildVirtualDtoForParsed(parsed, targetUrl, ctx);
@@ -718,13 +854,23 @@ export class Emby302ProxyManager {
       }
     }
 
-    // H. Items by Ids or ParentId targeting virtual items
+    // H. Items by Ids or ParentId targeting virtual views (`cs_view_*`) or virtual items (`cs_tmdb_*`)
     if (EMBY_ITEMS_LIST_RE.test(pathname) && req.method === 'GET') {
       const idsParam = (urlObj.searchParams.get('Ids') || urlObj.searchParams.get('ids') || '').trim();
-      if (idsParam && idsParam.split(',').some((id) => isVirtualItemId(id.trim()))) {
+      if (
+        idsParam &&
+        idsParam.split(',').some((id) => isVirtualItemId(id.trim()) || isVirtualViewId(id.trim()))
+      ) {
         const items: Array<Record<string, unknown>> = [];
+        const serverId = await this.ensureServerId(targetUrl);
         for (const raw of idsParam.split(',')) {
-          const parsed = parseVirtualItemId(raw.trim());
+          const trimmed = raw.trim();
+          const viewDef = parseVirtualViewId(trimmed);
+          if (viewDef) {
+            items.push(buildVirtualViewFolderDto(viewDef, serverId));
+            continue;
+          }
+          const parsed = parseVirtualItemId(trimmed);
           if (!parsed) continue;
           const dto = await this.buildVirtualDtoForParsed(parsed, targetUrl, ctx);
           if (dto) items.push(dto);
@@ -738,6 +884,38 @@ export class Emby302ProxyManager {
         urlObj.searchParams.get('parentId') ||
         ''
       ).trim();
+
+      const viewDef = parseVirtualViewId(parentIdParam);
+      if (viewDef) {
+        const [catalog, serverId] = await Promise.all([
+          getVirtualLibraryCatalogCached({
+            base: tmdbBase,
+            apiKey: tmdbApiKey,
+            fallbackItems: ctx.fallbackRankings,
+          }),
+          this.ensureServerId(targetUrl),
+        ]);
+        const { total, items: entries } = filterAndSortVirtualViewEntries(
+          catalog.views[viewDef.key] || [],
+          urlObj.searchParams
+        );
+        const dtos = entries.map((e) =>
+          buildEmbyBaseItemDto({
+            item: e.item,
+            serverId,
+            alreadySubscribed: Boolean(ctx.isSubscribed?.(e.item.tmdb_id, e.item.media_type)),
+            posterPath: e.posterPath,
+            backdropPath: e.backdropPath,
+            parentId: viewDef.id,
+            hideBadge: true,
+            watchPromoteMin: ctx.watchPromoteMin,
+            noSourceAutoSub: ctx.noSourceAutoSub,
+          })
+        );
+        sendJson(res, 200, { Items: dtos, TotalRecordCount: total });
+        return true;
+      }
+
       const parsedParent = parseVirtualItemId(parentIdParam);
       if (parsedParent) {
         if (parsedParent.kind === 'tv') {
@@ -773,7 +951,7 @@ export class Emby302ProxyManager {
     const auxMatch = pathname.match(EMBY_ITEM_AUX_RE);
     if (auxMatch) {
       const rawId = decodeURIComponent(auxMatch[1] || '');
-      if (isVirtualItemId(rawId)) {
+      if (isVirtualItemId(rawId) || isVirtualViewId(rawId)) {
         const sub = (auxMatch[2] || '').toLowerCase();
         if (sub === 'thememedia') {
           sendJson(res, 200, {
@@ -790,14 +968,242 @@ export class Emby302ProxyManager {
       }
     }
 
-    // J. Played state toggles on virtual items -> acknowledge cleanly without hitting upstream Emby
+    // J. Native Emby ❤️ Favorite Button -> Subscribe / Unsubscribe in CloudSub!
+    const favMatch = pathname.match(EMBY_FAVORITE_ITEM_RE);
+    if (favMatch && (req.method === 'POST' || req.method === 'DELETE')) {
+      const rawId = decodeURIComponent(favMatch[1] || '');
+      const parsed = parseVirtualItemId(rawId);
+      if (parsed) {
+        const wantFavorite = req.method === 'POST';
+        let finalFav = wantFavorite;
+        if (ctx.onVirtualFavorite) {
+          const r = await ctx.onVirtualFavorite(parsed, wantFavorite);
+          finalFav = r.isFavorite;
+        }
+        sendJson(res, 200, {
+          IsFavorite: finalFav,
+          Played: false,
+          PlayCount: 0,
+          PlaybackPositionTicks: 0,
+        });
+        return true;
+      }
+    }
+
+    // K. Played state toggles on virtual items -> acknowledge cleanly without hitting upstream Emby
     const playedMatch = pathname.match(EMBY_PLAYED_ITEM_RE);
     if (playedMatch && isVirtualItemId(decodeURIComponent(playedMatch[1] || ''))) {
       sendJson(res, 200, { Played: false, PlayCount: 0, PlaybackPositionTicks: 0 });
       return true;
     }
 
+    // L. Playback progress / stopped reporting -> watch-threshold auto-promote & subscribe
+    const playEvtMatch = pathname.match(EMBY_SESSIONS_PLAYING_RE);
+    if (playEvtMatch && req.method === 'POST') {
+      const rawBody = await this.readSmallRequestBody(req, 128 * 1024);
+      let itemId = '';
+      let positionSec = 0;
+      let runtimeSec = 0;
+      try {
+        const json = JSON.parse(rawBody.toString('utf8')) as {
+          ItemId?: string;
+          Item?: { Id?: string; RunTimeTicks?: number };
+          PositionTicks?: number;
+          RunTimeTicks?: number;
+        };
+        itemId = String(json?.ItemId || json?.Item?.Id || '').trim();
+        positionSec = Math.max(0, Number(json?.PositionTicks || 0) / 10_000_000);
+        runtimeSec = Math.max(0, Number(json?.RunTimeTicks || json?.Item?.RunTimeTicks || 0) / 10_000_000);
+      } catch {
+        // non-JSON body -> forward upstream
+      }
+
+      const parsed = parseVirtualItemId(itemId);
+      if (parsed) {
+        const subEvt = (playEvtMatch[1] || '').toLowerCase();
+        const event: 'start' | 'progress' | 'stop' =
+          subEvt === 'progress' ? 'progress' : subEvt === 'stopped' ? 'stop' : 'start';
+        if (ctx.onVirtualProgress) {
+          await ctx.onVirtualProgress({ parsed, positionSec, runtimeSec, event });
+        }
+        res.statusCode = 204;
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.end();
+        return true;
+      }
+
+      // Not a virtual item -> forward buffered body transparently to upstream Emby
+      this.forwardBufferedHttpRequest(req, res, targetUrl, rawBody);
+      return true;
+    }
+
     return false;
+  }
+
+  private async readSmallRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+    if (req.readableEnded) return Buffer.alloc(0);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(b);
+      total += b.length;
+      if (total >= maxBytes) break;
+    }
+    return Buffer.concat(chunks);
+  }
+
+  private forwardBufferedHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    targetUrl: URL,
+    body: Buffer
+  ): void {
+    this.stats.proxied += 1;
+    const isHttps = targetUrl.protocol === 'https:';
+    const requestMod = isHttps ? https : http;
+    const basePath = targetUrl.pathname.replace(/\/+$/, '');
+    const upstreamPath = `${basePath}${req.url || '/'}`;
+    const headers = this.buildForwardHeaders(req, targetUrl);
+    headers['content-length'] = String(body.length);
+
+    const upstreamReq = requestMod.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port || (isHttps ? 443 : 80),
+        method: req.method,
+        path: upstreamPath,
+        headers,
+      },
+      (upstreamRes) => {
+        const outHeaders: http.OutgoingHttpHeaders = {};
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          if (v === undefined) continue;
+          if (HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
+          outHeaders[k] = v;
+        }
+        res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+        upstreamRes.pipe(res);
+      }
+    );
+    upstreamReq.on('error', (err) => {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        res.end(`Upstream Emby error: ${err.message}`);
+      }
+    });
+    upstreamReq.end(body);
+  }
+
+  /**
+   * Transparently proxies `GET /(emby/)?Users/:uid/Views` and appends the 3 built-in
+   * CloudSub TMDB Virtual Libraries (`🔥 热门电影`, `📺 热播剧集`, `✨ 热门动漫`).
+   */
+  private async proxyViewsAndInjectVirtual(
+    req: IncomingMessage,
+    res: ServerResponse,
+    targetUrl: URL,
+    ctx: EmbyProxyContext
+  ): Promise<void> {
+    this.stats.proxied += 1;
+    const isHttps = targetUrl.protocol === 'https:';
+    const requestMod = isHttps ? https : http;
+    const basePath = targetUrl.pathname.replace(/\/+$/, '');
+    const upstreamPath = `${basePath}${req.url || '/'}`;
+    const headers = this.buildForwardHeaders(req, targetUrl, { forceIdentityEncoding: true });
+
+    const upstream = await new Promise<{
+      ok: boolean;
+      statusCode: number;
+      headers: http.IncomingHttpHeaders;
+      body: Buffer;
+      error?: string;
+    }>((resolve) => {
+      const upstreamReq = requestMod.request(
+        {
+          protocol: targetUrl.protocol,
+          hostname: targetUrl.hostname,
+          port: targetUrl.port || (isHttps ? 443 : 80),
+          method: req.method,
+          path: upstreamPath,
+          headers,
+          timeout: 15_000,
+        },
+        (upstreamRes) => {
+          const chunks: Buffer[] = [];
+          upstreamRes.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          upstreamRes.on('end', () => {
+            resolve({
+              ok: true,
+              statusCode: upstreamRes.statusCode || 200,
+              headers: upstreamRes.headers,
+              body: Buffer.concat(chunks),
+            });
+          });
+        }
+      );
+      upstreamReq.on('error', (err) => {
+        resolve({
+          ok: false,
+          statusCode: 502,
+          headers: {},
+          body: Buffer.alloc(0),
+          error: err.message,
+        });
+      });
+      upstreamReq.end();
+    });
+
+    if (!upstream.ok) {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify({ ok: false, error: `连接 Emby 失败：${upstream.error}` }));
+      }
+      return;
+    }
+
+    let finalBody = upstream.body;
+    const contentType = String(upstream.headers['content-type'] || '');
+    if (upstream.statusCode === 200 && /application\/json/i.test(contentType)) {
+      try {
+        const parsed = JSON.parse(upstream.body.toString('utf8')) as Record<string, unknown>;
+        if (Array.isArray(parsed.Items)) {
+          const existing = parsed.Items as Array<Record<string, unknown>>;
+          if (!this.cachedServerId) {
+            const sid = existing.find((x) => typeof x?.ServerId === 'string' && x.ServerId)?.ServerId;
+            if (typeof sid === 'string' && sid) this.cachedServerId = sid;
+          }
+          const serverId = this.cachedServerId || (await this.ensureServerId(targetUrl));
+          // Kick off background cache warm if not yet populated
+          void getVirtualLibraryCatalogCached({
+            base: ctx.tmdbBase || 'https://api.themoviedb.org/3',
+            apiKey: ctx.tmdbApiKey || '',
+            fallbackItems: ctx.fallbackRankings,
+          }).catch(() => {});
+
+          const existingIds = new Set(existing.map((x) => String(x?.Id || '')));
+          const virtualViews = buildVirtualViewDtos(serverId).filter((v) => !existingIds.has(String(v.Id)));
+          parsed.Items = [...existing, ...virtualViews];
+          parsed.TotalRecordCount = (parsed.Items as unknown[]).length;
+          finalBody = Buffer.from(JSON.stringify(parsed), 'utf8');
+        }
+      } catch {
+        // keep upstream response untouched
+      }
+    }
+
+    const outHeaders: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(upstream.headers)) {
+      if (v === undefined) continue;
+      const lower = k.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'content-length' || lower === 'content-encoding') continue;
+      outHeaders[k] = v;
+    }
+    outHeaders['content-length'] = String(finalBody.length);
+    res.writeHead(upstream.statusCode, outHeaders);
+    res.end(finalBody);
   }
 
   private async buildVirtualDtoForParsed(
@@ -827,6 +1233,8 @@ export class Emby302ProxyManager {
         posterPath: detail.posterPath,
         backdropPath: detail.backdropPath,
         includeMediaSources: parsed.kind === 'movie',
+        watchPromoteMin: ctx.watchPromoteMin,
+        noSourceAutoSub: ctx.noSourceAutoSub,
       });
     }
     if (parsed.kind === 'season' && parsed.season !== undefined) {
@@ -870,6 +1278,8 @@ export class Emby302ProxyManager {
         serverId,
         alreadySubscribed,
         includeMediaSources,
+        watchPromoteMin: ctx.watchPromoteMin,
+        noSourceAutoSub: ctx.noSourceAutoSub,
       })
     );
   }
@@ -1119,6 +1529,17 @@ export class Emby302ProxyManager {
     if (pbMatch && (req.method === 'POST' || req.method === 'GET')) {
       const itemId = decodeURIComponent(pbMatch[1] || '');
       await this.proxyPlaybackInfoAndInspect(req, res, targetUrl, itemId, ctx);
+      return;
+    }
+
+    // 5.2 Inject 3 Built-in TMDB Virtual Libraries into Emby Home `Users/:uid/Views`
+    if (
+      req.method === 'GET' &&
+      ctx.instantEnable &&
+      ctx.virtualLibsEnable !== false &&
+      EMBY_USERS_VIEWS_RE.test(pathname)
+    ) {
+      await this.proxyViewsAndInjectVirtual(req, res, targetUrl, ctx);
       return;
     }
 

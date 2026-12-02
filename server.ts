@@ -33,6 +33,10 @@ import {
 } from './src/server/drivers.ts';
 import { embyProxyManager } from './src/server/embyProxy.ts';
 import {
+  getVirtualLibraryCatalogStatus,
+  refreshVirtualLibraryCatalog,
+} from './src/server/embyVirtual.ts';
+import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
   parseWordsReplaceText,
@@ -1586,8 +1590,13 @@ async function startServer() {
         strmCacheMin: store.cfg.strm_cache_min,
         strmRedirectMode: store.cfg.strm_redirect_mode,
         instantEnable: Boolean(store.cfg.instant_enable),
+        virtualLibsEnable: Boolean(store.cfg.instant_virtual_libs_enable),
+        watchPromoteMin: Number(store.cfg.instant_watch_promote_min ?? 5),
+        watchPromotePct: Number(store.cfg.instant_watch_promote_pct ?? 15),
+        noSourceAutoSub: Boolean(store.cfg.instant_no_source_auto_sub),
         tmdbBase: store.cfg.tmdb_base,
         tmdbApiKey: store.secrets.tmdb_api_key,
+        fallbackRankings: store.rankings,
         isSubscribed: (tmdbId, mediaType) =>
           store.subs.some((s) => s.tmdb_id === tmdbId && s.media_type === mediaType),
         onVirtualPlay: (parsed) =>
@@ -1597,6 +1606,9 @@ async function startServer() {
             season: parsed.season,
             episode: parsed.episode,
           }),
+        onVirtualProgress: (info) => store.handleVirtualEmbyProgressReal(info),
+        onVirtualFavorite: (parsed, isFavorite) =>
+          store.handleVirtualEmbyFavoriteReal({ parsed, isFavorite }),
         onLog: (level, stage, msg) => store.addLog(level, stage, msg),
         handleStrmPlay,
         handleStrmHls,
@@ -1613,7 +1625,34 @@ async function startServer() {
   });
 
   app.get('/api/instant/tasks', (_req, res) => {
-    res.json({ ok: true, items: store.instantTasks });
+    res.json({
+      ok: true,
+      items: store.instantTasks,
+      virtual_catalog: getVirtualLibraryCatalogStatus(),
+    });
+  });
+
+  app.get('/api/instant/virtual-libs/status', (_req, res) => {
+    res.json({ ok: true, catalog: getVirtualLibraryCatalogStatus() });
+  });
+
+  app.post('/api/instant/virtual-libs/refresh', async (_req, res) => {
+    const catalog = await refreshVirtualLibraryCatalog({
+      base: store.cfg.tmdb_base,
+      apiKey: store.secrets.tmdb_api_key,
+      fallbackItems: store.rankings,
+    });
+    const status = getVirtualLibraryCatalogStatus();
+    store.addLog(
+      'INFO',
+      'TMDB虚拟片库',
+      `已刷新 Emby 虚拟片库缓存（热门电影 ${status.counts.movie} / 热播剧集 ${status.counts.tv} / 热门动漫 ${status.counts.anime}，来源：${catalog.source}）`
+    );
+    res.json({
+      ok: true,
+      catalog: status,
+      msg: `已刷新虚拟片库缓存（电影 ${status.counts.movie} · 剧集 ${status.counts.tv} · 动漫 ${status.counts.anime}）`,
+    });
   });
 
   app.post('/api/instant/trigger', (req, res) => {
@@ -1626,6 +1665,19 @@ async function startServer() {
       autoSubscribe,
     });
     res.status(result.ok ? (result.deduplicated ? 200 : 202) : 400).json(result);
+  });
+
+  app.post('/api/instant/tasks/:id/promote', async (req, res) => {
+    const taskId = Number(req.params.id);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      res.status(400).json({ ok: false, msg: '无效的任务 ID' });
+      return;
+    }
+    const result = await store.promoteVirtualTaskToFormalReal({
+      taskId,
+      reason: 'manual',
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/instant/tasks/:id/clean-temp', async (req, res) => {
@@ -2156,6 +2208,8 @@ async function startServer() {
       'emby_proxy_port',
       'instant_search_delay_sec',
       'instant_temp_ttl_hours',
+      'instant_watch_promote_min',
+      'instant_watch_promote_pct',
       'strm_cache_min',
       'job_watchdog_min',
       'job_skipwatch_min',
@@ -2180,6 +2234,14 @@ async function startServer() {
       1,
       Math.min(720, Math.round(Number(store.cfg.instant_temp_ttl_hours || 24)))
     );
+    store.cfg.instant_watch_promote_min = Math.max(
+      0,
+      Math.min(60, Math.round(Number(store.cfg.instant_watch_promote_min ?? 5)))
+    );
+    store.cfg.instant_watch_promote_pct = Math.max(
+      0,
+      Math.min(90, Math.round(Number(store.cfg.instant_watch_promote_pct ?? 15)))
+    );
 
     const boolFields = [
       'auto_transfer',
@@ -2189,6 +2251,8 @@ async function startServer() {
       'emby_proxy_enable',
       'instant_enable',
       'instant_auto_subscribe',
+      'instant_virtual_libs_enable',
+      'instant_no_source_auto_sub',
       'strm_enable',
       'strm_prune_orphans',
       'strm_sync_subtitles',

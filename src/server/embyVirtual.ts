@@ -1,29 +1,47 @@
 /**
- * Virtual TMDB Item Engine for the CloudSub Emby 302 Reverse Proxy (port 8095).
+ * Virtual TMDB Library & Item Engine for the CloudSub Emby 302 Reverse Proxy (port 8095).
  *
  * Capabilities:
- * - Injects lightweight TMDB virtual Movies & Series directly into normal Emby Search
- *   responses (`Search/Hints`, `Users/:uid/Items?SearchTerm=...`, `Items?SearchTerm=...`)
- *   without requiring any special search prefix.
- * - Serves virtual item details, Seasons, Episodes, PlaybackInfo, and TMDB poster/backdrop
- *   images (with strict SSRF allowlist & bounded memory cache) so Emby Web, official Emby apps,
- *   Yamby, Hills, and Direct-mode Infuse/VidHub render full native cards.
- * - Generates & streams crisp playable H.264 MP4 status notice videos (with full HTTP Range
- *   206 support) when clicking Play on a virtual item triggers auto-subscription (no source
- *   available) or background transfer (>22s), preventing ugly client playback errors.
+ * - Exposes 3 cached built-in TMDB Virtual Libraries directly on Emby Home:
+ *   `cs_view_movie` (🔥 热门电影), `cs_view_tv` (📺 热播剧集), `cs_view_anime` (✨ 热门动漫).
+ * - Injects lightweight TMDB virtual Movies & Series into normal Emby Search responses
+ *   (`Search/Hints`, `Users/:uid/Items?SearchTerm=...`, `Items?SearchTerm=...`).
+ * - Serves virtual item details, Seasons, Episodes, PlaybackInfo, Genres, and TMDB
+ *   poster/backdrop images (with strict SSRF allowlist & bounded memory cache).
+ * - Maps native Emby ❤️ Favorite state (`UserData.IsFavorite`) directly to CloudSub
+ *   subscription state.
+ * - Serves pre-rendered, universally playable H.264/AAC MP4 notice videos (with full
+ *   HTTP Range 206 & CORS support) — zero runtime ffmpeg dependency in Docker.
  */
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { MediaType, RankingItem, TmdbSeasonInfo } from '../types/cloudsub.ts';
 import { fetchTmdbDetail, searchTmdb } from './drivers.ts';
 
 const execFileAsync = promisify(execFile);
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export type VirtualItemKind = 'movie' | 'tv' | 'season' | 'episode';
+export type VirtualViewKey = 'movie' | 'tv' | 'anime';
+
+export interface VirtualViewDef {
+  id: string;
+  key: VirtualViewKey;
+  name: string;
+  collectionType: 'movies' | 'tvshows';
+  mediaType: MediaType;
+}
+
+export const VIRTUAL_VIEWS: VirtualViewDef[] = [
+  { id: 'cs_view_movie', key: 'movie', name: '🔥 热门电影', collectionType: 'movies', mediaType: 'movie' },
+  { id: 'cs_view_tv', key: 'tv', name: '📺 热播剧集', collectionType: 'tvshows', mediaType: 'tv' },
+  { id: 'cs_view_anime', key: 'anime', name: '✨ 热门动漫', collectionType: 'tvshows', mediaType: 'tv' },
+];
 
 export interface ParsedVirtualItemId {
   raw: string;
@@ -35,7 +53,7 @@ export interface ParsedVirtualItemId {
 }
 
 export interface VirtualPlayOutcome {
-  outcome: 'stream' | 'subscribed' | 'processing' | 'error';
+  outcome: 'stream' | 'subscribed' | 'no_source' | 'processing' | 'error';
   pickCode?: string;
   fileName?: string;
   message: string;
@@ -61,10 +79,34 @@ export interface VirtualTmdbRichDetail {
   fetchedAt: number;
 }
 
+export interface VirtualCatalogEntry {
+  item: RankingItem;
+  posterPath: string;
+  backdropPath: string;
+  genreIds?: number[];
+}
+
+export interface VirtualLibraryCatalog {
+  updatedAt: number;
+  expiresAt: number;
+  source: 'tmdb' | 'fallback';
+  views: Record<VirtualViewKey, VirtualCatalogEntry[]>;
+}
+
 const VIRTUAL_MOVIE_RE = /^cs_tmdb_movie_(\d{1,10})$/;
 const VIRTUAL_TV_RE = /^cs_tmdb_tv_(\d{1,10})$/;
 const VIRTUAL_SEASON_RE = /^cs_tmdb_season_(\d{1,10})_(\d{1,3})$/;
 const VIRTUAL_EPISODE_RE = /^cs_tmdb_ep_(\d{1,10})_(\d{1,3})_(\d{1,4})$/;
+
+export function isVirtualViewId(rawId: string): boolean {
+  const s = String(rawId || '').trim();
+  return VIRTUAL_VIEWS.some((v) => v.id === s);
+}
+
+export function parseVirtualViewId(rawId: string): VirtualViewDef | null {
+  const s = String(rawId || '').trim();
+  return VIRTUAL_VIEWS.find((v) => v.id === s) || null;
+}
 
 export function isVirtualItemId(rawId: string): boolean {
   return String(rawId || '').startsWith('cs_tmdb_');
@@ -121,7 +163,7 @@ export function buildVirtualEpisodeId(tmdbId: number, season: number, episode: n
 }
 
 // ============================================================================
-// Bounded Caches for TMDB Search, Detail, Seasons, and Proxied Poster Images
+// Bounded Caches for TMDB Search, Detail, Seasons, Virtual Catalog, and Images
 // ============================================================================
 const searchCache = new Map<string, { expiresAt: number; items: RankingItem[] }>();
 const searchInFlight = new Map<string, Promise<RankingItem[]>>();
@@ -129,6 +171,40 @@ const detailCache = new Map<string, { expiresAt: number; detail: VirtualTmdbRich
 const seasonEpisodesCache = new Map<string, { expiresAt: number; episodes: VirtualTmdbEpisodeMeta[] }>();
 const imageCache = new Map<string, { expiresAt: number; contentType: string; data: Buffer }>();
 const noticeVideoCache = new Map<string, Buffer>();
+
+let catalogMemoryCache: VirtualLibraryCatalog | null = null;
+let catalogRefreshInFlight: Promise<VirtualLibraryCatalog> | null = null;
+const CATALOG_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+const TMDB_GENRE_ZH: Record<number, string> = {
+  28: '动作',
+  12: '冒险',
+  16: '动画',
+  35: '喜剧',
+  80: '犯罪',
+  99: '纪录',
+  18: '剧情',
+  10751: '家庭',
+  14: '奇幻',
+  36: '历史',
+  27: '恐怖',
+  10402: '音乐',
+  9648: '悬疑',
+  10749: '爱情',
+  878: '科幻',
+  10770: '电视电影',
+  53: '惊悚',
+  10752: '战争',
+  37: '西部',
+  10759: '动作冒险',
+  10762: '儿童',
+  10763: '新闻',
+  10764: '真人秀',
+  10765: '科幻奇幻',
+  10766: '肥皂剧',
+  10767: '脱口秀',
+  10768: '战争政治',
+};
 
 function trimMapOldest<K, V>(map: Map<K, V>, maxEntries: number): void {
   while (map.size > maxEntries) {
@@ -138,11 +214,21 @@ function trimMapOldest<K, V>(map: Map<K, V>, maxEntries: number): void {
   }
 }
 
+function getDataDir(): string {
+  return process.env.CLOUDSUB_DATA
+    ? path.resolve(process.env.CLOUDSUB_DATA)
+    : path.resolve(process.cwd(), 'data');
+}
+
+function getCatalogCachePath(): string {
+  return path.join(getDataDir(), 'tmdb-virtual-catalog.json');
+}
+
 function extractTmdbImageRelPath(fullOrRel?: string): string {
   const s = String(fullOrRel || '').trim();
   if (!s) return '';
-  if (s.startsWith('/')) return s;
-  const m = s.match(/https?:\/\/image\.tmdb\.org\/t\/p\/[^/]+(\/[^\s?]+)/i);
+  if (/^\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(s)) return s;
+  const m = s.match(/https?:\/\/image\.tmdb\.org\/t\/p\/[^/]+(\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp))/i);
   return m ? m[1] : '';
 }
 
@@ -163,6 +249,326 @@ function buildTmdbApiRequest(base: string, apiKey: string, endpoint: string, ext
     u.searchParams.set('api_key', key);
   }
   return { url: u.toString(), headers };
+}
+
+function seedDetailCacheFromEntry(entry: VirtualCatalogEntry): void {
+  const dk = `${entry.item.media_type}:${entry.item.tmdb_id}`;
+  const existing = detailCache.get(dk);
+  if (existing && existing.detail.fetchedAt > 0) return;
+  detailCache.set(dk, {
+    expiresAt: Date.now() + 60 * 60 * 1000,
+    detail: {
+      item: entry.item,
+      posterPath: entry.posterPath || extractTmdbImageRelPath(entry.item.poster),
+      backdropPath: entry.backdropPath || '',
+      seasons: entry.item.season_map || [],
+      fetchedAt: 0,
+    },
+  });
+  trimMapOldest(detailCache, 600);
+}
+
+interface RawTmdbListItem {
+  id?: number;
+  title?: string;
+  name?: string;
+  original_title?: string;
+  original_name?: string;
+  release_date?: string;
+  first_air_date?: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  vote_average?: number;
+  popularity?: number;
+  overview?: string;
+  genre_ids?: number[];
+}
+
+function mapRawTmdbToCatalogEntry(raw: RawTmdbListItem, mediaType: MediaType): VirtualCatalogEntry | null {
+  const tmdbId = Number(raw.id || 0);
+  if (!tmdbId) return null;
+  const title = String(mediaType === 'movie' ? raw.title || raw.name || '' : raw.name || raw.title || '').trim();
+  if (!title) return null;
+  const orig = String(
+    mediaType === 'movie'
+      ? raw.original_title || raw.original_name || title
+      : raw.original_name || raw.original_title || title
+  ).trim();
+  const dateStr = String(mediaType === 'movie' ? raw.release_date || '' : raw.first_air_date || '').trim();
+  const year = dateStr.slice(0, 4);
+  const posterPath = typeof raw.poster_path === 'string' ? raw.poster_path : '';
+  const backdropPath = typeof raw.backdrop_path === 'string' ? raw.backdrop_path : '';
+  const genreIds = Array.isArray(raw.genre_ids)
+    ? raw.genre_ids.map((n) => Number(n)).filter((n) => Number.isFinite(n))
+    : [];
+  const genres = genreIds.map((g) => TMDB_GENRE_ZH[g]).filter(Boolean);
+
+  const item: RankingItem = {
+    tmdb_id: tmdbId,
+    media_type: mediaType,
+    title,
+    original_title: orig,
+    year,
+    poster: posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : '',
+    vote: Number(raw.vote_average || 0),
+    popularity: Number(raw.popularity || 0),
+    overview: String(raw.overview || '').trim(),
+    genres,
+    res: { total: 0, by: {} },
+  };
+  return { item, posterPath, backdropPath, genreIds };
+}
+
+async function fetchTmdbListEndpoint(
+  base: string,
+  apiKey: string,
+  endpoint: string,
+  mediaType: MediaType,
+  extra?: Record<string, string>
+): Promise<VirtualCatalogEntry[]> {
+  try {
+    const req = buildTmdbApiRequest(base, apiKey, endpoint, extra);
+    const res = await fetch(req.url, { headers: req.headers, signal: AbortSignal.timeout(9000) });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => null)) as { results?: RawTmdbListItem[] } | null;
+    const out: VirtualCatalogEntry[] = [];
+    for (const r of json?.results || []) {
+      const mapped = mapRawTmdbToCatalogEntry(r, mediaType);
+      if (mapped) out.push(mapped);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function dedupeCatalogEntries(entries: VirtualCatalogEntry[], limit = 60): VirtualCatalogEntry[] {
+  const seen = new Set<number>();
+  const out: VirtualCatalogEntry[] = [];
+  for (const e of entries) {
+    if (seen.has(e.item.tmdb_id)) continue;
+    seen.add(e.item.tmdb_id);
+    out.push(e);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function buildFallbackCatalog(fallbackItems?: RankingItem[]): VirtualLibraryCatalog {
+  const now = Date.now();
+  const movies: VirtualCatalogEntry[] = [];
+  const tvs: VirtualCatalogEntry[] = [];
+  const animes: VirtualCatalogEntry[] = [];
+  for (const item of fallbackItems || []) {
+    const entry: VirtualCatalogEntry = {
+      item,
+      posterPath: extractTmdbImageRelPath(item.poster),
+      backdropPath: '',
+    };
+    const isAnime = (item.genres || []).some((g) => /动画|动漫|Animation/i.test(g));
+    if (item.media_type === 'movie') {
+      movies.push(entry);
+    } else if (isAnime) {
+      animes.push(entry);
+    } else {
+      tvs.push(entry);
+    }
+    seedDetailCacheFromEntry(entry);
+  }
+  return {
+    updatedAt: now,
+    expiresAt: now + 30 * 60 * 1000,
+    source: 'fallback',
+    views: {
+      movie: dedupeCatalogEntries(movies, 60),
+      tv: dedupeCatalogEntries(tvs, 60),
+      anime: dedupeCatalogEntries(animes, 60),
+    },
+  };
+}
+
+function loadCatalogFromDisk(): VirtualLibraryCatalog | null {
+  try {
+    const fp = getCatalogCachePath();
+    if (!fs.existsSync(fp)) return null;
+    const raw = JSON.parse(fs.readFileSync(fp, 'utf-8')) as VirtualLibraryCatalog;
+    if (!raw || typeof raw !== 'object' || !raw.views) return null;
+    for (const key of ['movie', 'tv', 'anime'] as VirtualViewKey[]) {
+      for (const e of raw.views[key] || []) {
+        seedDetailCacheFromEntry(e);
+      }
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function saveCatalogToDisk(catalog: VirtualLibraryCatalog): void {
+  try {
+    const dir = getDataDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const fp = getCatalogCachePath();
+    const tmp = `${fp}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(catalog), 'utf-8');
+    fs.renameSync(tmp, fp);
+  } catch {
+    // non-fatal cache persist failure
+  }
+}
+
+export function getVirtualLibraryCatalogStatus(): {
+  cached: boolean;
+  source: 'tmdb' | 'fallback' | 'none';
+  updatedAt: number;
+  expiresAt: number;
+  counts: Record<VirtualViewKey, number>;
+} {
+  if (!catalogMemoryCache) {
+    catalogMemoryCache = loadCatalogFromDisk();
+  }
+  if (!catalogMemoryCache) {
+    return {
+      cached: false,
+      source: 'none',
+      updatedAt: 0,
+      expiresAt: 0,
+      counts: { movie: 0, tv: 0, anime: 0 },
+    };
+  }
+  return {
+    cached: true,
+    source: catalogMemoryCache.source,
+    updatedAt: catalogMemoryCache.updatedAt,
+    expiresAt: catalogMemoryCache.expiresAt,
+    counts: {
+      movie: catalogMemoryCache.views.movie?.length || 0,
+      tv: catalogMemoryCache.views.tv?.length || 0,
+      anime: catalogMemoryCache.views.anime?.length || 0,
+    },
+  };
+}
+
+export async function refreshVirtualLibraryCatalog(params: {
+  base: string;
+  apiKey: string;
+  fallbackItems?: RankingItem[];
+}): Promise<VirtualLibraryCatalog> {
+  if (catalogRefreshInFlight) return catalogRefreshInFlight;
+
+  const task = (async () => {
+    const key = (params.apiKey || '').trim();
+    if (!key) {
+      const fb = buildFallbackCatalog(params.fallbackItems);
+      catalogMemoryCache = fb;
+      return fb;
+    }
+
+    const [
+      trendMovies1,
+      trendMovies2,
+      popMovies1,
+      nowMovies1,
+      trendTv1,
+      trendTv2,
+      popTv1,
+      topTv1,
+      animeDisc1,
+      animeDisc2,
+    ] = await Promise.all([
+      fetchTmdbListEndpoint(params.base, key, '/trending/movie/week', 'movie', { page: '1' }),
+      fetchTmdbListEndpoint(params.base, key, '/trending/movie/week', 'movie', { page: '2' }),
+      fetchTmdbListEndpoint(params.base, key, '/movie/popular', 'movie', { page: '1' }),
+      fetchTmdbListEndpoint(params.base, key, '/movie/now_playing', 'movie', { page: '1' }),
+      fetchTmdbListEndpoint(params.base, key, '/trending/tv/week', 'tv', { page: '1' }),
+      fetchTmdbListEndpoint(params.base, key, '/trending/tv/week', 'tv', { page: '2' }),
+      fetchTmdbListEndpoint(params.base, key, '/tv/popular', 'tv', { page: '1' }),
+      fetchTmdbListEndpoint(params.base, key, '/tv/on_the_air', 'tv', { page: '1' }),
+      fetchTmdbListEndpoint(params.base, key, '/discover/tv', 'tv', {
+        with_genres: '16',
+        sort_by: 'popularity.desc',
+        page: '1',
+      }),
+      fetchTmdbListEndpoint(params.base, key, '/discover/tv', 'tv', {
+        with_genres: '16',
+        sort_by: 'popularity.desc',
+        page: '2',
+      }),
+    ]);
+
+    const movies = dedupeCatalogEntries(
+      [...trendMovies1, ...popMovies1, ...nowMovies1, ...trendMovies2],
+      60
+    );
+
+    const allTv = [...trendTv1, ...popTv1, ...topTv1, ...trendTv2];
+    const isAnimeEntry = (e: VirtualCatalogEntry) =>
+      (e.genreIds || []).includes(16) || (e.item.genres || []).includes('动画');
+
+    const tvs = dedupeCatalogEntries(
+      allTv.filter((e) => !isAnimeEntry(e)),
+      60
+    );
+    const animes = dedupeCatalogEntries(
+      [...allTv.filter(isAnimeEntry), ...animeDisc1, ...animeDisc2],
+      60
+    );
+
+    if (movies.length === 0 && tvs.length === 0 && animes.length === 0) {
+      if (catalogMemoryCache) return catalogMemoryCache;
+      const fb = buildFallbackCatalog(params.fallbackItems);
+      catalogMemoryCache = fb;
+      return fb;
+    }
+
+    const now = Date.now();
+    const catalog: VirtualLibraryCatalog = {
+      updatedAt: now,
+      expiresAt: now + CATALOG_TTL_MS,
+      source: 'tmdb',
+      views: { movie: movies, tv: tvs, anime: animes },
+    };
+    for (const vKey of ['movie', 'tv', 'anime'] as VirtualViewKey[]) {
+      for (const e of catalog.views[vKey]) {
+        seedDetailCacheFromEntry(e);
+      }
+    }
+    catalogMemoryCache = catalog;
+    saveCatalogToDisk(catalog);
+    return catalog;
+  })().finally(() => {
+    catalogRefreshInFlight = null;
+  });
+
+  catalogRefreshInFlight = task;
+  return task;
+}
+
+export async function getVirtualLibraryCatalogCached(params: {
+  base: string;
+  apiKey: string;
+  fallbackItems?: RankingItem[];
+  forceRefresh?: boolean;
+}): Promise<VirtualLibraryCatalog> {
+  if (params.forceRefresh) {
+    return refreshVirtualLibraryCatalog(params);
+  }
+  if (!catalogMemoryCache) {
+    catalogMemoryCache = loadCatalogFromDisk();
+  }
+  const now = Date.now();
+  if (catalogMemoryCache && catalogMemoryCache.expiresAt > now) {
+    // If previously fell back while no key existed, upgrade now if key is configured
+    if (!(catalogMemoryCache.source === 'fallback' && params.apiKey.trim())) {
+      return catalogMemoryCache;
+    }
+  }
+  // Stale-while-revalidate: if we have stale data, serve immediately and refresh in background
+  if (catalogMemoryCache && (catalogMemoryCache.views.movie.length > 0 || catalogMemoryCache.views.tv.length > 0)) {
+    void refreshVirtualLibraryCatalog(params).catch(() => {});
+    return catalogMemoryCache;
+  }
+  return refreshVirtualLibraryCatalog(params);
 }
 
 export async function searchTmdbForVirtualCached(params: {
@@ -203,7 +609,6 @@ export async function searchTmdbForVirtualCached(params: {
       if (race.ok) {
         searchCache.set(cacheKey, { expiresAt: Date.now() + 5 * 60 * 1000, items });
         trimMapOldest(searchCache, 300);
-        // Pre-seed lightweight detail cache for posters & fast clicks
         for (const it of items) {
           const dk = `${it.media_type}:${it.tmdb_id}`;
           if (!detailCache.has(dk)) {
@@ -214,10 +619,10 @@ export async function searchTmdbForVirtualCached(params: {
                 posterPath: extractTmdbImageRelPath(it.poster),
                 backdropPath: '',
                 seasons: it.season_map || [],
-                fetchedAt: 0, // marks partial/search-seeded
+                fetchedAt: 0,
               },
             });
-            trimMapOldest(detailCache, 400);
+            trimMapOldest(detailCache, 600);
           }
         }
       }
@@ -294,7 +699,7 @@ export async function fetchTmdbRichDetailCached(params: {
       fetchedAt: now,
     };
     detailCache.set(key, { expiresAt: now + 30 * 60 * 1000, detail: rich });
-    trimMapOldest(detailCache, 400);
+    trimMapOldest(detailCache, 600);
     return rich;
   } catch {
     return hit?.detail || null;
@@ -373,12 +778,137 @@ export async function fetchTmdbSeasonEpisodesCached(params: {
 }
 
 // ============================================================================
+// Emby Virtual Library View DTO Builders & Filtering
+// ============================================================================
+export function buildVirtualViewFolderDto(
+  view: VirtualViewDef,
+  serverId: string,
+  childCount = 40
+): Record<string, unknown> {
+  return {
+    Name: view.name,
+    ServerId: serverId || undefined,
+    Id: view.id,
+    Type: 'CollectionFolder',
+    CollectionType: view.collectionType,
+    IsFolder: true,
+    ChildCount: childCount,
+    ImageTags: { Primary: 'v1' },
+    BackdropImageTags: ['v1'],
+    LocationType: 'Virtual',
+    PlayAccess: 'Full',
+    CanDelete: false,
+    CanDownload: false,
+    SupportsSync: false,
+    UserData: {
+      PlaybackPositionTicks: 0,
+      PlayCount: 0,
+      IsFavorite: false,
+      Played: false,
+    },
+  };
+}
+
+export function buildVirtualViewDtos(
+  serverId: string,
+  counts?: Partial<Record<VirtualViewKey, number>>
+): Array<Record<string, unknown>> {
+  return VIRTUAL_VIEWS.map((v) => buildVirtualViewFolderDto(v, serverId, counts?.[v.key] ?? 40));
+}
+
+export function filterAndSortVirtualViewEntries(
+  entries: VirtualCatalogEntry[],
+  searchParams: URLSearchParams
+): { total: number; items: VirtualCatalogEntry[] } {
+  let list = [...entries];
+
+  const genreFilter = (searchParams.get('Genres') || '').trim();
+  if (genreFilter) {
+    const wanted = genreFilter
+      .split(/[|,]/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (wanted.length > 0) {
+      list = list.filter((e) =>
+        (e.item.genres || []).some((g) => wanted.includes(g.toLowerCase()))
+      );
+    }
+  }
+
+  const yearsFilter = (searchParams.get('Years') || '').trim();
+  if (yearsFilter) {
+    const years = new Set(yearsFilter.split(',').map((s) => s.trim()));
+    list = list.filter((e) => e.item.year && years.has(e.item.year));
+  }
+
+  const searchTerm = (searchParams.get('SearchTerm') || '').trim().toLowerCase();
+  if (searchTerm) {
+    list = list.filter(
+      (e) =>
+        e.item.title.toLowerCase().includes(searchTerm) ||
+        (e.item.original_title || '').toLowerCase().includes(searchTerm)
+    );
+  }
+
+  const sortBy = (searchParams.get('SortBy') || '').toLowerCase();
+  const sortOrder = (searchParams.get('SortOrder') || 'Descending').toLowerCase();
+  const asc = sortOrder === 'ascending';
+
+  if (sortBy.includes('communityrating')) {
+    list.sort((a, b) => (asc ? a.item.vote - b.item.vote : b.item.vote - a.item.vote));
+  } else if (sortBy.includes('premieredate') || sortBy.includes('productionyear')) {
+    list.sort((a, b) => {
+      const ya = Number(a.item.year) || 0;
+      const yb = Number(b.item.year) || 0;
+      return asc ? ya - yb : yb - ya;
+    });
+  } else if (sortBy.includes('sortname') || sortBy.includes('name')) {
+    list.sort((a, b) =>
+      asc ? a.item.title.localeCompare(b.item.title, 'zh-CN') : b.item.title.localeCompare(a.item.title, 'zh-CN')
+    );
+  } else if (sortBy.includes('random')) {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [list[i], list[j]] = [list[j], list[i]];
+    }
+  }
+
+  const total = list.length;
+  const startIndex = Math.max(0, Number(searchParams.get('StartIndex') || 0) || 0);
+  const limitParam = Number(searchParams.get('Limit') || 0);
+  const sliced =
+    limitParam > 0 ? list.slice(startIndex, startIndex + Math.min(200, limitParam)) : list.slice(startIndex);
+  return { total, items: sliced };
+}
+
+export function buildVirtualViewGenreDtos(
+  entries: VirtualCatalogEntry[],
+  serverId: string
+): Array<Record<string, unknown>> {
+  const counts = new Map<string, number>();
+  for (const e of entries) {
+    for (const g of e.item.genres || []) {
+      counts.set(g, (counts.get(g) || 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([name, count], idx) => ({
+      Name: name,
+      Id: `cs_genre_${idx + 1}_${encodeURIComponent(name)}`,
+      ServerId: serverId || undefined,
+      Type: 'Genre',
+      ChildCount: count,
+    }));
+}
+
+// ============================================================================
 // Emby DTO Builders (Native Schema Compatibility)
 // ============================================================================
 function normalizeMatchKey(raw: string): string {
   return String(raw || '')
     .toLowerCase()
-    .replace(/^\[(点播|已订阅|cloudsub)\]\s*/i, '')
+    .replace(/^\[(点播|试看|已订阅|cloudsub)\]\s*/i, '')
     .replace(/[\s._\-:：·,，!！?？'"“”‘’()（）\[\]【】]/g, '');
 }
 
@@ -425,10 +955,19 @@ export function filterNewVirtualCandidates(params: {
   return out;
 }
 
-export function buildVirtualItemOverview(baseOverview: string, alreadySubscribed: boolean): string {
+export function buildVirtualItemOverview(
+  baseOverview: string,
+  alreadySubscribed: boolean,
+  opts?: { watchPromoteMin?: number; noSourceAutoSub?: boolean }
+): string {
+  const min = opts?.watchPromoteMin ?? 5;
+  const noSourceHint =
+    opts?.noSourceAutoSub === false
+      ? '若暂无资源，点击「❤️ 收藏」即可加入追更订阅。'
+      : '若暂无资源，点击播放或「❤️ 收藏」可自动加入追更订阅。';
   const banner = alreadySubscribed
-    ? '【CloudSub 已订阅 · 虚拟点播】点击「播放」将实时检索网盘资源并 302 原画播放；如当前暂无可用源，后台将持续为您自动追更。'
-    : '【CloudSub 点播 / 另类订阅】点击「播放」将实时检索网盘资源并 302 原画播放；若暂无可用网盘资源，将自动加入 CloudSub 追更订阅。';
+    ? '【CloudSub 已订阅】点击「播放」将实时检索网盘并 302 原画播放；取消「❤️ 收藏」可取消订阅。'
+    : `【CloudSub 虚拟点播 · 先试看后订阅】点击「播放」先临时试看${min > 0 ? `，观看满 ${min} 分钟自动转正并订阅` : ''}；也可点「❤️ 收藏」立即订阅。${noSourceHint}`;
   return baseOverview ? `${banner}\n\n${baseOverview}` : banner;
 }
 
@@ -464,12 +1003,21 @@ export function buildEmbyBaseItemDto(params: {
   alreadySubscribed: boolean;
   posterPath?: string;
   backdropPath?: string;
+  parentId?: string;
+  hideBadge?: boolean;
   includeMediaSources?: boolean;
+  watchPromoteMin?: number;
+  noSourceAutoSub?: boolean;
 }): Record<string, unknown> {
   const { item, serverId, alreadySubscribed } = params;
   const isMovie = item.media_type === 'movie';
   const id = isMovie ? buildVirtualMovieId(item.tmdb_id) : buildVirtualTvId(item.tmdb_id);
   const badge = alreadySubscribed ? '[已订阅]' : '[点播]';
+  const displayName = params.hideBadge
+    ? alreadySubscribed
+      ? `[已订阅] ${item.title}`
+      : item.title
+    : `${badge} ${item.title}`;
   const yearNum = Number(item.year) || undefined;
   const runtimeMin = item.runtime || (isMovie ? 110 : 45);
   const runtimeTicks = runtimeMin * 60 * 10_000_000;
@@ -477,17 +1025,21 @@ export function buildEmbyBaseItemDto(params: {
   const hasBackdrop = Boolean(params.backdropPath || hasPoster);
 
   const dto: Record<string, unknown> = {
-    Name: `${badge} ${item.title}`,
+    Name: displayName,
     OriginalTitle: item.original_title || item.title,
     ServerId: serverId || undefined,
     Id: id,
+    ParentId: params.parentId || undefined,
     Type: isMovie ? 'Movie' : 'Series',
     IsFolder: !isMovie,
     MediaType: isMovie ? 'Video' : undefined,
     ProductionYear: yearNum,
     PremiereDate: item.year ? `${item.year}-01-01T00:00:00.0000000Z` : undefined,
     CommunityRating: item.vote ? Number(item.vote.toFixed(1)) : undefined,
-    Overview: buildVirtualItemOverview(item.overview || '', alreadySubscribed),
+    Overview: buildVirtualItemOverview(item.overview || '', alreadySubscribed, {
+      watchPromoteMin: params.watchPromoteMin,
+      noSourceAutoSub: params.noSourceAutoSub,
+    }),
     Genres: item.genres || [],
     RunTimeTicks: runtimeTicks,
     ProviderIds: { Tmdb: String(item.tmdb_id) },
@@ -501,7 +1053,7 @@ export function buildEmbyBaseItemDto(params: {
     UserData: {
       PlaybackPositionTicks: 0,
       PlayCount: 0,
-      IsFavorite: false,
+      IsFavorite: alreadySubscribed,
       Played: false,
     },
   };
@@ -567,6 +1119,8 @@ export function buildEmbyEpisodeDto(params: {
   serverId: string;
   alreadySubscribed: boolean;
   includeMediaSources?: boolean;
+  watchPromoteMin?: number;
+  noSourceAutoSub?: boolean;
 }): Record<string, unknown> {
   const { detail, ep, serverId, alreadySubscribed } = params;
   const seriesId = buildVirtualTvId(detail.item.tmdb_id);
@@ -589,7 +1143,10 @@ export function buildEmbyEpisodeDto(params: {
     SeriesId: seriesId,
     SeriesName: detail.item.title,
     ParentId: seasonId,
-    Overview: buildVirtualItemOverview(ep.overview || detail.item.overview || '', alreadySubscribed),
+    Overview: buildVirtualItemOverview(ep.overview || detail.item.overview || '', alreadySubscribed, {
+      watchPromoteMin: params.watchPromoteMin,
+      noSourceAutoSub: params.noSourceAutoSub,
+    }),
     PremiereDate: ep.airDate ? `${ep.airDate}T00:00:00.0000000Z` : undefined,
     RunTimeTicks: runtimeTicks,
     ImageTags: hasImg ? { Primary: 'v1' } : {},
@@ -602,7 +1159,7 @@ export function buildEmbyEpisodeDto(params: {
     UserData: {
       PlaybackPositionTicks: 0,
       PlayCount: 0,
-      IsFavorite: false,
+      IsFavorite: alreadySubscribed,
       Played: false,
     },
   };
@@ -624,12 +1181,15 @@ export function buildVirtualMediaSource(
     MediaSourceId: virtualId,
   });
   if (apiKey) qs.set('api_key', apiKey);
-  const directUrl = `/emby/Videos/${encodeURIComponent(virtualId)}/stream.mp4?${qs.toString()}`;
+  // IMPORTANT: Omit leading `/emby` in DirectStreamUrl because Emby Web's
+  // apiclient.getUrl() prepends `/emby` automatically. Our proxy route also
+  // accepts `/Videos/...`, `/emby/Videos/...`, and `/emby/emby/Videos/...`.
+  const directUrl = `/Videos/${encodeURIComponent(virtualId)}/stream.mp4?${qs.toString()}`;
 
   return {
-    Protocol: 'Http',
+    Protocol: 'File',
     Id: virtualId,
-    Path: directUrl,
+    Path: `/virtual/${virtualId}.mp4`,
     Type: 'Default',
     Container: 'mp4',
     Name: `${title} [CloudSub 302 点播]`,
@@ -650,11 +1210,11 @@ export function buildVirtualMediaSource(
         Codec: 'h264',
         Type: 'Video',
         Index: 0,
-        Width: 1920,
-        Height: 1080,
+        Width: 1280,
+        Height: 720,
         AspectRatio: '16:9',
         IsDefault: true,
-        DisplayTitle: '1080p H264 (CloudSub 点播)',
+        DisplayTitle: '720p/4K H264 (CloudSub 点播)',
       },
       {
         Codec: 'aac',
@@ -685,6 +1245,58 @@ export function buildEmbyPlaybackInfoResponse(params: {
 // ============================================================================
 // TMDB Image Proxy (SSRF-safe, strict image.tmdb.org allowlist + memory cache)
 // ============================================================================
+async function proxyTmdbImageRelPath(
+  imgRel: string,
+  sizePreset: 'w500' | 'w780' | 'w1280',
+  res: ServerResponse
+): Promise<void> {
+  if (!imgRel || !/^\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(imgRel)) {
+    res.statusCode = 404;
+    res.end();
+    return;
+  }
+
+  const targetUrl = `https://image.tmdb.org/t/p/${sizePreset}${imgRel}`;
+  const now = Date.now();
+  const cached = imageCache.get(targetUrl);
+  if (cached && cached.expiresAt > now) {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Content-Length', String(cached.data.length));
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end(cached.data);
+    return;
+  }
+
+  try {
+    const resp = await fetch(targetUrl, {
+      headers: { Accept: 'image/*' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    const contentType = resp.headers.get('content-type') || 'image/jpeg';
+    if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+      imageCache.set(targetUrl, { expiresAt: now + 30 * 60 * 1000, contentType, data: buf });
+      trimMapOldest(imageCache, 180);
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end(buf);
+  } catch {
+    res.statusCode = 502;
+    res.end();
+  }
+}
+
 export async function serveVirtualTmdbImage(params: {
   parsed: ParsedVirtualItemId;
   imageType: string;
@@ -721,57 +1333,44 @@ export async function serveVirtualTmdbImage(params: {
     }
   }
 
-  // Strictly validate TMDB relative image path (e.g. "/abc123.jpg")
-  if (!imgRel || !/^\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(imgRel)) {
-    res.statusCode = 404;
-    res.end();
-    return;
-  }
-
   const sizePreset = lowerType === 'backdrop' ? 'w1280' : 'w500';
-  const targetUrl = `https://image.tmdb.org/t/p/${sizePreset}${imgRel}`;
-  const now = Date.now();
-  const cached = imageCache.get(targetUrl);
-  if (cached && cached.expiresAt > now) {
-    res.statusCode = 200;
-    res.setHeader('Content-Type', cached.contentType);
-    res.setHeader('Content-Length', String(cached.data.length));
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.end(cached.data);
+  await proxyTmdbImageRelPath(imgRel, sizePreset, res);
+}
+
+export async function serveVirtualViewImage(params: {
+  view: VirtualViewDef;
+  imageType: string;
+  catalog: VirtualLibraryCatalog;
+  res: ServerResponse;
+}): Promise<void> {
+  const entries = params.catalog.views[params.view.key] || [];
+  const leadWithBackdrop = entries.find((e) => e.backdropPath) || entries.find((e) => e.posterPath);
+  const imgRel = leadWithBackdrop?.backdropPath || leadWithBackdrop?.posterPath || '';
+  if (!imgRel) {
+    // Serve a clean 16:9 SVG library cover fallback when TMDB images aren't cached yet
+    const palette =
+      params.view.key === 'movie'
+        ? ['#0f172a', '#1e3a8a', '#38bdf8']
+        : params.view.key === 'tv'
+          ? ['#0f172a', '#065f46', '#34d399']
+          : ['#0f172a', '#581c87', '#c084fc'];
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${palette[0]}"/><stop offset="100%" stop-color="${palette[1]}"/></linearGradient></defs><rect width="800" height="450" fill="url(#g)"/><text x="50%" y="46%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="44" font-weight="700">${params.view.name}</text><text x="50%" y="60%" dominant-baseline="middle" text-anchor="middle" fill="${palette[2]}" font-family="sans-serif" font-size="22">CloudSub TMDB 虚拟片库</text></svg>`;
+    const buf = Buffer.from(svg, 'utf-8');
+    params.res.statusCode = 200;
+    params.res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    params.res.setHeader('Content-Length', String(buf.length));
+    params.res.setHeader('Cache-Control', 'public, max-age=3600');
+    params.res.end(buf);
     return;
   }
-
-  try {
-    const resp = await fetch(targetUrl, {
-      headers: { Accept: 'image/*' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!resp.ok) {
-      res.statusCode = 404;
-      res.end();
-      return;
-    }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const contentType = resp.headers.get('content-type') || 'image/jpeg';
-    if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
-      imageCache.set(targetUrl, { expiresAt: now + 30 * 60 * 1000, contentType, data: buf });
-      trimMapOldest(imageCache, 150);
-    }
-    res.statusCode = 200;
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Length', String(buf.length));
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.end(buf);
-  } catch {
-    res.statusCode = 502;
-    res.end();
-  }
+  const sizePreset = params.imageType.toLowerCase() === 'backdrop' ? 'w1280' : 'w780';
+  await proxyTmdbImageRelPath(imgRel, sizePreset, params.res);
 }
 
 // ============================================================================
-// Playable Status Notice MP4 Generator & HTTP Range Streamer
+// Playable Status Notice MP4 Loader / Fallback Generator & Range Streamer
 // ============================================================================
-export type NoticeVideoKind = 'subscribed' | 'processing' | 'error';
+export type NoticeVideoKind = 'subscribed' | 'no_source' | 'processing' | 'error';
 
 const CANDIDATE_CJK_FONTS = [
   '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
@@ -805,12 +1404,40 @@ function escapeDrawtext(text: string): string {
     .replace(/%/g, '\\%');
 }
 
-async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | null> {
+function loadBundledNoticeMp4(kind: NoticeVideoKind): Buffer | null {
+  const candidates = [
+    path.resolve(MODULE_DIR, 'assets', 'notice', `notice_${kind}.mp4`),
+    path.resolve(process.cwd(), 'src', 'server', 'assets', 'notice', `notice_${kind}.mp4`),
+  ];
+  for (const fp of candidates) {
+    try {
+      if (fs.existsSync(fp)) {
+        const stat = fs.statSync(fp);
+        if (stat.size > 4096) {
+          return fs.readFileSync(fp);
+        }
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+export async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | null> {
   const mem = noticeVideoCache.get(kind);
   if (mem && mem.length > 0) return mem;
 
-  const cacheDir = path.resolve(process.cwd(), 'data', 'notice-videos');
-  const outFile = path.join(cacheDir, `cloudsub_notice_${kind}_v1.mp4`);
+  // 1. Prefer pre-rendered bundled H.264/AAC MP4 (zero ffmpeg dependency in Docker!)
+  const bundled = loadBundledNoticeMp4(kind);
+  if (bundled) {
+    noticeVideoCache.set(kind, bundled);
+    return bundled;
+  }
+
+  // 2. Fallback: cached runtime-generated MP4 in data dir
+  const cacheDir = path.join(getDataDir(), 'notice-videos');
+  const outFile = path.join(cacheDir, `cloudsub_notice_${kind}_v2.mp4`);
   try {
     if (fs.existsSync(outFile)) {
       const stat = fs.statSync(outFile);
@@ -824,6 +1451,7 @@ async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | nu
     // regenerate below
   }
 
+  // 3. Last resort: generate with ffmpeg (no -tune stillimage, standard 1s GOP for Safari/Emby/Infuse)
   try {
     fs.mkdirSync(cacheDir, { recursive: true });
     const font = findAvailableFont();
@@ -836,21 +1464,29 @@ async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | nu
             enSub: 'CloudSub will automatically archive this title as soon as a source appears',
             accent: '#38bdf8',
           }
-        : kind === 'processing'
+        : kind === 'no_source'
           ? {
-              zhTitle: '已匹配网盘资源 · 正在后台高速转存中',
-              zhSub: '请等待约 15 秒后再次点击播放，完成后将直接 302 原画起播并自动归档',
-              enTitle: 'Cloud Source Found - Transferring in Background',
-              enSub: 'Please click Play again in ~15 seconds for direct 302 playback',
-              accent: '#34d399',
+              zhTitle: '暂未检索到可用网盘资源',
+              zhSub: '点击影片页的「❤️ 收藏」按钮可立即加入 CloudSub 追更订阅',
+              enTitle: 'No Cloud Source Found Yet',
+              enSub: 'Click Favorite (Heart) on this item to subscribe in CloudSub',
+              accent: '#fbbf24',
             }
-          : {
-              zhTitle: 'CloudSub 点播暂不可用',
-              zhSub: '请前往 CloudSub 后台检查 115 登录状态与 PanSou 搜索配置',
-              enTitle: 'CloudSub Instant Play Unavailable',
-              enSub: 'Please verify 115 Cookie and PanSou settings in CloudSub dashboard',
-              accent: '#f87171',
-            };
+          : kind === 'processing'
+            ? {
+                zhTitle: '已匹配网盘资源 · 正在后台高速转存中',
+                zhSub: '请等待约 15 秒后再次点击播放，完成后将直接 302 原画试看',
+                enTitle: 'Cloud Source Found - Transferring in Background',
+                enSub: 'Please click Play again in ~15 seconds for direct 302 playback',
+                accent: '#34d399',
+              }
+            : {
+                zhTitle: 'CloudSub 点播暂不可用',
+                zhSub: '请前往 CloudSub 后台检查 115 登录状态与 PanSou 搜索配置',
+                enTitle: 'CloudSub Instant Play Unavailable',
+                enSub: 'Please verify 115 Cookie and PanSou settings in CloudSub dashboard',
+                accent: '#f87171',
+              };
 
     const vfParts: string[] = [];
     if (font) {
@@ -870,13 +1506,13 @@ async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | nu
       '-f',
       'lavfi',
       '-i',
-      'color=c=#0f172a:s=1280x720:r=24:d=6',
+      'color=c=#0f172a:s=1280x720:r=24:d=8',
       '-f',
       'lavfi',
       '-i',
       'anullsrc=channel_layout=stereo:sample_rate=48000',
       '-t',
-      '6',
+      '8',
     ];
     if (vfParts.length > 0) {
       args.push('-vf', vfParts.join(','));
@@ -885,9 +1521,9 @@ async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | nu
       '-c:v',
       'libx264',
       '-preset',
-      'ultrafast',
-      '-tune',
-      'stillimage',
+      'fast',
+      '-g',
+      '24',
       '-pix_fmt',
       'yuv420p',
       '-profile:v',
@@ -897,7 +1533,7 @@ async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | nu
       '-c:a',
       'aac',
       '-b:a',
-      '64k',
+      '128k',
       '-movflags',
       '+faststart',
       outFile
@@ -912,7 +1548,7 @@ async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buffer | nu
       }
     }
   } catch {
-    // ffmpeg unavailable on host — return null and handle gracefully in caller
+    // ffmpeg unavailable on host
   }
   return null;
 }
@@ -936,6 +1572,12 @@ export async function serveNoticeMp4Video(
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Range, Authorization, X-Emby-Authorization, X-Emby-Token, Content-Type'
+  );
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
   res.setHeader('X-CloudSub-Virtual-Outcome', kind);
 
   const rangeHeader = String(req.headers.range || '').trim();

@@ -1944,9 +1944,11 @@ export async function receiveAndArchive115Real(params: {
     baseUrl: string;
     secret: string;
   };
+  trialOnly?: boolean;
   onVideosReady?: (info: {
     showDirName: string;
     archivePath: string;
+    tempCloudCid?: string;
     videos: Array<{
       fid: string;
       pickCode: string;
@@ -1968,6 +1970,8 @@ export async function receiveAndArchive115Real(params: {
   archivePath?: string;
   archivedFids?: string[];
   formalStrmRelPaths?: string[];
+  tempCloudCid?: string;
+  tempCloudFids?: string[];
   msg: string;
 }> {
   const parsed = parse115ShareUrl(params.shareUrl);
@@ -1984,7 +1988,8 @@ export async function receiveAndArchive115Real(params: {
     let receiveTargetCid = params.stagingCid;
     let beforeFids: Set<string> | null = null;
 
-    const rxFolderName = `_cs_rx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const rxPrefix = params.trialOnly ? '_cs_try_' : '_cs_rx_';
+    const rxFolderName = `${rxPrefix}${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const rxMk = await mkdir115Real(params.cookie, params.stagingCid, rxFolderName);
     if (rxMk.ok && rxMk.cid) {
       rxCid = rxMk.cid;
@@ -2402,8 +2407,8 @@ export async function receiveAndArchive115Real(params: {
 
     // Instant-playback hook: fires right after 115 receive + video discovery & naming plan,
     // BEFORE formal rename/move finishes (115 pickCode is immutable across moves, so temp STRM plays seamlessly!)
-    if (params.onVideosReady && groupMap.size > 0) {
-      const readyVideos: Array<{ fid: string; pickCode: string; finalName: string; seasonDir?: string }> = [];
+    const readyVideos: Array<{ fid: string; pickCode: string; finalName: string; seasonDir?: string }> = [];
+    if ((params.onVideosReady || params.trialOnly) && groupMap.size > 0) {
       for (const grp of groupMap.values()) {
         const seasonSeg = grp.targetSegments.find((s) => /^Season\s+\d+$/i.test(s));
         for (const item of grp.items) {
@@ -2417,17 +2422,38 @@ export async function receiveAndArchive115Real(params: {
           }
         }
       }
-      if (readyVideos.length > 0) {
+      if (readyVideos.length > 0 && params.onVideosReady) {
         try {
           await params.onVideosReady({
             showDirName,
             archivePath: formalArchivePath,
+            tempCloudCid: rxCid || undefined,
             videos: readyVideos,
           });
         } catch {
-          // Non-fatal: continue formal archiving
+          // Non-fatal: continue archiving
         }
       }
+    }
+
+    // Try-watch mode: keep files isolated in temp staging folder without moving to formal library
+    if (params.trialOnly) {
+      return {
+        ok: readyVideos.length > 0,
+        receivedCount: readyVideos.length,
+        renamedFiles: [],
+        strmGenerated: 0,
+        finalCid: rxCid || receiveTargetCid,
+        archivePath: formalArchivePath,
+        archivedFids: [],
+        formalStrmRelPaths: [],
+        tempCloudCid: rxCid || undefined,
+        tempCloudFids: readyVideos.map((v) => v.fid),
+        msg:
+          readyVideos.length > 0
+            ? `已临时转存 ${readyVideos.length} 个视频供试看（未进入正式片库）`
+            : '115 试看转存未检出可播放视频',
+      };
     }
 
     for (const grp of groupMap.values()) {
