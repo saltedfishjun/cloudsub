@@ -1847,6 +1847,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
     rawFolderName: g.rawFolderName,
     cleanedTitle: g.cleanedTitle,
+    year: g.year,
     mediaTypeGuess: g.mediaTypeGuess,
     fileCount: g.fileCount,
     relationReason: g.relationReason,

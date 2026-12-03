@@ -261,8 +261,10 @@ export function parseWordsReplaceText(text: string): {
   return { rows, invalid };
 }
 
+const INVISIBLE_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\uFEFF]/g;
+
 export function normalizeText(raw: string): string {
-  return stripResidualEmojis(restoreCensoredEmojis(raw))
+  return stripResidualEmojis(restoreCensoredEmojis(String(raw || '').replace(INVISIBLE_BIDI_RE, '')))
     .toLowerCase()
     .replace(/[\s._\-:：·•/\\()（）【】[\]《》"'`~!@#$%^&*+=?,<>|]+/g, '')
     .trim();
@@ -395,8 +397,9 @@ export function cleanTitleForDiscovery(
   rawFolderName: string,
   customRules: Array<[string, string]> = []
 ): string {
-  const adCleaned = isAdPollutedFileName(rawFolderName) ? stripAdPromoSegments(rawFolderName) : rawFolderName;
-  const replaced = applyWordsReplace(adCleaned || rawFolderName, customRules);
+  const sanitizedRaw = String(rawFolderName || '').replace(INVISIBLE_BIDI_RE, '');
+  const adCleaned = isAdPollutedFileName(sanitizedRaw) ? stripAdPromoSegments(sanitizedRaw) : sanitizedRaw;
+  const replaced = applyWordsReplace(adCleaned || sanitizedRaw, customRules);
   const cleaned = replaced
     .replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i, '')
     .replace(DISCOVERY_BRACKET_NOISE_RE, ' ')
@@ -411,7 +414,7 @@ export function cleanTitleForDiscovery(
     .replace(/[._\[\]【】()（）]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || stripResidualEmojis(restoreCensoredEmojis(adCleaned || rawFolderName)).trim() || rawFolderName.trim();
+  return cleaned || stripResidualEmojis(restoreCensoredEmojis(adCleaned || sanitizedRaw)).trim() || sanitizedRaw.trim();
 }
 
 export function extractReleaseTags(text: string): Record<string, string[]> {
@@ -1390,20 +1393,63 @@ export function evaluateCandidatePriorityAndDedup(params: {
 // ============================================================================
 
 const STRUCTURAL_FOLDER_RE =
-  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|电影合集|影视合集|国漫|动漫|动画|剧集|电视剧|电影|纪录片|资源|视频|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?|剧场版)$/i;
+  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|影视合集|国漫|动漫|动画|剧集|电视剧|纪录片|资源|视频|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?)$/i;
 
 // Note: 特别篇/终章/番外 belong to the subscribed main series (routed to Season 00/Season XX), NOT separate franchise movies!
 const COMPANION_KEYWORD_RE = /(剧场版|电影版|大电影|前传|外传|衍生|movie)/i;
 
+const GENERIC_COMPANION_CONTAINER_KW_RE =
+  /(?:电影版|大电影|剧场版|动画电影|电影|movies?|films?|theatrical|外传|前传|衍生)/i;
+
+const GENERIC_COMPANION_CONTAINER_TOKEN_RE =
+  /(?:电影版|大电影|剧场版|动画电影|电影|影片|正片|全集|全部|合集|最新|历年|经典|系列|外传|前传|番外篇?|特别篇|衍生|总集篇|短片|附加|特典|movies?|films?|theatrical|spinoffs?|specials?|ova\d*|oad\d*|extras?|bonus|collection|complete|all|new|latest|含|附|带|及|与|和|全|部|集|话)/gi;
+
+const BONUS_EXTRA_CLIP_RE =
+  /(?:片头曲|片尾曲|主题曲|插曲|预告片?|先导预告|花絮|彩蛋|(?<![a-z])(?:pv|cm)\s*\d*(?![a-z])|(?<![a-z])(?:nc)?(?:op|ed)\s*\d*(?![a-z]))/i;
+
+const EPISODIC_FILE_RE =
+  /(?:S\d{1,2}E\d{1,4}|第\s*\d{1,4}\s*[集话期]|(?:^|[\s._\-\[\(])E[Pp]?\d{1,4}(?:$|[\s._\-\]\)]))/i;
+
 const IN_SERIES_SEASON_OR_SPECIAL_RE =
   /(?:\bSeason\s*\d{1,2}\b|\bS\d{1,2}\b|第\s*[0-9一二三四五六七八九十]+\s*[季部卷]|年番\s*\d*|特别篇|终章|中章|番外篇?|\bSP\d*\b|\bOVA\d*\b|\bOAD\d*\b)/i;
 
+/**
+ * Detects generic companion/movie container folders that hold multiple movies or theatrical releases
+ * without naming a specific title themselves (e.g. "！电影+最新2023大电影", "电影+2023最新大电影",
+ * "历年剧场版合集 (2010-2023)", "剧场版", "大电影 4K", "电影合集").
+ * Such containers must NEVER enter 待确认 as a folder name; their inner files or subfolders must be
+ * unpacked and matched individually.
+ */
+export function isGenericCompanionContainerFolder(raw: string): boolean {
+  const noBidi = String(raw || '').replace(INVISIBLE_BIDI_RE, '');
+  if (!noBidi.trim()) return false;
+  const adStripped = isAdPollutedFileName(noBidi) ? stripAdPromoSegments(noBidi) : noBidi;
+  const pre = stripResidualEmojis(restoreCensoredEmojis(adStripped || noBidi))
+    .replace(DISCOVERY_BRACKET_NOISE_RE, ' ')
+    .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
+    .replace(/[【】\[\]()（）]/g, ' ')
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(DISCOVERY_EXTRA_NOISE_RE, ' ')
+    .replace(/(?<!\d)(?:19|20)\d{2}(?:\s*[-~～至到]\s*(?:19|20)?\d{2})?(?!\d)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!pre || !GENERIC_COMPANION_CONTAINER_KW_RE.test(pre)) return false;
+
+  const residual = pre
+    .replace(GENERIC_COMPANION_CONTAINER_TOKEN_RE, ' ')
+    .replace(/\d{1,4}\s*[-~～至到]\s*\d{1,4}/g, ' ')
+    .replace(/[\d\s!！?？~～·•#*_—\-+＋&＆/\\、,，.。:：;；"'`<>|]+/g, '')
+    .trim();
+  return residual.length === 0;
+}
+
 export function isStructuralFolderName(raw: string): boolean {
-  if (isAdPollutedFileName(raw)) {
-    const adStripped = stripAdPromoSegments(raw);
+  const noBidi = String(raw || '').replace(INVISIBLE_BIDI_RE, '');
+  if (isAdPollutedFileName(noBidi)) {
+    const adStripped = stripAdPromoSegments(noBidi);
     if (!adStripped || adStripped.length < 2) return true;
   }
-  const preClean = stripResidualEmojis(restoreCensoredEmojis(isAdPollutedFileName(raw) ? stripAdPromoSegments(raw) : String(raw || '')))
+  const preClean = stripResidualEmojis(restoreCensoredEmojis(isAdPollutedFileName(noBidi) ? stripAdPromoSegments(noBidi) : noBidi))
     .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
     .replace(/[【】\[\]()（）]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -1729,6 +1775,7 @@ export interface ShareOwnershipAnalysis {
   discoveredGroups: Array<{
     rawFolderName: string;
     cleanedTitle: string;
+    year?: string;
     mediaTypeGuess: MediaType;
     fileCount: number;
     relationReason: string;
@@ -1808,10 +1855,70 @@ function scoreOtherSubForEntry(
 }
 
 /**
+ * Scores a short inner movie title inside a franchise pack (e.g. "终极决战.mp4" inside
+ * "猪猪侠/！电影+最新2023大电影/") against a full TMDB subscription title (e.g. "猪猪侠之终极决战").
+ * Only boosts when the full subscription title starts with a franchise prefix present in contextText
+ * AND contains the cleaned inner title (>=3 CJK chars or >=5 chars).
+ */
+function computeContainerScopedTitleMatch(
+  cleanedTitle: string,
+  contextText: string,
+  subTitle: string,
+  alias = '',
+  customReplaceRules: Array<[string, string]> = []
+): number {
+  let sim = computeTitleSimilarityFast(cleanedTitle, subTitle, alias, customReplaceRules);
+  const normCleaned = normalizeText(cleanedTitle);
+  const cjkLen = (normCleaned.match(/[\u4e00-\u9fff]/g) || []).length;
+  const normContext = normalizeText(contextText);
+  if (!normContext || (cjkLen < 3 && normCleaned.length < 5)) return sim;
+
+  const subNames = [
+    subTitle,
+    ...String(alias || '')
+      .split(/[,，/|｜;；]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ];
+  for (const name of subNames) {
+    const normSub = normalizeText(name);
+    if (!normSub || normSub.length <= normCleaned.length) continue;
+    const idx = normSub.indexOf(normCleaned);
+    if (idx <= 0) continue;
+    const rawPrefix = normSub.slice(0, idx);
+    const franchisePrefix = rawPrefix
+      .replace(/(?:之|的|大电影|剧场版|电影版|动画电影|系列)+$/g, '')
+      .replace(/^新/, '');
+    if (franchisePrefix.length >= 2 && normContext.includes(franchisePrefix)) {
+      const coverage = normCleaned.length / normSub.length;
+      sim = Math.max(sim, Math.round((0.86 + 0.1 * coverage) * 100) / 100);
+    }
+  }
+  return sim;
+}
+
+function hasStrictCrossFormatConflict(sampleText: string, sub: ShareOwnershipSubRef): boolean {
+  const text = String(sampleText || '');
+  if (!text) return false;
+  const subAllowsShortDrama = SHORT_DRAMA_HINT_RE.test(`${sub.title} ${sub.alias || ''}`);
+  if (SHORT_DRAMA_HINT_RE.test(text) && !subAllowsShortDrama) return true;
+  const hasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(text);
+  const hasAnime = ANIME_TEXT_HINT_RE.test(text);
+  const isAnimatedMovie = sub.category === '电影' && sub.subCategory === '动画电影';
+  if (sub.category === '动漫' || isAnimatedMovie) {
+    if (hasLiveAction && !hasAnime) return true;
+  } else if (sub.category === '剧集' || sub.category === '电影') {
+    if (hasAnime && !hasLiveAction) return true;
+  }
+  return false;
+}
+
+/**
  * Analyzes unpacked videos from a single PanSou share (115 or Aliyun) to:
  * 1) Keep videos belonging to the target subscription
  * 2) Route subfolder shows matching ANOTHER active subscription directly to that subscription
  * 3) Hold & report companion/franchise/theatrical movie subfolders (e.g. 吞噬星空/🩸落大🦌)
+ *    and unpacked movies inside generic companion containers (e.g. ！电影+最新2023大电影)
  *    for user subscription confirmation instead of mis-archiving them
  * 4) Exclude unsubscribed unrelated shows or format/adaptation conflicts (e.g. live-action TV inside an anime sub)
  */
@@ -1829,11 +1936,15 @@ export function analyzeShareVideoOwnership(params: {
     return { decisions, excludedFolders: [], excludeReasonSummary: '', discoveredGroups: [] };
   }
 
-  // Group entries by their most specific non-structural show folder
+  // Group entries by their most specific non-structural show folder (or per-movie group inside generic companion containers)
   interface FolderBucket {
     key: string;
     rawFolder: string;
     parentShowFolder: string;
+    containerFolder: string;
+    inCompanionContainer: boolean;
+    isFromFlatContainer: boolean;
+    explicitYear: string;
     cleanedTitle: string;
     entries: ShareVideoOwnershipInput[];
     targetSim: number;
@@ -1857,16 +1968,71 @@ export function analyzeShareVideoOwnership(params: {
   const shareTitleSim = Math.max(shareNoteSim, shareNameSim);
 
   for (const ent of entries) {
-    const showFolders = ent.relFolders.filter((seg) => !isStructuralFolderName(seg));
-    const rawFolder = showFolders[showFolders.length - 1] || '';
-    const parentShowFolder = showFolders.length >= 2 ? showFolders[showFolders.length - 2] : '';
-    const key = rawFolder ? `${parentShowFolder}///${rawFolder}` : '__root__';
+    const nonStruct = ent.relFolders.filter((seg) => !isStructuralFolderName(seg));
+    const lastNonStruct = nonStruct[nonStruct.length - 1] || '';
+    const isFlatGenericContainer = Boolean(lastNonStruct && isGenericCompanionContainerFolder(lastNonStruct));
+
+    let rawFolder = '';
+    let parentShowFolder = '';
+    let containerFolder = '';
+    let inCompanionContainer = false;
+    let isFromFlatContainer = false;
+    let entryExplicitYear = '';
+    let key = '__root__';
+
+    if (isFlatGenericContainer) {
+      // Unpack flat video files inside generic movie/theatrical containers (e.g. "！电影+最新2023大电影")
+      // so individual movies are matched/discovered instead of enqueueing the generic container folder!
+      if (BONUS_EXTRA_CLIP_RE.test(ent.fileName)) {
+        decisions.set(ent.id, {
+          action: 'exclude_unrelated',
+          rawFolderName: ent.fileName,
+          cleanedTitle: cleanTitleForDiscovery(ent.fileName, customReplaceRules),
+          excludeReason: 'format_year_conflict',
+          excludeDetail: `跳过影片目录中的 OP/ED/花絮/预告片段（${ent.fileName}）`,
+        });
+        continue;
+      }
+      const precedingTitles = nonStruct
+        .slice(0, -1)
+        .filter((seg) => !isGenericCompanionContainerFolder(seg));
+      parentShowFolder = precedingTitles[precedingTitles.length - 1] || '';
+      containerFolder = lastNonStruct;
+      inCompanionContainer = true;
+      isFromFlatContainer = true;
+      const fileCleaned = cleanTitleForDiscovery(ent.fileName, customReplaceRules);
+      const fileNorm = normalizeText(fileCleaned);
+      rawFolder = fileCleaned || ent.fileName;
+      entryExplicitYear = extractExplicitYearFromText(ent.fileName);
+      key = `${nonStruct.join('/')}///__file__::${fileNorm || ent.id}`;
+    } else {
+      const genericIdx = nonStruct.findIndex((seg) => isGenericCompanionContainerFolder(seg));
+      if (genericIdx >= 0) {
+        containerFolder = nonStruct[genericIdx];
+        inCompanionContainer = true;
+      }
+      const titleFolders = nonStruct.filter((seg) => !isGenericCompanionContainerFolder(seg));
+      rawFolder = titleFolders[titleFolders.length - 1] || '';
+      parentShowFolder = titleFolders.length >= 2 ? titleFolders[titleFolders.length - 2] : '';
+      key = rawFolder
+        ? `${parentShowFolder}///${containerFolder ? `${containerFolder}///` : ''}${rawFolder}`
+        : '__root__';
+    }
 
     let bucket = buckets.get(key);
     if (!bucket) {
       const cleanedTitle = rawFolder ? cleanTitleForDiscovery(rawFolder, customReplaceRules) : '';
+      const franchiseContext = [parentShowFolder, shareNote, shareName].filter(Boolean).join(' ');
       const targetSim = rawFolder
-        ? computeTitleSimilarityFast(rawFolder, targetSub.title, targetSub.alias || '', customReplaceRules)
+        ? inCompanionContainer
+          ? computeContainerScopedTitleMatch(
+              cleanedTitle,
+              franchiseContext,
+              targetSub.title,
+              targetSub.alias || '',
+              customReplaceRules
+            )
+          : computeTitleSimilarityFast(rawFolder, targetSub.title, targetSub.alias || '', customReplaceRules)
         : 1;
       const parentTargetSim = parentShowFolder
         ? computeTitleSimilarityFast(parentShowFolder, targetSub.title, targetSub.alias || '', customReplaceRules)
@@ -1883,6 +2049,7 @@ export function analyzeShareVideoOwnership(params: {
       // Main-series season/special pack (e.g. "灵笼S1（含终章+特别篇）", "一拳超人 Season 02 4K", "灵笼 终章+特别篇")
       // belongs directly to the subscribed show itself, NOT a separate companion/spinoff!
       const isMainSeriesSeasonOrSpecialPack =
+        !inCompanionContainer &&
         !hasCompanionKw &&
         IN_SERIES_SEASON_OR_SPECIAL_RE.test(rawFolder) &&
         (targetSim >= 0.6 ||
@@ -1925,20 +2092,32 @@ export function analyzeShareVideoOwnership(params: {
         targetSim < 0.58 &&
         normCleaned.length >= 2 &&
         !IN_SERIES_SEASON_OR_SPECIAL_RE.test(rawFolder) &&
-        !isStructuralFolderName(rawFolder);
+        !isStructuralFolderName(rawFolder) &&
+        !isGenericCompanionContainerFolder(rawFolder);
+
+      const isContainerCompanionCandidate =
+        inCompanionContainer &&
+        !isNoiseFolder &&
+        !hasStrictCrossFormatConflict(`${rawFolder} ${ent.fileName}`, targetSub) &&
+        normCleaned.length >= 2 &&
+        (parentTargetSim >= 0.65 || shareTitleSim >= 0.65 || !parentShowFolder);
 
       const isCompanionMovieSubfolder = Boolean(
         rawFolder &&
           !isNoiseFolder &&
           !isMainSeriesSeasonOrSpecialPack &&
           targetSub.mediaType === 'tv' &&
-          ((passesSameIpCheck && hasDistinctSpinoffSubtitle) || isSubfolderInsideTarget)
+          (isContainerCompanionCandidate || (passesSameIpCheck && hasDistinctSpinoffSubtitle) || isSubfolderInsideTarget)
       );
 
       bucket = {
         key,
         rawFolder,
         parentShowFolder,
+        containerFolder,
+        inCompanionContainer,
+        isFromFlatContainer,
+        explicitYear: entryExplicitYear,
         cleanedTitle,
         entries: [],
         targetSim,
@@ -1950,6 +2129,8 @@ export function analyzeShareVideoOwnership(params: {
         isCompanionMovieSubfolder,
       };
       buckets.set(key, bucket);
+    } else if (entryExplicitYear && !bucket.explicitYear) {
+      bucket.explicitYear = entryExplicitYear;
     }
     bucket.entries.push(ent);
   }
@@ -1957,28 +2138,68 @@ export function analyzeShareVideoOwnership(params: {
   // Enrich each bucket using sample file names (captures English original titles & exact release years
   // such as "Avengers.Endgame4.2019.2160p..." inside "F 复仇者联盟4 4K REMUX")
   for (const bucket of buckets.values()) {
-    const sampleFiles = bucket.entries.slice(0, 2);
+    const sampleFiles = bucket.entries.slice(0, 3);
     const sampleFileText = sampleFiles.map((e) => e.fileName).join(' ');
-    const combinedText = `${bucket.parentShowFolder} ${bucket.rawFolder} ${sampleFileText}`.trim();
+    const combinedText = bucket.inCompanionContainer
+      ? `${bucket.rawFolder} ${sampleFileText}`.trim()
+      : `${bucket.parentShowFolder} ${bucket.rawFolder} ${sampleFileText}`.trim();
     const bucketYear =
+      bucket.explicitYear ||
       extractExplicitYearFromText(bucket.rawFolder) ||
       extractExplicitYearFromText(sampleFileText) ||
-      extractExplicitYearFromText(bucket.parentShowFolder);
+      (bucket.inCompanionContainer ? '' : extractExplicitYearFromText(bucket.parentShowFolder));
+    if (bucketYear && !bucket.explicitYear) {
+      bucket.explicitYear = bucketYear;
+    }
 
+    const franchiseContext = [targetSub.title, bucket.parentShowFolder, shareNote, shareName]
+      .filter(Boolean)
+      .join(' ');
     let bestFileTargetSim = 0;
     for (const sf of sampleFiles) {
-      const fSim = computeTitleSimilarityFast(
-        sf.fileName,
-        targetSub.title,
-        targetSub.alias || '',
-        customReplaceRules
-      );
+      const fSim = bucket.inCompanionContainer
+        ? computeContainerScopedTitleMatch(
+            cleanTitleForDiscovery(sf.fileName, customReplaceRules),
+            franchiseContext,
+            targetSub.title,
+            targetSub.alias || '',
+            customReplaceRules
+          )
+        : computeTitleSimilarityFast(
+            sf.fileName,
+            targetSub.title,
+            targetSub.alias || '',
+            customReplaceRules
+          );
       if (fSim > bestFileTargetSim) bestFileTargetSim = fSim;
     }
 
     if (bucket.rawFolder) {
       bucket.targetSim = Math.max(bucket.targetSim, bestFileTargetSim);
     }
+
+    // If a non-container, non-companion-keyword subfolder holds files that strongly match the target TV series
+    // (e.g. named season subfolder "01.魔幻猪猡纪" with files "猪猪侠全集 第1集.mp4"), treat it as main series, NOT companion!
+    if (
+      bucket.isCompanionMovieSubfolder &&
+      !bucket.inCompanionContainer &&
+      !COMPANION_KEYWORD_RE.test(bucket.rawFolder) &&
+      bestFileTargetSim >= 0.72
+    ) {
+      bucket.isCompanionMovieSubfolder = false;
+    }
+    // Conversely, if a flat container unexpectedly holds episodic TV files of the target TV series, keep them in target TV!
+    if (
+      bucket.isCompanionMovieSubfolder &&
+      bucket.inCompanionContainer &&
+      targetSub.mediaType === 'tv' &&
+      !COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) &&
+      bucket.entries.some((e) => EPISODIC_FILE_RE.test(e.fileName)) &&
+      bestFileTargetSim >= 0.72
+    ) {
+      bucket.isCompanionMovieSubfolder = false;
+    }
+
     if (Boolean(targetSub.year) && bucketYear === targetSub.year) {
       bucket.hasExactTargetYear = true;
       if (bucket.targetSim >= 0.55) {
@@ -1994,6 +2215,16 @@ export function analyzeShareVideoOwnership(params: {
         // Evaluate folder & sample file titles, while ALWAYS checking format/year conflict against combinedText
         // so a 2019 file inside "F 复仇者联盟4 4K REMUX" can NEVER be hijacked by "复仇者联盟 (2012)"!
         let sim = scoreOtherSubForEntry(bucket.rawFolder, os, customReplaceRules);
+        if (bucket.inCompanionContainer) {
+          const scopedSim = computeContainerScopedTitleMatch(
+            bucket.cleanedTitle,
+            franchiseContext,
+            os.title,
+            os.alias || '',
+            customReplaceRules
+          );
+          if (scopedSim > sim) sim = scopedSim;
+        }
         for (const sf of sampleFiles) {
           const fSim = scoreOtherSubForEntry(sf.fileName, os, customReplaceRules);
           if (fSim > sim) sim = fSim;
@@ -2018,12 +2249,14 @@ export function analyzeShareVideoOwnership(params: {
   }
 
   const nonRootBuckets = Array.from(buckets.values()).filter((b) => b.rawFolder !== '');
-  const hasTargetBucket = nonRootBuckets.some(
-    (b) =>
+  const hasTargetBucket = nonRootBuckets.some((b) => {
+    const checkText = b.inCompanionContainer ? `${b.rawFolder} ${b.explicitYear}`.trim() : b.rawFolder;
+    return (
       b.targetSim >= 0.65 &&
       !b.isCompanionMovieSubfolder &&
-      !hasShareEntryFormatOrYearConflict(b.rawFolder, targetSub)
-  );
+      !hasShareEntryFormatOrYearConflict(checkText, targetSub)
+    );
+  });
   const isMultiShowBundle = nonRootBuckets.length >= 2;
 
   const excludedFoldersSet = new Set<string>();
@@ -2031,7 +2264,11 @@ export function analyzeShareVideoOwnership(params: {
 
   const resolveKeepOrFormatFilter = (bucket: FolderBucket) => {
     for (const e of bucket.entries) {
-      const fullPathText = [...e.relFolders, e.fileName].join(' ');
+      // Inside a generic companion container, avoid polluting year checks with the container/bundle's year
+      // (e.g. "！电影+最新2023大电影" holds older movies like 2015's "终极决战.mp4")
+      const fullPathText = bucket.inCompanionContainer
+        ? `${bucket.rawFolder} ${e.fileName}`.trim()
+        : [...e.relFolders, e.fileName].join(' ');
       if (hasShareEntryFormatOrYearConflict(fullPathText, targetSub)) {
         // Check if another active subscription cleanly matches this conflicting format/year (e.g. user subscribed to both anime & drama)
         let altSub: ShareOwnershipSubRef | null = null;
@@ -2074,10 +2311,10 @@ export function analyzeShareVideoOwnership(params: {
       continue;
     }
 
-    const bucketFormatConflict = hasShareEntryFormatOrYearConflict(
-      `${bucket.parentShowFolder} ${bucket.rawFolder}`,
-      targetSub
-    );
+    const formatCheckText = bucket.inCompanionContainer
+      ? `${bucket.rawFolder} ${bucket.explicitYear}`.trim()
+      : `${bucket.parentShowFolder} ${bucket.rawFolder}`.trim();
+    const bucketFormatConflict = hasShareEntryFormatOrYearConflict(formatCheckText, targetSub);
 
     // 1.5 Single-movie / single-bucket strong target confirmation:
     // If target is a movie, this is NOT a multi-show bundle, <= 2 videos, no format/year conflict with target,
@@ -2131,8 +2368,13 @@ export function analyzeShareVideoOwnership(params: {
       continue;
     }
 
-    // 2.5 Hard-exclude folders whose format/year explicitly conflicts with targetSub (e.g. live-action TV folder in anime sub)
-    if (bucketFormatConflict) {
+    // 2.5 Hard-exclude folders whose format/year explicitly conflicts with targetSub (e.g. live-action TV folder in anime sub).
+    // Companion theatrical movies of a TV show legitimately have different release years from Season 1, so only
+    // strict cross-format conflicts (live-action vs anime / short-drama) block companion discovery.
+    const effectiveFormatConflict = bucket.isCompanionMovieSubfolder
+      ? hasStrictCrossFormatConflict(formatCheckText, targetSub)
+      : bucketFormatConflict;
+    if (effectiveFormatConflict) {
       excludedFoldersSet.add(bucket.rawFolder);
       for (const e of bucket.entries) {
         decisions.set(e.id, {
@@ -2147,17 +2389,30 @@ export function analyzeShareVideoOwnership(params: {
     }
 
     // 3. Explicit companion movie / spinoff subfolder (e.g. 吞噬星空/🩸落大🦌 or 吞噬星空剧场版 血洛大陆)
+    // OR individual movie unpacked from a generic companion container (e.g. ！电影+最新2023大电影/终极决战.mp4)
     // Large folders (>16 videos) without explicit companion keyword inside target folder are episode batches, not spinoffs
     if (
       bucket.isCompanionMovieSubfolder &&
-      (COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 16)
+      (bucket.inCompanionContainer || COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 16)
     ) {
-      const mediaTypeGuess: MediaType =
-        COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 2 ? 'movie' : 'tv';
-      const reason = `在《${targetSub.title}》资源包中发现同系列衍生/剧场版目录「${bucket.rawFolder}」（识别名：${bucket.cleanedTitle}，${bucket.entries.length} 个视频）`;
+      const hasEpisodicFiles = bucket.entries.some((e) => EPISODIC_FILE_RE.test(e.fileName));
+      const mediaTypeGuess: MediaType = bucket.inCompanionContainer
+        ? hasEpisodicFiles && bucket.entries.length >= 3
+          ? 'tv'
+          : 'movie'
+        : COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 2
+          ? 'movie'
+          : 'tv';
+      const displayRawFolder = bucket.containerFolder
+        ? `${bucket.containerFolder} / ${bucket.cleanedTitle}`
+        : bucket.rawFolder;
+      const reason = bucket.containerFolder
+        ? `在《${targetSub.title}》资源包「${bucket.containerFolder}」中发现同系列影片《${bucket.cleanedTitle}${bucket.explicitYear ? ` (${bucket.explicitYear})` : ''}》（${bucket.entries.length} 个视频）`
+        : `在《${targetSub.title}》资源包中发现同系列衍生/剧场版目录「${bucket.rawFolder}」（识别名：${bucket.cleanedTitle}，${bucket.entries.length} 个视频）`;
       discoveredGroups.push({
-        rawFolderName: bucket.rawFolder,
+        rawFolderName: displayRawFolder,
         cleanedTitle: bucket.cleanedTitle,
+        year: bucket.explicitYear || undefined,
         mediaTypeGuess,
         fileCount: bucket.entries.length,
         relationReason: reason,
@@ -2165,7 +2420,7 @@ export function analyzeShareVideoOwnership(params: {
       for (const e of bucket.entries) {
         decisions.set(e.id, {
           action: 'discover_companion',
-          rawFolderName: bucket.rawFolder,
+          rawFolderName: displayRawFolder,
           cleanedTitle: bucket.cleanedTitle,
           mediaTypeGuess,
           relationReason: reason,
@@ -2202,10 +2457,14 @@ export function analyzeShareVideoOwnership(params: {
       if (looksLikeCompanion) {
         const mediaTypeGuess: MediaType =
           COMPANION_KEYWORD_RE.test(bucket.cleanedTitle) || bucket.entries.length <= 2 ? 'movie' : 'tv';
-        const reason = `在《${targetSub.title}》同分享包中发现同系列衍生/剧场版目录「${bucket.rawFolder}」（识别名：${bucket.cleanedTitle}，${bucket.entries.length} 个视频）`;
+        const displayRawFolder = bucket.containerFolder
+          ? `${bucket.containerFolder} / ${bucket.cleanedTitle}`
+          : bucket.rawFolder;
+        const reason = `在《${targetSub.title}》同分享包中发现同系列衍生/剧场版目录「${displayRawFolder}」（识别名：${bucket.cleanedTitle}，${bucket.entries.length} 个视频）`;
         discoveredGroups.push({
-          rawFolderName: bucket.rawFolder,
+          rawFolderName: displayRawFolder,
           cleanedTitle: bucket.cleanedTitle,
+          year: bucket.explicitYear || undefined,
           mediaTypeGuess,
           fileCount: bucket.entries.length,
           relationReason: reason,
@@ -2213,7 +2472,7 @@ export function analyzeShareVideoOwnership(params: {
         for (const e of bucket.entries) {
           decisions.set(e.id, {
             action: 'discover_companion',
-            rawFolderName: bucket.rawFolder,
+            rawFolderName: displayRawFolder,
             cleanedTitle: bucket.cleanedTitle,
             mediaTypeGuess,
             relationReason: reason,
@@ -2238,7 +2497,11 @@ export function analyzeShareVideoOwnership(params: {
     {
       const colonParts = bucket.cleanedTitle.split(/[:：]/).map((s) => s.trim()).filter(Boolean);
       const prefix0 = colonParts[0] || '';
-      const prefixIsNoiseOrStruct = !prefix0 || isNoiseOrEpisodeRangeTitle(prefix0) || isStructuralFolderName(prefix0);
+      const prefixIsNoiseOrStruct =
+        !prefix0 ||
+        isNoiseOrEpisodeRangeTitle(prefix0) ||
+        isStructuralFolderName(prefix0) ||
+        isGenericCompanionContainerFolder(prefix0);
       const hasDiffColonPrefix =
         colonParts.length >= 2 &&
         prefix0.length >= 2 &&

@@ -97,6 +97,7 @@ import {
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   inferSmartRegion,
+  isGenericCompanionContainerFolder,
   isNoiseOrEpisodeRangeTitle,
   normalizeText,
   parseWordsReplaceText,
@@ -3215,10 +3216,21 @@ export class CloudSubStore {
     if (!discovered.length) return 0;
     let added = 0;
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+    const linkCheckCache = new Map<
+      string,
+      { status: 'ok' | 'dead' | 'unknown'; msg: string; checkedAt: number }
+    >();
 
     for (const cand of discovered) {
-      // Guard 1: Reject pure episode-range / quality / noise folder names (e.g. "1-80", "1-110")
-      if (isNoiseOrEpisodeRangeTitle(cand.rawFolderName) || isNoiseOrEpisodeRangeTitle(cand.cleanedTitle)) {
+      // Guard 1: Reject pure episode-range / quality / noise / generic movie container folder names
+      // (e.g. "1-80", "1-110", "！电影+最新2023大电影", "剧场版")
+      if (
+        isNoiseOrEpisodeRangeTitle(cand.cleanedTitle) ||
+        isGenericCompanionContainerFolder(cand.cleanedTitle) ||
+        (!cand.rawFolderName.includes(' / ') &&
+          (isNoiseOrEpisodeRangeTitle(cand.rawFolderName) ||
+            isGenericCompanionContainerFolder(cand.rawFolderName)))
+      ) {
         continue;
       }
 
@@ -3238,21 +3250,27 @@ export class CloudSubStore {
           );
           continue;
         }
-        const chk = await verifyShareLinkAliveReal({
-          url: cand.shareUrl,
-          pw: cand.sharePw,
-          cloud: cand.cloud,
-          cookie115: this.secrets.cookie115,
-          pansouUrl: this.cfg.pansou_url,
-        });
-        linkStatus = chk.status;
-        linkCheckMsg = chk.msg;
-        linkCheckedAt = nowSec();
-        if (chk.status === 'dead') {
+        const cacheKey = `${cand.cloud}:${cand.shareUrl}:${cand.sharePw || ''}`;
+        let cached = linkCheckCache.get(cacheKey);
+        if (!cached) {
+          const chk = await verifyShareLinkAliveReal({
+            url: cand.shareUrl,
+            pw: cand.sharePw,
+            cloud: cand.cloud,
+            cookie115: this.secrets.cookie115,
+            pansouUrl: this.cfg.pansou_url,
+          });
+          cached = { status: chk.status, msg: chk.msg, checkedAt: nowSec() };
+          linkCheckCache.set(cacheKey, cached);
+        }
+        linkStatus = cached.status;
+        linkCheckMsg = cached.msg;
+        linkCheckedAt = cached.checkedAt;
+        if (cached.status === 'dead') {
           this.addLog(
             'DEBUG',
             '发现同系列验活',
-            `跳过已失效链接「${cand.rawFolderName}」：${chk.msg}`
+            `跳过已失效链接「${cand.rawFolderName}」：${cached.msg}`
           );
           continue;
         }
@@ -3262,24 +3280,43 @@ export class CloudSubStore {
         linkCheckedAt = nowSec();
       }
 
-      // Skip if already subscribed or already waiting in pending queue
-      const alreadySub = this.subs.some(
-        (s) =>
-          normalizeText(s.official || s.title) === normClean ||
-          normalizeText(s.alias).includes(normClean)
+      // Skip if already subscribed or already waiting in pending queue (pre-TMDB check)
+      const normSource = normalizeText(cand.sourceSubTitle || '');
+      const needsFranchisePrefix = Boolean(
+        normSource && normSource.length >= 2 && !normClean.includes(normSource)
       );
-      if (alreadySub) continue;
+      const franchiseQualifiedTitle = needsFranchisePrefix
+        ? `${cand.sourceSubTitle.trim()} ${cand.cleanedTitle}`.trim()
+        : cand.cleanedTitle;
 
-      const alreadyPending = this.pending.some(
+      const matchesExistingSub = (normName: string, tmdbId?: number) =>
+        this.subs.some((s) => {
+          if (tmdbId && s.tmdb_id === tmdbId) return true;
+          const normSub = normalizeText(s.official || s.title);
+          if (normSub === normName) return true;
+          if (
+            needsFranchisePrefix &&
+            normSub.includes(normSource) &&
+            normSub.includes(normClean) &&
+            normClean.length >= 3
+          ) {
+            return true;
+          }
+          return normalizeText(s.alias).includes(normName);
+        });
+
+      if (matchesExistingSub(normClean)) continue;
+
+      const alreadyPendingPre = this.pending.some(
         (p) =>
           p.state === 'wait' &&
           (normalizeText(p.title) === normClean ||
             (p.sub_id === null && p.note.includes(cand.rawFolderName)))
       );
-      if (alreadyPending) continue;
+      if (alreadyPendingPre) continue;
 
       let resolvedTitle = cand.cleanedTitle;
-      let resolvedYear = '';
+      let resolvedYear = cand.year || '';
       let resolvedPoster = '';
       let resolvedTmdbId: number | undefined;
       let resolvedMediaType = cand.mediaTypeGuess;
@@ -3287,31 +3324,82 @@ export class CloudSubStore {
 
       if (this.secrets.tmdb_api_key.trim()) {
         const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
-        let sr = await searchTmdb({
-          base: this.cfg.tmdb_base,
-          apiKey: this.secrets.tmdb_api_key,
-          kw: cand.cleanedTitle,
-          kind: searchKind,
-        });
-        if ((!sr.ok || sr.items.length === 0) && searchKind !== 'multi') {
-          sr = await searchTmdb({
+        // When inner filenames omit the franchise name (e.g. "终极决战.mp4" inside 《猪猪侠》),
+        // search franchise-prefixed title FIRST ("猪猪侠 终极决战") so TMDB resolves 《猪猪侠之终极决战》
+        // instead of an unrelated movie sharing the subtitle!
+        const searchQueries = needsFranchisePrefix
+          ? [franchiseQualifiedTitle, cand.cleanedTitle]
+          : [cand.cleanedTitle];
+        const candidatePool: RankingItem[] = [];
+        const seenTmdb = new Set<string>();
+
+        for (const q of searchQueries) {
+          let sr = await searchTmdb({
             base: this.cfg.tmdb_base,
             apiKey: this.secrets.tmdb_api_key,
-            kw: cand.cleanedTitle,
-            kind: 'multi',
+            kw: q,
+            kind: searchKind,
           });
+          if ((!sr.ok || sr.items.length === 0) && searchKind !== 'multi') {
+            sr = await searchTmdb({
+              base: this.cfg.tmdb_base,
+              apiKey: this.secrets.tmdb_api_key,
+              kw: q,
+              kind: 'multi',
+            });
+          }
+          if (sr.ok && sr.items.length > 0) {
+            for (const item of sr.items.slice(0, 8)) {
+              const dedupKey = `${item.media_type}:${item.tmdb_id}`;
+              if (!seenTmdb.has(dedupKey)) {
+                seenTmdb.add(dedupKey);
+                candidatePool.push(item);
+              }
+            }
+          }
+          if (candidatePool.length > 0 && q === franchiseQualifiedTitle) {
+            // Check if franchise-qualified query already yielded a strong hit before running fallback
+            const hasStrongHit = candidatePool.some((c) => {
+              const s1 = computeTitleSimilarityFast(
+                franchiseQualifiedTitle,
+                c.title,
+                c.original_title || '',
+                customRules
+              );
+              const nC = normalizeText(c.title);
+              return s1 >= 0.72 || (nC.includes(normSource) && nC.includes(normClean));
+            });
+            if (hasStrongHit) break;
+          }
         }
-        if (sr.ok && sr.items.length > 0) {
-          // NEVER blindly take sr.items[0]: require similarity >= 0.58 so unrelated movies cannot hijack the entry
+
+        if (candidatePool.length > 0) {
+          // NEVER blindly take candidatePool[0]: require similarity >= 0.58 so unrelated movies cannot hijack the entry
           let bestHit: RankingItem | null = null;
           let bestSim = 0;
-          for (const candidate of sr.items.slice(0, 8)) {
-            const sim = computeTitleSimilarityFast(
+          for (const candidate of candidatePool) {
+            let sim = computeTitleSimilarityFast(
               cand.cleanedTitle,
               candidate.title,
               candidate.original_title || '',
               customRules
             );
+            if (needsFranchisePrefix) {
+              const prefixedSim = computeTitleSimilarityFast(
+                franchiseQualifiedTitle,
+                candidate.title,
+                candidate.original_title || '',
+                customRules
+              );
+              if (prefixedSim > sim) sim = prefixedSim;
+              const normCandTitle = normalizeText(candidate.title);
+              if (normCandTitle.includes(normSource) && normCandTitle.includes(normClean)) {
+                sim = Math.max(sim, 0.92);
+              }
+            }
+            if (cand.year && candidate.year === cand.year && sim >= 0.52) {
+              sim = Math.min(1.15, sim + 0.08);
+            }
             if (sim > bestSim) {
               bestSim = sim;
               bestHit = candidate;
@@ -3319,7 +3407,7 @@ export class CloudSubStore {
           }
           if (bestHit && bestSim >= 0.58) {
             resolvedTitle = bestHit.title;
-            resolvedYear = bestHit.year;
+            resolvedYear = bestHit.year || resolvedYear;
             resolvedPoster = bestHit.poster;
             resolvedTmdbId = bestHit.tmdb_id;
             resolvedMediaType = bestHit.media_type;
@@ -3327,6 +3415,17 @@ export class CloudSubStore {
           }
         }
       }
+
+      // Post-TMDB dedup check (e.g. "终极决战" resolved to 《猪猪侠之终极决战》 which is already subscribed or pending)
+      const normResolved = normalizeText(resolvedTitle);
+      if (matchesExistingSub(normResolved, resolvedTmdbId)) continue;
+      const alreadyPendingPost = this.pending.some(
+        (p) =>
+          p.state === 'wait' &&
+          ((resolvedTmdbId && p.tmdb_id === resolvedTmdbId) ||
+            normalizeText(p.title) === normResolved)
+      );
+      if (alreadyPendingPost) continue;
 
       const item: PendingItem = {
         id: ++this.nextPendingId,

@@ -361,6 +361,7 @@ export interface PendingItem {
 export interface DiscoveredSeriesCandidate {
   rawFolderName: string;
   cleanedTitle: string;
+  year?: string;
   mediaTypeGuess: MediaType;
   fileCount: number;
   relationReason: string;
