@@ -28,7 +28,55 @@ export type RankingCategoryKey =
   | 'upcoming';
 export type VirtualLibSourceMode = 'douban' | 'hybrid' | 'tmdb';
 export type PosterDeliveryMode = 'smart_302' | 'proxy_cache';
-export type EmbyServerMode = 'proxy' | 'standalone' | 'pure_standalone';
+export type EmbyServerMode = 'proxy' | 'pure_standalone';
+
+export interface CloudScanExtraRoot {
+  cid: string;
+  name: string;
+  path?: string;
+  category?: MediaCategory | '';
+}
+
+export interface CloudScanReport {
+  scannedRoots: number;
+  scannedDirs: number;
+  matchedTitles: number;
+  totalVideos: number;
+  skippedSamples: number;
+  skippedBdmv: number;
+  skippedExcludedDirs: number;
+  retriedDirs: number;
+  failedDirs: string[];
+  nfoReadCount: number;
+  unmatchedTmdbCount: number;
+  truncated?: boolean;
+  finishedAt: number;
+}
+
+export interface CloudEnrichJobState {
+  running: boolean;
+  paused: boolean;
+  forceAll?: boolean;
+  total: number;
+  processed: number;
+  enriched: number;
+  failed: number;
+  skipped?: number;
+  currentTitle: string;
+  startedAt: number;
+  updatedAt?: number;
+  finishedAt?: number;
+  lastSummary: string;
+}
+
+export interface CloudLibraryViewSummary {
+  id: string;
+  name: string;
+  category: MediaCategory;
+  subCategory: string;
+  collectionType: 'movies' | 'tvshows' | 'mixed';
+  itemCount: number;
+}
 
 export interface CloudMediaSubtitle {
   pickCode: string;
@@ -90,6 +138,7 @@ export interface CloudMediaTitle {
   year: string;
   tmdbId?: number;
   poster: string;
+  localPosterPickCode?: string;
   backdrop?: string;
   overview: string;
   genres: string[];
@@ -174,6 +223,7 @@ export interface WebPlayStreamPayload {
   hlsUrl?: string;
   qualities?: Array<{ key: string; label: string; url: string }>;
   directPlayUrl?: string;
+  directProxyUrl?: string;
   externalPlayers?: {
     infuse: string;
     iina: string;
@@ -579,6 +629,9 @@ export interface SafeConfig {
   job_strm_sync_hours: number;
   job_cloud_scan_hours: number;
   cloud_auto_enrich: boolean;
+  cloud_scan_extra_roots: CloudScanExtraRoot[];
+  cloud_scan_exclude_dirs: string;
+  cloud_scan_read_nfo: boolean;
   job_daily_at: string;
   job_ai_review_min: number;
   job_lookback_min: number;

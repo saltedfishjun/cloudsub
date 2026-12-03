@@ -76,8 +76,8 @@ import {
 } from './strm.ts';
 import { hasFuzzyMinimumQuery } from './fuzzySearch.ts';
 
-export function isStandaloneEmbyMode(mode?: EmbyServerMode): boolean {
-  return mode === 'standalone' || mode === 'pure_standalone';
+export function isStandaloneEmbyMode(mode?: string): boolean {
+  return mode === 'pure_standalone' || mode === 'standalone';
 }
 
 export interface EmbyProxyContext {
@@ -272,12 +272,9 @@ export class Emby302ProxyManager {
 
   getStatus(): EmbyProxyStatusSnapshot {
     const ctx = this.getContext?.();
-    const mode: EmbyServerMode =
-      ctx?.serverMode === 'pure_standalone'
-        ? 'pure_standalone'
-        : ctx?.serverMode === 'standalone'
-          ? 'standalone'
-          : 'proxy';
+    const mode: EmbyServerMode = isStandaloneEmbyMode(ctx?.serverMode)
+      ? 'pure_standalone'
+      : 'proxy';
     const target = isStandaloneEmbyMode(mode) ? 'standalone://115-cloud' : ctx?.embyUrl.trim() || '';
     return {
       enabled: this.enabled,
@@ -414,10 +411,10 @@ export class Emby302ProxyManager {
         this.lastError = '';
         const ctx = this.getContext?.();
         const isStandalone = isStandaloneEmbyMode(ctx?.serverMode);
-        const modeLabel = ctx?.serverMode === 'pure_standalone' ? '纯独立模式' : '独立内置 Emby 模式';
+        const modeLabel = '纯独立 Emby 模式';
         console.log(
           isStandalone
-            ? `[CloudSub] Standalone Emby Server (${ctx?.serverMode}) listening on http://0.0.0.0:${desiredPort} (115 Direct 302 + Virtual Discovery)`
+            ? `[CloudSub] Pure Standalone Emby Server listening on http://0.0.0.0:${desiredPort} (115 Direct 302 + Subcategory Views + Virtual Discovery)`
             : `[CloudSub] Emby 302 Reverse Proxy listening on http://0.0.0.0:${desiredPort} -> ${ctx?.embyUrl || '(Emby URL not set)'}`
         );
         ctx?.onLog?.(

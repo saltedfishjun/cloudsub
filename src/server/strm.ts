@@ -142,27 +142,78 @@ export function verifyHlsTargetUrl(
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.arpa')
+  ) {
+    return true;
+  }
+  // IPv4 private / loopback / link-local / CGNAT / metadata checks
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  // IPv6 ULA / link-local / loopback checks
+  if (host.includes(':')) {
+    if (
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
+      host.startsWith('::ffff:127.') ||
+      host.startsWith('::ffff:10.') ||
+      host.startsWith('::ffff:192.168.') ||
+      host.startsWith('::ffff:169.254.')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates target URLs for CloudSub's HMAC-signed `/api/strm/hls` proxy.
+ * 115's `/files/video` playlists and TS segments frequently reside on `v.anxia.com`,
+ * `*.115cdn.net`, `*.115.com`, and domestic multi-CDN edges (Tencent/Aliyun/Volcengine/etc.).
+ * Every URL passed to `/api/strm/hls` is already HMAC-signed with `strm_secret` from
+ * server-fetched 115 responses, so blocking private/loopback/internal hosts prevents SSRF
+ * without breaking real 115 CDN playback.
+ */
 export function isAllowed115HlsHost(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host === '115.com' ||
-      host.endsWith('.115.com') ||
-      host === '115cdn.com' ||
-      host.endsWith('.115cdn.com') ||
-      host.endsWith('.115cdn.net')
-    );
+    if (!parsed.hostname) return false;
+    return !isPrivateOrLocalHostname(parsed.hostname);
   } catch {
     return false;
   }
 }
 
 /**
- * Rewrites all stream/segment/key URIs inside a 115 HLS (.m3u8) playlist so Emby / players
+ * Rewrites all stream/segment/key URIs inside a 115 HLS (.m3u8) playlist so browsers / Emby
  * fetch every variant playlist and .ts/.m4s segment through CloudSub's authenticated proxy
  * (which attaches the 115 Cookie + fixed 115Browser UA required by 115's se=u,ua CDN check).
+ * Passing `proxyOriginPrefix: ''` emits root-relative `/api/strm/hls?...` URLs which work
+ * identically over HTTP and HTTPS reverse proxies with zero Mixed-Content failures.
  */
 export function rewrite115M3u8ToProxy(params: {
   m3u8Text: string;
@@ -173,6 +224,7 @@ export function rewrite115M3u8ToProxy(params: {
   secret: string;
 }): string {
   const { m3u8Text, baseUrl, proxyOriginPrefix, pickCode, pickCodeSig, secret } = params;
+  const prefix = String(proxyOriginPrefix || '').replace(/\/+$/, '');
   const makeProxyUrl = (rawRef: string): string => {
     try {
       const resolved = new URL(rawRef.trim(), baseUrl).toString();
@@ -180,7 +232,7 @@ export function rewrite115M3u8ToProxy(params: {
       const u = Buffer.from(resolved, 'utf8').toString('base64url');
       const us = signHlsTargetUrl(pickCode, resolved, secret);
       const qs = new URLSearchParams({ pc: pickCode, sign: pickCodeSig, u, us });
-      return `${proxyOriginPrefix}/api/strm/hls?${qs.toString()}`;
+      return `${prefix}/api/strm/hls?${qs.toString()}`;
     } catch {
       return rawRef;
     }
@@ -1846,8 +1898,10 @@ export function listLocalStrmEpisodesForMedia(params: {
   strmRoot: string;
   tmdbId?: number;
   title?: string;
+  aliases?: string[];
   year?: string;
   mediaType?: 'movie' | 'tv' | '';
+  libraryPath?: string;
   skipTopDirs?: string[];
 }): { found: boolean; episodes: LocalStrmPlayEpisode[]; folderPath: string } {
   const empty = { found: false, episodes: [], folderPath: '' };
@@ -1869,9 +1923,56 @@ export function listLocalStrmEpisodesForMedia(params: {
           `{tmdbid=${params.tmdbId}}`,
         ]
       : [];
-  const targetNorm = normalizeStrmCompareTitle(params.title || '');
+
+  const targetNorms = Array.from(
+    new Set(
+      [params.title || '', ...(params.aliases || [])]
+        .map((t) => normalizeStrmCompareTitle(t))
+        .filter((n) => n.length >= 2)
+    )
+  );
+
+  const pathDirs: string[] = [];
   const tmdbDirs: string[] = [];
-  const nameDirs: string[] = [];
+  const exactNameDirs: string[] = [];
+  const fuzzyNameDirs: string[] = [];
+  const directStrmFiles: string[] = [];
+
+  // 0. If Emby library_path was provided, try resolving matching relative suffix under strmRoot
+  const rawLibPath = String(params.libraryPath || '').trim().replace(/\\/g, '/');
+  if (rawLibPath) {
+    const segs = rawLibPath.split('/').filter((s) => s && s !== '.' && s !== '..');
+    const isFileLike = /\.(strm|mkv|mp4|avi|ts|m2ts|mov|wmv|iso)$/i.test(segs[segs.length - 1] || '');
+    const dirSegs = isFileLike ? segs.slice(0, -1) : segs;
+    for (let i = 0; i < dirSegs.length; i += 1) {
+      const slice = dirSegs.slice(i);
+      if (slice.length === 0 || slice.length > 6) continue;
+      const cand = path.resolve(rootResolved, ...slice);
+      if (cand.startsWith(rootResolved + path.sep) && fs.existsSync(cand)) {
+        try {
+          if (fs.statSync(cand).isDirectory()) {
+            pathDirs.push(cand);
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const matchesTargetName = (rawName: string): 'exact' | 'fuzzy' | null => {
+    if (targetNorms.length === 0) return null;
+    const norm = normalizeStrmCompareTitle(rawName);
+    if (!norm || norm.length < 2) return null;
+    if (targetNorms.includes(norm)) return 'exact';
+    for (const tn of targetNorms) {
+      if (tn.length >= 2 && (norm.startsWith(tn) || norm.includes(tn))) {
+        return 'fuzzy';
+      }
+    }
+    return null;
+  };
 
   const findDirs = (dir: string, depth: number) => {
     if (depth > 4) return;
@@ -1882,28 +1983,47 @@ export function listLocalStrmEpisodesForMedia(params: {
       return;
     }
     for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
       const lower = ent.name.toLowerCase();
-      if (lower.startsWith('.') || lower.startsWith('_temp') || skipSet.has(lower)) continue;
-      const full = path.join(dir, ent.name);
-      if (tmdbTags.length > 0 && tmdbTags.some((tag) => lower.includes(tag))) {
-        tmdbDirs.push(full);
-        continue;
-      }
-      if (targetNorm && targetNorm.length >= 2) {
-        const dirNorm = normalizeStrmCompareTitle(ent.name);
-        if (dirNorm && dirNorm === targetNorm) {
-          nameDirs.push(full);
+      if (ent.isDirectory()) {
+        if (lower.startsWith('.') || lower.startsWith('_temp') || skipSet.has(lower)) continue;
+        const full = path.join(dir, ent.name);
+        if (tmdbTags.length > 0 && tmdbTags.some((tag) => lower.includes(tag))) {
+          tmdbDirs.push(full);
           continue;
         }
+        const m = matchesTargetName(ent.name);
+        if (m === 'exact') {
+          exactNameDirs.push(full);
+          continue;
+        }
+        if (m === 'fuzzy') {
+          fuzzyNameDirs.push(full);
+        }
+        findDirs(full, depth + 1);
+      } else if (ent.isFile() && lower.endsWith('.strm')) {
+        // Also support flat movie `.strm` files placed directly under a category directory
+        const base = ent.name.replace(/\.strm$/i, '');
+        if (
+          (tmdbTags.length > 0 && tmdbTags.some((tag) => lower.includes(tag))) ||
+          matchesTargetName(base) !== null
+        ) {
+          directStrmFiles.push(path.join(dir, ent.name));
+        }
       }
-      findDirs(full, depth + 1);
     }
   };
 
-  findDirs(rootResolved, 0);
-  const matchedDirs = tmdbDirs.length > 0 ? tmdbDirs : nameDirs;
-  if (matchedDirs.length === 0) return empty;
+  if (pathDirs.length === 0) {
+    findDirs(rootResolved, 0);
+  }
+  const matchedDirs =
+    pathDirs.length > 0
+      ? pathDirs
+      : tmdbDirs.length > 0
+        ? tmdbDirs
+        : exactNameDirs.length > 0
+          ? exactNameDirs
+          : fuzzyNameDirs;
 
   type RawItem = {
     pickCode: string;
@@ -1916,6 +2036,34 @@ export function listLocalStrmEpisodesForMedia(params: {
   };
   const collected: RawItem[] = [];
   const seenPickCodes = new Set<string>();
+
+  const collectSingleStrmFile = (full: string, fileName: string, parentName: string) => {
+    try {
+      const content = fs.readFileSync(full, 'utf8').slice(0, 4096);
+      const pc = extractPickCodeFromStrmContent(content);
+      if (!pc || seenPickCodes.has(pc)) return;
+      seenPickCodes.add(pc);
+      const displayFileName = fileName.replace(/\.strm$/i, '');
+      const parsed = extractEpisodeKeyFromMediaName(fileName, parentName);
+      const seasonNumber = params.mediaType === 'movie' ? 1 : (parsed?.season ?? 1);
+      const episodeNumber = params.mediaType === 'movie' ? 1 : (parsed?.episode ?? collected.length + 1);
+      const epKey =
+        params.mediaType === 'movie'
+          ? 'MOVIE'
+          : parsed?.key || `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
+      collected.push({
+        pickCode: pc,
+        fileName: displayFileName,
+        seasonNumber,
+        episodeNumber,
+        quality: detectStrmQualityLabel(displayFileName),
+        rank: computeSimpleQualityRank(displayFileName),
+        epKey,
+      });
+    } catch {
+      // ignore unreadable strm
+    }
+  };
 
   const walkStrm = (dir: string, depth: number) => {
     if (depth > 4) return;
@@ -1933,36 +2081,57 @@ export function listLocalStrmEpisodesForMedia(params: {
         if (lower.startsWith('.') || lower.startsWith('_temp') || skipSet.has(lower)) continue;
         walkStrm(full, depth + 1);
       } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
-        try {
-          const content = fs.readFileSync(full, 'utf8').slice(0, 4096);
-          const pc = extractPickCodeFromStrmContent(content);
-          if (!pc || seenPickCodes.has(pc)) continue;
-          seenPickCodes.add(pc);
-          const displayFileName = ent.name.replace(/\.strm$/i, '');
-          const parsed = extractEpisodeKeyFromMediaName(ent.name, parentName);
-          const seasonNumber = params.mediaType === 'movie' ? 1 : (parsed?.season ?? 1);
-          const episodeNumber = params.mediaType === 'movie' ? 1 : (parsed?.episode ?? collected.length + 1);
-          const epKey =
-            params.mediaType === 'movie'
-              ? 'MOVIE'
-              : parsed?.key || `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
-          collected.push({
-            pickCode: pc,
-            fileName: displayFileName,
-            seasonNumber,
-            episodeNumber,
-            quality: detectStrmQualityLabel(displayFileName),
-            rank: computeSimpleQualityRank(displayFileName),
-            epKey,
-          });
-        } catch {
-          // ignore unreadable strm
-        }
+        collectSingleStrmFile(full, ent.name, parentName);
       }
     }
   };
 
   for (const d of matchedDirs) walkStrm(d, 0);
+  if (collected.length === 0 && directStrmFiles.length > 0) {
+    for (const f of directStrmFiles) {
+      collectSingleStrmFile(f, path.basename(f), path.basename(path.dirname(f)));
+    }
+  }
+
+  // Fallback to `.cloudsub_strm_manifest.json` if disk directory names differ from Emby titles
+  if (collected.length === 0) {
+    const manifest = loadStrmManifest(rootResolved);
+    for (const entry of Object.values(manifest)) {
+      if (!entry || !isValidPickCode(entry.pickCode || '')) continue;
+      const rel = String(entry.relPath || '').replace(/\\/g, '/');
+      const topDir = rel.split('/')[0]?.toLowerCase() || '';
+      if (!rel || topDir.startsWith('_temp') || skipSet.has(topDir)) continue;
+      const relLower = rel.toLowerCase();
+      const fnClean = String(entry.fileName || '')
+        .replace(VIDEO_EXT_RE, '')
+        .replace(/\.strm$/i, '');
+      const matchedManifest =
+        (tmdbTags.length > 0 && tmdbTags.some((tag) => relLower.includes(tag))) ||
+        rel.split('/').some((seg) => matchesTargetName(seg.replace(/\.strm$/i, '')) !== null) ||
+        (fnClean ? matchesTargetName(fnClean) !== null : false);
+      if (!matchedManifest || seenPickCodes.has(entry.pickCode)) continue;
+      seenPickCodes.add(entry.pickCode);
+      const displayFileName = String(entry.fileName || path.posix.basename(rel)).replace(/\.strm$/i, '');
+      const parentName = path.posix.basename(path.posix.dirname(rel));
+      const parsed = extractEpisodeKeyFromMediaName(displayFileName, parentName);
+      const seasonNumber = params.mediaType === 'movie' ? 1 : (parsed?.season ?? 1);
+      const episodeNumber = params.mediaType === 'movie' ? 1 : (parsed?.episode ?? collected.length + 1);
+      const epKey =
+        params.mediaType === 'movie'
+          ? 'MOVIE'
+          : parsed?.key || `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
+      collected.push({
+        pickCode: entry.pickCode,
+        fileName: displayFileName,
+        seasonNumber,
+        episodeNumber,
+        quality: detectStrmQualityLabel(displayFileName),
+        rank: computeSimpleQualityRank(displayFileName),
+        epKey,
+      });
+    }
+  }
+
   if (collected.length === 0) return empty;
 
   const grouped = new Map<string, RawItem[]>();
@@ -1999,10 +2168,16 @@ export function listLocalStrmEpisodesForMedia(params: {
   }
 
   episodes.sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
+  const resolvedFolder =
+    matchedDirs.length > 0
+      ? path.relative(rootResolved, matchedDirs[0]).split(path.sep).join('/')
+      : directStrmFiles.length > 0
+        ? path.relative(rootResolved, path.dirname(directStrmFiles[0])).split(path.sep).join('/')
+        : '';
   return {
     found: episodes.length > 0,
     episodes,
-    folderPath: path.relative(rootResolved, matchedDirs[0]).split(path.sep).join('/'),
+    folderPath: resolvedFolder,
   };
 }
 

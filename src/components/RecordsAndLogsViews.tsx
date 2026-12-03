@@ -1,7 +1,23 @@
-import { useEffect, useState } from 'react';
-import { ExternalLink, LayoutGrid, List, Palette, Play, RefreshCw, ScanSearch, Search, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ExternalLink,
+  LayoutGrid,
+  List,
+  Palette,
+  Pause,
+  Play,
+  RefreshCw,
+  ScanSearch,
+  Search,
+  Sparkles,
+} from 'lucide-react';
 import { apiRequest, formatDateTime, formatRelative, formatTime, isSafeHttpHref } from '../lib/api';
 import type {
+  CloudEnrichJobState,
+  CloudLibraryViewSummary,
+  CloudScanReport,
+  EmbyServerMode,
   FoundRecord,
   IngestedItem,
   LibraryItem,
@@ -244,12 +260,17 @@ export function EmbyLibraryView({
   const [syncing, setSyncing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [viewMode, setViewMode] = useState<'poster' | 'table'>('poster');
-  const [embyServerMode, setEmbyServerMode] = useState<'proxy' | 'pure_standalone' | 'hybrid'>('proxy');
+  const [embyServerMode, setEmbyServerMode] = useState<EmbyServerMode>('proxy');
+  const [enrichJob, setEnrichJob] = useState<CloudEnrichJobState | null>(null);
+  const [scanReport, setScanReport] = useState<CloudScanReport | null>(null);
+  const [dynamicViews, setDynamicViews] = useState<CloudLibraryViewSummary[]>([]);
+  const [enrichBusy, setEnrichBusy] = useState(false);
+  const lastReloadProcessedRef = useRef(0);
 
   const subByTmdb = new Map(subs.map((s) => [s.tmdb_id, s]));
 
-  const loadEmbyLibrary = async () => {
-    setLoading(true);
+  const loadEmbyLibrary = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const qs = new URLSearchParams();
       if (category !== 'all') qs.set('category', category);
@@ -260,21 +281,82 @@ export function EmbyLibraryView({
         counts: Record<string, number>;
         total_files: number;
         emby_url: string;
-        emby_server_mode?: 'proxy' | 'pure_standalone' | 'hybrid';
+        emby_server_mode?: EmbyServerMode;
+        enrich_job?: CloudEnrichJobState | null;
+        scan_report?: CloudScanReport | null;
+        dynamic_views?: CloudLibraryViewSummary[];
       }>(`/api/emby/library?${qs.toString()}`);
       setLibraryItems(res.items || []);
       setCounts(res.counts || {});
       setTotalFiles(res.total_files || 0);
       setEmbyUrl(res.emby_url || '');
       if (res.emby_server_mode) setEmbyServerMode(res.emby_server_mode);
+      if (res.enrich_job !== undefined) setEnrichJob(res.enrich_job || null);
+      if (res.scan_report !== undefined) setScanReport(res.scan_report || null);
+      if (Array.isArray(res.dynamic_views)) setDynamicViews(res.dynamic_views);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadEmbyLibrary();
   }, [category, quality, ingestedItems.length]);
+
+  useEffect(() => {
+    if (embyServerMode !== 'pure_standalone' || !enrichJob?.running) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await apiRequest<{
+          standalone?: {
+            enrichJob?: CloudEnrichJobState;
+            scanReport?: CloudScanReport | null;
+            dynamicViews?: CloudLibraryViewSummary[];
+          };
+        }>('/api/emby/standalone/status');
+        const nextJob = st.standalone?.enrichJob || null;
+        if (nextJob) {
+          setEnrichJob(nextJob);
+          const advanced = nextJob.processed - lastReloadProcessedRef.current;
+          if (!nextJob.running || advanced >= 5) {
+            lastReloadProcessedRef.current = nextJob.processed;
+            void loadEmbyLibrary(true);
+          }
+        }
+        if (st.standalone?.scanReport !== undefined) {
+          setScanReport(st.standalone.scanReport || null);
+        }
+        if (Array.isArray(st.standalone?.dynamicViews)) {
+          setDynamicViews(st.standalone.dynamicViews);
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [embyServerMode, enrichJob?.running]);
+
+  const handleEnrichControl = async (action: 'start' | 'pause' | 'resume', forceAll = false) => {
+    setEnrichBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; enrichJob?: CloudEnrichJobState; msg: string }>(
+        '/api/emby/standalone/enrich',
+        {
+          method: 'POST',
+          body: JSON.stringify({ action, force_all: forceAll }),
+        }
+      );
+      if (res.enrichJob) {
+        setEnrichJob(res.enrichJob);
+        if (action === 'start') lastReloadProcessedRef.current = 0;
+      }
+      onToast(res.msg);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setEnrichBusy(false);
+    }
+  };
 
   const handleSync = async () => {
     setSyncing(true);
@@ -393,7 +475,17 @@ export function EmbyLibraryView({
                 ? '扫描 115 片库'
                 : '读取 Emby 库'}
           </button>
-          {embyServerMode !== 'pure_standalone' && (
+          {embyServerMode === 'pure_standalone' ? (
+            <button
+              type="button"
+              disabled={enrichBusy || enrichJob?.running}
+              onClick={() => void handleEnrichControl('start', false)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+            >
+              <Sparkles className={`h-3.5 w-3.5 ${enrichJob?.running ? 'animate-pulse' : ''}`} />
+              {enrichJob?.running ? '后台补刮中…' : '后台补刮海报'}
+            </button>
+          ) : (
             <button
               type="button"
               disabled={refreshing}
@@ -406,6 +498,107 @@ export function EmbyLibraryView({
           )}
         </div>
       </div>
+
+      {/* Pure Standalone Live Background Enrichment Progress + Scan Diagnostics Strip */}
+      {embyServerMode === 'pure_standalone' &&
+        subTab === 'library' &&
+        (enrichJob?.running ||
+          enrichJob?.paused ||
+          (scanReport && scanReport.failedDirs.length > 0)) && (
+          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+            {(enrichJob?.running || enrichJob?.paused) && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-medium text-slate-900 dark:text-slate-100">
+                      {enrichJob.paused ? '后台补刮已暂停' : '后台自动补刮海报与元数据'}
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                      {enrichJob.processed}/{enrichJob.total}
+                    </span>
+                    <span className="text-slate-400" aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                      成功 {enrichJob.enriched}
+                    </span>
+                    {enrichJob.failed > 0 && (
+                      <>
+                        <span className="text-slate-400" aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                          未命中 {enrichJob.failed}
+                        </span>
+                      </>
+                    )}
+                    {enrichJob.currentTitle && (
+                      <>
+                        <span className="text-slate-400" aria-hidden="true">·</span>
+                        <span className="truncate text-slate-500 dark:text-slate-400">
+                          正在处理：{enrichJob.currentTitle}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {enrichJob.running ? (
+                      <button
+                        type="button"
+                        disabled={enrichBusy}
+                        onClick={() => void handleEnrichControl('pause')}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <Pause className="h-3 w-3" />
+                        暂停
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={enrichBusy}
+                        onClick={() => void handleEnrichControl('resume')}
+                        className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                      >
+                        <Play className="h-3 w-3" />
+                        继续补刮
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      enrichJob.paused ? 'bg-amber-500' : 'bg-sky-500'
+                    }`}
+                    style={{
+                      width: `${
+                        enrichJob.total > 0
+                          ? Math.min(100, Math.round((enrichJob.processed / enrichJob.total) * 100))
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {scanReport && scanReport.failedDirs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  上次扫描有{' '}
+                  <strong className="font-mono tabular-nums">{scanReport.failedDirs.length}</strong>{' '}
+                  个 115 目录因限流或超时未能读取（
+                  {scanReport.failedDirs.slice(0, 3).join('、')}
+                  {scanReport.failedDirs.length > 3 ? ' 等' : ''}），可稍后重新扫描补齐。
+                </span>
+              </div>
+            )}
+
+            {dynamicViews.length > 0 && !enrichJob?.running && !enrichJob?.paused && (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                三方 Emby 客户端已映射 {dynamicViews.length} 个独立分区库：
+                {dynamicViews.map((v) => `${v.name}(${v.itemCount})`).join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
 
       {/* Category Filter + Search Bar (hidden in Cover Studio / Rectify mode) */}
       {subTab !== 'covers' && subTab !== 'rectify' && (
@@ -583,6 +776,7 @@ export function EmbyLibraryView({
                             e.stopPropagation();
                             onPlayMedia({
                               cloudId: item.id.startsWith('cs_cloud_') ? item.id : undefined,
+                              embyItemId: item.emby_item_id || undefined,
                               tmdbId: item.tmdb_id || undefined,
                               mediaType: item.media_type,
                               title: item.title,
@@ -635,6 +829,7 @@ export function EmbyLibraryView({
                             e.stopPropagation();
                             onPlayMedia({
                               cloudId: item.id.startsWith('cs_cloud_') ? item.id : undefined,
+                              embyItemId: item.emby_item_id || undefined,
                               tmdbId: item.tmdb_id || undefined,
                               mediaType: item.media_type,
                               title: item.title,
@@ -817,6 +1012,7 @@ export function EmbyLibraryView({
                                 e.stopPropagation();
                                 onPlayMedia({
                                   cloudId: item.id.startsWith('cs_cloud_') ? item.id : undefined,
+                                  embyItemId: item.emby_item_id || undefined,
                                   tmdbId: item.tmdb_id || undefined,
                                   mediaType: item.media_type,
                                   title: item.title,

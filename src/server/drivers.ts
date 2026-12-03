@@ -5744,6 +5744,181 @@ export async function fetchEmbyLibraryReal(params: {
   }
 }
 
+export interface EmbyPlayableEpisodeSource {
+  embyId: string;
+  name: string;
+  overview: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  path: string;
+  mediaSources: Array<{
+    path: string;
+    name: string;
+    sizeBytes: number;
+  }>;
+}
+
+/**
+ * Queries Emby Server directly for a Movie or Series' playable MediaSources/Episodes.
+ * Used as a fallback in Proxy / Emby STRM mode when local STRM directory scanning cannot
+ * locate the `.strm` files directly (e.g., Emby mounted on another host or custom folder layout).
+ */
+export async function fetchEmbyItemPlayableSourcesReal(params: {
+  embyUrl: string;
+  apiKey: string;
+  embyItemId: string;
+  mediaType: 'movie' | 'tv';
+}): Promise<{ ok: boolean; episodes: EmbyPlayableEpisodeSource[]; error?: string }> {
+  const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
+  const key = (params.apiKey || '').trim();
+  const itemId = (params.embyItemId || '').trim();
+  if (!base || !key || !itemId) {
+    return { ok: false, episodes: [], error: '缺少 Emby 配置或媒体项 ID' };
+  }
+  const chk = validateServiceUrl(base, { allowLan: true });
+  if (!chk.ok) return { ok: false, episodes: [], error: `Emby 地址无效：${chk.reason}` };
+
+  try {
+    const uid = await getEmbyAdminUid(base, key);
+    if (!uid) {
+      return { ok: false, episodes: [], error: '无法获取 Emby 管理员用户' };
+    }
+
+    type RawMediaSource = { Path?: string; Name?: string; Size?: number };
+    type RawEmbyItem = {
+      Id?: string;
+      Name?: string;
+      Overview?: string;
+      Path?: string;
+      LocationType?: string;
+      ParentIndexNumber?: number;
+      IndexNumber?: number;
+      MediaSources?: RawMediaSource[];
+    };
+
+    const normalizeSources = (item: RawEmbyItem): Array<{ path: string; name: string; sizeBytes: number }> => {
+      const list: Array<{ path: string; name: string; sizeBytes: number }> = [];
+      for (const ms of item.MediaSources || []) {
+        const p = String(ms.Path || '').trim();
+        if (!p) continue;
+        list.push({
+          path: p,
+          name: String(ms.Name || '').trim(),
+          sizeBytes: typeof ms.Size === 'number' && Number.isFinite(ms.Size) ? ms.Size : 0,
+        });
+      }
+      if (list.length === 0 && item.Path) {
+        list.push({ path: String(item.Path).trim(), name: String(item.Name || '').trim(), sizeBytes: 0 });
+      }
+      return list;
+    };
+
+    if (params.mediaType === 'tv') {
+      const qs = new URLSearchParams({
+        UserId: uid,
+        api_key: key,
+        Fields: 'Path,MediaSources,Overview',
+        IsMissing: 'false',
+        IsVirtualUnaired: 'false',
+      });
+      const res = await fetch(`${base}/emby/Shows/${encodeURIComponent(itemId)}/Episodes?${qs.toString()}`, {
+        headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) {
+        return { ok: false, episodes: [], error: `Emby Episodes API HTTP ${res.status}` };
+      }
+      const json = (await res.json()) as { Items?: RawEmbyItem[] };
+      const out: EmbyPlayableEpisodeSource[] = [];
+      for (let i = 0; i < (json.Items || []).length; i += 1) {
+        const ep = json.Items![i];
+        if (String(ep.LocationType || '').toLowerCase() === 'virtual') continue;
+        const seasonNumber =
+          typeof ep.ParentIndexNumber === 'number' && Number.isFinite(ep.ParentIndexNumber)
+            ? ep.ParentIndexNumber
+            : 1;
+        const episodeNumber =
+          typeof ep.IndexNumber === 'number' && Number.isFinite(ep.IndexNumber)
+            ? ep.IndexNumber
+            : i + 1;
+        const mediaSources = normalizeSources(ep);
+        if (mediaSources.length === 0 && !ep.Path) continue;
+        out.push({
+          embyId: String(ep.Id || `${itemId}_s${seasonNumber}e${episodeNumber}`),
+          name: String(ep.Name || `第 ${episodeNumber} 集`),
+          overview: String(ep.Overview || ''),
+          seasonNumber,
+          episodeNumber,
+          path: String(ep.Path || ''),
+          mediaSources,
+        });
+      }
+      return { ok: true, episodes: out };
+    }
+
+    // Movie (or single playable item)
+    const qs = new URLSearchParams({
+      api_key: key,
+      Fields: 'Path,MediaSources,Overview',
+    });
+    const res = await fetch(
+      `${base}/emby/Users/${encodeURIComponent(uid)}/Items/${encodeURIComponent(itemId)}?${qs.toString()}`,
+      {
+        headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, episodes: [], error: `Emby Item API HTTP ${res.status}` };
+    }
+    const item = (await res.json()) as RawEmbyItem;
+    let mediaSources = normalizeSources(item);
+
+    // Some Emby setups only expose expanded .strm URLs on PlaybackInfo
+    const hasInlineUrl = mediaSources.some((s) => /^https?:\/\//i.test(s.path));
+    if (!hasInlineUrl) {
+      try {
+        const pbRes = await fetch(
+          `${base}/emby/Items/${encodeURIComponent(itemId)}/PlaybackInfo?UserId=${encodeURIComponent(uid)}&api_key=${encodeURIComponent(key)}`,
+          {
+            headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+            signal: AbortSignal.timeout(10000),
+          }
+        );
+        if (pbRes.ok) {
+          const pbJson = (await pbRes.json()) as { MediaSources?: RawMediaSource[] };
+          const pbSources = normalizeSources({ MediaSources: pbJson.MediaSources });
+          if (pbSources.length > 0) {
+            mediaSources = [...pbSources, ...mediaSources];
+          }
+        }
+      } catch {
+        // fallback to item.MediaSources
+      }
+    }
+
+    if (mediaSources.length === 0 && !item.Path) {
+      return { ok: true, episodes: [] };
+    }
+    return {
+      ok: true,
+      episodes: [
+        {
+          embyId: String(item.Id || itemId),
+          name: String(item.Name || '正片'),
+          overview: String(item.Overview || ''),
+          seasonNumber: 1,
+          episodeNumber: 1,
+          path: String(item.Path || ''),
+          mediaSources,
+        },
+      ],
+    };
+  } catch (err) {
+    return { ok: false, episodes: [], error: (err as Error).message };
+  }
+}
+
 const embyAuthBackoff = {
   keySig: '',
   until: 0,

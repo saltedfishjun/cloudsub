@@ -6,8 +6,12 @@ import type {
   AuditFinding,
   CategoryDirConfig,
   CloudDirItem,
+  CloudEnrichJobState,
   CloudKind,
+  CloudLibraryViewSummary,
   CloudMediaTitle,
+  CloudScanExtraRoot,
+  CloudScanReport,
   DiagnosticCheckItem,
   DiscoveredSeriesCandidate,
   EmbyServerMode,
@@ -45,8 +49,11 @@ import { CloudSubDatabase } from './db.ts';
 import {
   computeStandaloneSessionId,
   enrichCloudTitlesMetadataReal,
+  enrichSingleCloudTitleReal,
+  needsCloudTitleEnrichment,
   pruneStandaloneRuntimeCaches,
   scan115CloudLibraryReal,
+  toCloudLibraryViewSummaries,
   toSafeStandaloneSessions,
   upsertCloudLibraryEntry,
   type StandaloneSessionRecord,
@@ -60,6 +67,7 @@ import {
   clean115ExpiredStagingReal,
   delete115Real,
   detectTmdbCrossFormatConflictReal,
+  fetchEmbyItemPlayableSourcesReal,
   fetchEmbyLibraryReal,
   fetchTmdbDetail,
   get115QueueStats,
@@ -118,6 +126,7 @@ import {
   findLocalPickCodeForShowEpisode,
   listLocalStrmEpisodesForMedia,
   pruneExpiredStreamCaches,
+  resolvePickCodeFromEmbyMediaPath,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
   writeStrmFile,
@@ -217,6 +226,9 @@ export interface InternalConfig {
   job_strm_sync_hours: number;
   job_cloud_scan_hours: number;
   cloud_auto_enrich: boolean;
+  cloud_scan_extra_roots: CloudScanExtraRoot[];
+  cloud_scan_exclude_dirs: string;
+  cloud_scan_read_nfo: boolean;
   job_daily_at: string;
   daily_report_last_date: string;
   job_ai_review_min: number;
@@ -351,6 +363,25 @@ export class CloudSubStore {
   private standaloneWatchStatesCache: Record<string, StandaloneWatchState> | null = null;
   private standaloneSessionsCache: StandaloneSessionRecord[] | null = null;
   private standaloneLastScanAt = 0;
+  private standaloneLastScanReport: CloudScanReport | null = null;
+  private standaloneScanReportLoaded = false;
+  private cloudEnrichJob: CloudEnrichJobState = {
+    running: false,
+    paused: false,
+    forceAll: false,
+    total: 0,
+    processed: 0,
+    enriched: 0,
+    failed: 0,
+    skipped: 0,
+    currentTitle: '',
+    startedAt: 0,
+    finishedAt: 0,
+    lastSummary: '',
+  };
+  private cloudEnrichQueueIds: string[] = [];
+  private cloudEnrichPauseRequested = false;
+  private cloudEnrichLoopPromise: Promise<void> | null = null;
 
   constructor() {
     const t = nowSec();
@@ -460,6 +491,9 @@ export class CloudSubStore {
       job_strm_sync_hours: 6,
       job_cloud_scan_hours: 6,
       cloud_auto_enrich: true,
+      cloud_scan_extra_roots: [],
+      cloud_scan_exclude_dirs: '',
+      cloud_scan_read_nfo: false,
       job_daily_at: '09:00',
       daily_report_last_date: '',
       job_ai_review_min: 180,
@@ -1477,9 +1511,17 @@ export class CloudSubStore {
     if (this.db.hasInitialized()) {
       const snap = this.db.loadSnapshot();
       if (snap.cfg) {
+        const rawSnapCfg = snap.cfg as Partial<InternalConfig>;
+        const rawModeStr = String((snap.cfg as Record<string, unknown>).emby_server_mode || '');
+        const migratedFromLegacyStandalone = rawModeStr === 'standalone';
+        const normalizedMode: EmbyServerMode =
+          rawModeStr === 'pure_standalone' || migratedFromLegacyStandalone
+            ? 'pure_standalone'
+            : 'proxy';
         this.cfg = {
           ...this.cfg,
           ...(snap.cfg as Partial<InternalConfig>),
+          emby_server_mode: normalizedMode,
           category_dirs: {
             ...this.cfg.category_dirs,
             ...(((snap.cfg as Partial<InternalConfig>).category_dirs || {}) as CategoryDirConfig),
@@ -1487,7 +1529,34 @@ export class CloudSubStore {
           instant_virtual_libs: normalizeVirtualViewKeys(
             (snap.cfg as Partial<InternalConfig>).instant_virtual_libs
           ),
+          cloud_scan_extra_roots: Array.isArray(rawSnapCfg.cloud_scan_extra_roots)
+            ? rawSnapCfg.cloud_scan_extra_roots
+                .filter((r) => r && typeof r.cid === 'string' && r.cid.trim())
+                .map((r) => ({
+                  cid: r.cid.trim(),
+                  name: String(r.name || r.cid).trim().slice(0, 80),
+                  category:
+                    r.category === '电影' ||
+                    r.category === '剧集' ||
+                    r.category === '动漫' ||
+                    r.category === '纪录片'
+                      ? r.category
+                      : undefined,
+                }))
+            : [],
+          cloud_scan_exclude_dirs:
+            typeof rawSnapCfg.cloud_scan_exclude_dirs === 'string'
+              ? rawSnapCfg.cloud_scan_exclude_dirs.trim()
+              : '',
+          cloud_scan_read_nfo: Boolean(rawSnapCfg.cloud_scan_read_nfo),
         };
+        if (migratedFromLegacyStandalone) {
+          this.addLog(
+            'INFO',
+            '模式迁移',
+            '检测到旧版「独立内置 Emby」配置，已自动平滑迁移为「纯独立模式（兼容三方 Emby 客户端）」'
+          );
+        }
       }
       this.syncTmdbNetworkConfig();
       if (snap.secrets) {
@@ -1525,15 +1594,19 @@ export class CloudSubStore {
         strmJob.enabled = Boolean(this.cfg.strm_enable) && this.cfg.emby_server_mode !== 'pure_standalone';
         strmJob.interval_label = `每 ${Math.max(1, this.cfg.job_strm_sync_hours || 6)} 小时`;
       }
-      if (!this.jobs.some((j) => j.key === 'cloud_scan')) {
+      const existingCloudScanJob = this.jobs.find((j) => j.key === 'cloud_scan');
+      if (existingCloudScanJob) {
+        existingCloudScanJob.enabled = this.cfg.emby_server_mode === 'pure_standalone';
+        existingCloudScanJob.interval_label = `每 ${Math.max(1, this.cfg.job_cloud_scan_hours || 6)} 小时`;
+      } else {
         this.jobs.push({
           key: 'cloud_scan',
           name: '115 云端片库巡检与补刮',
           interval_label: `每 ${Math.max(1, this.cfg.job_cloud_scan_hours || 6)} 小时`,
-          enabled: this.cfg.emby_server_mode === 'standalone' || this.cfg.emby_server_mode === 'pure_standalone',
+          enabled: this.cfg.emby_server_mode === 'pure_standalone',
           last_run_at: 0,
           last_status: 'ok',
-          last_summary: '独立/纯独立模式下自动巡检 115 片库索引并低频补刮老片海报与背景图',
+          last_summary: '纯独立模式下自动巡检 115 片库索引并后台分批补刮海报与简介',
         });
       }
       if (!this.jobs.some((j) => j.key === 'instant_cleanup')) {
@@ -1801,6 +1874,7 @@ export class CloudSubStore {
       tmdb_proxy: maskProxyUrlForDisplay(this.cfg.tmdb_proxy || ''),
       instant_virtual_libs: normalizeVirtualViewKeys(this.cfg.instant_virtual_libs),
       category_dirs: { ...this.cfg.category_dirs },
+      cloud_scan_extra_roots: (this.cfg.cloud_scan_extra_roots || []).map((r) => ({ ...r })),
       has_115cookie: Boolean(this.secrets.cookie115),
       p115_login_app: this.cfg.p115_login_app,
       p115_uid_masked: this.cfg.p115_uid_masked,
@@ -1940,41 +2014,182 @@ export class CloudSubStore {
   findLocalStrmPlaybackForMedia(params: {
     tmdbId?: number;
     title?: string;
+    aliases?: string[];
     year?: string;
     mediaType?: 'movie' | 'tv' | '';
+    libraryPath?: string;
   }): { found: boolean; episodes: LocalStrmPlayEpisode[]; folderPath: string } {
     const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
     const res = listLocalStrmEpisodesForMedia({
       strmRoot: this.cfg.strm_dir,
       tmdbId: params.tmdbId,
       title: params.title,
+      aliases: params.aliases,
       year: params.year,
       mediaType: params.mediaType,
+      libraryPath: params.libraryPath,
       skipTopDirs: [tempSub, '_temp', 'cloudsub_temp'],
     });
     if (res.found) {
-      const expiresAt = Date.now() + 12 * 3600 * 1000;
-      for (const ep of res.episodes) {
-        this.authorizedStrmPickCodes.set(ep.pickCode, {
+      this.registerAuthorizedStrmEpisodes(res.episodes);
+    }
+    return res;
+  }
+
+  private registerAuthorizedStrmEpisodes(episodes: LocalStrmPlayEpisode[]): void {
+    const expiresAt = Date.now() + 12 * 3600 * 1000;
+    for (const ep of episodes) {
+      this.authorizedStrmPickCodes.set(ep.pickCode, {
+        expiresAt,
+        fileName: ep.fileName,
+        itemId: ep.id,
+      });
+      for (const ver of ep.versions) {
+        this.authorizedStrmPickCodes.set(ver.pickCode, {
           expiresAt,
-          fileName: ep.fileName,
+          fileName: ver.fileName,
           itemId: ep.id,
         });
-        for (const ver of ep.versions) {
-          this.authorizedStrmPickCodes.set(ver.pickCode, {
-            expiresAt,
-            fileName: ver.fileName,
-            itemId: ep.id,
+      }
+    }
+    while (this.authorizedStrmPickCodes.size > 2000) {
+      const oldest = this.authorizedStrmPickCodes.keys().next().value;
+      if (!oldest) break;
+      this.authorizedStrmPickCodes.delete(oldest);
+    }
+  }
+
+  /**
+   * Queries Emby Server directly for a Movie or Series' MediaSources/Episodes,
+   * extracts 115 pickCodes from inline `.strm` URLs or local `.strm`/manifest paths,
+   * and registers them in the playback allowlist.
+   */
+  async findEmbyStrmPlaybackForMedia(params: {
+    embyItemId: string;
+    mediaType: 'movie' | 'tv';
+    title?: string;
+  }): Promise<{
+    found: boolean;
+    episodes: Array<LocalStrmPlayEpisode & { overview?: string }>;
+  }> {
+    const embyItemId = String(params.embyItemId || '').trim();
+    if (!embyItemId || !this.cfg.emby_url.trim() || !this.secrets.emby_api_key.trim()) {
+      return { found: false, episodes: [] };
+    }
+    const embyRes = await fetchEmbyItemPlayableSourcesReal({
+      embyUrl: this.cfg.emby_url,
+      apiKey: this.secrets.emby_api_key,
+      embyItemId,
+      mediaType: params.mediaType,
+    });
+    if (!embyRes.ok || embyRes.episodes.length === 0) {
+      return { found: false, episodes: [] };
+    }
+
+    const detectQuality = (label: string): string => {
+      const n = label.toLowerCase();
+      const is4k = /2160p|4k|uhd/.test(n);
+      const isDv = /\bdv\b|dovi|dolby[\s._-]*vision|杜比视界/.test(n);
+      const isHdr = /hdr10|hdr/.test(n);
+      const isRemux = /remux/.test(n);
+      if (is4k && isDv) return '4K 杜比视界';
+      if (is4k && isRemux) return '4K REMUX';
+      if (is4k && isHdr) return '4K HDR';
+      if (is4k) return '4K';
+      if (/1080p|1080i|fhd/.test(n)) return isRemux ? '1080P REMUX' : '1080P';
+      if (/720p/.test(n)) return '720P';
+      return '原画';
+    };
+
+    const grouped = new Map<
+      string,
+      {
+        embyId: string;
+        seasonNumber: number;
+        episodeNumber: number;
+        title: string;
+        overview: string;
+        versions: Array<{
+          pickCode: string;
+          fileName: string;
+          quality: string;
+          sizeBytes: number;
+        }>;
+      }
+    >();
+
+    for (const ep of embyRes.episodes) {
+      const candidateSources = [
+        ...ep.mediaSources,
+        ...(ep.path ? [{ path: ep.path, name: ep.name, sizeBytes: 0 }] : []),
+      ];
+      const key =
+        params.mediaType === 'movie'
+          ? 'MOVIE'
+          : `S${String(ep.seasonNumber).padStart(2, '0')}E${String(ep.episodeNumber).padStart(3, '0')}`;
+
+      for (const src of candidateSources) {
+        const resolved = resolvePickCodeFromEmbyMediaPath({
+          mediaPath: src.path,
+          strmRoot: this.cfg.strm_dir,
+        });
+        if (!resolved?.pickCode) continue;
+        const baseName = src.name || path.posix.basename(src.path.replace(/\\/g, '/')) || ep.name;
+        const cleanFileName = baseName.replace(/\.strm$/i, '');
+        let bucket = grouped.get(key);
+        if (!bucket) {
+          bucket = {
+            embyId: ep.embyId,
+            seasonNumber: ep.seasonNumber,
+            episodeNumber: ep.episodeNumber,
+            title:
+              params.mediaType === 'movie'
+                ? params.title || ep.name || '正片'
+                : ep.name || `第 ${ep.episodeNumber} 集`,
+            overview: ep.overview || '',
+            versions: [],
+          };
+          grouped.set(key, bucket);
+        }
+        if (!bucket.versions.some((v) => v.pickCode === resolved.pickCode)) {
+          bucket.versions.push({
+            pickCode: resolved.pickCode,
+            fileName: cleanFileName,
+            quality: detectQuality(`${cleanFileName} ${src.path}`),
+            sizeBytes: src.sizeBytes || 0,
           });
         }
       }
-      while (this.authorizedStrmPickCodes.size > 2000) {
-        const oldest = this.authorizedStrmPickCodes.keys().next().value;
-        if (!oldest) break;
-        this.authorizedStrmPickCodes.delete(oldest);
-      }
     }
-    return res;
+
+    const episodes: Array<LocalStrmPlayEpisode & { overview?: string }> = [];
+    for (const bucket of grouped.values()) {
+      if (bucket.versions.length === 0) continue;
+      const primary = bucket.versions[0];
+      episodes.push({
+        id: `cs_strm_${primary.pickCode}`,
+        pickCode: primary.pickCode,
+        seasonNumber: bucket.seasonNumber,
+        episodeNumber: bucket.episodeNumber,
+        title: bucket.title,
+        overview: bucket.overview || undefined,
+        fileName: primary.fileName,
+        quality: primary.quality,
+        sizeBytes: primary.sizeBytes,
+        versions: bucket.versions,
+      });
+    }
+
+    episodes.sort((a, b) =>
+      a.seasonNumber !== b.seasonNumber
+        ? a.seasonNumber - b.seasonNumber
+        : a.episodeNumber - b.episodeNumber
+    );
+
+    if (episodes.length > 0) {
+      this.registerAuthorizedStrmEpisodes(episodes);
+    }
+    return { found: episodes.length > 0, episodes };
   }
 
   /**
@@ -2143,6 +2358,241 @@ export class CloudSubStore {
     return { items: this.library.length, files, reopened: reopenedCount, msg };
   }
 
+  getStandaloneLastScanReport(): CloudScanReport | null {
+    if (!this.standaloneScanReportLoaded) {
+      this.standaloneScanReportLoaded = true;
+      const saved = this.db.getKv<CloudScanReport>('standalone_cloud_scan_report');
+      if (saved && typeof saved === 'object') {
+        this.standaloneLastScanReport = saved;
+      }
+    }
+    return this.standaloneLastScanReport;
+  }
+
+  getCloudEnrichJobState(): CloudEnrichJobState {
+    return { ...this.cloudEnrichJob };
+  }
+
+  /**
+   * Starts (or restarts) the non-blocking background full-library metadata enrichment queue.
+   * Processes titles sequentially with gentle throttling, persisting batches of 5 to SQLite
+   * and syncing the Media Library poster wall as each batch completes.
+   */
+  startCloudEnrichBackground(opts?: {
+    forceAll?: boolean;
+    delayMs?: number;
+    enrichFn?: typeof enrichSingleCloudTitleReal;
+  }): CloudEnrichJobState {
+    const forceAll = Boolean(opts?.forceAll);
+    if (this.cloudEnrichJob.running && !this.cloudEnrichJob.paused) {
+      return this.getCloudEnrichJobState();
+    }
+    const titles = this.getStandaloneCloudTitles();
+    if (titles.length === 0) {
+      this.cloudEnrichJob = {
+        ...this.cloudEnrichJob,
+        running: false,
+        paused: false,
+        forceAll,
+        total: 0,
+        processed: 0,
+        enriched: 0,
+        failed: 0,
+        skipped: 0,
+        currentTitle: '',
+        finishedAt: nowSec(),
+        lastSummary: '当前 115 云端片库为空，请先扫描云端片库',
+      };
+      return this.getCloudEnrichJobState();
+    }
+
+    const hasTmdb = Boolean(this.secrets.tmdb_api_key.trim());
+    const targetIds: string[] = [];
+    for (const t of titles) {
+      if (needsCloudTitleEnrichment(t, hasTmdb, forceAll)) {
+        targetIds.push(t.id);
+      }
+    }
+
+    if (targetIds.length === 0) {
+      this.cloudEnrichQueueIds = [];
+      this.cloudEnrichJob = {
+        running: false,
+        paused: false,
+        forceAll,
+        total: 0,
+        processed: 0,
+        enriched: 0,
+        failed: 0,
+        skipped: titles.length,
+        currentTitle: '',
+        startedAt: nowSec(),
+        finishedAt: nowSec(),
+        lastSummary: '云端片库海报、背景图与简介均已完整，无需补刮',
+      };
+      return this.getCloudEnrichJobState();
+    }
+
+    this.cloudEnrichQueueIds = targetIds;
+    this.cloudEnrichPauseRequested = false;
+    this.cloudEnrichJob = {
+      running: true,
+      paused: false,
+      forceAll,
+      total: targetIds.length,
+      processed: 0,
+      enriched: 0,
+      failed: 0,
+      skipped: Math.max(0, titles.length - targetIds.length),
+      currentTitle: '',
+      startedAt: nowSec(),
+      finishedAt: 0,
+      lastSummary: `已启动后台全量补刮，待处理 ${targetIds.length} 部影视`,
+    };
+    this.addLog(
+      'INFO',
+      '独立Emby',
+      `启动后台分批补刮队列：共 ${targetIds.length} 部待补全（${forceAll ? '全量重刮' : '仅缺项补刮'}）`
+    );
+    this.runCloudEnrichLoop(opts?.delayMs ?? 380, opts?.enrichFn);
+    return this.getCloudEnrichJobState();
+  }
+
+  pauseCloudEnrichBackground(): CloudEnrichJobState {
+    if (!this.cloudEnrichJob.running) {
+      return this.getCloudEnrichJobState();
+    }
+    this.cloudEnrichPauseRequested = true;
+    this.cloudEnrichJob = {
+      ...this.cloudEnrichJob,
+      paused: true,
+      running: false,
+      lastSummary: `已暂停后台补刮（已完成 ${this.cloudEnrichJob.processed}/${this.cloudEnrichJob.total}，成功 ${this.cloudEnrichJob.enriched} 部）`,
+    };
+    this.addLog('INFO', '独立Emby', this.cloudEnrichJob.lastSummary);
+    return this.getCloudEnrichJobState();
+  }
+
+  resumeCloudEnrichBackground(opts?: {
+    delayMs?: number;
+    enrichFn?: typeof enrichSingleCloudTitleReal;
+  }): CloudEnrichJobState {
+    if (this.cloudEnrichJob.running) {
+      return this.getCloudEnrichJobState();
+    }
+    if (!this.cloudEnrichJob.paused || this.cloudEnrichQueueIds.length === 0) {
+      return this.startCloudEnrichBackground({
+        forceAll: this.cloudEnrichJob.forceAll,
+        delayMs: opts?.delayMs,
+        enrichFn: opts?.enrichFn,
+      });
+    }
+    this.cloudEnrichPauseRequested = false;
+    this.cloudEnrichJob = {
+      ...this.cloudEnrichJob,
+      running: true,
+      paused: false,
+      lastSummary: `已恢复后台补刮，剩余 ${this.cloudEnrichQueueIds.length} 部`,
+    };
+    this.addLog('INFO', '独立Emby', this.cloudEnrichJob.lastSummary);
+    this.runCloudEnrichLoop(opts?.delayMs ?? 380, opts?.enrichFn);
+    return this.getCloudEnrichJobState();
+  }
+
+  private runCloudEnrichLoop(delayMs: number, enrichFn?: typeof enrichSingleCloudTitleReal): void {
+    if (this.cloudEnrichLoopPromise) return;
+    const worker = enrichFn || enrichSingleCloudTitleReal;
+    const run = async () => {
+      let dirtyCount = 0;
+      const flushBatch = () => {
+        if (dirtyCount <= 0) return;
+        const latest = this.getStandaloneCloudTitles();
+        this.saveStandaloneCloudTitles(latest);
+        if (this.cfg.emby_server_mode === 'pure_standalone') {
+          this.syncCloudLibraryAsTruthSource();
+        }
+        dirtyCount = 0;
+      };
+
+      try {
+        while (this.cloudEnrichQueueIds.length > 0) {
+          if (this.cloudEnrichPauseRequested) {
+            flushBatch();
+            this.cloudEnrichJob = {
+              ...this.cloudEnrichJob,
+              running: false,
+              paused: true,
+              currentTitle: '',
+              lastSummary: `已暂停后台补刮（已完成 ${this.cloudEnrichJob.processed}/${this.cloudEnrichJob.total}，成功 ${this.cloudEnrichJob.enriched} 部）`,
+            };
+            return;
+          }
+
+          const targetId = this.cloudEnrichQueueIds.shift()!;
+          const titles = this.getStandaloneCloudTitles();
+          const idx = titles.findIndex((item) => item.id === targetId);
+          if (idx < 0) {
+            this.cloudEnrichJob.processed += 1;
+            continue;
+          }
+
+          const target = titles[idx];
+          this.cloudEnrichJob.currentTitle = target.title;
+
+          try {
+            const res = await worker(target, {
+              tmdbBase: this.cfg.tmdb_base,
+              tmdbApiKey: this.secrets.tmdb_api_key,
+              force: this.cloudEnrichJob.forceAll,
+            });
+            // Re-read in case scan/archive touched array while awaiting network
+            const currentTitles = this.getStandaloneCloudTitles();
+            const curIdx = currentTitles.findIndex((item) => item.id === targetId);
+            if (curIdx >= 0) {
+              currentTitles[curIdx] = res.title;
+              this.standaloneCloudTitlesCache = currentTitles;
+              dirtyCount += 1;
+            }
+            if (res.updated) {
+              this.cloudEnrichJob.enriched += 1;
+            } else if (res.failed) {
+              this.cloudEnrichJob.failed += 1;
+            }
+          } catch {
+            this.cloudEnrichJob.failed += 1;
+          }
+
+          this.cloudEnrichJob.processed += 1;
+          this.cloudEnrichJob.lastSummary = `后台补刮进行中：${this.cloudEnrichJob.processed}/${this.cloudEnrichJob.total}（成功 ${this.cloudEnrichJob.enriched}，失败 ${this.cloudEnrichJob.failed}）`;
+
+          if (dirtyCount >= 5) {
+            flushBatch();
+          }
+
+          if (this.cloudEnrichQueueIds.length > 0 && delayMs > 0 && !this.cloudEnrichPauseRequested) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+        }
+
+        flushBatch();
+        const summary = `后台全量补刮完成：共处理 ${this.cloudEnrichJob.processed} 部，成功补全 ${this.cloudEnrichJob.enriched} 部${this.cloudEnrichJob.failed > 0 ? `，未命中 ${this.cloudEnrichJob.failed} 部` : ''}`;
+        this.cloudEnrichJob = {
+          ...this.cloudEnrichJob,
+          running: false,
+          paused: false,
+          currentTitle: '',
+          finishedAt: nowSec(),
+          lastSummary: summary,
+        };
+        this.addLog('INFO', '独立Emby', summary);
+        this.persist();
+      } finally {
+        this.cloudEnrichLoopPromise = null;
+      }
+    };
+    this.cloudEnrichLoopPromise = run();
+  }
+
   async enrichStandaloneCloudTitles(limit = 10): Promise<{
     ok: boolean;
     attempted: number;
@@ -2183,6 +2633,9 @@ export class CloudSubStore {
     sessionCount: number;
     watchStateCount: number;
     lastScanAt: number;
+    scanReport: CloudScanReport | null;
+    enrichJob: CloudEnrichJobState;
+    dynamicViews: CloudLibraryViewSummary[];
   } {
     const titles = this.getStandaloneCloudTitles();
     const now = Date.now();
@@ -2197,6 +2650,9 @@ export class CloudSubStore {
       sessionCount: sessions.length,
       watchStateCount: Object.keys(watchStates).length,
       lastScanAt: this.standaloneLastScanAt,
+      scanReport: this.getStandaloneLastScanReport(),
+      enrichJob: this.getCloudEnrichJobState(),
+      dynamicViews: toCloudLibraryViewSummaries(titles),
     };
   }
 
@@ -2231,11 +2687,14 @@ export class CloudSubStore {
     }
   }
 
-  async scanStandaloneCloudLibrary(): Promise<{
+  async scanStandaloneCloudLibrary(opts?: { autoStartEnrich?: boolean }): Promise<{
     ok: boolean;
     titleCount: number;
     episodeCount: number;
     totalFiles: number;
+    report?: CloudScanReport;
+    dynamicViews?: CloudLibraryViewSummary[];
+    enrichJob?: CloudEnrichJobState;
     msg: string;
   }> {
     if (!this.secrets.cookie115.trim()) {
@@ -2249,14 +2708,20 @@ export class CloudSubStore {
     }
     const rootCid = (this.cfg.library_root_cid || '0').trim() || '0';
     const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
+    const customSkips = (this.cfg.cloud_scan_exclude_dirs || '')
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const res = await scan115CloudLibraryReal({
       cookie115: this.secrets.cookie115,
       rootCid,
+      extraRoots: this.cfg.cloud_scan_extra_roots || [],
       categoryDirs: this.cfg.category_dirs,
       subs: this.subs,
       rankings: this.rankings,
       existingTitles: this.getStandaloneCloudTitles(),
-      skipDirs: [tempSub, '_temp', 'cloudsub_temp'],
+      skipDirs: Array.from(new Set([tempSub, '_temp', 'cloudsub_temp', ...customSkips])),
+      readNfo: Boolean(this.cfg.cloud_scan_read_nfo),
     });
     if (!res.ok) {
       this.addLog('WARN', '独立Emby', `115 云端片库扫描失败：${res.msg || '未知错误'}`);
@@ -2265,25 +2730,47 @@ export class CloudSubStore {
         titleCount: this.getStandaloneCloudTitles().length,
         episodeCount: 0,
         totalFiles: 0,
+        report: res.report,
         msg: res.msg || '扫描失败',
       };
     }
     this.saveStandaloneCloudTitles(res.titles);
     this.standaloneLastScanAt = nowSec();
+    this.standaloneLastScanReport = res.report;
+    this.standaloneScanReportLoaded = true;
     this.db.setKv('standalone_cloud_last_scan_at', this.standaloneLastScanAt);
+    this.db.setKv('standalone_cloud_scan_report', res.report);
     if (this.cfg.emby_server_mode === 'pure_standalone') {
       this.syncCloudLibraryAsTruthSource();
     }
     let episodeCount = 0;
     for (const t of res.titles) episodeCount += t.episodes.length;
-    const msg = `115 云端片库索引完成：共收录 ${res.titles.length} 部影视（${episodeCount} 个视频文件，免 STRM 直连播放）`;
-    this.addLog('INFO', '独立Emby', msg);
+    const dynamicViews = toCloudLibraryViewSummaries(res.titles);
+    const shouldAutoEnrich =
+      opts?.autoStartEnrich !== undefined ? opts.autoStartEnrich : Boolean(this.cfg.cloud_auto_enrich);
+    let enrichJob = this.getCloudEnrichJobState();
+    if (shouldAutoEnrich && res.titles.length > 0) {
+      enrichJob = this.startCloudEnrichBackground({ forceAll: false });
+    }
+    const failNote =
+      res.report.failedDirs.length > 0
+        ? `（注意：${res.report.failedDirs.length} 个目录因限流/超时未能读取，可在诊断报告中查看）`
+        : '';
+    const enrichNote =
+      enrichJob.running && enrichJob.total > 0
+        ? `；已自动启动后台补刮（待补 ${enrichJob.total} 部）`
+        : '';
+    const msg = `115 云端片库索引完成：扫描 ${res.report.scannedRoots} 个根目录 / ${res.report.scannedDirs} 个文件夹，共收录 ${res.titles.length} 部影视（${episodeCount} 个视频，划分 ${dynamicViews.length} 个子分区库）${failNote}${enrichNote}`;
+    this.addLog(res.report.failedDirs.length > 0 ? 'WARN' : 'INFO', '独立Emby', msg);
     this.persist();
     return {
       ok: true,
       titleCount: res.titles.length,
       episodeCount,
       totalFiles: res.totalFiles,
+      report: res.report,
+      dynamicViews,
+      enrichJob,
       msg,
     };
   }
@@ -6983,6 +7470,7 @@ export class CloudSubStore {
         'strm_prune_orphans',
         'strm_sync_subtitles',
         'cloud_auto_enrich',
+        'cloud_scan_read_nfo',
         'upgrade_delete_old',
         'checkin_115_enable',
         'jobs_enable',
@@ -6998,6 +7486,22 @@ export class CloudSubStore {
       if (Array.isArray(incomingCfg.instant_virtual_libs)) {
         this.cfg.instant_virtual_libs = normalizeVirtualViewKeys(incomingCfg.instant_virtual_libs);
       }
+      if (Array.isArray(incomingCfg.cloud_scan_extra_roots)) {
+        this.cfg.cloud_scan_extra_roots = incomingCfg.cloud_scan_extra_roots
+          .filter((r) => r && typeof r.cid === 'string' && r.cid.trim())
+          .slice(0, 20)
+          .map((r) => ({
+            cid: r.cid.trim(),
+            name: String(r.name || r.cid).trim().slice(0, 80),
+            category:
+              r.category === '电影' ||
+              r.category === '剧集' ||
+              r.category === '动漫' ||
+              r.category === '纪录片'
+                ? r.category
+                : undefined,
+          }));
+      }
       if (
         incomingCfg.instant_virtual_source === 'douban' ||
         incomingCfg.instant_virtual_source === 'hybrid' ||
@@ -7005,12 +7509,9 @@ export class CloudSubStore {
       ) {
         this.cfg.instant_virtual_source = incomingCfg.instant_virtual_source;
       }
-      if (
-        incomingCfg.emby_server_mode === 'proxy' ||
-        incomingCfg.emby_server_mode === 'standalone' ||
-        incomingCfg.emby_server_mode === 'pure_standalone'
-      ) {
-        this.cfg.emby_server_mode = incomingCfg.emby_server_mode;
+      const rawIncomingMode = String((incomingCfg as { emby_server_mode?: string }).emby_server_mode || '');
+      if (rawIncomingMode === 'proxy' || rawIncomingMode === 'standalone' || rawIncomingMode === 'pure_standalone') {
+        this.cfg.emby_server_mode = rawIncomingMode === 'proxy' ? 'proxy' : 'pure_standalone';
       }
       if (incomingCfg.poster_delivery_mode === 'smart_302' || incomingCfg.poster_delivery_mode === 'proxy_cache') {
         this.cfg.poster_delivery_mode = incomingCfg.poster_delivery_mode;
@@ -7036,6 +7537,7 @@ export class CloudSubStore {
         'pansou_url',
         'exclude_words',
         'noise_words',
+        'cloud_scan_exclude_dirs',
         'llm_base',
         'llm_model',
         'wecom_corpid',

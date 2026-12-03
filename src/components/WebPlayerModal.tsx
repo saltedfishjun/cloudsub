@@ -29,6 +29,7 @@ import type {
 
 export interface WebPlayTarget {
   cloudId?: string;
+  embyItemId?: string;
   tmdbId?: number;
   mediaType: MediaType;
   title: string;
@@ -85,6 +86,9 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
   const [selectedSubtitlePc, setSelectedSubtitlePc] = useState<string>('');
   const [subtitleOffsetSec, setSubtitleOffsetSec] = useState<number>(0);
   const [selectedQualityKey, setSelectedQualityKey] = useState<string>('');
+  const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
+  const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
+  const [useDirectProxy, setUseDirectProxy] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [osdText, setOsdText] = useState<string>('');
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(true);
@@ -197,6 +201,9 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
       if (!pickCode) return;
       setLoadingStream(true);
       setPlayerError('');
+      setUseDirectProxy(false);
+      setHlsLevels([]);
+      setSelectedHlsLevel(-1);
       setStream(null);
       currentItemIdRef.current = itemId;
       pendingSeekRef.current = resumeSec > 10 ? resumeSec : 0;
@@ -346,6 +353,9 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
     setSelectedSubtitlePc('');
     setSubtitleOffsetSec(0);
     setSelectedQualityKey('');
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setUseDirectProxy(false);
     setNextCountdown(null);
     setTrialSeason(1);
     setTrialEpisode(1);
@@ -355,6 +365,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
 
     const qs = new URLSearchParams();
     if (target.cloudId) qs.set('cloud_id', target.cloudId);
+    if (target.embyItemId) qs.set('emby_item_id', target.embyItemId);
     if (target.tmdbId) qs.set('tmdb_id', String(target.tmdbId));
     qs.set('media_type', target.mediaType);
     qs.set('title', target.title);
@@ -392,16 +403,17 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
     };
   }, [target, loadStreamForPickCode, handleTriggerTrialPlay]);
 
-  // Attach hls.js or native HLS whenever stream.hlsUrl changes
+  // Attach hls.js, native HLS, or same-origin direct proxy stream whenever playback source changes
   useEffect(() => {
     const video = videoRef.current;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
-    if (!video || !stream?.hlsUrl) return;
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    if (!video || playerError) return;
 
-    const hlsUrl = stream.hlsUrl;
     const seekOnReady = () => {
       if (video) {
         video.playbackRate = playbackRateRef.current;
@@ -419,6 +431,24 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
       }
     };
 
+    if (useDirectProxy) {
+      if (!stream?.directProxyUrl) return;
+      video.src = stream.directProxyUrl;
+      video.addEventListener('loadedmetadata', seekOnReady, { once: true });
+      video.play().catch(() => {
+        // autoplay may be blocked until user gesture
+      });
+      return () => {
+        video.removeEventListener('loadedmetadata', seekOnReady);
+        video.removeAttribute('src');
+        video.load();
+      };
+    }
+
+    if (!stream?.hlsUrl) return;
+
+    const hlsUrl = stream.hlsUrl;
+
     if (Hls.isSupported()) {
       let networkRetries = 0;
       let mediaRetries = 0;
@@ -432,9 +462,25 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
       hlsRef.current = hls;
       hls.loadSource(hlsUrl);
       hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
         networkRetries = 0;
         mediaRetries = 0;
+        const parsedLevels = (data?.levels || hls.levels || []).map((lvl, idx) => {
+          const h = Number(lvl.height || 0);
+          const label =
+            h >= 2100
+              ? `4K (${h}p)`
+              : h >= 1000
+                ? `${h}p 蓝光`
+                : h > 0
+                  ? `${h}p`
+                  : lvl.bitrate
+                    ? `${Math.round(lvl.bitrate / 1000)} kbps`
+                    : `清晰度 ${idx + 1}`;
+          return { index: idx, label };
+        });
+        setHlsLevels(parsedLevels);
+        setSelectedHlsLevel(-1);
         seekOnReady();
         video.play().catch(() => {
           // autoplay may be blocked until click
@@ -452,8 +498,8 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
               if (!renewed) {
                 setPlayerError(
                   httpCode === 403
-                    ? '115 播放签名已过期且自动续期失败（403），请重试或改用「本地播放器原画」'
-                    : '网页 HLS 播放流加载失败，建议切换清晰度或使用右上角「本地播放器原画」直连播放'
+                    ? '115 播放签名已过期且自动续期失败（403），可尝试「浏览器直连原画试播」或改用「本地播放器原画」'
+                    : '网页 HLS 播放流加载失败，可尝试「浏览器直连原画试播」或使用右上角「本地播放器原画」'
                 );
               }
             });
@@ -464,8 +510,8 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
           if (httpCode === 401 || httpCode === 403 || httpCode === 404 || networkRetries >= MAX_RETRIES) {
             setPlayerError(
               httpCode === 403
-                ? '115 播放签名或凭据校验未通过（403），请重试或使用右上角「本地播放器原画」直连播放'
-                : '网页 HLS 播放流加载失败，建议切换清晰度或使用右上角「本地播放器原画」直连播放'
+                ? '115 播放签名或凭据校验未通过（403），可尝试「浏览器直连原画试播」或使用右上角「本地播放器原画」'
+                : '网页 HLS 播放流加载失败，可尝试「浏览器直连原画试播」或使用右上角「本地播放器原画」'
             );
             hls.destroy();
             hlsRef.current = null;
@@ -475,7 +521,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
           hls.startLoad();
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           if (mediaRetries >= MAX_RETRIES) {
-            setPlayerError('网页视频解码多次失败（可能为特殊杜比/编码格式），建议使用右上角「本地播放器原画」直连播放');
+            setPlayerError('网页视频解码多次失败（可能为特殊杜比/编码格式），建议点击「浏览器直连原画试播」或使用「本地播放器原画」');
             hls.destroy();
             hlsRef.current = null;
             return;
@@ -483,7 +529,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
           mediaRetries += 1;
           hls.recoverMediaError();
         } else {
-          setPlayerError('网页 HLS 流解码中断，建议切换清晰度或使用右上角「本地播放器原画」直连播放');
+          setPlayerError('网页 HLS 流解码中断，建议点击「浏览器直连原画试播」或使用右上角「本地播放器原画」');
           hls.destroy();
           hlsRef.current = null;
         }
@@ -495,7 +541,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
         // ignore
       });
     } else {
-      setPlayerError('当前浏览器不支持 HLS 播放，请使用右上角「本地播放器原画」一键唤起播放');
+      setPlayerError('当前浏览器不支持 HLS 播放，可点击「浏览器直连原画试播」或使用右上角「本地播放器原画」');
     }
 
     return () => {
@@ -504,7 +550,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
         hlsRef.current = null;
       }
     };
-  }, [stream?.hlsUrl, renewHlsStreamInPlace]);
+  }, [stream?.hlsUrl, stream?.directProxyUrl, useDirectProxy, playerError, renewHlsStreamInPlace]);
 
   // Keyboard shortcuts (Space/K, Left/Right, Up/Down, M, F, [/], Escape) + progress save on unmount
   useEffect(() => {
@@ -523,7 +569,8 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
 
       if (isEditing || e.metaKey || e.ctrlKey || e.altKey) return;
       const video = videoRef.current;
-      if (!video || !stream?.hlsUrl) return;
+      const playable = Boolean((useDirectProxy && stream?.directProxyUrl) || (!useDirectProxy && stream?.hlsUrl));
+      if (!video || !playable || playerError) return;
 
       const lowerKey = e.key.toLowerCase();
       if (e.key === ' ' || lowerKey === 'k') {
@@ -581,7 +628,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
       if (osdTimerRef.current) clearTimeout(osdTimerRef.current);
       void reportProgress({ force: true });
     };
-  }, [target, stream?.hlsUrl, onClose, reportProgress, showOsd, applyPlaybackRate]);
+  }, [target, stream?.hlsUrl, stream?.directProxyUrl, useDirectProxy, playerError, onClose, reportProgress, showOsd, applyPlaybackRate]);
 
   const seasons = useMemo(() => {
     if (!ctx?.episodes.length) return [];
@@ -677,6 +724,16 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
   };
 
   const hasSidebar = Boolean(ctx?.found && ctx.episodes.length > 1);
+  const isVideoActive = Boolean(
+    !playerError && ((useDirectProxy && stream?.directProxyUrl) || (!useDirectProxy && stream?.hlsUrl))
+  );
+
+  const handleStartDirectProxyFallback = () => {
+    if (!stream?.directProxyUrl) return;
+    setPlayerError('');
+    setUseDirectProxy(true);
+    showOsd('已切换至浏览器直连原画模式');
+  };
 
   return (
     <div
@@ -727,7 +784,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Playback Speed Selector */}
-            {stream?.hlsUrl && (
+            {isVideoActive && (
               <div className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2">
                 <Gauge className="h-3.5 w-3.5 text-slate-400" />
                 <select
@@ -746,8 +803,8 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
               </div>
             )}
 
-            {/* Quality Selector */}
-            {stream?.qualities && stream.qualities.length > 1 && (
+            {/* Quality Selector (115 multi-definition URLs or hls.js master-playlist levels) */}
+            {!useDirectProxy && stream?.qualities && stream.qualities.length > 1 ? (
               <select
                 value={selectedQualityKey}
                 onChange={(e) => void handleSwitchQuality(e.target.value)}
@@ -760,7 +817,29 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
                   </option>
                 ))}
               </select>
-            )}
+            ) : !useDirectProxy && hlsLevels.length > 1 ? (
+              <select
+                value={selectedHlsLevel}
+                onChange={(e) => {
+                  const lvl = Number(e.target.value);
+                  setSelectedHlsLevel(lvl);
+                  if (hlsRef.current) {
+                    hlsRef.current.currentLevel = lvl;
+                  }
+                  const label = lvl === -1 ? '自动' : hlsLevels.find((x) => x.index === lvl)?.label || '';
+                  if (label) showOsd(`清晰度：${label}`);
+                }}
+                aria-label="选择 HLS 清晰度"
+                className="h-8 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-xs font-medium text-slate-200 focus:border-sky-500 focus:outline-none"
+              >
+                <option value={-1}>清晰度：自动</option>
+                {hlsLevels.map((lvl) => (
+                  <option key={lvl.index} value={lvl.index}>
+                    {lvl.label}
+                  </option>
+                ))}
+              </select>
+            ) : null}
 
             {/* Multi-version Selector */}
             {selectedEp && selectedEp.versions.length > 1 && (
@@ -912,7 +991,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
             )}
 
             {/* Resume position quick notice */}
-            {resumeBannerSec > 15 && stream?.hlsUrl && (
+            {resumeBannerSec > 15 && isVideoActive && (
               <div className="absolute left-4 top-4 z-20 flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-200">
                 <span className="font-mono tabular-nums">
                   已从上次进度 {formatTime(resumeBannerSec)} 续播
@@ -990,15 +1069,66 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
                       : '正在解析 115 云端高清视频流...'}
                 </div>
               </div>
-            ) : stream?.hlsUrl ? (
+            ) : playerError ? (
+              <div className="max-w-lg rounded-xl border border-rose-900/60 bg-slate-900/90 p-6 text-center">
+                <AlertCircle className="mx-auto h-8 w-8 text-rose-400" />
+                <p className="mt-3 text-sm font-medium text-slate-100">{playerError}</p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  {selectedPickCode && selectedEp && (
+                    <button
+                      type="button"
+                      onClick={() => void loadStreamForPickCode(selectedPickCode, selectedEp.id, Math.floor(videoRef.current?.currentTime || 0))}
+                      className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 whitespace-nowrap shrink-0"
+                    >
+                      重新加载流
+                    </button>
+                  )}
+                  {stream?.directProxyUrl && !useDirectProxy && (
+                    <button
+                      type="button"
+                      onClick={handleStartDirectProxyFallback}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 whitespace-nowrap shrink-0"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      浏览器直连原画试播
+                    </button>
+                  )}
+                  {stream?.externalPlayers && (
+                    <a
+                      href={stream.externalPlayers.infuse}
+                      className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 whitespace-nowrap shrink-0"
+                    >
+                      改用 Infuse 原画播放
+                    </a>
+                  )}
+                  {stream?.directPlayUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDirectUrl()}
+                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    >
+                      复制直链
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : isVideoActive ? (
               <video
                 ref={videoRef}
                 controls
                 playsInline
                 crossOrigin="anonymous"
+                onError={() => {
+                  if (useDirectProxy) {
+                    setPlayerError(
+                      '当前浏览器无法直接解码该原画文件编码（常见于 MKV/HEVC/DTS 原盘），请使用上方「本地播放器原画」唤起 Infuse / IINA / PotPlayer / VLC 满速播放'
+                    );
+                  }
+                }}
                 onTimeUpdate={() => {
                   void reportProgress();
                   if (
+                    !useDirectProxy &&
                     streamFetchedAtRef.current > 0 &&
                     Date.now() - streamFetchedAtRef.current > HLS_PROACTIVE_RENEW_MS
                   ) {
@@ -1040,9 +1170,19 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
                 </h3>
                 <p className="mt-2 text-xs leading-relaxed text-slate-400">
                   {stream.error ||
-                    '该文件可能刚入库或为高码率原盘，115 官方转码流暂未就绪。您可以直接点击下方按钮唤起本地播放器，通过 115 原画 302 满速秒播。'}
+                    '该文件可能刚入库或为高码率原盘，115 官方转码流暂未就绪。您可以尝试「浏览器直连原画试播」，或直接唤起本地播放器原画 302 满速秒播。'}
                 </p>
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  {stream.directProxyUrl && (
+                    <button
+                      type="button"
+                      onClick={handleStartDirectProxyFallback}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500 whitespace-nowrap shrink-0"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      浏览器直连原画试播
+                    </button>
+                  )}
                   <a
                     href={stream.externalPlayers.infuse}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-500 whitespace-nowrap shrink-0"
@@ -1077,28 +1217,6 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
                     复制直链
                   </button>
                 </div>
-              </div>
-            ) : playerError ? (
-              <div className="max-w-md rounded-xl border border-rose-900/60 bg-slate-900/90 p-6 text-center">
-                <AlertCircle className="mx-auto h-8 w-8 text-rose-400" />
-                <p className="mt-3 text-sm font-medium text-slate-100">{playerError}</p>
-                {stream?.externalPlayers && (
-                  <div className="mt-4 flex flex-wrap justify-center gap-2">
-                    <a
-                      href={stream.externalPlayers.infuse}
-                      className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 whitespace-nowrap shrink-0"
-                    >
-                      改用 Infuse 原画播放
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyDirectUrl()}
-                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
-                    >
-                      复制直链
-                    </button>
-                  </div>
-                )}
               </div>
             ) : ctx && !ctx.found ? (
               <div className="max-w-md rounded-xl border border-slate-800 bg-slate-900/90 p-6 text-center">

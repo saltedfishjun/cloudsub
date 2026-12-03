@@ -71,10 +71,8 @@ export async function runScheduledTick(): Promise<void> {
   runningTick = true;
 
   try {
-    // 1. Periodic Emby Library Sync (external Emby in proxy/standalone; skipped in pure_standalone where cloud_scan is truth)
+    // 1. Periodic Emby Library Sync (external Emby in proxy mode; skipped in pure_standalone where cloud_scan is truth)
     const isPureStandalone = store.cfg.emby_server_mode === 'pure_standalone';
-    const isStandaloneAny =
-      store.cfg.emby_server_mode === 'standalone' || isPureStandalone;
     const embyInterval = Math.max(5, store.cfg.job_emby_sync_min || 30) * 60;
     if (
       !isPureStandalone &&
@@ -95,30 +93,23 @@ export async function runScheduledTick(): Promise<void> {
       });
     }
 
-    // 1b. Periodic 115 Cloud Library Scan + Low-Frequency Metadata Auto-Enrichment (standalone & pure_standalone)
+    // 1b. Periodic 115 Cloud Library Scan + Auto Background Batch Enrichment (pure_standalone)
     const cloudScanInterval = Math.max(1, store.cfg.job_cloud_scan_hours || 6) * 3600;
     if (
-      isStandaloneAny &&
+      isPureStandalone &&
       store.secrets.cookie115.trim() &&
       now - lastCloudScanAt >= cloudScanInterval
     ) {
       lastCloudScanAt = now;
       await runStep('115 云端片库巡检与补刮', async () => {
-        const scanRes = await store.scanStandaloneCloudLibrary();
-        let enrichNote = '';
-        if (scanRes.ok && store.cfg.cloud_auto_enrich) {
-          const enr = await store.enrichStandaloneCloudTitles(10);
-          if (enr.enriched > 0) {
-            enrichNote = `；补刮 ${enr.enriched} 部海报/简介`;
-          }
-        }
+        const scanRes = await store.scanStandaloneCloudLibrary({ autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich) });
         const job = store.jobs.find((j) => j.key === 'cloud_scan');
         if (job) {
           job.enabled = true;
           job.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
           job.last_run_at = now;
           job.last_status = scanRes.ok ? 'ok' : 'warn';
-          job.last_summary = `${scanRes.msg}${enrichNote}`;
+          job.last_summary = scanRes.msg;
         }
         store.persist();
       });

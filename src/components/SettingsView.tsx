@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowUpRight,
   ChevronRight,
   Copy,
@@ -11,6 +12,7 @@ import {
   KeyRound,
   Laptop,
   Lock,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -27,9 +29,14 @@ import {
 import { apiRequest, formatRelative } from '../lib/api';
 import type {
   CloudDirItem,
+  CloudEnrichJobState,
+  CloudLibraryViewSummary,
+  CloudScanExtraRoot,
+  CloudScanReport,
   DiagnosticCheckItem,
   EmbyServerMode,
   JobStatusItem,
+  MediaCategory,
   SafeConfig,
   StandaloneSessionInfo,
 } from '../types/cloudsub';
@@ -82,6 +89,9 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     sessionCount: number;
     watchStateCount: number;
     lastScanAt: number;
+    scanReport?: CloudScanReport | null;
+    enrichJob?: CloudEnrichJobState;
+    dynamicViews?: CloudLibraryViewSummary[];
   } | null>(null);
   const [posterCacheStats, setPosterCacheStats] = useState<{
     fileCount: number;
@@ -100,7 +110,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   // Directory Picker Modal state (no ttd staging/repeat pickers)
   const [dirPicker, setDirPicker] = useState<{
     open: boolean;
-    target: 'cdir' | 'library' | 'ali';
+    target: 'cdir' | 'library' | 'ali' | 'extra_root';
     title: string;
     stack: Array<{ cid: string; name: string }>;
     dirs: CloudDirItem[];
@@ -120,6 +130,34 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
 
+  const fetchStandaloneStatus = async () => {
+    try {
+      const res = await apiRequest<{
+        standalone?: {
+          serverId: string;
+          titleCount: number;
+          episodeCount: number;
+          sessionCount: number;
+          watchStateCount: number;
+          lastScanAt: number;
+          scanReport?: CloudScanReport | null;
+          enrichJob?: CloudEnrichJobState;
+          dynamicViews?: CloudLibraryViewSummary[];
+        };
+        poster_cache?: {
+          fileCount: number;
+          totalBytes: number;
+          memoryEntries: number;
+          maxBytes: number;
+        };
+      }>('/api/emby-proxy/status');
+      if (res.standalone) setStandaloneSummary(res.standalone);
+      if (res.poster_cache) setPosterCacheStats(res.poster_cache);
+    } catch {
+      // Ignore transient status fetch failure
+    }
+  };
+
   useEffect(() => {
     if (tab === 'replace') {
       apiRequest<{ text: string; builtin: Array<[string, string]> }>('/api/words_replace')
@@ -135,32 +173,20 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
         .catch(() => {});
     }
     if (tab === 'emby') {
-      apiRequest<{
-        standalone?: {
-          serverId: string;
-          titleCount: number;
-          episodeCount: number;
-          sessionCount: number;
-          watchStateCount: number;
-          lastScanAt: number;
-        };
-        poster_cache?: {
-          fileCount: number;
-          totalBytes: number;
-          memoryEntries: number;
-          maxBytes: number;
-        };
-      }>('/api/emby-proxy/status')
-        .then((res) => {
-          if (res.standalone) setStandaloneSummary(res.standalone);
-          if (res.poster_cache) setPosterCacheStats(res.poster_cache);
-        })
-        .catch(() => {});
+      void fetchStandaloneStatus();
       apiRequest<{ items: StandaloneSessionInfo[] }>('/api/emby/standalone/sessions')
         .then((res) => setStandaloneSessions(res.items || []))
         .catch(() => {});
     }
   }, [tab]);
+
+  useEffect(() => {
+    if (tab !== 'emby' || !standaloneSummary?.enrichJob?.running) return;
+    const timer = window.setInterval(() => {
+      void fetchStandaloneStatus();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [tab, standaloneSummary?.enrichJob?.running]);
 
   const handleSaveSettings = async () => {
     setSaving(true);
@@ -205,6 +231,9 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           sessionCount: number;
           watchStateCount: number;
           lastScanAt: number;
+          scanReport?: CloudScanReport | null;
+          enrichJob?: CloudEnrichJobState;
+          dynamicViews?: CloudLibraryViewSummary[];
         };
       }>('/api/emby/standalone/scan-115', { method: 'POST', body: '{}' });
       if (res.standalone) setStandaloneSummary(res.standalone);
@@ -216,7 +245,10 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     }
   };
 
-  const handleEnrich115CloudLibrary = async () => {
+  const handleEnrich115CloudLibrary = async (
+    action: 'start' | 'pause' | 'resume' = 'start',
+    forceAll = false
+  ) => {
     setEnrichingCloud(true);
     try {
       const res = await apiRequest<{
@@ -229,8 +261,14 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           sessionCount: number;
           watchStateCount: number;
           lastScanAt: number;
+          scanReport?: CloudScanReport | null;
+          enrichJob?: CloudEnrichJobState;
+          dynamicViews?: CloudLibraryViewSummary[];
         };
-      }>('/api/emby/standalone/enrich', { method: 'POST', body: JSON.stringify({ limit: 15 }) });
+      }>('/api/emby/standalone/enrich', {
+        method: 'POST',
+        body: JSON.stringify({ action, force_all: forceAll }),
+      });
       if (res.standalone) setStandaloneSummary(res.standalone);
       onToast(res.msg, res.ok ? 'info' : 'error');
     } catch (err) {
@@ -350,13 +388,14 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     }
   };
 
-  const openDirPicker = async (target: 'cdir' | 'library' | 'ali') => {
+  const openDirPicker = async (target: 'cdir' | 'library' | 'ali' | 'extra_root') => {
     const isAli = target === 'ali';
     const rootCid = isAli ? 'root' : '0';
     const titleMap = {
       library: '选择 115 最终媒体库根目录（自动分类归档目标）',
       cdir: '选择 115 接收暂存目录（仅用于转存改名瞬间缓冲）',
       ali: '选择阿里云盘秒传暂存目录',
+      extra_root: '添加额外的 115 扫描根目录（纯独立片库多根扫描）',
     };
     const res = await apiRequest<{ dirs: CloudDirItem[] }>(
       isAli ? `/api/ali/dirs?parent=${rootCid}` : `/api/115/dirs?cid=${rootCid}`
@@ -388,6 +427,33 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const confirmDirPick = async () => {
     const current = dirPicker.stack[dirPicker.stack.length - 1];
     const fullPath = dirPicker.stack.map((s) => s.name).join('/');
+    if (dirPicker.target === 'extra_root') {
+      const existing = form.cloud_scan_extra_roots || [];
+      if (current.cid === (form.library_root_cid || '').trim()) {
+        onToast('该目录已经是主媒体库根目录，无需重复添加', 'error');
+        setDirPicker((prev) => ({ ...prev, open: false }));
+        return;
+      }
+      if (existing.some((r) => r.cid === current.cid)) {
+        onToast('该目录已在额外扫描根目录列表中', 'error');
+        setDirPicker((prev) => ({ ...prev, open: false }));
+        return;
+      }
+      const nextRoots: CloudScanExtraRoot[] = [
+        ...existing,
+        { cid: current.cid, name: current.name === '根目录' ? fullPath : current.name },
+      ];
+      setForm((prev) => ({ ...prev, cloud_scan_extra_roots: nextRoots }));
+      setDirPicker((prev) => ({ ...prev, open: false }));
+      await apiRequest('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ cloud_scan_extra_roots: nextRoots }),
+      });
+      onToast(`已添加额外 115 扫描根目录：${fullPath}`);
+      await onRefresh();
+      return;
+    }
+
     const patch: Partial<SafeConfig> = {};
     if (dirPicker.target === 'library') {
       patch.library_root_cid = current.cid;
@@ -404,6 +470,26 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     await apiRequest('/api/settings', { method: 'POST', body: JSON.stringify(patch) });
     onToast(`已更新目录：${fullPath}`);
     await onRefresh();
+  };
+
+  const updateExtraRootCategory = (cid: string, category: string) => {
+    const nextRoots = (form.cloud_scan_extra_roots || []).map((r) =>
+      r.cid === cid
+        ? {
+            ...r,
+            category:
+              category === '电影' || category === '剧集' || category === '动漫' || category === '纪录片'
+                ? (category as MediaCategory)
+                : undefined,
+          }
+        : r
+    );
+    setForm((prev) => ({ ...prev, cloud_scan_extra_roots: nextRoots }));
+  };
+
+  const removeExtraRoot = (cid: string) => {
+    const nextRoots = (form.cloud_scan_extra_roots || []).filter((r) => r.cid !== cid);
+    setForm((prev) => ({ ...prev, cloud_scan_extra_roots: nextRoots }));
   };
 
   const handleSaveWordsReplace = async () => {
@@ -1077,36 +1163,127 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
 
         {tab === 'emby' && (() => {
           const isPureStandalone = form.emby_server_mode === 'pure_standalone';
-          const isAnyStandalone = form.emby_server_mode === 'standalone' || isPureStandalone;
+          const enrichJob = standaloneSummary?.enrichJob;
+          const scanReport = standaloneSummary?.scanReport;
+          const dynamicViews = standaloneSummary?.dynamicViews || [];
+          const extraRoots = form.cloud_scan_extra_roots || [];
           return (
-          <div className="space-y-5">
-            {isPureStandalone ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-4 py-3 dark:border-emerald-900/50 dark:bg-emerald-950/25">
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-                    纯独立模式已启用 · 已自动精简隐藏外部 Emby 与 STRM 配置
-                  </div>
-                  <p className="text-xs text-emerald-800/80 dark:text-emerald-300/80">
-                    订阅查重与缺集对账直接以 115 云端片库索引为准，无需部署真 Emby 服务器，也无需生成本地 .strm 文件。
+          <div className="space-y-6">
+            {/* Dual-Mode Selector Header */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    运行模式与 Emby 协议服务
+                  </h3>
+                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    {isPureStandalone
+                      ? '纯独立模式彻底免真 Emby、免本地 .strm：直接扫描 115 媒体库并按二级子分区虚拟为独立 Emby 媒体库，供 Infuse / VidHub / SenPlayer / Yamby / Hills 302 直连原画播放，同时支持网页端直播。'
+                      : '外部 Emby 反代模式在独立端口完整反代你的现有 Emby 服务，支持 .strm 同步、真实 UA 透传 302 直连 115 原画 CDN 与即搜即看虚拟片库。'}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, emby_server_mode: 'proxy' })}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-50 whitespace-nowrap shrink-0 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-slate-800"
-                >
-                  切回反代模式
-                </button>
+                {cfg.emby_proxy_status && (
+                  <div className="flex items-center gap-1.5 font-mono text-[11px] font-medium tabular-nums text-slate-600 dark:text-slate-300">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        cfg.emby_proxy_status.listening
+                          ? 'bg-emerald-500'
+                          : cfg.emby_proxy_status.lastError
+                            ? 'bg-rose-500'
+                            : 'bg-slate-400'
+                      }`}
+                    />
+                    {cfg.emby_proxy_status.listening
+                      ? `${cfg.emby_proxy_status.mode === 'pure_standalone' ? '纯独立 Emby' : 'Emby 302 反代'} :${cfg.emby_proxy_status.port}`
+                      : cfg.emby_proxy_status.lastError
+                        ? '启动异常'
+                        : '服务未开启'}
+                  </div>
+                )}
               </div>
-            ) : (
-              <>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                {(
+                  [
+                    {
+                      mode: 'proxy' as EmbyServerMode,
+                      title: '外部 Emby 反代模式',
+                      desc: '对接已有 Emby 服务器 · 本地 STRM 同步 + 302 原画加速 + 虚拟榜单注入',
+                    },
+                    {
+                      mode: 'pure_standalone' as EmbyServerMode,
+                      title: '纯独立模式（兼容三方 Emby 客户端）',
+                      desc: '免部署真 Emby · 免 .strm · 按 115 二级子分区虚拟独立媒体库并后台全量补刮',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = (form.emby_server_mode || 'proxy') === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      onClick={() => setForm({ ...form, emby_server_mode: opt.mode })}
+                      className={`flex flex-col items-start gap-1 rounded-xl border px-4 py-3 text-left transition-colors ${
+                        active
+                          ? 'border-sky-500 bg-sky-50/60 dark:border-sky-500 dark:bg-sky-950/30'
+                          : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`text-xs font-semibold ${
+                          active
+                            ? 'text-sky-900 dark:text-sky-200'
+                            : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {opt.title}
+                      </span>
+                      <span className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        {opt.desc}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">启用 Emby 协议端口</span>
+                  <select
+                    value={form.emby_proxy_enable ? 'true' : 'false'}
+                    onChange={(e) => setForm({ ...form, emby_proxy_enable: e.target.value === 'true' })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="true">开启（保存后立即监听，无需重启）</option>
+                    <option value="false">关闭</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">服务监听端口</span>
+                  <input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={form.emby_proxy_port ?? 8095}
+                    onChange={(e) => setForm({ ...form, emby_proxy_port: Number(e.target.value) })}
+                    placeholder="8095"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {!isPureStandalone ? (
+              <div className="space-y-4 border-t border-slate-200 pt-5 dark:border-slate-800">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Emby 媒体库直读与自动刷新联动
+                      外部 Emby 媒体库直读与自动刷新联动
                     </h3>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      直接读取 Emby 现有库存作为查重和补集事实源，归档完成后自动触发 Emby 增量扫描并写入入库记录。
+                      直接读取外部 Emby 现有库存作为查重和补集事实源，归档完成后自动触发 Emby 增量扫描并写入入库记录。
                     </p>
                   </div>
                   <button
@@ -1158,10 +1335,11 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
 
                 <div className="grid gap-4 sm:grid-cols-2">
                   <label className="space-y-1.5">
-                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 地址</span>
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">上游 Emby 地址</span>
                     <input
                       value={form.emby_url}
                       onChange={(e) => setForm({ ...form, emby_url: e.target.value })}
+                      placeholder="http://192.168.1.10:8096"
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
                   </label>
@@ -1178,217 +1356,254 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                     />
                   </label>
                 </div>
-              </>
-            )}
-
-            {/* Emby Protocol Service Port: Reverse Proxy OR Built-in Standalone / Pure Standalone Emby Server */}
-            <div className={`space-y-4 ${isPureStandalone ? '' : 'border-t border-slate-200 pt-6 dark:border-slate-800'}`}>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    <Globe className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                    Emby 协议入口（302 反代 / 独立内置 Emby / 纯独立模式）
-                  </h3>
-                  <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                    {isPureStandalone
-                      ? '纯独立模式彻底脱离外部 Emby 与本地 .strm：CloudSub 直接以 115 云端片库作为唯一库存事实源进行查重与补集，同时内置 Emby 协议服务供 Infuse / VidHub / SenPlayer / Yamby / Hills 直连 302 播放，并支持网页端直接流畅播放。'
-                      : form.emby_server_mode === 'standalone'
-                        ? '独立内置 Emby 模式无需部署真 Emby、无需落盘 .strm 文件，但保留外部 Emby 查重与 STRM 配置兼容：CloudSub 直接模拟 Emby API，将 115 云端片库与虚拟榜单暴露给三方客户端，播放时 302 直连 115 原画 CDN。'
-                        : '反代模式在独立端口完整反代上方 Emby 界面、API 与 WebSocket；客户端改连此端口后，点击播放 115 STRM 影片自动透传真实 UA 并 302 直连 115 原画 CDN，不经过部署机流量。'}
-                  </p>
-                </div>
-                {cfg.emby_proxy_status && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium ${
-                        cfg.emby_proxy_status.listening
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
-                          : cfg.emby_proxy_status.lastError
-                            ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300'
-                            : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
-                      }`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          cfg.emby_proxy_status.listening
-                            ? 'bg-emerald-500'
-                            : cfg.emby_proxy_status.lastError
-                              ? 'bg-rose-500'
-                              : 'bg-slate-400'
-                        }`}
-                      />
-                      {cfg.emby_proxy_status.listening
-                        ? `${
-                            cfg.emby_proxy_status.mode === 'pure_standalone'
-                              ? '纯独立 Emby'
-                              : cfg.emby_proxy_status.mode === 'standalone'
-                                ? '独立 Emby'
-                                : '302 反代'
-                          } :${cfg.emby_proxy_status.port}`
-                        : cfg.emby_proxy_status.lastError
-                          ? '启动异常'
-                          : '未开启'}
+              </div>
+            ) : (
+              <div className="space-y-5 border-t border-slate-200 pt-5 dark:border-slate-800">
+                {/* Account & Server Identity */}
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 服务器显示名称</span>
+                    <input
+                      value={form.emby_standalone_server_name || 'CloudSub Emby'}
+                      onChange={(e) =>
+                        setForm({ ...form, emby_standalone_server_name: e.target.value })
+                      }
+                      placeholder="CloudSub Emby"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">客户端登录用户名</span>
+                    <input
+                      value={form.emby_standalone_username || 'admin'}
+                      onChange={(e) =>
+                        setForm({ ...form, emby_standalone_username: e.target.value })
+                      }
+                      placeholder="admin"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      客户端登录密码（
+                      {cfg.has_emby_standalone_password ? '已设置，留空不变' : '未设置，必填后才可登录'}）
                     </span>
-                  </div>
-                )}
-              </div>
+                    <input
+                      type="password"
+                      value={embyStandalonePassword}
+                      onChange={(e) => setEmbyStandalonePassword(e.target.value)}
+                      placeholder={
+                        cfg.has_emby_standalone_password
+                          ? '留空保持现有密码，输入新密码则覆盖'
+                          : '请设置 4 位以上客户端登录密码'
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                </div>
 
-              <div className="grid gap-4 sm:grid-cols-3">
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">服务运行模式</span>
-                  <select
-                    value={form.emby_server_mode || 'proxy'}
-                    onChange={(e) => {
-                      const nextMode = e.target.value as EmbyServerMode;
-                      setForm({
-                        ...form,
-                        emby_server_mode:
-                          nextMode === 'pure_standalone' || nextMode === 'standalone'
-                            ? nextMode
-                            : 'proxy',
-                      });
-                    }}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                  >
-                    <option value="proxy">反代现有 Emby（302 加速 + 虚拟片库）</option>
-                    <option value="standalone">独立内置 Emby（保留外部 Emby / STRM 兼容）</option>
-                    <option value="pure_standalone">纯独立模式（免真 Emby / 免 STRM · 115 云端查重）</option>
-                  </select>
-                </label>
-
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">启用 Emby 服务端口</span>
-                  <select
-                    value={form.emby_proxy_enable ? 'true' : 'false'}
-                    onChange={(e) => setForm({ ...form, emby_proxy_enable: e.target.value === 'true' })}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
-                  >
-                    <option value="true">开启（保存后立即监听，无需重启）</option>
-                    <option value="false">关闭</option>
-                  </select>
-                </label>
-
-                <label className="space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">服务监听端口</span>
-                  <input
-                    type="number"
-                    min={1024}
-                    max={65535}
-                    value={form.emby_proxy_port ?? 8095}
-                    onChange={(e) => setForm({ ...form, emby_proxy_port: Number(e.target.value) })}
-                    placeholder="8095"
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </label>
-              </div>
-
-              {isAnyStandalone ? (
-                <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
-                  <div className="grid gap-4 sm:grid-cols-3">
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 服务器显示名称</span>
-                      <input
-                        value={form.emby_standalone_server_name || 'CloudSub Emby'}
-                        onChange={(e) =>
-                          setForm({ ...form, emby_standalone_server_name: e.target.value })
-                        }
-                        placeholder="CloudSub Emby"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">客户端登录用户名</span>
-                      <input
-                        value={form.emby_standalone_username || 'admin'}
-                        onChange={(e) =>
-                          setForm({ ...form, emby_standalone_username: e.target.value })
-                        }
-                        placeholder="admin"
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                        客户端登录密码（
-                        {cfg.has_emby_standalone_password
-                          ? '已设置，留空不变'
-                          : '未设置，必填后才可登录'}
-                        ）
-                      </span>
-                      <input
-                        type="password"
-                        value={embyStandalonePassword}
-                        onChange={(e) => setEmbyStandalonePassword(e.target.value)}
-                        placeholder={
-                          cfg.has_emby_standalone_password
-                            ? '留空保持现有密码，输入新密码则覆盖'
-                            : '请设置 4 位以上客户端登录密码'
-                        }
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
+                {/* Multi-115 Scan Roots Configuration */}
+                <div className="space-y-2.5 border-t border-slate-200/80 pt-4 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        115 云端扫描根目录（支持多根目录并发整合）
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        默认扫描「网盘与分类路径」中的主媒体库根目录；如果你的旧电影、动漫或 4K 合集分散在 115 其他目录，可在此追加独立扫描根。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void openDirPicker('extra_root')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加额外 115 根目录
+                    </button>
                   </div>
 
-                  <div className="grid gap-4 border-t border-slate-200/80 pt-3.5 sm:grid-cols-2 dark:border-slate-800">
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                        115 云端片库定时巡检间隔（小时）
+                  <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-slate-50/50 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/40">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                        <span className="truncate font-medium text-slate-900 dark:text-slate-100">
+                          {form.library_root_path || '根目录'}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          CID {form.library_root_cid || '0'}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        主根目录 · 自动识别分类
                       </span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={168}
-                        value={form.job_cloud_scan_hours ?? 6}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            job_cloud_scan_hours: Math.max(1, Math.min(168, Number(e.target.value) || 6)),
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                        自动低频补刮老片海报与背景图
-                      </span>
-                      <select
-                        value={form.cloud_auto_enrich !== false ? 'true' : 'false'}
-                        onChange={(e) =>
-                          setForm({ ...form, cloud_auto_enrich: e.target.value === 'true' })
-                        }
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    </div>
+
+                    {extraRoots.map((root) => (
+                      <div
+                        key={root.cid}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
                       >
-                        <option value="true">开启（免 Key 豆瓣 / Bangumi + 可选 TMDB 自动补全）</option>
-                        <option value="false">关闭（仅手动点击补刮）</option>
-                      </select>
-                    </label>
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                          <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                            {root.name}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400">CID {root.cid}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <select
+                            value={root.category || ''}
+                            onChange={(e) => updateExtraRootCategory(root.cid, e.target.value)}
+                            className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                          >
+                            <option value="">自动识别分类</option>
+                            <option value="电影">归入电影</option>
+                            <option value="剧集">归入剧集</option>
+                            <option value="动漫">归入动漫</option>
+                            <option value="纪录片">归入纪录片</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => removeExtraRoot(root.cid)}
+                            className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                            title="移除该扫描根目录"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
+                </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3.5 dark:border-slate-800">
+                {/* Advanced Scanner Options */}
+                <div className="grid gap-4 border-t border-slate-200/80 pt-4 sm:grid-cols-2 lg:grid-cols-4 dark:border-slate-800">
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      定时巡检间隔（小时）
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={168}
+                      value={form.job_cloud_scan_hours ?? 6}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          job_cloud_scan_hours: Math.max(1, Math.min(168, Number(e.target.value) || 6)),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      扫库后自动后台补刮
+                    </span>
+                    <select
+                      value={form.cloud_auto_enrich !== false ? 'true' : 'false'}
+                      onChange={(e) =>
+                        setForm({ ...form, cloud_auto_enrich: e.target.value === 'true' })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="true">开启（扫库后后台分批全量补刮）</option>
+                      <option value="false">关闭（仅手动点击补刮）</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      按需读取 NFO 与本地海报
+                    </span>
+                    <select
+                      value={form.cloud_scan_read_nfo ? 'true' : 'false'}
+                      onChange={(e) =>
+                        setForm({ ...form, cloud_scan_read_nfo: e.target.value === 'true' })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="false">关闭（默认 · 跳过无 NFO 额外请求）</option>
+                      <option value="true">开启（优先读 115 内 .nfo 与本地海报）</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      自定义排除目录名（逗号分隔）
+                    </span>
+                    <input
+                      value={form.cloud_scan_exclude_dirs || ''}
+                      onChange={(e) =>
+                        setForm({ ...form, cloud_scan_exclude_dirs: e.target.value })
+                      }
+                      placeholder="待整理, 临时转存, 回收站"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                </div>
+
+                {/* Scan + Full Background Enrichment Actions & Live Progress */}
+                <div className="space-y-3 border-t border-slate-200/80 pt-4 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0 flex-1 space-y-0.5 text-xs text-slate-600 dark:text-slate-400">
-                      <div className="font-medium text-slate-800 dark:text-slate-200">
-                        115 云端直连片库索引（免 STRM · 归档新剧自动增量入库 · 多版本自动合并）
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        115 云端片库索引与后台分批补刮
                       </div>
                       <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-                        已索引 {standaloneSummary?.titleCount ?? 0} 部影视 ·{' '}
-                        {standaloneSummary?.episodeCount ?? 0} 个视频文件 ·{' '}
-                        {standaloneSessions.length} 台已登录客户端
+                        已收录 {standaloneSummary?.titleCount ?? 0} 部影视 ·{' '}
+                        {standaloneSummary?.episodeCount ?? 0} 个视频 ·{' '}
+                        {dynamicViews.length} 个子分区库 ·{' '}
+                        {standaloneSessions.length} 台客户端
                         {standaloneSummary?.lastScanAt
                           ? ` · 上次扫描 ${formatRelative(standaloneSummary.lastScanAt)}`
-                          : ' · 尚未全量扫描 115 媒体库'}
+                          : ' · 尚未扫描'}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={enrichingCloud}
-                        onClick={() => void handleEnrich115CloudLibrary()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        <Sparkles className={`h-3.5 w-3.5 ${enrichingCloud ? 'animate-pulse' : ''}`} />
-                        {enrichingCloud ? '补刮中…' : '补刮缺图老片'}
-                      </button>
+                      {enrichJob?.running ? (
+                        <button
+                          type="button"
+                          disabled={enrichingCloud}
+                          onClick={() => void handleEnrich115CloudLibrary('pause')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                        >
+                          <Pause className="h-3.5 w-3.5" />
+                          暂停补刮
+                        </button>
+                      ) : enrichJob?.paused ? (
+                        <button
+                          type="button"
+                          disabled={enrichingCloud}
+                          onClick={() => void handleEnrich115CloudLibrary('resume')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          继续补刮
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={enrichingCloud}
+                            onClick={() => void handleEnrich115CloudLibrary('start', false)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            补刮缺项
+                          </button>
+                          <button
+                            type="button"
+                            disabled={enrichingCloud}
+                            onClick={() => void handleEnrich115CloudLibrary('start', true)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            全量重刮
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         disabled={scanning115Cloud}
@@ -1396,82 +1611,165 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                         className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 ${scanning115Cloud ? 'animate-spin' : ''}`} />
-                        {scanning115Cloud ? '正在扫描 115 云端…' : '扫描 115 云端片库入库'}
+                        {scanning115Cloud ? '正在扫描 115 云端…' : '扫描 115 云端片库'}
                       </button>
                     </div>
                   </div>
 
-                  {/* Active Emby client sessions management */}
-                  <div className="space-y-2.5 border-t border-slate-200/80 pt-3.5 dark:border-slate-800">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200">
-                        <Laptop className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-                        已登录 Emby 客户端设备
-                        <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-                          ({standaloneSessions.length})
+                  {/* Background Enrichment Live Progress Bar */}
+                  {enrichJob && (enrichJob.running || enrichJob.paused || enrichJob.lastSummary) && (
+                    <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-700 dark:text-slate-200">
+                          {enrichJob.running && enrichJob.currentTitle
+                            ? `正在补刮：${enrichJob.currentTitle}`
+                            : enrichJob.lastSummary}
                         </span>
+                        {enrichJob.total > 0 && (
+                          <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                            {enrichJob.processed}/{enrichJob.total} · 成功 {enrichJob.enriched}
+                            {enrichJob.failed > 0 ? ` · 未命中 ${enrichJob.failed}` : ''}
+                          </span>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          apiRequest<{ items: StandaloneSessionInfo[] }>('/api/emby/standalone/sessions')
-                            .then((res) => setStandaloneSessions(res.items || []))
-                            .catch(() => {});
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 whitespace-nowrap shrink-0 dark:text-slate-400 dark:hover:text-slate-200"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        刷新列表
-                      </button>
-                    </div>
-
-                    {standaloneSessions.length === 0 ? (
-                      <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                        暂无已登录的第三方 Emby 客户端设备（Infuse / VidHub / SenPlayer 等连接登录后将显示于此）
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-                        {standaloneSessions.map((session) => (
+                      {(enrichJob.running || enrichJob.paused) && enrichJob.total > 0 && (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                           <div
-                            key={session.id}
-                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                            className={`h-full transition-all duration-300 ${
+                              enrichJob.paused ? 'bg-amber-500' : 'bg-sky-500'
+                            }`}
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round((enrichJob.processed / enrichJob.total) * 100)
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Dynamic Secondary Subcategory Emby Views Preview */}
+                  {dynamicViews.length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        已映射给三方 Emby 客户端的二级子分区媒体库（{dynamicViews.length} 个）
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-4">
+                        {dynamicViews.map((v) => (
+                          <div
+                            key={v.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/70"
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                <span className="font-medium text-slate-900 dark:text-slate-100">
-                                  {session.deviceName || 'Emby 客户端'}
-                                </span>
-                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  {session.clientName || 'Emby'} · 用户 {session.username}
-                                </span>
-                              </div>
-                              <div className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
-                                登录于 {formatRelative(session.createdAt)}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={revokingSessionId === session.id}
-                              onClick={() => void handleRevokeSession(session.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
-                            >
-                              <UserX className="h-3 w-3" />
-                              {revokingSessionId === session.id ? '处理中…' : '踢下线'}
-                            </button>
+                            <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                              {v.name}
+                            </span>
+                            <span className="font-mono text-[11px] tabular-nums text-slate-500 shrink-0 dark:text-slate-400">
+                              {v.itemCount} 部
+                            </span>
                           </div>
                         ))}
                       </div>
-                    )}
+                    </div>
+                  )}
+
+                  {/* Scan Diagnostic Report Summary */}
+                  {scanReport && (
+                    <div className="space-y-2 rounded-lg border border-slate-200/80 bg-slate-50/50 px-3.5 py-2.5 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
+                        <span>根目录 {scanReport.scannedRoots}</span>
+                        <span>· 目录 {scanReport.scannedDirs}</span>
+                        <span>· 影视 {scanReport.matchedTitles}</span>
+                        <span>· 视频 {scanReport.totalVideos}</span>
+                        <span>· 过滤花絮/样本 {scanReport.skippedSamples}</span>
+                        {scanReport.skippedBdmv > 0 && <span>· 合并 BDMV 碎片 {scanReport.skippedBdmv}</span>}
+                        {scanReport.skippedExcludedDirs > 0 && (
+                          <span>· 排除目录 {scanReport.skippedExcludedDirs}</span>
+                        )}
+                        {scanReport.retriedDirs > 0 && <span>· 限流重试 {scanReport.retriedDirs}</span>}
+                        {scanReport.nfoReadCount > 0 && <span>· NFO 读取 {scanReport.nfoReadCount}</span>}
+                        <span>· 待补 TMDB {scanReport.unmatchedTmdbCount}</span>
+                      </div>
+                      {scanReport.failedDirs.length > 0 && (
+                        <div className="flex items-start gap-1.5 text-amber-700 dark:text-amber-300">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {scanReport.failedDirs.length} 个目录读取失败（重试 3 次仍失败）：
+                            {scanReport.failedDirs.slice(0, 5).join('；')}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Active Emby client sessions management */}
+                <div className="space-y-2.5 border-t border-slate-200/80 pt-4 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                      <Laptop className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                      已登录 Emby 客户端设备
+                      <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                        ({standaloneSessions.length})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        apiRequest<{ items: StandaloneSessionInfo[] }>('/api/emby/standalone/sessions')
+                          .then((res) => setStandaloneSessions(res.items || []))
+                          .catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 whitespace-nowrap shrink-0 dark:text-slate-400 dark:hover:text-slate-200"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      刷新列表
+                    </button>
                   </div>
+
+                  {standaloneSessions.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      暂无已登录的第三方 Emby 客户端设备（Infuse / VidHub / SenPlayer 等连接登录后将显示于此）
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+                      {standaloneSessions.map((session) => (
+                        <div
+                          key={session.id}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span className="font-medium text-slate-900 dark:text-slate-100">
+                                {session.deviceName || 'Emby 客户端'}
+                              </span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {session.clientName || 'Emby'} · 用户 {session.username}
+                              </span>
+                            </div>
+                            <div className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                              登录于 {formatRelative(session.createdAt)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={revokingSessionId === session.id}
+                            onClick={() => void handleRevokeSession(session.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
+                          >
+                            <UserX className="h-3 w-3" />
+                            {revokingSessionId === session.id ? '处理中…' : '踢下线'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  上游 Emby 目标：
-                  <code className="ml-1 font-mono text-[11px] text-slate-800 dark:text-slate-200">
-                    {form.emby_url || '请先在上方填写 Emby 地址'}
-                  </code>
-                </div>
-              )}
+              </div>
+            )}
+
+            <div className="space-y-3">
 
               {cfg.emby_proxy_status?.lastError && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
