@@ -1,10 +1,6 @@
 # 云影订阅 CloudSub
 
 <!-- badges -->
-[![Stars](https://img.shields.io/github/stars/saltedfishjun/cloudsub?style=flat-square&logo=github)](https://github.com/saltedfishjun/cloudsub/stargazers)
-[![Forks](https://img.shields.io/github/forks/saltedfishjun/cloudsub?style=flat-square&logo=github)](https://github.com/saltedfishjun/cloudsub/forks)
-[![Issues](https://img.shields.io/github/issues/saltedfishjun/cloudsub?style=flat-square&logo=github)](https://github.com/saltedfishjun/cloudsub/issues)
-[![Last Commit](https://img.shields.io/github/last-commit/saltedfishjun/cloudsub?style=flat-square&logo=git)](https://github.com/saltedfishjun/cloudsub/commits/main)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](./LICENSE)
 [![AI Generated](https://img.shields.io/badge/100%25_AI-Generated-ff69b4?style=flat-square)](./AI-DISCLOSURE.md)
 [![Code by Gemini](https://img.shields.io/badge/Code_by-Gemini-4285F4?style=flat-square&logo=googlegemini&logoColor=white)](./AI-DISCLOSURE.md)
