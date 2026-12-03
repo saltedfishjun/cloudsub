@@ -469,7 +469,8 @@ const JP_KR_TEXT_RE = /([\u3040-\u30ff\uac00-\ud7af]|日漫|日本动漫|日剧|
 // Strict origin-only hints: NEVER include dubbing/audio/subtitle words like 国语/大陆/双语/粤语/台配
 const CN_ORIGIN_HINT_RE =
   /(国漫|国产剧|国产电影|国产动画|华语电影|华语剧|港产片|香港电影|台湾电影|陆剧|港剧|台剧|年番|修仙|仙侠|武侠|玄幻)/i;
-const WESTERN_TEXT_HINT_RE = /(欧美|美剧|英剧|好莱坞|\bHBO\b|\bNetflix\b|\bApple\s?TV\b|\bMarvel\b|\bDisney\b|\bDC\b)/i;
+const WESTERN_TEXT_HINT_RE =
+  /(欧美|美剧|英剧|好莱坞|漫威|蜘蛛侠|复仇者联盟|钢铁侠|美国队长|蝙蝠侠|超人|正义联盟|哈利[·\s]?波特|阿凡达|侏罗纪|变形金刚|速度与激情|碟中谍|星球大战|沙丘|指环王|霍比特人|死侍|毒液|银河护卫队|奇异博士|黑豹|雷神|蚁人|惊奇队长|金刚狼|X战警|疯狂麦克斯|怪奇物语|权力的游戏|黑袍纠察队|最后生还者|\bSpider-?Man\b|\bAvengers\b|\bBatman\b|\bSuperman\b|\bHBO\b|\bNetflix\b|\bApple\s?TV\b|\bMarvel\b|\bDisney\b|\bPixar\b|\bWarner\b|\bSony\s?Pictures\b|\bDC\b)/i;
 
 export function inferSmartRegion(params: {
   region?: MediaRegion;
@@ -478,13 +479,25 @@ export function inferSmartRegion(params: {
   note?: string;
   overview?: string;
 }): MediaRegion {
-  if (params.region && params.region !== '其他') {
-    return params.region;
-  }
   // Never inspect resource filename/note for origin region — filenames contain dubbing/audio tags
   // like "国英双语", "大陆公映国语", "台配", "中字" which describe audio tracks, NOT country of origin.
   const metaText = `${params.title || ''} ${params.alias || ''}`.trim();
   const fullMeta = `${metaText} ${params.overview || ''}`.trim();
+
+  if (params.region && params.region !== '其他') {
+    // Guard against stale/hardcoded default '华语' (e.g. from legacy Douban search or fallback default)
+    // contradicting an unmistakable Western or JP/KR title (e.g. 蜘蛛侠：崭新之日 / Spider-Man)
+    if (
+      params.region === '华语' &&
+      metaText &&
+      !CN_ORIGIN_HINT_RE.test(fullMeta) &&
+      !KNOWN_DONGHUA_RE.test(metaText)
+    ) {
+      if (WESTERN_TEXT_HINT_RE.test(metaText)) return '欧美';
+      if (JP_KR_TEXT_RE.test(metaText)) return '日韩';
+    }
+    return params.region;
+  }
   if (!fullMeta) return params.region || '其他';
 
   if (JP_KR_TEXT_RE.test(metaText)) return '日韩';

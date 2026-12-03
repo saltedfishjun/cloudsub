@@ -22,6 +22,7 @@ import type {
   RankingSourceMode,
 } from '../types/cloudsub.ts';
 import { searchTmdb } from './drivers.ts';
+import { inferSmartRegion } from './matcher.ts';
 import { buildTmdbImageUrl, getTmdbNetworkConfig, tmdbFetch } from './tmdbHttp.ts';
 
 export const BANGUMI_SYNTHETIC_OFFSET = 800_000_000;
@@ -1360,7 +1361,11 @@ export async function searchDomesticExternal(params: {
           popularity: 500 - out.length * 10,
           overview: `豆瓣实时检索结果${s.sub_title ? `（${s.sub_title}）` : ''}。`,
           genres: [mediaType === 'movie' ? '电影' : '剧集'],
-          region: '华语',
+          region: inferSmartRegion({
+            region: guessRegionFromText(`${title} ${s.sub_title || ''}`),
+            title,
+            alias: s.sub_title && s.sub_title !== title ? s.sub_title : undefined,
+          }),
           episodes: hasEps ? Number(s.episode) : undefined,
           source: 'douban',
           external_id: rawId ? `douban:${rawId}` : undefined,

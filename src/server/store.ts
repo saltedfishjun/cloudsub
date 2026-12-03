@@ -1637,8 +1637,25 @@ export class CloudSubStore {
           : task
       );
       this.logs = snap.logs || [];
+      // Auto-heal any legacy stale '华语' region on unmistakably Western/JP-KR titles (e.g. 蜘蛛侠：崭新之日)
+      let healedRegions = 0;
+      for (const s of this.subs) {
+        if (!s.category_override) {
+          const nextReg = inferSmartRegion({
+            region: s.region,
+            title: s.official || s.title,
+            alias: s.alias,
+            overview: s.overview,
+          });
+          if (nextReg !== s.region) {
+            s.region = nextReg;
+            healedRegions += 1;
+          }
+        }
+      }
       this.syncSequenceCounters();
       this.reconcileAllSubscriptionsRealCounts({ silent: false });
+      if (healedRegions > 0) this.persist();
     } else {
       const cleanStart = String(process.env.CLOUDSUB_CLEAN_START || '').toLowerCase() === 'true';
       if (cleanStart) {
@@ -2969,7 +2986,16 @@ export class CloudSubStore {
       aliasTrim.length >= 4 &&
       (aliasTrim.match(/[A-Za-z]/g) || []).length >= 4 &&
       !/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(aliasTrim);
-    const needsRegion = !sub.region || sub.region === '其他' || (sub.region === '华语' && aliasLooksWestern);
+    const smartRegionCheck = inferSmartRegion({
+      region: sub.region,
+      title: sub.official || sub.title,
+      alias: sub.alias,
+      overview: sub.overview,
+    });
+    const needsRegion =
+      !sub.region ||
+      sub.region === '其他' ||
+      (sub.region === '华语' && (aliasLooksWestern || smartRegionCheck !== '华语'));
     const needsSeasonMap = sub.media_type === 'tv' && (!Array.isArray(sub.season_map) || sub.season_map.length === 0);
     const needsStatus = !sub.tmdb_status;
     if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus) return;
@@ -3009,6 +3035,9 @@ export class CloudSubStore {
         }
         if (detail.item.region && detail.item.region !== '其他') {
           sub.region = detail.item.region;
+        }
+        if (!sub.alias && detail.item.original_title) {
+          sub.alias = detail.item.original_title;
         }
         if (detail.item.episodes && detail.item.episodes > sub.total_eps) {
           sub.total_eps = detail.item.episodes;
@@ -4517,7 +4546,7 @@ export class CloudSubStore {
         let overview = '';
         let originalTitle = '';
         let genres: string[] = [];
-        let region: MediaRegion = '华语';
+        let region: MediaRegion = '其他';
         let totalEps = mediaType === 'movie' ? 1 : 0;
         let seasonMap: Subscription['season_map'] = undefined;
         let tmdbStatus = '';
@@ -4535,7 +4564,7 @@ export class CloudSubStore {
           overview = cachedRich.item.overview || overview;
           originalTitle = cachedRich.item.original_title || originalTitle;
           genres = cachedRich.item.genres || genres;
-          region = cachedRich.item.region || inferSmartRegion({ title, overview });
+          region = cachedRich.item.region || inferSmartRegion({ title, alias: originalTitle, overview });
           totalEps = cachedRich.item.episodes || totalEps;
           seasonMap = cachedRich.item.season_map;
           tmdbStatus = cachedRich.item.tmdb_status || '';
@@ -4577,7 +4606,7 @@ export class CloudSubStore {
             overview = d.item.overview || overview;
             originalTitle = d.item.original_title || originalTitle;
             genres = d.item.genres || genres;
-            region = d.item.region || inferSmartRegion({ title, overview });
+            region = d.item.region || inferSmartRegion({ title, alias: originalTitle, overview });
             totalEps = d.item.episodes || totalEps;
             seasonMap = d.item.season_map;
             tmdbStatus = d.item.tmdb_status || '';
@@ -4749,7 +4778,7 @@ export class CloudSubStore {
       let overview = '';
       let originalTitle = '';
       let genres: string[] = [];
-      let region: MediaRegion = '华语';
+      let region: MediaRegion = '其他';
       let totalEps = mediaType === 'movie' ? 1 : 0;
       let seasonMap: Subscription['season_map'] = undefined;
       let tmdbStatus = '';
@@ -4770,7 +4799,7 @@ export class CloudSubStore {
             overview = detail.overview || overview;
             originalTitle = detail.original_title || originalTitle;
             genres = detail.genres?.length ? detail.genres : genres;
-            region = detail.region || inferSmartRegion({ title, overview });
+            region = detail.region || inferSmartRegion({ title, alias: originalTitle, overview });
             totalEps = detail.episodes || totalEps;
             seasonMap = detail.season_map;
             tmdbStatus = detail.tmdb_status || '';
@@ -4801,7 +4830,7 @@ export class CloudSubStore {
             overview = best.overview || '';
             originalTitle = best.original_title || '';
             genres = best.genres || [];
-            region = best.region || inferSmartRegion({ title, overview });
+            region = best.region || inferSmartRegion({ title, alias: originalTitle, overview });
             totalEps = best.episodes || 1;
 
             const detailRes = await fetchTmdbDetail({
@@ -6884,6 +6913,30 @@ export class CloudSubStore {
 
     const scanId = `scan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     if (res.ok) {
+      // Sync authoritative TMDB/smart-region corrections back to subscriptions so future transfers & views stay accurate
+      for (const corr of res.subCorrections || []) {
+        const sub = this.subs.find((s) => s.id === corr.subId);
+        if (!sub) continue;
+        const prevRegion = sub.region;
+        if (corr.region && corr.region !== sub.region) sub.region = corr.region;
+        if (corr.alias && !sub.alias) sub.alias = corr.alias;
+        if (corr.genres && corr.genres.length > 0) sub.genres = corr.genres;
+        if (
+          corr.tmdbId &&
+          corr.tmdbId > 0 &&
+          !this.subs.some((o) => o.id !== sub.id && o.tmdb_id === corr.tmdbId && o.media_type === sub.media_type)
+        ) {
+          sub.tmdb_id = corr.tmdbId;
+        }
+        if (corr.region && corr.region !== prevRegion) {
+          this.addLog(
+            'INFO',
+            '订阅分区纠偏',
+            `扫描矫正已自动修正订阅《${sub.official || sub.title}》区域：${prevRegion} → ${corr.region}`
+          );
+        }
+      }
+
       this.rectifyScanCache.set(scanId, {
         createdAt: Date.now(),
         items: res.items,

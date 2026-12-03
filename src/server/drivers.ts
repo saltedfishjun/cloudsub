@@ -310,7 +310,12 @@ export async function validateServiceUrlAsync(
   return { ok: true };
 }
 
-function inferRegionFromTmdb(countries?: string[], lang?: string, title?: string): MediaRegion {
+function inferRegionFromTmdb(
+  countries?: string[],
+  lang?: string,
+  title?: string,
+  originalTitle?: string
+): MediaRegion {
   const c = (countries || []).map((x) => x.toUpperCase());
   const l = (lang || '').toLowerCase();
 
@@ -345,7 +350,7 @@ function inferRegionFromTmdb(countries?: string[], lang?: string, title?: string
     if (c.some((x) => cnSet.has(x))) return '华语';
   }
 
-  return inferSmartRegion({ region: '其他', title });
+  return inferSmartRegion({ region: '其他', title, alias: originalTitle });
 }
 
 // ============================================================================
@@ -418,7 +423,7 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType): Ran
     popularity: Number(raw.popularity || 0),
     overview: String(raw.overview || '').trim() || '暂无中文简介。',
     genres: genres.length > 0 ? genres : [mediaType === 'movie' ? '电影' : '剧集'],
-    region: inferRegionFromTmdb(countries, String(raw.original_language || ''), title),
+    region: inferRegionFromTmdb(countries, String(raw.original_language || ''), title, originalTitle),
     runtime: typeof raw.runtime === 'number' ? raw.runtime : undefined,
     seasons: typeof raw.number_of_seasons === 'number' ? raw.number_of_seasons : undefined,
     episodes:
@@ -3500,11 +3505,28 @@ export type LibraryRectifyExecPlan =
 
 const SEASON_FOLDER_RE = /^(season\s*\d+|specials?|sp|ova|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+)$/i;
 
-function splitCloudPathSegments(p: string): string[] {
-  return String(p || '')
+const VIRTUAL_ROOT_SEG_RE = /^(?:115\s*)?根目录$/i;
+
+const KNOWN_SUBCAT_DIR_RE =
+  /^(?:华语电影|欧美电影|外语电影|日韩电影|动画电影|其他电影|国产剧|欧美剧|日韩剧|海外剧|其他剧集|国产动画|日本动漫|欧美动画|其他动画|华语纪录片|海外纪录片|电影|剧集|电视剧|动漫|动画|纪录片|综艺)$/i;
+
+export function splitCloudPathSegments(p: string): string[] {
+  const segs = String(p || '')
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean);
+  while (segs.length > 0 && VIRTUAL_ROOT_SEG_RE.test(segs[0])) {
+    segs.shift();
+  }
+  return segs;
+}
+
+export interface LibraryRectifySubCorrection {
+  subId: number;
+  region?: MediaRegion;
+  alias?: string;
+  genres?: string[];
+  tmdbId?: number;
 }
 
 /**
@@ -3551,6 +3573,7 @@ export async function scan115LibraryAuditReal(params: {
   cancelled?: boolean;
   items: LibraryRectifyItem[];
   plans: Record<string, LibraryRectifyExecPlan>;
+  subCorrections: LibraryRectifySubCorrection[];
   msg: string;
 }> {
   if (!params.cookie.trim()) {
@@ -3563,24 +3586,33 @@ export async function scan115LibraryAuditReal(params: {
       rateLimited: false,
       items: [],
       plans: {},
+      subCorrections: [],
       msg: '未登录 115 网盘，请先在「网盘与分类路径」扫码登录 115',
     };
   }
 
   const libRootCid = String(params.libraryRootCid || '0').trim() || '0';
   const libRootSegs = splitCloudPathSegments(params.libraryRootPath || '');
+  const normalizedLibRootPath = libRootSegs.length > 0 ? `/${libRootSegs.join('/')}` : '/';
   const requestedRoots = (params.targetRoots || [])
     .filter((r) => r && String(r.cid || '').trim())
-    .map((r) => ({ cid: String(r.cid).trim(), path: String(r.path || '/').trim() || '/' }));
+    .map((r) => {
+      const segs = splitCloudPathSegments(r.path || '');
+      return {
+        cid: String(r.cid).trim(),
+        path: segs.length > 0 ? `/${segs.join('/')}` : '/',
+      };
+    });
 
   const effectiveRoots: LibraryRectifyTargetRoot[] =
     requestedRoots.length > 0
       ? requestedRoots
-      : [{ cid: libRootCid, path: params.libraryRootPath || '/媒体库' }];
+      : [{ cid: libRootCid, path: normalizedLibRootPath }];
 
   const isDefaultFullScan = requestedRoots.length === 0;
   const items: LibraryRectifyItem[] = [];
   const plans: Record<string, LibraryRectifyExecPlan> = {};
+  const subCorrectionMap = new Map<number, LibraryRectifySubCorrection>();
   const visitedCids = new Set<string>();
   let scannedDirs = 0;
   let scannedShows = 0;
@@ -3588,7 +3620,7 @@ export async function scan115LibraryAuditReal(params: {
   let seq = 0;
   let rateLimitErr = '';
   let cancelled = false;
-  const MAX_DIRS = 240;
+  const MAX_DIRS = 800;
 
   const emitProgress = (stage: string, currentPath: string, event?: string) => {
     try {
@@ -3700,7 +3732,139 @@ export async function scan115LibraryAuditReal(params: {
       .trim();
     const normFolder = normalizeText(strippedName);
 
-    // 1. Check user subscriptions first (authoritative overrides & cross-format flags)
+    const verifySubMetaWithTmdb = async (sub: Subscription): Promise<ResolvedShowMeta> => {
+      const baseTitle = sub.official || sub.title;
+      let effectiveRegion: MediaRegion = inferSmartRegion({
+        region: sub.region || '其他',
+        title: baseTitle,
+        alias: sub.alias || '',
+        overview: sub.overview || '',
+      });
+      let effectiveGenres = sub.genres || [];
+      let effectiveAlias = sub.alias || '';
+      let effectiveTmdbId = sub.tmdb_id;
+      let sourceLabel = `订阅 #${sub.id}`;
+
+      const hasRealTmdbId = sub.tmdb_id > 0 && sub.tmdb_id < 9000000;
+      const needsGenericGenres =
+        effectiveGenres.length === 0 ||
+        effectiveGenres.every((g) => g === '剧集' || g === '电影' || g === '剧情');
+
+      // Cross-verify region/genres/original_title against authoritative TMDB unless user set an explicit category_override
+      if (!sub.category_override && params.tmdbApiKey?.trim()) {
+        let tmdbItem: RankingItem | null = null;
+        if (hasRealTmdbId) {
+          const cacheKey = `${sub.media_type}:${sub.tmdb_id}`;
+          if (tmdbDetailCache.has(cacheKey)) {
+            const cached = tmdbDetailCache.get(cacheKey);
+            if (cached) {
+              tmdbItem = {
+                tmdb_id: cached.tmdbId,
+                media_type: cached.mediaType,
+                title: cached.title,
+                original_title: cached.alias || undefined,
+                year: cached.year,
+                poster: '',
+                vote: 0,
+                popularity: 0,
+                overview: cached.overview,
+                genres: cached.genres,
+                region: cached.region,
+                res: { total: 0, by: {} },
+              };
+            }
+          } else {
+            const dRes = await fetchTmdbDetail({
+              base: params.tmdbBase || 'https://api.themoviedb.org/3',
+              apiKey: params.tmdbApiKey,
+              tmdbId: sub.tmdb_id,
+              mediaType: sub.media_type,
+            });
+            if (dRes.ok && dRes.item) {
+              tmdbItem = dRes.item;
+              tmdbDetailCache.set(cacheKey, {
+                title: dRes.item.title,
+                alias: dRes.item.original_title || '',
+                year: dRes.item.year || sub.year || parsedYear,
+                tmdbId: dRes.item.tmdb_id,
+                mediaType: sub.media_type,
+                genres: dRes.item.genres || [],
+                region: dRes.item.region || '其他',
+                overview: dRes.item.overview || '',
+                source: `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${dRes.item.tmdb_id}`,
+              });
+            } else {
+              tmdbDetailCache.set(cacheKey, null);
+            }
+          }
+        } else {
+          // Synthetic Douban/Bangumi ID: search TMDB by title + year to get authoritative region/id
+          const hit = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
+          if (hit) {
+            tmdbItem = hit;
+            if (hit.tmdb_id > 0 && hit.tmdb_id < 9000000) {
+              effectiveTmdbId = hit.tmdb_id;
+            }
+          }
+        }
+
+        if (tmdbItem) {
+          if (tmdbItem.region && tmdbItem.region !== '其他') {
+            effectiveRegion = tmdbItem.region;
+          }
+          if (!effectiveAlias && tmdbItem.original_title) {
+            effectiveAlias = tmdbItem.original_title;
+          }
+          if (needsGenericGenres && tmdbItem.genres && tmdbItem.genres.length > 0) {
+            effectiveGenres = tmdbItem.genres;
+          }
+          if (effectiveRegion !== sub.region) {
+            sourceLabel = `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${effectiveTmdbId}（已纠偏订阅区域：${sub.region || '其他'} → ${effectiveRegion}）`;
+          }
+        }
+      }
+
+      if (effectiveRegion !== sub.region && sourceLabel === `订阅 #${sub.id}`) {
+        sourceLabel = `订阅 #${sub.id}（已纠偏区域：${sub.region || '其他'} → ${effectiveRegion}）`;
+      }
+
+      const correction: LibraryRectifySubCorrection = { subId: sub.id };
+      let hasCorrection = false;
+      if (effectiveRegion !== sub.region) {
+        correction.region = effectiveRegion;
+        hasCorrection = true;
+      }
+      if (!sub.alias && effectiveAlias) {
+        correction.alias = effectiveAlias;
+        hasCorrection = true;
+      }
+      if (needsGenericGenres && effectiveGenres !== sub.genres && effectiveGenres.length > 0) {
+        correction.genres = effectiveGenres;
+        hasCorrection = true;
+      }
+      if (!hasRealTmdbId && effectiveTmdbId > 0 && effectiveTmdbId < 9000000) {
+        correction.tmdbId = effectiveTmdbId;
+        hasCorrection = true;
+      }
+      if (hasCorrection) {
+        subCorrectionMap.set(sub.id, correction);
+      }
+
+      return {
+        title: baseTitle,
+        alias: effectiveAlias,
+        year: sub.year || parsedYear,
+        tmdbId: effectiveTmdbId,
+        mediaType: sub.media_type,
+        genres: effectiveGenres,
+        region: effectiveRegion,
+        categoryOverride: sub.category_override,
+        overview: sub.overview || '',
+        source: sourceLabel,
+      };
+    };
+
+    // 1. Check user subscriptions first (with TMDB region cross-verification to catch stale '华语' defaults)
     if (parsedTmdbId > 0) {
       const sameIdSubs = params.subs.filter((s) => s.tmdb_id === parsedTmdbId);
       const exactSub =
@@ -3714,18 +3878,7 @@ export async function scan115LibraryAuditReal(params: {
           return sim >= 0.75;
         }) || (sameIdSubs.length === 1 ? sameIdSubs[0] : undefined);
       if (exactSub) {
-        return {
-          title: exactSub.official || exactSub.title,
-          alias: exactSub.alias || '',
-          year: exactSub.year || parsedYear,
-          tmdbId: exactSub.tmdb_id,
-          mediaType: exactSub.media_type,
-          genres: exactSub.genres || [],
-          region: exactSub.region || '其他',
-          categoryOverride: exactSub.category_override,
-          overview: exactSub.overview || '',
-          source: `订阅 #${exactSub.id}`,
-        };
+        return await verifySubMetaWithTmdb(exactSub);
       }
     } else if (normFolder.length >= 2) {
       let bestSub: Subscription | null = null;
@@ -3744,18 +3897,7 @@ export async function scan115LibraryAuditReal(params: {
         }
       }
       if (bestSub) {
-        return {
-          title: bestSub.official || bestSub.title,
-          alias: bestSub.alias || '',
-          year: bestSub.year || parsedYear,
-          tmdbId: bestSub.tmdb_id,
-          mediaType: bestSub.media_type,
-          genres: bestSub.genres || [],
-          region: bestSub.region || '其他',
-          categoryOverride: bestSub.category_override,
-          overview: bestSub.overview || '',
-          source: `订阅 #${bestSub.id}`,
-        };
+        return await verifySubMetaWithTmdb(bestSub);
       }
     }
 
@@ -4382,29 +4524,30 @@ export async function scan115LibraryAuditReal(params: {
       return;
     }
 
-    // Determine if THIS folder itself is a show directory (contains Season subdirs, or {tmdb-id}, or direct videos when not a top category container)
+    // Determine if THIS folder itself is a show directory (contains Season subdirs, or {tmdb-id}, or direct videos when not a category/subcategory container)
     const isKnownCategoryRoot =
-      relDepth === 0 &&
-      (cid === libRootCid ||
-        [
-          params.categoryDirs.movie,
-          params.categoryDirs.tv,
-          params.categoryDirs.anime,
-          params.categoryDirs.documentary,
-        ]
-          .filter(Boolean)
-          .some((c) => c.toLowerCase() === folderName.toLowerCase()));
+      cid === libRootCid ||
+      [
+        params.categoryDirs.movie,
+        params.categoryDirs.tv,
+        params.categoryDirs.anime,
+        params.categoryDirs.documentary,
+      ]
+        .filter(Boolean)
+        .some((c) => c.toLowerCase() === folderName.toLowerCase());
+    const isKnownSubCatDir = KNOWN_SUBCAT_DIR_RE.test(folderName);
 
     const hasSeasonSubdir = dirs.some((d) => SEASON_FOLDER_RE.test(d.name));
     const hasTmdbTag = /\{tmdb-\d+\}/i.test(folderName);
     const nonJunkSubDirs = dirs.filter((d) => !isScrapedJunkDir(d.name));
     const looksLikeShowDir =
       !isKnownCategoryRoot &&
+      !isKnownSubCatDir &&
       cid !== libRootCid &&
       cid !== '0' &&
       (hasTmdbTag ||
         hasSeasonSubdir ||
-        (videos.length > 0 && nonJunkSubDirs.length === 0 && parentCid !== '' && relDepth > 0));
+        (videos.length > 0 && nonJunkSubDirs.length === 0));
 
     if (looksLikeShowDir) {
       await auditShowFolder(cid, parentCid || '0', folderName, fullPathSegs, listed.items);
@@ -4584,7 +4727,7 @@ export async function scan115LibraryAuditReal(params: {
   emitProgress('已启动高优先级扫描', effectiveRoots[0]?.path || '/', `准备扫描 ${effectiveRoots.length} 个入口目录`);
   for (const root of effectiveRoots) {
     if (rateLimitErr || isCancelled() || scannedDirs >= MAX_DIRS) break;
-    const rootSegs = splitCloudPathSegments(root.path);
+    const rootSegs = root.cid === libRootCid ? [...libRootSegs] : splitCloudPathSegments(root.path);
     await scanContainer(root.cid, '', rootSegs, 0);
   }
 
@@ -4687,13 +4830,15 @@ export async function scan115LibraryAuditReal(params: {
     }
   }
 
+  const hitDirCapNote =
+    scannedDirs >= MAX_DIRS ? `（已达单次 ${MAX_DIRS} 目录上限，如需深扫剩余分区可使用「手动多选路径」）` : '';
   const msg = cancelled
     ? `已按你的要求提前停止扫描（已扫 ${scannedDirs} 个目录 / ${scannedShows} 部作品，保留已检出的 ${items.length} 项供核验）`
     : rateLimitErr
       ? `扫描中途触发 115 频率保护（已扫描 ${scannedDirs} 个目录 / ${scannedShows} 部作品，发现 ${items.length} 项待矫正）：${rateLimitErr}`
       : items.length === 0
-        ? `扫描完成：共检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，未发现需要矫正的异常残留`
-        : `扫描完成：检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，共检出 ${items.length} 项待核验矫正条目`;
+        ? `扫描完成：共检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，未发现需要矫正的异常残留${hitDirCapNote}`
+        : `扫描完成：检查 ${scannedDirs} 个目录、${scannedShows} 部作品、${scannedVideos} 个视频，共检出 ${items.length} 项待核验矫正条目${hitDirCapNote}`;
 
   return {
     ok: !rateLimitErr || items.length > 0 || scannedDirs > 0,
@@ -4705,6 +4850,7 @@ export async function scan115LibraryAuditReal(params: {
     cancelled,
     items,
     plans,
+    subCorrections: Array.from(subCorrectionMap.values()),
     msg,
   };
 }
@@ -4852,6 +4998,19 @@ export async function apply115LibraryRectifyReal(params: {
         if (dstSubList.rateLimited) rateLimitErr = dstSubList.error || '115 触发频率保护';
         failed += 1;
         results.push({ id: entry.id, ok: false, msg: dstSubList.error || '读取目标分区失败' });
+        continue;
+      }
+      // If user manually picked the show directory directly (parentCid was '0') and it is already inside targetSubCatCid, rename in place
+      if (dstSubList.items.some((x) => x.isDir && x.fid === plan.fid)) {
+        const rn = await rename115Real(params.cookie, plan.fid, plan.canonicalShowDir, targetSubCatCid);
+        if (rn.ok) {
+          succeeded += 1;
+          results.push({ id: entry.id, ok: true, msg: `已重命名为「${plan.canonicalShowDir}」` });
+        } else {
+          if (rn.rateLimited) rateLimitErr = rn.error || '115 触发频率保护';
+          failed += 1;
+          results.push({ id: entry.id, ok: false, msg: rn.error || '重命名失败' });
+        }
         continue;
       }
       const existingShowDir = findMatching115Dir(
