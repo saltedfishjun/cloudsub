@@ -1,5 +1,18 @@
 # 云影订阅 CloudSub
 
+<!-- badges -->
+[![Stars](https://img.shields.io/github/stars/saltedfishjun/cloudsub?style=flat-square&logo=github)](https://github.com/saltedfishjun/cloudsub/stargazers)
+[![Forks](https://img.shields.io/github/forks/saltedfishjun/cloudsub?style=flat-square&logo=github)](https://github.com/saltedfishjun/cloudsub/forks)
+[![Issues](https://img.shields.io/github/issues/saltedfishjun/cloudsub?style=flat-square&logo=github)](https://github.com/saltedfishjun/cloudsub/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/saltedfishjun/cloudsub?style=flat-square&logo=git)](https://github.com/saltedfishjun/cloudsub/commits/main)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](./LICENSE)
+[![AI Generated](https://img.shields.io/badge/100%25_AI-Generated-ff69b4?style=flat-square)](./AI-DISCLOSURE.md)
+[![Code by Gemini](https://img.shields.io/badge/Code_by-Gemini-4285F4?style=flat-square&logo=googlegemini&logoColor=white)](./AI-DISCLOSURE.md)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.14-brightgreen?style=flat-square&logo=nodedotjs&logoColor=white)](package.json)
+[![Docker](https://img.shields.io/badge/docker-ready-2496ed?style=flat-square&logo=docker&logoColor=white)](./Dockerfile)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178c6?style=flat-square&logo=typescript&logoColor=white)](tsconfig.json)
+[![React](https://img.shields.io/badge/React-19-61dafb?style=flat-square&logo=react&logoColor=black)](package.json)
+
 **云影订阅 CloudSub** 是一款面向 NAS 与家庭影音库的一体化网盘自动追剧、智能识别归档与 STRM 302 直链加速管理系统。
 
 支持 **PanSou 资源检索 → 115 网盘原生转存 / 阿里云盘秒传至 115 → 智能反和谐识别与 Emby 规范重命名归档 → Emby 媒体库同步去重与高码率洗版 → 本地 STRM 自动生成与 302 直链播放加速** 全链路自动化闭环。
@@ -290,6 +303,41 @@ npm run dev
 
 ---
 
+## AI 生成声明
+
+本项目**全部代码、文档与配置由 AI（Google Gemini）生成**，无人工编写。详见 [AI-DISCLOSURE.md](./AI-DISCLOSURE.md)。
+
+使用者需自行评估代码质量、安全性与合规性，作者不对因使用本项目产生的任何后果承担责任。
+
+---
+
+## 许可证
+
+本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 授权，详见 [LICENSE](./LICENSE)。
+
+```
+CloudSub - 云影订阅
+Copyright (C) 2026  saltedfishjun
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+```
+
+> **AGPL-3.0 的关键义务**：如果你修改了本项目并通过网络向他人提供服务（例如部署成 SaaS 供他人访问），你必须以同样的 AGPL-3.0 许可证公开你修改后的完整源代码。
+
+---
+
 ## 文档
 
 - [WIKI.md](./WIKI.md) — 部署架构、完整配置参考、功能手册与排错 FAQ
+- [AI-DISCLOSURE.md](./AI-DISCLOSURE.md) — AI 生成声明与使用须知

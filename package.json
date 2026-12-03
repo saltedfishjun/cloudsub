@@ -1,5 +1,5 @@
 {
-  "name": "react-example",
+  "name": "cloudsub",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -35,5 +35,12 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "@types/express": "^4.17.21"
-  }
+  },
+  "license": "AGPL-3.0-or-later",
+  "description": "云影订阅 CloudSub — 面向 NAS 与家庭影音库的网盘自动追剧、智能识别归档与 STRM 302 直链加速系统",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/saltedfishjun/cloudsub.git"
+  },
+  "homepage": "https://github.com/saltedfishjun/cloudsub#readme"
 }
