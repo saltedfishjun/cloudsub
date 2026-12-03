@@ -32,7 +32,7 @@ import {
   verifyShareLinkAliveReal,
 } from './src/server/drivers.ts';
 import { embyProxyManager } from './src/server/embyProxy.ts';
-import { hashStandalonePassword } from './src/server/embyStandalone.ts';
+import { hashStandalonePassword, hydrateSeasonEpisodesOnDemand } from './src/server/embyStandalone.ts';
 import {
   fetchTmdbRichDetailCached,
   getVirtualLibraryCatalogStatus,
@@ -207,6 +207,11 @@ async function startServer() {
     if (!verifyWebPassword(password)) {
       const nextCount = rec && nowMs < rec.resetAt ? rec.count + 1 : 1;
       loginFailures.set(ip, { count: nextCount, resetAt: nowMs + 10 * 60 * 1000 });
+      if (loginFailures.size > 120) {
+        for (const [k, v] of loginFailures.entries()) {
+          if (v.resetAt <= nowMs) loginFailures.delete(k);
+        }
+      }
       res.status(401).json({ ok: false, error: '管理密码错误' });
       return;
     }
@@ -220,6 +225,11 @@ async function startServer() {
     const verified = verifyWebSessionToken(token);
     if (verified.ok && verified.jti) {
       revokedSessions.add(verified.jti);
+      while (revokedSessions.size > 500) {
+        const oldest = revokedSessions.values().next().value;
+        if (!oldest) break;
+        revokedSessions.delete(oldest);
+      }
     }
     res.json({ ok: true });
   });
@@ -1322,7 +1332,8 @@ async function startServer() {
     const quality = String(req.query.quality || 'all');
     const kw = String(req.query.q || '').trim().toLowerCase();
 
-    let items = store.library.slice();
+    const visibleLibrary = store.getVisibleLibraryItems();
+    let items = visibleLibrary.slice();
     if (category !== 'all') {
       items = items.filter((item) => item.category === category);
     }
@@ -1341,21 +1352,22 @@ async function startServer() {
     }
 
     const counts: Record<string, number> = {
-      all: store.library.length,
+      all: visibleLibrary.length,
       电影: 0,
       剧集: 0,
       动漫: 0,
       纪录片: 0,
     };
-    for (const item of store.library) {
+    for (const item of visibleLibrary) {
       counts[item.category] = (counts[item.category] || 0) + 1;
     }
 
     res.json({
       items,
       counts,
-      total_files: store.getLibraryFileTotal(),
+      total_files: visibleLibrary.reduce((acc, item) => acc + item.file_count, 0),
       emby_url: store.cfg.emby_url,
+      emby_server_mode: store.cfg.emby_server_mode,
     });
   });
 
@@ -1795,6 +1807,7 @@ async function startServer() {
           tmdbApiKey: store.secrets.tmdb_api_key,
           fallbackRankings: store.rankings,
           getCloudTitles: () => store.getStandaloneCloudTitles(),
+          saveCloudTitles: (titles) => store.saveStandaloneCloudTitles(titles),
           getWatchStates: () => store.getStandaloneWatchStates(),
           saveWatchState: (itemId, patch) => store.saveStandaloneWatchState(itemId, patch),
           getSessions: () => store.getStandaloneSessions(),
@@ -1920,7 +1933,7 @@ async function startServer() {
     return `${proto}://${host}`;
   };
 
-  app.get('/api/web-play/context', (req, res) => {
+  app.get('/api/web-play/context', async (req, res) => {
     const cloudId = String(req.query.cloud_id || '').trim();
     const tmdbId = Number(req.query.tmdb_id || 0);
     const mediaType = String(req.query.media_type || '') === 'movie' ? 'movie' : String(req.query.media_type || '') === 'tv' ? 'tv' : '';
@@ -1951,11 +1964,31 @@ async function startServer() {
     const has115Cookie = Boolean(store.secrets.cookie115.trim());
 
     if (matched) {
+      if (matched.mediaType === 'tv' && matched.tmdbId && store.secrets.tmdb_api_key.trim()) {
+        const firstSeasons = Array.from(new Set(matched.episodes.map((e) => e.seasonNumber))).slice(0, 2);
+        for (const sNum of firstSeasons) {
+          await hydrateSeasonEpisodesOnDemand(
+            matched,
+            sNum,
+            {
+              tmdbBase: store.cfg.tmdb_base,
+              tmdbApiKey: store.secrets.tmdb_api_key,
+              saveCloudTitles: (next) => store.saveStandaloneCloudTitles(next),
+            },
+            cloudTitles
+          );
+        }
+      }
       const episodes = matched.episodes.map((ep) => {
         const stateKey = matched!.mediaType === 'movie' ? matched!.id : ep.id;
         const st = watchStates[stateKey] || watchStates[ep.id];
         const positionSec = st ? Math.floor((st.positionTicks || 0) / 10_000_000) : 0;
-        const runtimeSec = st ? Math.floor((st.runtimeTicks || 0) / 10_000_000) : 0;
+        const runtimeSec =
+          st && st.runtimeTicks > 0
+            ? Math.floor(st.runtimeTicks / 10_000_000)
+            : ep.durationSec && ep.durationSec > 0
+              ? ep.durationSec
+              : 0;
         const subs = (ep.subtitles || [])
           .filter((s) => s.ext !== 'sup' && s.ext !== 'sub')
           .map((s) => {
@@ -1991,6 +2024,8 @@ async function startServer() {
           seasonNumber: ep.seasonNumber,
           episodeNumber: ep.episodeNumber,
           title: ep.title,
+          overview: ep.overview,
+          stillUrl: ep.stillPath ? wrapPosterForWebProxy(ep.stillPath, deliveryMode) : undefined,
           fileName: ep.fileName,
           quality: ep.quality,
           sizeBytes: ep.sizeBytes,
@@ -2038,6 +2073,87 @@ async function startServer() {
       return;
     }
 
+    // Fallback for Proxy / Hybrid Mode: discover already-archived local `.strm` files on disk
+    const localStrm = store.findLocalStrmPlaybackForMedia({
+      tmdbId: tmdbId > 0 ? tmdbId : undefined,
+      title: rawTitle,
+      year: rawYear,
+      mediaType,
+    });
+    if (localStrm.found && localStrm.episodes.length > 0) {
+      const visibleLib = store.getVisibleLibraryItems();
+      const libMatch =
+        (tmdbId > 0 ? visibleLib.find((l) => l.tmdb_id === tmdbId) : undefined) ||
+        (normQuery
+          ? visibleLib.find((l) => normalizeCompareTitle(l.title) === normQuery)
+          : undefined);
+      const subMatch =
+        (tmdbId > 0 ? store.subs.find((s) => s.tmdb_id === tmdbId) : undefined) ||
+        (normQuery
+          ? store.subs.find(
+              (s) =>
+                normalizeCompareTitle(s.official || s.title) === normQuery ||
+                normalizeCompareTitle(s.title) === normQuery
+            )
+          : undefined);
+
+      const episodes = localStrm.episodes.map((ep) => {
+        const st = watchStates[ep.id];
+        const positionSec = st ? Math.floor((st.positionTicks || 0) / 10_000_000) : 0;
+        const runtimeSec = st ? Math.floor((st.runtimeTicks || 0) / 10_000_000) : 0;
+        return {
+          id: ep.id,
+          pickCode: ep.pickCode,
+          seasonNumber: ep.seasonNumber,
+          episodeNumber: ep.episodeNumber,
+          title: ep.title,
+          fileName: ep.fileName,
+          quality: ep.quality,
+          sizeBytes: ep.sizeBytes,
+          positionSec,
+          runtimeSec,
+          played: Boolean(st?.played),
+          subtitles: [],
+          versions: ep.versions,
+        };
+      });
+
+      let resumeEp = episodes[0];
+      let latestPlayedAt = 0;
+      for (const ep of episodes) {
+        const st = watchStates[ep.id];
+        if (st && !st.played && st.positionTicks > 0 && st.lastPlayedAt > latestPlayedAt) {
+          latestPlayedAt = st.lastPlayedAt;
+          resumeEp = ep;
+        }
+      }
+      if (latestPlayedAt === 0) {
+        const firstUnplayed = episodes.find((e) => !e.played);
+        if (firstUnplayed) resumeEp = firstUnplayed;
+      }
+
+      const rawPoster = libMatch?.poster || subMatch?.poster || '';
+      res.json({
+        ok: true,
+        found: true,
+        source: 'strm_library',
+        titleId: libMatch?.id || `cs_strm_${tmdbId || normQuery || episodes[0].pickCode}`,
+        title: libMatch?.title || subMatch?.official || rawTitle || (tmdbId ? `TMDB #${tmdbId}` : '未知影片'),
+        year: libMatch?.year || subMatch?.year || rawYear,
+        mediaType: libMatch?.media_type || subMatch?.media_type || mediaType || (episodes.length > 1 ? 'tv' : 'movie'),
+        poster: rawPoster ? wrapPosterForWebProxy(rawPoster, deliveryMode) : '',
+        backdrop: '',
+        overview: subMatch?.overview || '',
+        tmdbId: libMatch?.tmdb_id || subMatch?.tmdb_id || (tmdbId > 0 ? tmdbId : undefined),
+        episodes,
+        resumeEpisodeId: resumeEp?.id,
+        resumePositionSec: resumeEp?.positionSec || 0,
+        canTrialPlay: false,
+        has115Cookie,
+      });
+      return;
+    }
+
     res.json({
       ok: true,
       found: false,
@@ -2054,7 +2170,7 @@ async function startServer() {
   });
 
   app.post('/api/web-play/stream', async (req, res) => {
-    const body = (req.body || {}) as { pick_code?: string; quality?: string };
+    const body = (req.body || {}) as { pick_code?: string; quality?: string; force_refresh?: boolean };
     const pickCode = String(body.pick_code || '').trim();
     if (!pickCode) {
       res.status(400).json({ ok: false, error: '缺少 pick_code 参数' });
@@ -2089,12 +2205,14 @@ async function startServer() {
       cookie: store.secrets.cookie115,
       pickCode,
       cacheMin: store.cfg.strm_cache_min,
+      forceRefresh: Boolean(body.force_refresh),
     });
 
     const wrapSignedHls = (rawHlsUrl: string): string => {
       if (!rawHlsUrl || !isAllowed115HlsHost(rawHlsUrl)) return '';
-      const tsign = signHlsTargetUrl(pickCode, rawHlsUrl, secret);
-      return `/api/strm/hls?pc=${encodeURIComponent(pickCode)}&sign=${encodeURIComponent(pcSig)}&target=${encodeURIComponent(rawHlsUrl)}&tsign=${encodeURIComponent(tsign)}`;
+      const u = Buffer.from(rawHlsUrl, 'utf8').toString('base64url');
+      const us = signHlsTargetUrl(pickCode, rawHlsUrl, secret);
+      return `/api/strm/hls?pc=${encodeURIComponent(pickCode)}&sign=${encodeURIComponent(pcSig)}&u=${encodeURIComponent(u)}&us=${encodeURIComponent(us)}`;
     };
 
     const defLabels: Record<string, string> = {
@@ -2133,6 +2251,10 @@ async function startServer() {
       pickCode,
       fileName: hlsInfo.fileName || authz.fileName || '',
       fileSize: hlsInfo.fileSize || authz.sizeBytes || 0,
+      durationSec: hlsInfo.durationSec,
+      width: hlsInfo.width,
+      height: hlsInfo.height,
+      fetchedAt: Date.now(),
       hlsUrl: primaryHlsUrl || undefined,
       qualities,
       directPlayUrl,
@@ -2415,6 +2537,16 @@ async function startServer() {
       job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
       job.last_summary = strmRes.msg;
       job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
+    } else if (key === 'cloud_scan') {
+      const scanRes = await store.scanStandaloneCloudLibrary();
+      let summary = scanRes.msg;
+      if (scanRes.ok && scanRes.titleCount > 0) {
+        const enrich = await store.enrichStandaloneCloudTitles(10);
+        if (enrich.enriched > 0) summary += `；${enrich.msg}`;
+      }
+      job.last_status = scanRes.ok ? 'ok' : 'warn';
+      job.last_summary = summary;
+      job.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
     } else if (key === 'instant_cleanup') {
       const cleanRes = await store.cleanupExpiredInstantTempReal();
       job.last_status = cleanRes.ok ? 'ok' : 'warn';

@@ -177,11 +177,20 @@ export interface VirtualTmdbEpisodeMeta {
   stillPath: string;
 }
 
+export interface VirtualTmdbPersonMeta {
+  tmdbPersonId?: number;
+  name: string;
+  role?: string;
+  type: 'Actor' | 'Director';
+  profilePath?: string;
+}
+
 export interface VirtualTmdbRichDetail {
   item: RankingItem;
   posterPath: string;
   backdropPath: string;
   seasons: TmdbSeasonInfo[];
+  people?: VirtualTmdbPersonMeta[];
   fetchedAt: number;
 }
 
@@ -321,6 +330,41 @@ function trimMapOldest<K, V>(map: Map<K, V>, maxEntries: number): void {
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+/**
+ * Low-spec 24/7 maintenance: evicts expired search/detail/season/image entries
+ * so in-memory Buffers (imageCache, noticeVideoCache) stay tightly bounded.
+ */
+export function pruneExpiredVirtualCaches(): number {
+  const now = Date.now();
+  let removed = 0;
+  const sweepExpirable = <T extends { expiresAt: number }>(map: Map<string, T>, maxCap: number) => {
+    for (const [k, v] of map.entries()) {
+      if (v.expiresAt <= now) {
+        map.delete(k);
+        removed += 1;
+      }
+    }
+    while (map.size > maxCap) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+      removed += 1;
+    }
+  };
+  sweepExpirable(searchCache, 180);
+  sweepExpirable(detailCache, 320);
+  sweepExpirable(seasonEpisodesCache, 160);
+  sweepExpirable(discoverCache, 80);
+  sweepExpirable(imageCache, 60);
+  while (noticeVideoCache.size > 16) {
+    const oldest = noticeVideoCache.keys().next().value;
+    if (oldest === undefined) break;
+    noticeVideoCache.delete(oldest);
+    removed += 1;
+  }
+  return removed;
 }
 
 function getDataDir(): string {
@@ -1180,17 +1224,21 @@ export async function searchTmdbForVirtualCached(params: {
 
       const [domesticRes, tmdbRes] = await Promise.all([domesticPromise, tmdbPromise]);
 
-      // 3. Fuse & deduplicate (prefer real TMDB IDs when titles collide, boost relevance score)
+      // 3. Fuse & deduplicate (prefer real TMDB IDs when titles collide, collapse missing-year dupes)
       const fused = new Map<string, { item: RankingItem; score: number }>();
 
       const ingestCandidate = (it: RankingItem, sourceBonus: number) => {
         if (!it || !it.title) return;
         if (params.kind !== 'multi' && it.media_type !== params.kind) return;
-        const normKey = `${it.media_type}:${normalizeCompareTitle(it.title)}:${it.year || ''}`;
+        const normTitle = normalizeCompareTitle(it.title);
+        if (!normTitle) return;
+        const cleanYear = String(it.year || '').trim();
+        let targetKey = `${it.media_type}:${normTitle}:${cleanYear}`;
+
         const fuzzyScore = scoreMediaFuzzyMatch(kw, {
           title: it.title,
           originalTitle: it.original_title,
-          year: it.year,
+          year: cleanYear,
           genres: it.genres,
           actors: it.cast,
           overview: it.overview,
@@ -1200,25 +1248,72 @@ export async function searchTmdbForVirtualCached(params: {
           sourceBonus +
           Math.min(10, Number(it.vote || 0));
 
-        const prev = fused.get(normKey);
+        // Collapse duplicates where one source omits year (e.g. Douban/Bangumi suggest) or shares
+        // exact normalized title + year (or missing year) with an existing synthetic/real candidate
+        if (!fused.has(targetKey)) {
+          for (const [k, existing] of fused.entries()) {
+            const exTitle = normalizeCompareTitle(existing.item.title);
+            if (exTitle !== normTitle) continue;
+            const exYear = String(existing.item.year || '').trim();
+            const yearsCompatible = !cleanYear || !exYear || cleanYear === exYear;
+            const sameType = existing.item.media_type === it.media_type;
+            const eitherSynthetic =
+              isSyntheticExternalId(existing.item.tmdb_id) || isSyntheticExternalId(it.tmdb_id);
+            if ((sameType && yearsCompatible) || (eitherSynthetic && yearsCompatible)) {
+              targetKey = k;
+              break;
+            }
+          }
+        }
+
+        const prev = fused.get(targetKey);
         if (!prev) {
-          fused.set(normKey, { item: it, score: totalScore });
+          fused.set(targetKey, { item: it, score: totalScore });
           return;
         }
-        // Prefer real TMDB ID over synthetic Douban/Bangumi ID when same title
+        // Prefer real TMDB ID over synthetic Douban/Bangumi ID when titles collide, and merge metadata
         const prevSyn = isSyntheticExternalId(prev.item.tmdb_id);
         const curSyn = isSyntheticExternalId(it.tmdb_id);
         if (prevSyn && !curSyn) {
-          fused.set(normKey, {
+          fused.set(targetKey, {
             item: {
               ...it,
+              year: cleanYear || prev.item.year,
               poster: it.poster || prev.item.poster,
               overview: it.overview || prev.item.overview,
             },
             score: Math.max(prev.score, totalScore) + 4,
           });
+        } else if (!prevSyn && curSyn) {
+          fused.set(targetKey, {
+            item: {
+              ...prev.item,
+              year: prev.item.year || cleanYear,
+              poster: prev.item.poster || it.poster,
+              overview: prev.item.overview || it.overview,
+            },
+            score: Math.max(prev.score, totalScore) + 2,
+          });
         } else if (totalScore > prev.score) {
-          fused.set(normKey, { item: it, score: totalScore });
+          fused.set(targetKey, {
+            item: {
+              ...it,
+              year: cleanYear || prev.item.year,
+              poster: it.poster || prev.item.poster,
+              overview: it.overview || prev.item.overview,
+            },
+            score: totalScore,
+          });
+        } else if ((!prev.item.year && cleanYear) || (!prev.item.poster && it.poster)) {
+          fused.set(targetKey, {
+            item: {
+              ...prev.item,
+              year: prev.item.year || cleanYear,
+              poster: prev.item.poster || it.poster,
+              overview: prev.item.overview || it.overview,
+            },
+            score: prev.score,
+          });
         }
       };
 
@@ -1319,7 +1414,9 @@ export async function fetchTmdbRichDetailCached(params: {
         tmdbId: params.tmdbId,
       }),
       (async () => {
-        const req = buildTmdbApiRequest(params.base, params.apiKey, `/${params.mediaType}/${params.tmdbId}`);
+        const req = buildTmdbApiRequest(params.base, params.apiKey, `/${params.mediaType}/${params.tmdbId}`, {
+          append_to_response: 'credits',
+        });
         const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 8000 });
         if (!res.ok) return null;
         return (await res.json().catch(() => null)) as Record<string, unknown> | null;
@@ -1339,6 +1436,43 @@ export async function fetchTmdbRichDetailCached(params: {
       hit?.detail.backdropPath ||
       '';
 
+    // Extract top directors + cast with profile photos from TMDB credits (0 extra API calls)
+    const people: VirtualTmdbPersonMeta[] = [];
+    const seenPersonNames = new Set<string>();
+    const rawCredits =
+      rawRes?.credits && typeof rawRes.credits === 'object'
+        ? (rawRes.credits as {
+            cast?: Array<{ id?: number; name?: string; character?: string; profile_path?: string }>;
+            crew?: Array<{ id?: number; name?: string; job?: string; profile_path?: string }>;
+          })
+        : null;
+    if (rawCredits) {
+      for (const c of (rawCredits.crew || []).filter((x) => x.job === 'Director').slice(0, 2)) {
+        const name = String(c.name || '').trim();
+        if (!name || seenPersonNames.has(name)) continue;
+        seenPersonNames.add(name);
+        people.push({
+          tmdbPersonId: Number(c.id || 0) || undefined,
+          name,
+          role: '导演',
+          type: 'Director',
+          profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
+        });
+      }
+      for (const c of (rawCredits.cast || []).slice(0, 12)) {
+        const name = String(c.name || '').trim();
+        if (!name || seenPersonNames.has(name)) continue;
+        seenPersonNames.add(name);
+        people.push({
+          tmdbPersonId: Number(c.id || 0) || undefined,
+          name,
+          role: String(c.character || '').trim() || '演员',
+          type: 'Actor',
+          profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
+        });
+      }
+    }
+
     const seasons: TmdbSeasonInfo[] =
       item.season_map && item.season_map.length > 0
         ? item.season_map
@@ -1351,10 +1485,11 @@ export async function fetchTmdbRichDetailCached(params: {
       posterPath,
       backdropPath,
       seasons,
+      people: people.length > 0 ? people : hit?.detail.people,
       fetchedAt: now,
     };
     detailCache.set(key, { expiresAt: now + 30 * 60 * 1000, detail: rich });
-    trimMapOldest(detailCache, 600);
+    trimMapOldest(detailCache, 320);
     return rich;
   } catch {
     return hit?.detail || null;

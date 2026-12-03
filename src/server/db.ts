@@ -54,6 +54,10 @@ export class CloudSubDatabase {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 30000;
       PRAGMA synchronous = NORMAL;
+      PRAGMA cache_size = -8000;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA wal_autocheckpoint = 1000;
+      PRAGMA journal_size_limit = 16777216;
 
       CREATE TABLE IF NOT EXISTS kv (
         k TEXT PRIMARY KEY,
@@ -491,6 +495,19 @@ export class CloudSubDatabase {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
+    }
+  }
+
+  /**
+   * Low-spec 24/7 maintenance: runs a non-blocking PASSIVE WAL checkpoint and
+   * SQLite query-planner optimize so WAL size and page cache stay bounded over months.
+   */
+  runMaintenance(): { walCheckpointed: boolean } {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;');
+      return { walCheckpointed: true };
+    } catch {
+      return { walCheckpointed: false };
     }
   }
 }

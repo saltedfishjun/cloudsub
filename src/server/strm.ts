@@ -34,6 +34,9 @@ interface VideoPlayCacheEntry {
   videoUrl: string;
   fileName: string;
   fileSize: number;
+  durationSec?: number;
+  width?: number;
+  height?: number;
   definitions: Record<string, string>;
   expiresAt: number;
 }
@@ -41,6 +44,37 @@ interface VideoPlayCacheEntry {
 const proDirectLinkCache = new Map<string, DirectLinkCacheEntry>();
 const directLinkCache = new Map<string, DirectLinkCacheEntry>();
 const videoPlayCache = new Map<string, VideoPlayCacheEntry>();
+
+const MAX_PRO_LINK_CACHE = 1200;
+const MAX_DIRECT_LINK_CACHE = 800;
+const MAX_VIDEO_PLAY_CACHE = 800;
+
+/**
+ * Periodically removes expired entries from 115 direct-link and video-play caches
+ * so idle memory stays flat during 24/7 low-spec operation.
+ */
+export function pruneExpiredStreamCaches(): number {
+  const now = Date.now();
+  let removed = 0;
+  const sweep = <T extends { expiresAt: number }>(map: Map<string, T>, cap: number) => {
+    for (const [k, v] of map.entries()) {
+      if (v.expiresAt <= now) {
+        map.delete(k);
+        removed += 1;
+      }
+    }
+    while (map.size > cap) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+      removed += 1;
+    }
+  };
+  sweep(proDirectLinkCache, MAX_PRO_LINK_CACHE);
+  sweep(directLinkCache, MAX_DIRECT_LINK_CACHE);
+  sweep(videoPlayCache, MAX_VIDEO_PLAY_CACHE);
+  return removed;
+}
 
 let manifestLookupCache: {
   root: string;
@@ -709,7 +743,8 @@ export async function resolve115ProDirectUrlReal(params: {
 
   const effectiveUa = sanitizeClientUserAgent(params.userAgent);
   const uaHash = crypto.createHash('sha1').update(effectiveUa).digest('hex').slice(0, 16);
-  const cacheKey = `${pc}::${uaHash}`;
+  const cookieHash = crypto.createHash('sha1').update(params.cookie.trim()).digest('hex').slice(0, 10);
+  const cacheKey = `${pc}::${uaHash}::${cookieHash}`;
   const now = Date.now();
 
   const hit = proDirectLinkCache.get(cacheKey);
@@ -865,9 +900,10 @@ export async function resolve115DirectUrlReal(params: {
     return { ok: false, error: '未登录 115 网盘，无法获取 302 直链' };
   }
 
-  const ua = (params.userAgent || '').trim() || UA_115;
-  const uaHash = crypto.createHash('sha1').update(ua).digest('hex').slice(0, 12);
-  const cacheKey = `${pc}:${uaHash}`;
+  const ua = sanitizeClientUserAgent(params.userAgent);
+  const uaHash = crypto.createHash('sha1').update(ua).digest('hex').slice(0, 16);
+  const cookieHash = crypto.createHash('sha1').update(params.cookie.trim()).digest('hex').slice(0, 10);
+  const cacheKey = `${pc}:${uaHash}:${cookieHash}`;
   const now = Date.now();
 
   const hit = directLinkCache.get(cacheKey);
@@ -947,11 +983,15 @@ export async function resolve115VideoPlayReal(params: {
   cookie: string;
   pickCode: string;
   cacheMin?: number;
+  forceRefresh?: boolean;
 }): Promise<{
   ok: boolean;
   videoUrl?: string;
   fileName?: string;
   fileSize?: number;
+  durationSec?: number;
+  width?: number;
+  height?: number;
   definitions?: Record<string, string>;
   cached?: boolean;
   notTranscoded?: boolean;
@@ -966,13 +1006,18 @@ export async function resolve115VideoPlayReal(params: {
   }
 
   const now = Date.now();
-  const hit = videoPlayCache.get(pc);
+  const cookieHash = crypto.createHash('sha1').update(params.cookie.trim()).digest('hex').slice(0, 10);
+  const videoCacheKey = `${pc}::${cookieHash}`;
+  const hit = !params.forceRefresh ? videoPlayCache.get(videoCacheKey) : undefined;
   if (hit && hit.expiresAt > now) {
     return {
       ok: true,
       videoUrl: hit.videoUrl,
       fileName: hit.fileName,
       fileSize: hit.fileSize,
+      durationSec: hit.durationSec,
+      width: hit.width,
+      height: hit.height,
       definitions: hit.definitions,
       cached: true,
     };
@@ -996,6 +1041,9 @@ export async function resolve115VideoPlayReal(params: {
       file_name?: string;
       file_size?: number | string;
       file_status?: number | string;
+      play_long?: number | string;
+      width?: number | string;
+      height?: number | string;
       definition_list?: Record<string, string>;
       msg?: string;
       error?: string;
@@ -1008,11 +1056,21 @@ export async function resolve115VideoPlayReal(params: {
       };
     }
 
+    const durationRaw = Number(json.play_long || 0);
+    const durationSec = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw) : undefined;
+    const widthRaw = Number(json.width || 0);
+    const heightRaw = Number(json.height || 0);
+    const width = Number.isFinite(widthRaw) && widthRaw > 0 ? Math.round(widthRaw) : undefined;
+    const height = Number.isFinite(heightRaw) && heightRaw > 0 ? Math.round(heightRaw) : undefined;
+
     const videoUrl = String(json.video_url || '').trim();
     if (!videoUrl) {
       const statusNum = Number(json.file_status ?? 0);
       return {
         ok: false,
+        durationSec,
+        width,
+        height,
         notTranscoded: statusNum !== 1,
         error:
           statusNum !== 1
@@ -1026,14 +1084,22 @@ export async function resolve115VideoPlayReal(params: {
       videoUrl,
       fileName: String(json.file_name || ''),
       fileSize: Number(json.file_size || 0),
+      durationSec,
+      width,
+      height,
       definitions: json.definition_list && typeof json.definition_list === 'object' ? json.definition_list : {},
       expiresAt: now + ttlMs,
     };
-    videoPlayCache.set(pc, entry);
+    videoPlayCache.set(videoCacheKey, entry);
 
-    if (videoPlayCache.size > 2000) {
+    if (videoPlayCache.size > MAX_VIDEO_PLAY_CACHE) {
       for (const [k, v] of videoPlayCache.entries()) {
         if (v.expiresAt <= now) videoPlayCache.delete(k);
+      }
+      while (videoPlayCache.size > MAX_VIDEO_PLAY_CACHE) {
+        const oldest = videoPlayCache.keys().next().value;
+        if (oldest === undefined) break;
+        videoPlayCache.delete(oldest);
       }
     }
 
@@ -1042,6 +1108,9 @@ export async function resolve115VideoPlayReal(params: {
       videoUrl: entry.videoUrl,
       fileName: entry.fileName,
       fileSize: entry.fileSize,
+      durationSec: entry.durationSec,
+      width: entry.width,
+      height: entry.height,
       definitions: entry.definitions,
       cached: false,
     };
@@ -1726,5 +1795,216 @@ export function findLocalPickCodeForShowEpisode(params: {
   const found = bestMatch as { pickCode: string; fileName: string; rank: number } | null;
   return found ? { pickCode: found.pickCode, fileName: found.fileName } : null;
 }
+
+export interface LocalStrmPlayEpisode {
+  id: string;
+  pickCode: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  title: string;
+  fileName: string;
+  quality: string;
+  sizeBytes: number;
+  versions: Array<{
+    pickCode: string;
+    fileName: string;
+    quality: string;
+    sizeBytes: number;
+  }>;
+}
+
+function detectStrmQualityLabel(fileName: string): string {
+  const n = fileName.toLowerCase();
+  const is4k = /2160p|4k|uhd/.test(n);
+  const isDv = /\bdv\b|dovi|dolby[\s._-]*vision|杜比视界/.test(n);
+  const isHdr = /hdr10|hdr/.test(n);
+  const isRemux = /remux/.test(n);
+  if (is4k && isDv) return '4K 杜比视界';
+  if (is4k && isRemux) return '4K REMUX';
+  if (is4k && isHdr) return '4K HDR';
+  if (is4k) return '4K';
+  if (/1080p|1080i|fhd/.test(n)) return isRemux ? '1080P REMUX' : '1080P';
+  if (/720p/.test(n)) return '720P';
+  return '原画';
+}
+
+function normalizeStrmCompareTitle(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\[(（【{][^\]\)）】}]*[\]\)）】}]/g, ' ')
+    .replace(/(19|20)\d{2}/g, ' ')
+    .replace(/[\s._\-:：·•/\\!！?？,，'"`~]+/g, '')
+    .trim();
+}
+
+/**
+ * Lists playable `.strm` files on local disk (excluding instant-ingest temp directories)
+ * for a given movie/show so Proxy Mode users can directly Web-Play items already in their
+ * Emby/STRM library even without running a Standalone 115 Cloud Library scan.
+ */
+export function listLocalStrmEpisodesForMedia(params: {
+  strmRoot: string;
+  tmdbId?: number;
+  title?: string;
+  year?: string;
+  mediaType?: 'movie' | 'tv' | '';
+  skipTopDirs?: string[];
+}): { found: boolean; episodes: LocalStrmPlayEpisode[]; folderPath: string } {
+  const empty = { found: false, episodes: [], folderPath: '' };
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) return empty;
+
+  const skipSet = new Set(
+    ['_temp', 'cloudsub_temp', ...(params.skipTopDirs || [])]
+      .map((s) => sanitizeFsSegment(s).toLowerCase())
+      .filter(Boolean)
+  );
+
+  const tmdbTags =
+    params.tmdbId && params.tmdbId > 0
+      ? [
+          `{tmdb-${params.tmdbId}}`,
+          `[tmdb-${params.tmdbId}]`,
+          `[tmdbid=${params.tmdbId}]`,
+          `{tmdbid=${params.tmdbId}}`,
+        ]
+      : [];
+  const targetNorm = normalizeStrmCompareTitle(params.title || '');
+  const tmdbDirs: string[] = [];
+  const nameDirs: string[] = [];
+
+  const findDirs = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const lower = ent.name.toLowerCase();
+      if (lower.startsWith('.') || lower.startsWith('_temp') || skipSet.has(lower)) continue;
+      const full = path.join(dir, ent.name);
+      if (tmdbTags.length > 0 && tmdbTags.some((tag) => lower.includes(tag))) {
+        tmdbDirs.push(full);
+        continue;
+      }
+      if (targetNorm && targetNorm.length >= 2) {
+        const dirNorm = normalizeStrmCompareTitle(ent.name);
+        if (dirNorm && dirNorm === targetNorm) {
+          nameDirs.push(full);
+          continue;
+        }
+      }
+      findDirs(full, depth + 1);
+    }
+  };
+
+  findDirs(rootResolved, 0);
+  const matchedDirs = tmdbDirs.length > 0 ? tmdbDirs : nameDirs;
+  if (matchedDirs.length === 0) return empty;
+
+  type RawItem = {
+    pickCode: string;
+    fileName: string;
+    seasonNumber: number;
+    episodeNumber: number;
+    quality: string;
+    rank: number;
+    epKey: string;
+  };
+  const collected: RawItem[] = [];
+  const seenPickCodes = new Set<string>();
+
+  const walkStrm = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const parentName = path.basename(dir);
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        const lower = ent.name.toLowerCase();
+        if (lower.startsWith('.') || lower.startsWith('_temp') || skipSet.has(lower)) continue;
+        walkStrm(full, depth + 1);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
+        try {
+          const content = fs.readFileSync(full, 'utf8').slice(0, 4096);
+          const pc = extractPickCodeFromStrmContent(content);
+          if (!pc || seenPickCodes.has(pc)) continue;
+          seenPickCodes.add(pc);
+          const displayFileName = ent.name.replace(/\.strm$/i, '');
+          const parsed = extractEpisodeKeyFromMediaName(ent.name, parentName);
+          const seasonNumber = params.mediaType === 'movie' ? 1 : (parsed?.season ?? 1);
+          const episodeNumber = params.mediaType === 'movie' ? 1 : (parsed?.episode ?? collected.length + 1);
+          const epKey =
+            params.mediaType === 'movie'
+              ? 'MOVIE'
+              : parsed?.key || `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
+          collected.push({
+            pickCode: pc,
+            fileName: displayFileName,
+            seasonNumber,
+            episodeNumber,
+            quality: detectStrmQualityLabel(displayFileName),
+            rank: computeSimpleQualityRank(displayFileName),
+            epKey,
+          });
+        } catch {
+          // ignore unreadable strm
+        }
+      }
+    }
+  };
+
+  for (const d of matchedDirs) walkStrm(d, 0);
+  if (collected.length === 0) return empty;
+
+  const grouped = new Map<string, RawItem[]>();
+  for (const item of collected) {
+    const arr = grouped.get(item.epKey) || [];
+    arr.push(item);
+    grouped.set(item.epKey, arr);
+  }
+
+  const episodes: LocalStrmPlayEpisode[] = [];
+  for (const [, group] of grouped.entries()) {
+    group.sort((a, b) => b.rank - a.rank);
+    const primary = group[0];
+    const epTitle =
+      params.mediaType === 'movie'
+        ? params.title || primary.fileName
+        : `第 ${primary.episodeNumber} 集`;
+    episodes.push({
+      id: `cs_strm_ep_${primary.pickCode}`,
+      pickCode: primary.pickCode,
+      seasonNumber: primary.seasonNumber,
+      episodeNumber: primary.episodeNumber,
+      title: epTitle,
+      fileName: primary.fileName,
+      quality: primary.quality,
+      sizeBytes: 0,
+      versions: group.map((g) => ({
+        pickCode: g.pickCode,
+        fileName: g.fileName,
+        quality: g.quality,
+        sizeBytes: 0,
+      })),
+    });
+  }
+
+  episodes.sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
+  return {
+    found: episodes.length > 0,
+    episodes,
+    folderPath: path.relative(rootResolved, matchedDirs[0]).split(path.sep).join('/'),
+  };
+}
+
 
 

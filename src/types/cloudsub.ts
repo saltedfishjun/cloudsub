@@ -45,7 +45,18 @@ export interface CloudMediaVersion {
   relPath: string;
   sizeBytes: number;
   quality: string;
+  durationSec?: number;
+  width?: number;
+  height?: number;
   subtitles?: CloudMediaSubtitle[];
+}
+
+export interface CloudMediaPerson {
+  id: string; // e.g. cs_person_<hash>
+  name: string;
+  role?: string;
+  type: 'Actor' | 'Director';
+  profileUrl?: string;
 }
 
 export interface CloudMediaEpisode {
@@ -58,7 +69,13 @@ export interface CloudMediaEpisode {
   seasonNumber: number;
   episodeNumber: number;
   title: string;
+  overview?: string;
+  stillPath?: string;
+  airDate?: string;
   quality: string;
+  durationSec?: number;
+  width?: number;
+  height?: number;
   subtitles: CloudMediaSubtitle[];
   versions?: CloudMediaVersion[];
   addedAt: number;
@@ -78,6 +95,7 @@ export interface CloudMediaTitle {
   genres: string[];
   vote: number;
   actors?: string[];
+  people?: CloudMediaPerson[];
   aliases?: string[];
   enrichedAt?: number;
   folderPath: string;
@@ -111,6 +129,8 @@ export interface WebPlayEpisodeOption {
   seasonNumber: number;
   episodeNumber: number;
   title: string;
+  overview?: string;
+  stillUrl?: string;
   fileName: string;
   quality: string;
   sizeBytes: number;
@@ -129,7 +149,7 @@ export interface WebPlayEpisodeOption {
 export interface WebPlaybackContextPayload {
   ok: boolean;
   found: boolean;
-  source: 'cloud_library' | 'instant_temp' | 'none';
+  source: 'cloud_library' | 'strm_library' | 'instant_temp' | 'none';
   titleId?: string;
   title: string;
   year: string;
@@ -162,6 +182,10 @@ export interface WebPlayStreamPayload {
     mpv: string;
   };
   notTranscoded?: boolean;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  fetchedAt?: number;
   error?: string;
 }
 

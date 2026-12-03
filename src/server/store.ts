@@ -45,6 +45,7 @@ import { CloudSubDatabase } from './db.ts';
 import {
   computeStandaloneSessionId,
   enrichCloudTitlesMetadataReal,
+  pruneStandaloneRuntimeCaches,
   scan115CloudLibraryReal,
   toSafeStandaloneSessions,
   upsertCloudLibraryEntry,
@@ -92,12 +93,13 @@ import {
   normalizeText,
   parseWordsReplaceText,
 } from './matcher.ts';
-import { aliShareRapidTransferTo115Real, cleanAliTempDirReal } from './rapid115.ts';
+import { aliShareRapidTransferTo115Real, cleanAliTempDirReal, pruneRapid115Caches } from './rapid115.ts';
 import { embyProxyManager } from './embyProxy.ts';
 import {
   DEFAULT_VIRTUAL_VIEW_KEYS,
   fetchTmdbRichDetailCached,
   normalizeVirtualViewKeys,
+  pruneExpiredVirtualCaches,
   type ParsedVirtualItemId,
   type VirtualPlayOutcome,
 } from './embyVirtual.ts';
@@ -106,6 +108,7 @@ import {
   resolveExternalToTmdb,
   wrapPosterForWebProxy,
 } from './externalRankings.ts';
+import { prunePosterHotMemCache } from './posterCache.ts';
 import {
   cleanupTempStrmSubdir,
   countLocalArchivedEpisodesForShow,
@@ -113,9 +116,12 @@ import {
   deleteLocalStrmRelPaths,
   extractEpisodeKeyFromMediaName,
   findLocalPickCodeForShowEpisode,
+  listLocalStrmEpisodesForMedia,
+  pruneExpiredStreamCaches,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
   writeStrmFile,
+  type LocalStrmPlayEpisode,
 } from './strm.ts';
 import {
   maskProxyUrlForDisplay,
@@ -1301,6 +1307,15 @@ export class CloudSubStore {
         last_summary: '定期全量对账 115 媒体库与本地 STRM/外挂字幕，并清理云盘已删的孤立条目',
       },
       {
+        key: 'cloud_scan',
+        name: '115 云端片库直连索引',
+        interval_label: '每 6 小时',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'ok',
+        last_summary: '定时扫描 115 媒体库目录并刷新免 STRM 直连索引与 TMDB 海报元数据',
+      },
+      {
         key: 'instant_cleanup',
         name: '即时点播临时清理',
         interval_label: '每 15 分钟',
@@ -1693,8 +1708,52 @@ export class CloudSubStore {
     this.persist();
   }
 
+  /**
+   * Returns true if a library item originates from an instant-ingest temporary directory
+   * (e.g. `_temp`, `cloudsub_temp`, custom `instant_temp_subdir`, or active unarchived temp task paths)
+   * so temporary on-demand trial files never pollute the formal Emby media library view or counts.
+   */
+  isInstantTempLibraryItem(item: Pick<LibraryItem, 'library_path'>): boolean {
+    const rawPath = String(item.library_path || '').trim();
+    if (!rawPath) return false;
+    const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp').toLowerCase();
+    const segments = rawPath
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (
+      segments.some(
+        (seg) =>
+          seg === tempSub ||
+          seg === '_temp' ||
+          seg === 'cloudsub_temp' ||
+          seg.startsWith('_temp')
+      )
+    ) {
+      return true;
+    }
+    const normPath = rawPath.replace(/\\/g, '/').toLowerCase();
+    for (const task of this.instantTasks) {
+      if (task.status === 'archived' || task.status === 'subscribed') continue;
+      for (const tp of task.temp_strm_paths || []) {
+        const normTp = String(tp || '').replace(/\\/g, '/').toLowerCase();
+        if (!normTp) continue;
+        const parentDir = normTp.includes('/') ? normTp.slice(0, normTp.lastIndexOf('/')) : '';
+        if (parentDir && (normPath.endsWith(parentDir) || normPath.includes(`/${parentDir}`))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  getVisibleLibraryItems(): LibraryItem[] {
+    return this.library.filter((item) => !this.isInstantTempLibraryItem(item));
+  }
+
   getLibraryFileTotal(): number {
-    return this.library.reduce((acc, item) => acc + item.file_count, 0);
+    return this.getVisibleLibraryItems().reduce((acc, item) => acc + item.file_count, 0);
   }
 
   addLog(level: LogLevel, stage: string, msg: string): LogEntry {
@@ -1855,6 +1914,11 @@ export class CloudSubStore {
     { expiresAt: number; fileName: string; itemId: string }
   >();
 
+  private authorizedStrmPickCodes = new Map<
+    string,
+    { expiresAt: number; fileName: string; itemId: string }
+  >();
+
   registerAuthorizedTempPickCode(pickCode: string, fileName: string, itemId: string, ttlMs = 6 * 3600 * 1000): void {
     const pc = String(pickCode || '').trim();
     if (!pc || !/^[a-zA-Z0-9_-]{4,64}$/.test(pc)) return;
@@ -1870,8 +1934,93 @@ export class CloudSubStore {
   }
 
   /**
+   * Discovers playable local `.strm` files on disk (excluding instant-ingest temp directories)
+   * for Proxy Mode Web Playback, and registers their pickCodes in the allowlist.
+   */
+  findLocalStrmPlaybackForMedia(params: {
+    tmdbId?: number;
+    title?: string;
+    year?: string;
+    mediaType?: 'movie' | 'tv' | '';
+  }): { found: boolean; episodes: LocalStrmPlayEpisode[]; folderPath: string } {
+    const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
+    const res = listLocalStrmEpisodesForMedia({
+      strmRoot: this.cfg.strm_dir,
+      tmdbId: params.tmdbId,
+      title: params.title,
+      year: params.year,
+      mediaType: params.mediaType,
+      skipTopDirs: [tempSub, '_temp', 'cloudsub_temp'],
+    });
+    if (res.found) {
+      const expiresAt = Date.now() + 12 * 3600 * 1000;
+      for (const ep of res.episodes) {
+        this.authorizedStrmPickCodes.set(ep.pickCode, {
+          expiresAt,
+          fileName: ep.fileName,
+          itemId: ep.id,
+        });
+        for (const ver of ep.versions) {
+          this.authorizedStrmPickCodes.set(ver.pickCode, {
+            expiresAt,
+            fileName: ver.fileName,
+            itemId: ep.id,
+          });
+        }
+      }
+      while (this.authorizedStrmPickCodes.size > 2000) {
+        const oldest = this.authorizedStrmPickCodes.keys().next().value;
+        if (!oldest) break;
+        this.authorizedStrmPickCodes.delete(oldest);
+      }
+    }
+    return res;
+  }
+
+  /**
+   * Hourly low-spec 24/7 housekeeping: purges expired entries from all in-memory
+   * caches (115 links, virtual TMDB/image buffers, poster hot RAM, auth buckets,
+   * temp/STRM pickCode maps, stale rectify scans) and runs a passive SQLite WAL checkpoint.
+   */
+  runLowSpecMaintenance(): { prunedEntries: number; walCheckpointed: boolean } {
+    const now = Date.now();
+    let prunedEntries = 0;
+
+    for (const [k, v] of this.authorizedTempPickCodes.entries()) {
+      if (v.expiresAt <= now) {
+        this.authorizedTempPickCodes.delete(k);
+        prunedEntries += 1;
+      }
+    }
+    for (const [k, v] of this.authorizedStrmPickCodes.entries()) {
+      if (v.expiresAt <= now) {
+        this.authorizedStrmPickCodes.delete(k);
+        prunedEntries += 1;
+      }
+    }
+    for (const [scanId, cached] of this.rectifyScanCache.entries()) {
+      if (now - cached.createdAt > 2 * 3600 * 1000) {
+        this.rectifyScanCache.delete(scanId);
+        prunedEntries += 1;
+      }
+    }
+
+    prunedEntries += pruneExpiredStreamCaches();
+    prunedEntries += pruneExpiredVirtualCaches();
+    prunedEntries += pruneStandaloneRuntimeCaches();
+    prunedEntries += pruneRapid115Caches();
+    prunedEntries += prunePosterHotMemCache();
+
+    const dbMaint = this.db.runMaintenance();
+    return {
+      prunedEntries,
+      walCheckpointed: dbMaint.walCheckpointed,
+    };
+  }
+
+  /**
    * Verify that a requested pickCode belongs to an indexed 115 Cloud Library item
-   * (video, multi-version, or subtitle) OR an active instant-ingest temporary playback item.
+   * (video, multi-version, or subtitle), an indexed local `.strm` file, OR an active instant-ingest temporary playback item.
    * Never resolves arbitrary unindexed pickCodes from user input.
    */
   findAuthorizedPlayPickCode(pickCode: string): {
@@ -1886,6 +2035,10 @@ export class CloudSubStore {
     const tempReg = this.authorizedTempPickCodes.get(pc);
     if (tempReg && tempReg.expiresAt > Date.now()) {
       return { allowed: true, kind: 'instant_temp', itemId: tempReg.itemId, fileName: tempReg.fileName };
+    }
+    const strmReg = this.authorizedStrmPickCodes.get(pc);
+    if (strmReg && strmReg.expiresAt > Date.now()) {
+      return { allowed: true, kind: 'video', itemId: strmReg.itemId, fileName: strmReg.fileName };
     }
     const titles = this.getStandaloneCloudTitles();
     for (const t of titles) {
@@ -1925,7 +2078,9 @@ export class CloudSubStore {
    * and reconcile subscription have_eps / missing_eps / completion state without needing external Emby.
    */
   syncCloudLibraryAsTruthSource(): { items: number; files: number; reopened: number; msg: string } {
-    const cloudTitles = this.getStandaloneCloudTitles();
+    const cloudTitles = this.getStandaloneCloudTitles().filter(
+      (ct) => !this.isInstantTempLibraryItem({ library_path: ct.folderPath })
+    );
     const t = nowSec();
     const mapped: LibraryItem[] = cloudTitles.map((ct) => {
       const regularEps = ct.episodes.filter((e) => e.seasonNumber > 0);
@@ -2093,6 +2248,7 @@ export class CloudSubStore {
       };
     }
     const rootCid = (this.cfg.library_root_cid || '0').trim() || '0';
+    const tempSub = sanitizeFsSegment(this.cfg.instant_temp_subdir || '_temp');
     const res = await scan115CloudLibraryReal({
       cookie115: this.secrets.cookie115,
       rootCid,
@@ -2100,6 +2256,7 @@ export class CloudSubStore {
       subs: this.subs,
       rankings: this.rankings,
       existingTitles: this.getStandaloneCloudTitles(),
+      skipDirs: [tempSub, '_temp', 'cloudsub_temp'],
     });
     if (!res.ok) {
       this.addLog('WARN', '独立Emby', `115 云端片库扫描失败：${res.msg || '未知错误'}`);
@@ -4830,7 +4987,9 @@ export class CloudSubStore {
         apiKey: this.secrets.emby_api_key,
       });
       if (real.ok) {
-        this.library = real.items;
+        const filteredItems = real.items.filter((item) => !this.isInstantTempLibraryItem(item));
+        const excludedTempCount = real.items.length - filteredItems.length;
+        this.library = filteredItems;
         const t = nowSec();
         const subsSnapshot = this.subs.slice();
         let reopenedCount = 0;
@@ -4880,9 +5039,10 @@ export class CloudSubStore {
           if (pol.reopened) reopenedCount += 1;
         }
         const files = this.getLibraryFileTotal();
+        const tempNote = excludedTempCount > 0 ? `（已自动过滤 ${excludedTempCount} 条临时点播项）` : '';
         const reopenNote =
           reopenedCount > 0 ? `，已将 ${reopenedCount} 个库内缺失的已完成订阅恢复为追更中` : '';
-        const msg = `已实时读取 Emby 媒体库：${this.library.length} 部影视（${files} 个文件），订阅缺集对账完成${reopenNote}`;
+        const msg = `已实时读取 Emby 媒体库：${this.library.length} 部影视（${files} 个文件）${tempNote}，订阅缺集对账完成${reopenNote}`;
         this.addLog('INFO', 'Emby库读取', msg);
         this.persist();
         return { items: this.library.length, files, live: true, msg };

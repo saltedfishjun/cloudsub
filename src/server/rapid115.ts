@@ -211,6 +211,36 @@ const uploadInfoCache = new Map<
   { userId: string; userKey: string; expAt: number }
 >();
 
+export function pruneRapid115Caches(): number {
+  const now = Date.now();
+  let removed = 0;
+  for (const [k, v] of uploadInfoCache.entries()) {
+    if (v.expAt <= now) {
+      uploadInfoCache.delete(k);
+      removed += 1;
+    }
+  }
+  while (uploadInfoCache.size > 64) {
+    const first = uploadInfoCache.keys().next().value;
+    if (first === undefined) break;
+    uploadInfoCache.delete(first);
+    removed += 1;
+  }
+  for (const [k, v] of aliSessionCache.entries()) {
+    if (v.expAt <= now) {
+      aliSessionCache.delete(k);
+      removed += 1;
+    }
+  }
+  while (aliSessionCache.size > 64) {
+    const first = aliSessionCache.keys().next().value;
+    if (first === undefined) break;
+    aliSessionCache.delete(first);
+    removed += 1;
+  }
+  return removed;
+}
+
 export async function get115UploadInfoReal(
   cookie: string
 ): Promise<{ ok: boolean; userId?: string; userKey?: string; error?: string }> {
@@ -1074,6 +1104,10 @@ async function ensureAliDeviceSessionReal(params: {
   }
 
   aliSessionCache.set(cacheKey, session);
+  if (aliSessionCache.size > 64) {
+    const first = aliSessionCache.keys().next().value;
+    if (first !== undefined) aliSessionCache.delete(first);
+  }
   return { ok: true, session };
 }
 

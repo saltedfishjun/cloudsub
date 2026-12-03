@@ -13,6 +13,7 @@ let lastDailyAttemptAt = 0;
 let lastStrmSyncAt = 0;
 let lastCloudScanAt = 0;
 let lastInstantCleanupAt = 0;
+let lastLowSpecMaintAt = 0;
 
 function getShanghaiNow(): { ymd: string; hm: string } {
   try {
@@ -54,9 +55,20 @@ async function runStep(stepName: string, fn: () => Promise<void> | void): Promis
 }
 
 export async function runScheduledTick(): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+
+  // Always run lightweight hourly low-spec memory & SQLite WAL housekeeping (even when polling jobs are paused)
+  if (now - lastLowSpecMaintAt >= 3600) {
+    lastLowSpecMaintAt = now;
+    try {
+      store.runLowSpecMaintenance();
+    } catch {
+      // non-fatal housekeeping
+    }
+  }
+
   if (!store.cfg.jobs_enable || runningTick) return;
   runningTick = true;
-  const now = Math.floor(Date.now() / 1000);
 
   try {
     // 1. Periodic Emby Library Sync (external Emby in proxy/standalone; skipped in pure_standalone where cloud_scan is truth)

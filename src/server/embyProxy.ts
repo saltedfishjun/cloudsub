@@ -35,6 +35,7 @@ import type {
 import { validateServiceUrl } from './drivers.ts';
 import {
   handleStandaloneEmbyRequest,
+  handleStandaloneEmbyWebSocketUpgrade,
   isStandaloneRequestAuthorized,
   type StandaloneEmbyContext,
 } from './embyStandalone.ts';
@@ -1996,7 +1997,17 @@ export class Emby302ProxyManager {
   private handleWebSocketUpgrade(req: IncomingMessage, clientSocket: net.Socket, head: Buffer): void {
     const ctx = this.getContext?.();
     if (isStandaloneEmbyMode(ctx?.serverMode)) {
-      clientSocket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      if (ctx?.standalone) {
+        const ok = handleStandaloneEmbyWebSocketUpgrade({
+          req,
+          socket: clientSocket,
+          head,
+          ctx: ctx.standalone,
+        });
+        if (ok) this.stats.wsConnections += 1;
+        return;
+      }
+      clientSocket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
       clientSocket.destroy();
       return;
     }

@@ -21,10 +21,10 @@ import {
 } from './externalRankings.ts';
 import { getTmdbNetworkConfig } from './tmdbHttp.ts';
 
-const MAX_DISK_BYTES = 200 * 1024 * 1024; // 200 MB disk cap
+const MAX_DISK_BYTES = 180 * 1024 * 1024; // 180 MB disk cap
 const DISK_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const HOT_MEM_MAX = 120;
-const HOT_MEM_TTL_MS = 20 * 60 * 1000;
+const HOT_MEM_MAX = 64; // Low-spec friendly hot-RAM image cap
+const HOT_MEM_TTL_MS = 15 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000;
 
 interface CachedPosterData {
@@ -40,6 +40,24 @@ interface HotMemEntry extends CachedPosterData {
 const hotMemCache = new Map<string, HotMemEntry>();
 const inFlightFetches = new Map<string, Promise<CachedPosterData | null>>();
 let lastPruneAt = 0;
+
+export function prunePosterHotMemCache(): number {
+  const now = Date.now();
+  let removed = 0;
+  for (const [k, v] of hotMemCache.entries()) {
+    if (v.expiresAt <= now) {
+      hotMemCache.delete(k);
+      removed += 1;
+    }
+  }
+  while (hotMemCache.size > HOT_MEM_MAX) {
+    const first = hotMemCache.keys().next().value;
+    if (first === undefined) break;
+    hotMemCache.delete(first);
+    removed += 1;
+  }
+  return removed;
+}
 
 function getPosterCacheDir(): string {
   const baseDataDir = path.resolve(process.env.CLOUDSUB_DATA || './data');
