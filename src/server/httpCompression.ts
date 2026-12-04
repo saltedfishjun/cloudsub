@@ -25,6 +25,12 @@ export function isCompressibleContentType(contentType: string | number | string[
  */
 export function selectCompressionEncoding(req: IncomingMessage): CompressionEncoding | null {
   if (!req) return null;
+  if (
+    process.env.CLOUDSUB_DISABLE_COMPRESSION === '1' ||
+    process.env.CLOUDSUB_DISABLE_COMPRESSION === 'true'
+  ) {
+    return null;
+  }
   const method = String(req.method || 'GET').toUpperCase();
   if (method === 'HEAD') return null;
   if (req.headers.range) return null;
@@ -177,7 +183,14 @@ function toBuffer(chunk: unknown, encoding?: BufferEncoding): Buffer {
  * - Automatically skips media streams, images, SSE, Range requests, already-encoded bodies, and payloads < 1 KB.
  */
 export function createExpressCompressionMiddleware() {
+  const disabled = process.env.CLOUDSUB_DISABLE_COMPRESSION === '1' || process.env.CLOUDSUB_DISABLE_COMPRESSION === 'true';
+
   return function httpCompressionMiddleware(req: Request, res: Response, next: NextFunction): void {
+    if (disabled) {
+      next();
+      return;
+    }
+
     const pathUrl = req.path || req.url || '';
     if (SKIP_PATH_PREFIXES.some((prefix) => pathUrl.startsWith(prefix))) {
       next();
@@ -197,6 +210,7 @@ export function createExpressCompressionMiddleware() {
 
     let decided = false;
     let compressor: zlib.BrotliCompress | zlib.Gzip | null = null;
+    let socketBackpressured = false;
     let deferredWriteHeadArgs: { statusCode: number; statusMessage?: string } | null = null;
 
     const flushDeferredHead = () => {
@@ -252,30 +266,59 @@ export function createExpressCompressionMiddleware() {
             })
           : zlib.createGzip({ level: 6 });
 
+      let emittingSyntheticDrain = false;
+
+      const onResDrain = () => {
+        if (emittingSyntheticDrain) return;
+        socketBackpressured = false;
+        if (!stream.destroyed) stream.resume();
+      };
+
+      const cleanup = () => {
+        res.off('drain', onResDrain);
+      };
+
+      res.on('drain', onResDrain);
+
       stream.on('data', (chunk: Buffer) => {
         if (res.writableEnded || res.destroyed) return;
         const ok = origWrite(chunk);
         if (!ok) {
+          socketBackpressured = true;
           stream.pause();
-          res.once('drain', () => {
-            if (!stream.destroyed) stream.resume();
-          });
+        }
+      });
+
+      stream.on('drain', () => {
+        // Bridge compressor drain back to res so upstream stream.pipe(res) resumes
+        // instead of deadlocking when res itself never experienced socket backpressure.
+        if (!socketBackpressured && !res.destroyed && !res.writableEnded) {
+          emittingSyntheticDrain = true;
+          try {
+            res.emit('drain');
+          } finally {
+            emittingSyntheticDrain = false;
+          }
         }
       });
 
       stream.on('end', () => {
+        cleanup();
         if (!res.writableEnded) {
           origEnd();
         }
       });
 
       stream.on('error', () => {
+        cleanup();
         if (!res.writableEnded) {
           origEnd();
         }
       });
 
+      res.once('finish', cleanup);
       res.once('close', () => {
+        cleanup();
         if (!stream.destroyed) stream.destroy();
       });
 
@@ -360,7 +403,8 @@ export function createExpressCompressionMiddleware() {
 
       if (compressor) {
         const buf = toBuffer(chunk, enc);
-        return callback ? compressor.write(buf, callback) : compressor.write(buf);
+        const ok = callback ? compressor.write(buf, callback) : compressor.write(buf);
+        return ok && !socketBackpressured;
       }
 
       if (typeof encodingOrCb === 'function') {
