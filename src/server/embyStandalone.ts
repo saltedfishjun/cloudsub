@@ -26,6 +26,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type net from 'node:net';
+import { appendVaryAcceptEncoding, compressBufferForHttp } from './httpCompression.ts';
 import type {
   CategoryDirConfig,
   CloudLibraryViewSummary,
@@ -2166,18 +2167,25 @@ function sendStandaloneJson(
   data: unknown,
   opts?: { allowPublicCors?: boolean }
 ): void {
-  const body = Buffer.from(JSON.stringify(data), 'utf8');
+  const rawBody = Buffer.from(JSON.stringify(data), 'utf8');
+  const { body, encoding } = compressBufferForHttp(req, rawBody, 'application/json; charset=utf-8');
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (encoding) {
+    res.setHeader('Content-Encoding', encoding);
+  }
   res.setHeader('Content-Length', String(body.length));
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('X-Application-Version', '4.8.10.0');
   const origin = req.headers.origin;
   if (opts?.allowPublicCors) {
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Vary', appendVaryAcceptEncoding(res.getHeader('Vary')));
   } else if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
+    res.setHeader('Vary', appendVaryAcceptEncoding('Origin'));
+  } else {
+    res.setHeader('Vary', appendVaryAcceptEncoding(res.getHeader('Vary')));
   }
   res.end(body);
 }

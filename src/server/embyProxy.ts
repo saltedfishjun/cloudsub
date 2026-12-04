@@ -34,6 +34,11 @@ import type {
 } from '../types/cloudsub.ts';
 import { validateServiceUrl } from './drivers.ts';
 import {
+  appendVaryAcceptEncoding,
+  applyCompressedResponseHeaders,
+  compressBufferForHttp,
+} from './httpCompression.ts';
+import {
   handleStandaloneEmbyRequest,
   handleStandaloneEmbyWebSocketUpgrade,
   isStandaloneRequestAuthorized,
@@ -217,10 +222,18 @@ function isExplicitTranscodeRequest(urlObj: URL, kind: 'stream' | 'original' | '
   return false;
 }
 
+const proxyResReqMap = new WeakMap<ServerResponse, IncomingMessage>();
+
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
-  const body = Buffer.from(JSON.stringify(data), 'utf8');
+  const rawBody = Buffer.from(JSON.stringify(data), 'utf8');
+  const req = proxyResReqMap.get(res);
+  const { body, encoding } = compressBufferForHttp(req, rawBody, 'application/json; charset=utf-8');
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', appendVaryAcceptEncoding(res.getHeader('Vary')));
+  if (encoding) {
+    res.setHeader('Content-Encoding', encoding);
+  }
   res.setHeader('Content-Length', String(body.length));
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1320,9 +1333,10 @@ export class Emby302ProxyManager {
       if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'content-length' || lower === 'content-encoding') continue;
       outHeaders[k] = v;
     }
-    outHeaders['content-length'] = String(finalBody.length);
+    const compressed = compressBufferForHttp(req, finalBody, contentType);
+    applyCompressedResponseHeaders(outHeaders, compressed.body, compressed.encoding);
     res.writeHead(upstream.statusCode, outHeaders);
-    res.end(finalBody);
+    res.end(compressed.body);
   }
 
   private async buildVirtualDtoForParsed(
@@ -1559,12 +1573,14 @@ export class Emby302ProxyManager {
       }
       outHeaders[k] = v;
     }
-    outHeaders['content-length'] = String(finalBody.length);
+    const compressed = compressBufferForHttp(req, finalBody, contentType);
+    applyCompressedResponseHeaders(outHeaders, compressed.body, compressed.encoding);
     res.writeHead(upstream.statusCode, outHeaders);
-    res.end(finalBody);
+    res.end(compressed.body);
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    proxyResReqMap.set(res, req);
     const ctx = this.getContext?.();
     if (!ctx) {
       res.statusCode = 503;
@@ -1911,9 +1927,10 @@ export class Emby302ProxyManager {
               }
               outHeaders[k] = v;
             }
-            outHeaders['content-length'] = String(bodyBuf.length);
+            const compressed = compressBufferForHttp(req, bodyBuf, upstreamRes.headers['content-type']);
+            applyCompressedResponseHeaders(outHeaders, compressed.body, compressed.encoding);
             res.writeHead(upstreamRes.statusCode || 200, outHeaders);
-            res.end(bodyBuf);
+            res.end(compressed.body);
             resolve();
           });
         }

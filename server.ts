@@ -55,6 +55,7 @@ import {
   getPosterCacheStats,
   serveOptimizedPosterResponse,
 } from './src/server/posterCache.ts';
+import { createExpressCompressionMiddleware } from './src/server/httpCompression.ts';
 import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
@@ -112,6 +113,7 @@ const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.use(createExpressCompressionMiddleware());
   app.use('/api/emby/covers/upload', express.json({ limit: '10mb' }));
   app.use(express.json({ limit: '256kb' }));
 
@@ -3816,14 +3818,27 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const distAssetsDir = path.join(distDir, 'assets');
     const assetsImgDir = path.resolve(__dirname, 'src/assets/images');
     if (fs.existsSync(assetsImgDir)) {
-      app.use('/src/assets/images', express.static(assetsImgDir));
+      app.use('/src/assets/images', express.static(assetsImgDir, { maxAge: '7d' }));
     }
-    app.use(express.static(distDir));
+    if (fs.existsSync(distAssetsDir)) {
+      app.use('/assets', express.static(distAssetsDir, { maxAge: '30d', immutable: true }));
+    }
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexHtml);
       } else {
         res.status(404).send('Build output not found. Run npm run build first.');
