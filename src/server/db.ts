@@ -159,7 +159,8 @@ export class CloudSubDatabase {
       CREATE TABLE IF NOT EXISTS cloud115_folders (
         cid TEXT PRIMARY KEY,
         synced_at INTEGER NOT NULL DEFAULT 0,
-        item_count INTEGER NOT NULL DEFAULT 0
+        item_count INTEGER NOT NULL DEFAULT 0,
+        rel_path TEXT NOT NULL DEFAULT ''
       );
 
       CREATE TABLE IF NOT EXISTS cloud115_files (
@@ -233,6 +234,19 @@ export class CloudSubDatabase {
         } catch {
           // Ignore if column already exists
         }
+      }
+    }
+
+    const existingCloudFolderCols = new Set(
+      (this.db.prepare('PRAGMA table_info(cloud115_folders)').all() as Array<{ name: string }>).map(
+        (r) => r.name
+      )
+    );
+    if (!existingCloudFolderCols.has('rel_path')) {
+      try {
+        this.db.exec("ALTER TABLE cloud115_folders ADD COLUMN rel_path TEXT NOT NULL DEFAULT ''");
+      } catch {
+        // Ignore if column already exists
       }
     }
 
@@ -580,9 +594,17 @@ export class CloudSubDatabase {
     }
   }
 
-  replaceCloud115FolderSnapshot(cid: string, items: Cloud115IndexedFile[]): void {
+  private normalizeCloudRelPath(relPath?: string): string {
+    return String(relPath || '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .trim();
+  }
+
+  replaceCloud115FolderSnapshot(cid: string, items: Cloud115IndexedFile[], relPath?: string): void {
     const cleanCid = String(cid || '').trim();
     if (!cleanCid) return;
+    const cleanRelPath = this.normalizeCloudRelPath(relPath);
     const now = Math.floor(Date.now() / 1000);
     try {
       this.db.exec('BEGIN IMMEDIATE');
@@ -614,13 +636,14 @@ export class CloudSubDatabase {
         }
         this.db
           .prepare(`
-            INSERT INTO cloud115_folders (cid, synced_at, item_count)
-            VALUES (?, ?, ?)
+            INSERT INTO cloud115_folders (cid, synced_at, item_count, rel_path)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(cid) DO UPDATE SET
               synced_at = excluded.synced_at,
-              item_count = excluded.item_count
+              item_count = excluded.item_count,
+              rel_path = CASE WHEN excluded.rel_path != '' THEN excluded.rel_path ELSE cloud115_folders.rel_path END
           `)
-          .run(cleanCid, now, items.length);
+          .run(cleanCid, now, items.length, cleanRelPath);
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -631,9 +654,10 @@ export class CloudSubDatabase {
     }
   }
 
-  upsertCloud115Files(cid: string, items: Cloud115IndexedFile[]): void {
+  upsertCloud115Files(cid: string, items: Cloud115IndexedFile[], relPath?: string): void {
     const cleanCid = String(cid || '').trim();
     if (!cleanCid || items.length === 0) return;
+    const cleanRelPath = this.normalizeCloudRelPath(relPath);
     const now = Math.floor(Date.now() / 1000);
     try {
       this.db.exec('BEGIN IMMEDIATE');
@@ -670,13 +694,14 @@ export class CloudSubDatabase {
           .get(cleanCid) as { cnt: number } | undefined;
         this.db
           .prepare(`
-            INSERT INTO cloud115_folders (cid, synced_at, item_count)
-            VALUES (?, ?, ?)
+            INSERT INTO cloud115_folders (cid, synced_at, item_count, rel_path)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(cid) DO UPDATE SET
               synced_at = excluded.synced_at,
-              item_count = excluded.item_count
+              item_count = excluded.item_count,
+              rel_path = CASE WHEN excluded.rel_path != '' THEN excluded.rel_path ELSE cloud115_folders.rel_path END
           `)
-          .run(cleanCid, now, Number(cntRow?.cnt || 0));
+          .run(cleanCid, now, Number(cntRow?.cnt || 0), cleanRelPath);
         this.db.exec('COMMIT');
       } catch (err) {
         this.db.exec('ROLLBACK');
@@ -805,20 +830,75 @@ export class CloudSubDatabase {
     }
   }
 
-  getCloud115IndexStats(): { folderCount: number; fileCount: number; sha1Count: number } {
+  countCloud115IndexedFoldersWithPath(): number {
+    try {
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM cloud115_folders WHERE rel_path != ''")
+        .get() as { cnt: number } | undefined;
+      return Number(row?.cnt || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  listCloud115FilesWithRelPath(): Array<{
+    fid: string;
+    cid: string;
+    pickCode: string;
+    name: string;
+    size: number;
+    sha1?: string;
+    relPath: string;
+  }> {
+    try {
+      const rows = this.db
+        .prepare(`
+          SELECT f.fid, f.cid, f.pick_code, f.name, f.size, f.sha1, d.rel_path
+          FROM cloud115_files f
+          INNER JOIN cloud115_folders d ON f.cid = d.cid
+          WHERE d.rel_path != '' AND f.pick_code != ''
+        `)
+        .all() as Array<{
+        fid: string;
+        cid: string;
+        pick_code: string;
+        name: string;
+        size: number;
+        sha1: string;
+        rel_path: string;
+      }>;
+      return rows.map((r) => ({
+        fid: String(r.fid || ''),
+        cid: String(r.cid || ''),
+        pickCode: String(r.pick_code || ''),
+        name: String(r.name || ''),
+        size: Number(r.size || 0),
+        sha1: r.sha1 ? String(r.sha1).trim().toUpperCase() : undefined,
+        relPath: String(r.rel_path || ''),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getCloud115IndexStats(): { folderCount: number; pathFolderCount: number; fileCount: number; sha1Count: number } {
     try {
       const fRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM cloud115_folders').get() as { cnt: number } | undefined;
+      const pfRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM cloud115_folders WHERE rel_path != ''")
+        .get() as { cnt: number } | undefined;
       const fiRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM cloud115_files').get() as { cnt: number } | undefined;
       const sRow = this.db
         .prepare("SELECT COUNT(DISTINCT sha1) AS cnt FROM cloud115_files WHERE sha1 != ''")
         .get() as { cnt: number } | undefined;
       return {
         folderCount: Number(fRow?.cnt || 0),
+        pathFolderCount: Number(pfRow?.cnt || 0),
         fileCount: Number(fiRow?.cnt || 0),
         sha1Count: Number(sRow?.cnt || 0),
       };
     } catch {
-      return { folderCount: 0, fileCount: 0, sha1Count: 0 };
+      return { folderCount: 0, pathFolderCount: 0, fileCount: 0, sha1Count: 0 };
     }
   }
 }

@@ -2740,8 +2740,10 @@ async function startServer() {
     res.json(result);
   });
 
-  app.post('/api/strm/sync', async (_req, res) => {
-    const result = await store.syncStrmLibraryReal();
+  app.post('/api/strm/sync', async (req, res) => {
+    const rawMode = String(req.body?.mode || 'cloud').trim();
+    const mode = rawMode === 'db' ? 'db' : rawMode === 'auto' ? 'auto' : 'cloud';
+    const result = await store.syncStrmLibraryReal({ mode });
     embyProxyManager.clearMediaCache();
     res.status(result.ok ? 200 : 400).json(result);
   });
@@ -2783,7 +2785,7 @@ async function startServer() {
       job.last_status = sw.count > 0 ? 'warn' : 'ok';
       job.last_summary = sw.msg;
     } else if (key === 'strm_sync') {
-      const strmRes = await store.syncStrmLibraryReal();
+      const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
       job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
       job.last_summary = strmRes.msg;
     } else if (key === 'cloud_scan') {

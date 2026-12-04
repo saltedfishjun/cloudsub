@@ -1405,7 +1405,8 @@ export interface Cloud115IndexBackend {
       size: number;
       sha1?: string;
       updatedAt?: number;
-    }>
+    }>,
+    relPath?: string
   ): void;
   upsertCloud115Files(
     cid: string,
@@ -1417,7 +1418,8 @@ export interface Cloud115IndexBackend {
       size: number;
       sha1?: string;
       updatedAt?: number;
-    }>
+    }>,
+    relPath?: string
   ): void;
   deleteCloud115FilesByFids(fids: string[]): void;
   renameCloud115Files(entries: Array<{ fid: string; newName: string }>): void;
@@ -1442,7 +1444,12 @@ export function clear115DirCache(): void {
   folderFilesCache.clear();
 }
 
-export function saveCloud115FolderSnapshot(cookie: string, cid: string, items: P115FileEntry[]): void {
+export function saveCloud115FolderSnapshot(
+  cookie: string,
+  cid: string,
+  items: P115FileEntry[],
+  relPath?: string
+): void {
   const cleanCid = String(cid || '').trim();
   if (!cleanCid) return;
   const cacheKey = `${cookieHashKey(cookie)}:${cleanCid}`;
@@ -1467,7 +1474,7 @@ export function saveCloud115FolderSnapshot(cookie: string, cid: string, items: P
         sha1: it.sha1,
         updatedAt: it.updatedAt,
       }));
-    cloud115IndexBackend.replaceCloud115FolderSnapshot(cleanCid, filesOnly);
+    cloud115IndexBackend.replaceCloud115FolderSnapshot(cleanCid, filesOnly, relPath);
   }
 }
 
@@ -1522,7 +1529,7 @@ export async function list115FolderFilesCachedReal(
 export function mutate115FolderCache(
   cookie: string,
   cid: string,
-  delta: { added?: P115FileEntry[]; removedFids?: string[] }
+  delta: { added?: P115FileEntry[]; removedFids?: string[]; relPath?: string }
 ): void {
   const cleanCid = String(cid || '').trim();
   const cacheKey = `${cookieHashKey(cookie)}:${cleanCid}`;
@@ -1559,7 +1566,7 @@ export function mutate115FolderCache(
           updatedAt: it.updatedAt,
         }));
       if (filesOnly.length > 0) {
-        cloud115IndexBackend.upsertCloud115Files(cleanCid, filesOnly);
+        cloud115IndexBackend.upsertCloud115Files(cleanCid, filesOnly, delta.relPath);
       }
     }
   }
@@ -3194,7 +3201,10 @@ export async function receiveAndArchive115Real(params: {
         name: kept.finalName,
       }));
       existingInDest.push(...movedEntries);
-      mutate115FolderCache(params.cookie, ensured.cid, { added: movedEntries });
+      mutate115FolderCache(params.cookie, ensured.cid, {
+        added: movedEntries,
+        relPath: grp.targetSegments.join('/'),
+      });
 
       // Post-move dedup runs purely in memory against existingInDest (0 extra list calls; only calls delete115Real if dupes exist)
       const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType, {
@@ -3982,7 +3992,10 @@ export async function archive115StagingReal(params: {
       name: kept.finalName,
     }));
     existingInDest.push(...movedEntries);
-    mutate115FolderCache(params.cookie, ensured.cid, { added: movedEntries });
+    mutate115FolderCache(params.cookie, ensured.cid, {
+      added: movedEntries,
+      relPath: grp.targetSegments.join('/'),
+    });
 
     const movedVideos = keepItems.filter((x) => x.isVideo);
     archivedCount += movedVideos.length;
@@ -4825,7 +4838,8 @@ export async function scan115LibraryAuditReal(params: {
         break;
       }
       if (!sList.ok) continue;
-      saveCloud115FolderSnapshot(params.cookie, sd.fid, sList.items);
+      const sdRelSegs = getRelSegmentsFromLibrary([...fullPathSegs, sd.name]);
+      saveCloud115FolderSnapshot(params.cookie, sd.fid, sList.items, sdRelSegs?.join('/') || undefined);
 
       if (sList.items.length === 0) {
         addIssue(
@@ -5221,7 +5235,8 @@ export async function scan115LibraryAuditReal(params: {
       return;
     }
     if (!listed.ok) return;
-    saveCloud115FolderSnapshot(params.cookie, cid, listed.items);
+    const curRelSegs = getRelSegmentsFromLibrary(fullPathSegs);
+    saveCloud115FolderSnapshot(params.cookie, cid, listed.items, curRelSegs?.join('/') || undefined);
 
     const dirs = listed.items.filter((x) => x.isDir);
     const videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));

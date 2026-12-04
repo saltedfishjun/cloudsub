@@ -1329,7 +1329,7 @@ export async function sync115LibraryToStrmReal(params: {
       }
       return listed.error || '列目录失败';
     }
-    saveCloud115FolderSnapshot(params.cookie, cid, listed.items);
+    saveCloud115FolderSnapshot(params.cookie, cid, listed.items, relSegments.join('/'));
 
     const dirs: P115FileEntry[] = [];
     for (const item of listed.items) {
@@ -1521,6 +1521,147 @@ export async function sync115LibraryToStrmReal(params: {
     deletedCloudFiles,
     circuitBroken,
     msg: `STRM 同步完成：扫描 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，新增或更新 ${createdOrUpdated} 个，已有跳过 ${skipped} 个${extraStr}${safetyGuardMsg}`,
+  };
+}
+
+/**
+ * Lightweight DB-first STRM reconciliation ("核对补缺"):
+ * Reads indexed 115 library videos directly from local SQLite (0 115 API calls),
+ * checks local `.strm` files on disk, and ONLY creates/repairs missing or outdated `.strm` files.
+ * Strictly non-destructive (never deletes existing local `.strm` files).
+ */
+export function reconcileStrmFromCloud115DbReal(params: {
+  indexedFiles: Array<{
+    fid: string;
+    cid: string;
+    pickCode: string;
+    name: string;
+    size: number;
+    sha1?: string;
+    relPath: string;
+  }>;
+  strmRoot: string;
+  baseUrl: string;
+  secret: string;
+  skipTopDirs?: string[];
+}): {
+  ok: boolean;
+  mode: 'db_reconcile';
+  scannedDirs: number;
+  scannedVideos: number;
+  createdOrUpdated: number;
+  skipped: number;
+  prunedOrphans: number;
+  syncedSubtitles: number;
+  deletedCloudFiles: number;
+  circuitBroken?: boolean;
+  msg: string;
+} {
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) {
+    fs.mkdirSync(rootResolved, { recursive: true });
+  }
+  const manifest = loadStrmManifest(rootResolved);
+  let manifestDirty = false;
+  const skipTopSet = new Set(
+    (params.skipTopDirs || ['_temp']).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const dirCidSet = new Set<string>();
+  const dedupByRelStrm = new Map<
+    string,
+    {
+      relStrmPath: string;
+      relSegments: string[];
+      fid: string;
+      pickCode: string;
+      name: string;
+      size: number;
+    }
+  >();
+
+  for (const row of params.indexedFiles) {
+    if (!row.pickCode || !row.name || !VIDEO_EXT_RE.test(row.name)) continue;
+    const relSegments = String(row.relPath || '')
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (relSegments.length === 0) continue;
+    if (skipTopSet.has(relSegments[0].toLowerCase())) continue;
+
+    if (row.cid) dirCidSet.add(row.cid);
+    try {
+      const fullStrm = resolveSafeStrmPath(rootResolved, relSegments, row.name);
+      const relStrmPath = path.relative(rootResolved, fullStrm).split(path.sep).join('/');
+      const prev = dedupByRelStrm.get(relStrmPath);
+      if (!prev || row.size > prev.size) {
+        dedupByRelStrm.set(relStrmPath, {
+          relStrmPath,
+          relSegments,
+          fid: row.fid,
+          pickCode: row.pickCode,
+          name: row.name,
+          size: row.size,
+        });
+      }
+    } catch {
+      // Skip invalid path
+    }
+  }
+
+  let createdOrUpdated = 0;
+  let skipped = 0;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  for (const v of dedupByRelStrm.values()) {
+    const wr = writeStrmFile({
+      strmRoot: rootResolved,
+      baseUrl: params.baseUrl,
+      secret: params.secret,
+      relativeSegments: v.relSegments,
+      mediaFileName: v.name,
+      pickCode: v.pickCode,
+    });
+    if (wr.ok) {
+      if (wr.changed) createdOrUpdated += 1;
+      else skipped += 1;
+      const existingMan = manifest[v.relStrmPath];
+      if (wr.changed || !existingMan || existingMan.pickCode !== v.pickCode || existingMan.fid !== v.fid) {
+        manifest[v.relStrmPath] = {
+          relPath: v.relStrmPath,
+          fid: v.fid,
+          pickCode: v.pickCode,
+          fileName: v.name,
+          syncedAt: nowSec,
+        };
+        manifestDirty = true;
+      }
+    }
+  }
+
+  if (manifestDirty) {
+    saveStrmManifest(rootResolved, manifest);
+  }
+
+  const scannedDirs = dirCidSet.size;
+  const scannedVideos = dedupByRelStrm.size;
+  const msg =
+    createdOrUpdated > 0
+      ? `STRM 数据库核对补缺完成（0 次 115 请求）：核对 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，补齐或修复 ${createdOrUpdated} 个缺失 STRM，已有完好 ${skipped} 个`
+      : `STRM 数据库核对完成（0 次 115 请求）：核对 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，全部 ${skipped} 个 STRM 完好，无需补缺`;
+
+  return {
+    ok: true,
+    mode: 'db_reconcile',
+    scannedDirs,
+    scannedVideos,
+    createdOrUpdated,
+    skipped,
+    prunedOrphans: 0,
+    syncedSubtitles: 0,
+    deletedCloudFiles: 0,
+    msg,
   };
 }
 
@@ -2460,6 +2601,7 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
     if (!params.cookie?.trim() || depth > 3) return;
     const listed = await list115AllFilesReal(params.cookie, folderCid, 3000);
     if (!listed.ok) return;
+    saveCloud115FolderSnapshot(params.cookie, folderCid, listed.items, relSegs.join('/'));
     const nowSec = Math.floor(Date.now() / 1000);
     for (const item of listed.items) {
       if (item.isDir) {

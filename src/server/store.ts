@@ -128,6 +128,7 @@ import {
   findLocalPickCodeForShowEpisode,
   listLocalStrmEpisodesForMedia,
   pruneExpiredStreamCaches,
+  reconcileStrmFromCloud115DbReal,
   resolvePickCodeFromEmbyMediaPath,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
@@ -1349,12 +1350,12 @@ export class CloudSubStore {
       },
       {
         key: 'strm_sync',
-        name: 'STRM 全量对账同步',
+        name: 'STRM 定时核对补缺',
         interval_label: '每 6 小时',
         enabled: true,
         last_run_at: 0,
         last_status: 'idle',
-        last_summary: '定期全量对账 115 媒体库与本地 STRM/外挂字幕',
+        last_summary: '直读本地 115 数据库索引核对并补齐缺失 STRM（首次无索引时自动云端全量建库一次）',
       },
       {
         key: 'cloud_scan',
@@ -1850,6 +1851,7 @@ export class CloudSubStore {
           break;
         }
         case 'strm_sync': {
+          job.name = 'STRM 定时核对补缺';
           job.interval_label = `每 ${strmHours} 小时`;
           job.enabled =
             !isPureStandalone && Boolean(this.cfg.strm_enable && this.secrets.cookie115.trim());
@@ -4224,8 +4226,9 @@ export class CloudSubStore {
     return { ok: true, record: rec, msg: rec.msg };
   }
 
-  async syncStrmLibraryReal(): Promise<{
+  async syncStrmLibraryReal(opts?: { mode?: 'auto' | 'db' | 'cloud' }): Promise<{
     ok: boolean;
+    mode?: 'db_reconcile' | 'cloud_full';
     scannedDirs: number;
     scannedVideos: number;
     createdOrUpdated: number;
@@ -4237,6 +4240,65 @@ export class CloudSubStore {
     strmCount: number;
     msg: string;
   }> {
+    const mode = opts?.mode || 'cloud';
+    const skipTopDirs = [this.cfg.instant_temp_subdir || '_temp'];
+
+    if (mode === 'auto' || mode === 'db') {
+      const indexedFolders = this.db.countCloud115IndexedFoldersWithPath();
+      if (indexedFolders > 0) {
+        const indexedFiles = this.db.listCloud115FilesWithRelPath();
+        const res = reconcileStrmFromCloud115DbReal({
+          indexedFiles,
+          strmRoot: this.cfg.strm_dir,
+          baseUrl: this.cfg.strm_base_url,
+          secret: this.secrets.strm_secret,
+          skipTopDirs,
+        });
+        this.addLog('INFO', 'STRM核对', res.msg);
+        if (
+          res.ok &&
+          res.createdOrUpdated > 0 &&
+          this.cfg.emby_auto_refresh &&
+          this.cfg.emby_url &&
+          this.secrets.emby_api_key
+        ) {
+          await triggerEmbyRefreshReal({
+            embyUrl: this.cfg.emby_url,
+            apiKey: this.secrets.emby_api_key,
+          });
+        }
+        this.persist();
+        return {
+          ...res,
+          strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
+        };
+      }
+
+      if (mode === 'db') {
+        const msg = '本地 SQLite 尚未建立 115 目录路径索引，请先执行一次「云端全量同步」建库';
+        this.addLog('INFO', 'STRM核对', msg);
+        return {
+          ok: false,
+          mode: 'db_reconcile',
+          scannedDirs: 0,
+          scannedVideos: 0,
+          createdOrUpdated: 0,
+          skipped: 0,
+          prunedOrphans: 0,
+          syncedSubtitles: 0,
+          deletedCloudFiles: 0,
+          strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
+          msg,
+        };
+      }
+
+      this.addLog(
+        'INFO',
+        'STRM核对',
+        '本地 SQLite 尚无 115 目录路径索引，首次自动执行一次云端全量同步并建立索引（后续定时核对将直读数据库，0 次 115 请求）'
+      );
+    }
+
     const res = await sync115LibraryToStrmReal({
       cookie: this.secrets.cookie115,
       libraryRootCid: this.cfg.library_root_cid || '0',
@@ -4246,7 +4308,7 @@ export class CloudSubStore {
       pruneOrphans: this.cfg.strm_prune_orphans !== false,
       syncSubtitles: this.cfg.strm_sync_subtitles !== false,
       deleteCloudOnMissing: Boolean(this.cfg.strm_delete_cloud_on_missing),
-      skipTopDirs: [this.cfg.instant_temp_subdir || '_temp'],
+      skipTopDirs,
     });
     this.addLog(res.ok && !res.circuitBroken ? 'INFO' : 'WARN', 'STRM同步', res.msg);
     if (
@@ -4264,7 +4326,8 @@ export class CloudSubStore {
     this.persist();
     return {
       ...res,
-      strmCount: countStrmFiles(this.cfg.strm_dir, [this.cfg.instant_temp_subdir || '_temp']),
+      mode: 'cloud_full',
+      strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
     };
   }
 
@@ -7055,7 +7118,7 @@ export class CloudSubStore {
 
     if (res.ok && (res.mergedFolders > 0 || res.renamedOrphans > 0)) {
       if (this.cfg.strm_enable) {
-        await this.syncStrmLibraryReal();
+        await this.syncStrmLibraryReal({ mode: 'cloud' });
       } else if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
         await triggerEmbyRefreshReal({
           embyUrl: this.cfg.emby_url,

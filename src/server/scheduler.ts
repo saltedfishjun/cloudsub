@@ -289,7 +289,7 @@ export async function runScheduledTick(): Promise<void> {
       });
     }
 
-    // 7. Periodic STRM Library Full Sync (skipped in pure_standalone mode)
+    // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (0 115 API calls once indexed; skipped in pure_standalone mode)
     const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
     if (
       !isPureStandalone &&
@@ -298,8 +298,8 @@ export async function runScheduledTick(): Promise<void> {
       nowSecNow() - getEffectiveLastRun('strm_sync') >= strmInterval
     ) {
       memLastAttempt.strm_sync = nowSecNow();
-      await runStep('STRM 全量对账同步', async () => {
-        const strmRes = await store.syncStrmLibraryReal();
+      await runStep('STRM 定时核对补缺', async () => {
+        const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
         const doneAt = nowSecNow();
         memLastAttempt.strm_sync = doneAt;
         const job = store.jobs.find((j) => j.key === 'strm_sync');

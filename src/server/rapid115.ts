@@ -2196,7 +2196,10 @@ export async function aliShareRapidTransferTo115Real(params: {
           if (cachedList) {
             cachedList.push(addedEntry);
           }
-          mutate115FolderCache(params.cookie115, ensured.cid, { added: [addedEntry] });
+          mutate115FolderCache(params.cookie115, ensured.cid, {
+            added: [addedEntry],
+            relPath: targetSegments.join('/'),
+          });
           touchedDestFolders.set(ensured.cid, { mediaType: effMediaType, targetSegments });
         }
         if (routedSub) {

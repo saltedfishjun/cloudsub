@@ -157,7 +157,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const [runningJob, setRunningJob] = useState<string | null>(null);
   const [testingEmby, setTestingEmby] = useState(false);
   const [testingTmdb, setTestingTmdb] = useState(false);
-  const [syncingStrm, setSyncingStrm] = useState(false);
+  const [syncingStrmMode, setSyncingStrmMode] = useState<null | 'auto' | 'cloud'>(null);
   const [scanning115Cloud, setScanning115Cloud] = useState(false);
   const [enrichingCloud, setEnrichingCloud] = useState(false);
   const [standaloneSessions, setStandaloneSessions] = useState<StandaloneSessionInfo[]>([]);
@@ -692,19 +692,19 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     }
   };
 
-  const handleSyncStrm = async () => {
-    setSyncingStrm(true);
+  const handleSyncStrm = async (mode: 'auto' | 'cloud' = 'cloud') => {
+    setSyncingStrmMode(mode);
     try {
       const res = await apiRequest<{ msg: string }>('/api/strm/sync', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify({ mode }),
       });
       onToast(res.msg);
       await onRefresh();
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
-      setSyncingStrm(false);
+      setSyncingStrmMode(null);
     }
   };
 
@@ -1927,15 +1927,26 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 open={Boolean(openSections.emby_strm)}
                 onToggle={() => toggleSection('emby_strm')}
                 headerRight={
-                  <button
-                    type="button"
-                    disabled={syncingStrm}
-                    onClick={handleSyncStrm}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${syncingStrm ? 'animate-spin' : ''}`} />
-                    {syncingStrm ? '同步中…' : '全量同步 STRM'}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={syncingStrmMode !== null}
+                      onClick={() => void handleSyncStrm('auto')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${syncingStrmMode === 'auto' ? 'animate-spin' : ''}`} />
+                      {syncingStrmMode === 'auto' ? '核对中…' : '核对补缺'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={syncingStrmMode !== null}
+                      onClick={() => void handleSyncStrm('cloud')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${syncingStrmMode === 'cloud' ? 'animate-spin' : ''}`} />
+                      {syncingStrmMode === 'cloud' ? '同步中…' : '云端全量同步'}
+                    </button>
+                  </div>
                 }
               >
                 <div className="space-y-4">
@@ -1979,7 +1990,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                       />
                     </label>
                     <label className="space-y-1.5">
-                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">定时全量同步（小时）</span>
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">定时核对补缺（小时）</span>
                       <input
                         type="number"
                         min={1}
@@ -2049,6 +2060,10 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                       </select>
                     </label>
                   </div>
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    定时核对优先直读本地 SQLite 索引补齐缺失 .strm（0 次 115 请求）；若曾在 115 网盘手动增删改文件，可点击「云端全量同步」校准。
+                  </p>
 
                   {form.strm_delete_cloud_on_missing && (
                     <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
@@ -2199,7 +2214,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               </label>
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {form.emby_server_mode === 'pure_standalone' ? '115 片库扫库（小时）' : 'STRM 全量同步（小时）'}
+                  {form.emby_server_mode === 'pure_standalone' ? '115 片库扫库（小时）' : 'STRM 定时核对（小时）'}
                 </span>
                 <input
                   type="number"
