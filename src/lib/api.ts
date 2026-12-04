@@ -9,10 +9,17 @@ export function getAuthToken(): string {
 }
 
 export async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
+  const method = String(options?.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
     ...((options?.headers as Record<string, string>) || {}),
   };
+  if (
+    (options?.body !== undefined || (method !== 'GET' && method !== 'HEAD')) &&
+    !headers['Content-Type'] &&
+    !headers['content-type']
+  ) {
+    headers['Content-Type'] = 'application/json';
+  }
   if (authBearerToken && !headers.Authorization) {
     headers.Authorization = `Bearer ${authBearerToken}`;
   }

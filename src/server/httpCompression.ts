@@ -1,8 +1,13 @@
 import type { NextFunction, Request, Response } from 'express';
-import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import type { IncomingMessage, OutgoingHttpHeaders } from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
 import zlib from 'node:zlib';
 
 export type CompressionEncoding = 'br' | 'gzip';
+export type CompressionMode = 'auto' | 'always' | 'off';
 
 const COMPRESS_MIN_BYTES = 1024;
 
@@ -10,6 +15,28 @@ const COMPRESSIBLE_CONTENT_TYPE_RE =
   /^(?:text\/(?!event-stream\b)|application\/(?:json|javascript|ecmascript|xml|xhtml\+xml|wasm|manifest\+json|ld\+json)|image\/svg\+xml\b|.*\+json\b|.*\+xml\b)/i;
 
 const SKIP_PATH_PREFIXES = ['/api/strm/play', '/api/strm/hls', '/api/poster'];
+
+const STATIC_MIME_BY_EXT: Record<string, string> = {
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+};
+
+export function getCompressionMode(): CompressionMode {
+  if (
+    process.env.CLOUDSUB_DISABLE_COMPRESSION === '1' ||
+    process.env.CLOUDSUB_DISABLE_COMPRESSION === 'true'
+  ) {
+    return 'off';
+  }
+  const raw = String(process.env.CLOUDSUB_COMPRESSION_MODE || 'auto').trim().toLowerCase();
+  if (raw === 'off' || raw === '0' || raw === 'false') return 'off';
+  if (raw === 'always' || raw === 'on' || raw === 'force') return 'always';
+  return 'auto';
+}
 
 export function isCompressibleContentType(contentType: string | number | string[] | undefined): boolean {
   if (!contentType) return false;
@@ -19,25 +46,114 @@ export function isCompressibleContentType(contentType: string | number | string[
   return COMPRESSIBLE_CONTENT_TYPE_RE.test(mime);
 }
 
-/**
- * Parses HTTP Accept-Encoding header and picks the best supported encoding (`br` preferred over `gzip`),
- * respecting q=0 exclusions.
- */
-export function selectCompressionEncoding(req: IncomingMessage): CompressionEncoding | null {
-  if (!req) return null;
-  if (
-    process.env.CLOUDSUB_DISABLE_COMPRESSION === '1' ||
-    process.env.CLOUDSUB_DISABLE_COMPRESSION === 'true'
-  ) {
-    return null;
+function normalizeIpLiteral(raw: string): string {
+  let ip = String(raw || '').trim();
+  if (!ip) return '';
+  if (ip.startsWith('[') && ip.includes(']')) {
+    ip = ip.slice(1, ip.indexOf(']'));
   }
-  const method = String(req.method || 'GET').toUpperCase();
-  if (method === 'HEAD') return null;
-  if (req.headers.range) return null;
-  if (req.headers['x-no-compression']) return null;
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice(7);
+  }
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  return ip.trim().toLowerCase();
+}
 
+/**
+ * Checks whether an IP belongs to local LAN / loopback (RFC1918, loopback, IPv6 ULA/link-local).
+ * Explicitly treats CGNAT 100.64.0.0/10 (Tailscale / carrier NAT) as WAN (returns false).
+ */
+export function isPrivateLanIp(rawIp: string): boolean {
+  const ip = normalizeIpLiteral(rawIp);
+  if (!ip) return false;
+
+  if (ip === '::1') return true;
+  if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) {
+    return net.isIPv6(ip);
+  }
+
+  if (!net.isIPv4(ip)) return false;
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 169 && b === 254) return true; // link-local
+  // 100.64.0.0/10 (Tailscale / CGNAT) -> explicitly WAN (false)
+  return false;
+}
+
+function extractHostWithoutPort(rawHost: string | undefined): string {
+  const raw = String(rawHost || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    return end > 0 ? raw.slice(1, end) : raw;
+  }
+  const colonIdx = raw.lastIndexOf(':');
+  return colonIdx > 0 ? raw.slice(0, colonIdx) : raw;
+}
+
+function isLanHostHeader(rawHost: string | undefined): boolean {
+  const host = extractHostWithoutPort(rawHost);
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (net.isIP(host)) {
+    return isPrivateLanIp(host);
+  }
+  // Public domain name (e.g. nas.example.com) -> likely WAN / reverse proxy / DDNS
+  return false;
+}
+
+/**
+ * Best-effort detection of direct gigabit LAN requests so dynamic runtime compression
+ * can be skipped on LAN (0 CPU overhead) while staying active on WAN / reverse proxy / DDNS.
+ */
+export function isLikelyLanDirectRequest(req: IncomingMessage): boolean {
+  if (!req) return false;
+
+  // CDN / Cloudflare Tunnel headers always indicate WAN
+  if (req.headers['cf-connecting-ip'] || req.headers['true-client-ip']) {
+    return false;
+  }
+
+  // Cross-check Host header: public domain access (including Docker Bridge + DDNS/reverse proxy) -> WAN
+  if (!isLanHostHeader(req.headers.host)) {
+    return false;
+  }
+
+  // If behind a reverse proxy, inspect the client IP from proxy headers
+  const xff = String(req.headers['x-forwarded-for'] || '').trim();
+  if (xff) {
+    const firstIp = xff.split(',')[0]?.trim() || '';
+    return isPrivateLanIp(firstIp);
+  }
+  const xRealIp = String(req.headers['x-real-ip'] || '').trim();
+  if (xRealIp) {
+    return isPrivateLanIp(xRealIp);
+  }
+
+  // Direct socket connection
+  const remoteIp = req.socket?.remoteAddress || '';
+  return isPrivateLanIp(remoteIp);
+}
+
+function parseAcceptEncodingQualities(req: IncomingMessage): { br: number; gzip: number } {
   const raw = String(req.headers['accept-encoding'] || '').toLowerCase();
-  if (!raw) return null;
+  if (!raw) return { br: 0, gzip: 0 };
 
   let brQ = -1;
   let gzipQ = -1;
@@ -60,13 +176,57 @@ export function selectCompressionEncoding(req: IncomingMessage): CompressionEnco
     else if (name === '*') starQ = q;
   }
 
-  const effBr = brQ >= 0 ? brQ : starQ > 0 ? starQ : 0;
-  const effGzip = gzipQ >= 0 ? gzipQ : starQ > 0 ? starQ : 0;
+  return {
+    br: brQ >= 0 ? brQ : starQ > 0 ? starQ : 0,
+    gzip: gzipQ >= 0 ? gzipQ : starQ > 0 ? starQ : 0,
+  };
+}
 
-  if (effBr <= 0 && effGzip <= 0) return null;
-  if (effBr > 0 && effBr >= effGzip) return 'br';
-  if (effGzip > 0) return 'gzip';
-  return effBr > 0 ? 'br' : null;
+/**
+ * Picks encoding for pre-compressed static files (.br / .gz) — 0 runtime CPU so always enabled
+ * on both LAN and WAN (preferring pre-compressed Brotli Q11 over Gzip L9).
+ */
+export function selectPrecompressedEncoding(req: IncomingMessage): CompressionEncoding[] {
+  if (!req) return [];
+  if (req.headers.range || req.headers['x-no-compression']) return [];
+  const { br, gzip } = parseAcceptEncodingQualities(req);
+  const order: CompressionEncoding[] = [];
+  if (br > 0 && br >= gzip) {
+    order.push('br');
+    if (gzip > 0) order.push('gzip');
+  } else if (gzip > 0) {
+    order.push('gzip');
+    if (br > 0) order.push('br');
+  } else if (br > 0) {
+    order.push('br');
+  }
+  return order;
+}
+
+/**
+ * Selects runtime dynamic compression encoding for API/JSON responses.
+ * - In `auto` mode (default): skips LAN direct requests (0 CPU overhead) and uses ultra-fast
+ *   `gzip level 1` on WAN / reverse-proxy / domain requests (~10x faster on NAS CPUs than br/gzip-6).
+ * - Falls back to fast `br` (quality 2) only if client explicitly accepts `br` without `gzip`.
+ */
+export function selectCompressionEncoding(req: IncomingMessage): CompressionEncoding | null {
+  if (!req) return null;
+  const mode = getCompressionMode();
+  if (mode === 'off') return null;
+
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'HEAD') return null;
+  if (req.headers.range) return null;
+  if (req.headers['x-no-compression']) return null;
+
+  if (mode === 'auto' && isLikelyLanDirectRequest(req)) {
+    return null;
+  }
+
+  const { br, gzip } = parseAcceptEncodingQualities(req);
+  if (gzip > 0) return 'gzip';
+  if (br > 0) return 'br';
+  return null;
 }
 
 export function appendVaryAcceptEncoding(
@@ -90,6 +250,49 @@ function weakenEtag(etag: string | number | string[] | undefined): string | null
   return `W/${trimmed}`;
 }
 
+export function matchesIfNoneMatch(
+  ifNoneMatchHeader: string | string[] | undefined,
+  currentEtag: string
+): boolean {
+  if (!ifNoneMatchHeader || !currentEtag) return false;
+  const raw = Array.isArray(ifNoneMatchHeader) ? ifNoneMatchHeader.join(',') : ifNoneMatchHeader;
+  const stripWeak = (t: string) => t.trim().replace(/^W\//i, '');
+  const target = stripWeak(currentEtag);
+  for (const part of raw.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === '*') return true;
+    if (stripWeak(token) === target) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes a fast weak ETag for JSON API payloads and returns `304 Not Modified` (0 bytes, 0 CPU)
+ * when the client already holds the identical snapshot.
+ */
+export function sendJsonWithEtag(
+  req: Request,
+  res: Response,
+  payload: unknown,
+  etagPayload?: unknown
+): boolean {
+  const hashInput = JSON.stringify(etagPayload !== undefined ? etagPayload : payload);
+  const digest = crypto.createHash('md5').update(hashInput).digest('base64url').slice(0, 16);
+  const etag = `W/"${digest}"`;
+
+  res.setHeader('Cache-Control', 'private, no-cache');
+  res.setHeader('ETag', etag);
+
+  if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+    res.status(304).end();
+    return true;
+  }
+
+  res.json(payload);
+  return false;
+}
+
 export function compressBufferSync(
   buf: Buffer,
   encoding: CompressionEncoding
@@ -97,18 +300,18 @@ export function compressBufferSync(
   if (encoding === 'br') {
     return zlib.brotliCompressSync(buf, {
       params: {
-        [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 2,
         [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
       },
     });
   }
-  return zlib.gzipSync(buf, { level: 6 });
+  // Fast gzip level 1: ~200-400 MB/s on NAS CPUs while still shrinking JSON by ~70-80%
+  return zlib.gzipSync(buf, { level: 1 });
 }
 
 /**
  * Compresses an in-memory Buffer for raw Node `http.ServerResponse` handlers (e.g. Emby Proxy & Standalone).
- * Returns original buffer if client doesn't accept compression, content-type is non-compressible,
- * payload is below threshold, or compressed size isn't smaller.
+ * Skips direct LAN requests in `auto` mode and uses ultra-fast `gzip level 1` on WAN.
  */
 export function compressBufferForHttp(
   req: IncomingMessage | undefined,
@@ -145,7 +348,6 @@ export function applyCompressedResponseHeaders(
   finalBody: Buffer,
   encoding: CompressionEncoding | null
 ): void {
-  // Always advertise Vary: Accept-Encoding for compressible responses
   let existingVaryKey: string | undefined;
   for (const k of Object.keys(headers)) {
     if (k.toLowerCase() === 'vary') {
@@ -169,6 +371,111 @@ export function applyCompressedResponseHeaders(
   headers['content-length'] = String(finalBody.length);
 }
 
+/**
+ * Serves pre-compressed `.br` (Brotli Q11) or `.gz` (Gzip L9) static assets generated during `vite build`.
+ * Runs with ZERO runtime compression CPU on both LAN and WAN.
+ */
+export function createPrecompressedStaticMiddleware(
+  rootDir: string,
+  opts?: { maxAgeSec?: number; immutable?: boolean }
+) {
+  const rootResolved = path.resolve(rootDir);
+
+  return function precompressedStaticMiddleware(req: Request, res: Response, next: NextFunction): void {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      next();
+      return;
+    }
+
+    const encodings = selectPrecompressedEncoding(req);
+    if (encodings.length === 0) {
+      next();
+      return;
+    }
+
+    let reqPath = req.path || '/';
+    try {
+      reqPath = decodeURIComponent(reqPath);
+    } catch {
+      next();
+      return;
+    }
+    if (reqPath.includes('\0')) {
+      next();
+      return;
+    }
+    if (reqPath === '/' || reqPath.endsWith('/')) {
+      reqPath = `${reqPath}index.html`;
+    }
+
+    const ext = path.extname(reqPath).toLowerCase();
+    const mime = STATIC_MIME_BY_EXT[ext];
+    if (!mime) {
+      next();
+      return;
+    }
+
+    const rel = reqPath.replace(/^\/+/, '');
+    const origPath = path.resolve(rootResolved, rel);
+    if (!origPath.startsWith(rootResolved + path.sep)) {
+      next();
+      return;
+    }
+
+    for (const enc of encodings) {
+      const extSuffix = enc === 'br' ? '.br' : '.gz';
+      const candidatePath = `${origPath}${extSuffix}`;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(candidatePath);
+        if (!stat.isFile()) continue;
+      } catch {
+        continue;
+      }
+
+      const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}-${enc}"`;
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Encoding', enc);
+      res.setHeader('Vary', appendVaryAcceptEncoding(res.getHeader('Vary')));
+      res.setHeader('ETag', etag);
+
+      if (ext === '.html') {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (opts?.maxAgeSec && opts.maxAgeSec > 0) {
+        res.setHeader(
+          'Cache-Control',
+          opts.immutable ? `public, max-age=${opts.maxAgeSec}, immutable` : `public, max-age=${opts.maxAgeSec}`
+        );
+      }
+
+      if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+        res.status(304).end();
+        return;
+      }
+
+      res.setHeader('Content-Length', String(stat.size));
+      if (method === 'HEAD') {
+        res.status(200).end();
+        return;
+      }
+
+      const stream = fs.createReadStream(candidatePath);
+      stream.on('error', () => {
+        if (!res.headersSent) next();
+        else res.end();
+      });
+      res.once('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    next();
+  };
+}
+
 function toBuffer(chunk: unknown, encoding?: BufferEncoding): Buffer {
   if (Buffer.isBuffer(chunk)) return chunk;
   if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -177,20 +484,14 @@ function toBuffer(chunk: unknown, encoding?: BufferEncoding): Buffer {
 }
 
 /**
- * Zero-dependency Brotli + Gzip compression middleware for Express.
- * - Single-shot fast sync compression for buffered `res.json()` / `res.send()` responses (exact Content-Length).
- * - Streaming `zlib` transform for piped static files (`express.static` / `res.sendFile`).
- * - Automatically skips media streams, images, SSE, Range requests, already-encoded bodies, and payloads < 1 KB.
+ * Dynamic HTTP compression middleware for Express (WAN / reverse-proxy / domain traffic).
+ * - Automatically skips direct LAN requests in `auto` mode (0 CPU penalty on gigabit LAN).
+ * - Uses ultra-fast `gzip level 1` on WAN/proxy traffic.
+ * - Pre-compressed static files served by `createPrecompressedStaticMiddleware` already have
+ *   `Content-Encoding` set and pass straight through untouched.
  */
 export function createExpressCompressionMiddleware() {
-  const disabled = process.env.CLOUDSUB_DISABLE_COMPRESSION === '1' || process.env.CLOUDSUB_DISABLE_COMPRESSION === 'true';
-
   return function httpCompressionMiddleware(req: Request, res: Response, next: NextFunction): void {
-    if (disabled) {
-      next();
-      return;
-    }
-
     const pathUrl = req.path || req.url || '';
     if (SKIP_PATH_PREFIXES.some((prefix) => pathUrl.startsWith(prefix))) {
       next();
@@ -262,9 +563,9 @@ export function createExpressCompressionMiddleware() {
       const stream =
         chosenEncoding === 'br'
           ? zlib.createBrotliCompress({
-              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 },
             })
-          : zlib.createGzip({ level: 6 });
+          : zlib.createGzip({ level: 1 });
 
       let emittingSyntheticDrain = false;
 
@@ -290,8 +591,6 @@ export function createExpressCompressionMiddleware() {
       });
 
       stream.on('drain', () => {
-        // Bridge compressor drain back to res so upstream stream.pipe(res) resumes
-        // instead of deadlocking when res itself never experienced socket backpressure.
         if (!socketBackpressured && !res.destroyed && !res.writableEnded) {
           emittingSyntheticDrain = true;
           try {
@@ -356,7 +655,6 @@ export function createExpressCompressionMiddleware() {
       res.statusCode = statusCode;
       if (statusMessage !== undefined) res.statusMessage = statusMessage;
 
-      // Immediately pass through non-compressible / streaming / redirect headers without deferral
       if (
         statusCode < 200 ||
         statusCode === 204 ||

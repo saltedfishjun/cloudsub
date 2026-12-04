@@ -55,7 +55,11 @@ import {
   getPosterCacheStats,
   serveOptimizedPosterResponse,
 } from './src/server/posterCache.ts';
-import { createExpressCompressionMiddleware } from './src/server/httpCompression.ts';
+import {
+  createExpressCompressionMiddleware,
+  createPrecompressedStaticMiddleware,
+  sendJsonWithEtag,
+} from './src/server/httpCompression.ts';
 import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
@@ -444,18 +448,29 @@ async function startServer() {
   // =========================================================================
   // Internal Panel API (/api/*)
   // =========================================================================
-  app.get('/api/state', (_req, res) => {
-    res.json({
+  app.get('/api/state', (req, res) => {
+    const slim = String(req.query.slim || '') === '1' || String(req.query.slim || '').toLowerCase() === 'true';
+    const transferredCount = store.found.filter((f) => f.transferred).length;
+    const stablePayload = {
       cfg: store.getSafeConfig(),
       subs: store.subs,
-      found: store.found.slice(0, 50),
-      logs: store.logs.filter((l) => l.level !== 'DEBUG').slice(0, 120),
+      found: slim ? [] : store.found.slice(0, 50),
+      logs: slim ? [] : store.logs.filter((l) => l.level !== 'DEBUG').slice(0, 120),
       pending_count: store.pending.filter((p) => p.state === 'wait').length,
       suspect_count: store.suspects.length,
       library_count: store.getLibraryFileTotal(),
+      transferred_count: transferredCount,
       push_fail: store.pushFail,
-      now: Math.floor(Date.now() / 1000),
-    });
+    };
+    sendJsonWithEtag(
+      req,
+      res,
+      {
+        ...stablePayload,
+        now: Math.floor(Date.now() / 1000),
+      },
+      stablePayload
+    );
   });
 
   const VALID_RANK_CATEGORIES = new Set<RankingCategoryKey>([
@@ -895,8 +910,8 @@ async function startServer() {
     res.json({ ok: true, msg: result.msg, record: result.record });
   });
 
-  app.get('/api/pending', (_req, res) => {
-    res.json({ items: store.getPendingWaitItems() });
+  app.get('/api/pending', (req, res) => {
+    sendJsonWithEtag(req, res, { items: store.getPendingWaitItems() });
   });
 
   app.post('/api/pending/check', async (req, res) => {
@@ -1085,8 +1100,8 @@ async function startServer() {
     });
   });
 
-  app.get('/api/suspect', (_req, res) => {
-    res.json({ items: store.getEnrichedSuspects() });
+  app.get('/api/suspect', (req, res) => {
+    sendJsonWithEtag(req, res, { items: store.getEnrichedSuspects() });
   });
 
   app.post('/api/suspect/clear', (req, res) => {
@@ -1449,8 +1464,8 @@ async function startServer() {
     });
   });
 
-  app.get('/api/ingested', (_req, res) => {
-    res.json({
+  app.get('/api/ingested', (req, res) => {
+    sendJsonWithEtag(req, res, {
       items: store.ingested,
       library_titles: store.library.length,
       library_count: store.getLibraryFileTotal(),
@@ -3824,9 +3839,14 @@ async function startServer() {
       app.use('/src/assets/images', express.static(assetsImgDir, { maxAge: '7d' }));
     }
     if (fs.existsSync(distAssetsDir)) {
-      app.use('/assets', express.static(distAssetsDir, { maxAge: '30d', immutable: true }));
+      app.use(
+        '/assets',
+        createPrecompressedStaticMiddleware(distAssetsDir, { maxAgeSec: 30 * 86400, immutable: true }),
+        express.static(distAssetsDir, { maxAge: '30d', immutable: true })
+      );
     }
     app.use(
+      createPrecompressedStaticMiddleware(distDir, { maxAgeSec: 0 }),
       express.static(distDir, {
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('.html')) {
@@ -3835,14 +3855,22 @@ async function startServer() {
         },
       })
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res, next) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
-        res.setHeader('Cache-Control', 'no-cache');
-        res.sendFile(indexHtml);
+        // Serve pre-compressed index.html if available (0 CPU)
+        const pre = createPrecompressedStaticMiddleware(distDir, { maxAgeSec: 0 });
+        const origUrl = req.url;
+        req.url = '/index.html';
+        pre(req, res, () => {
+          req.url = origUrl;
+          res.setHeader('Cache-Control', 'no-cache');
+          res.sendFile(indexHtml);
+        });
       } else {
         res.status(404).send('Build output not found. Run npm run build first.');
       }
+      void next;
     });
   }
 

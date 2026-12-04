@@ -903,6 +903,7 @@ export interface AppStatePayload {
   pending_count: number;
   suspect_count: number;
   library_count: number;
+  transferred_count?: number;
   push_fail: string;
   now: number;
 }

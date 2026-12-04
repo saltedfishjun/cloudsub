@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -21,16 +21,43 @@ import {
   Tv,
   X,
 } from 'lucide-react';
-import { InstantIngestView } from './components/InstantIngestView';
-import { MatcherSandboxView } from './components/MatcherSandboxView';
-import { MediaDetailModal } from './components/MediaDetailModal';
 import { RankingsView } from './components/RankingsView';
-import { EmbyLibraryView, FoundView, LogsView } from './components/RecordsAndLogsViews';
-import { PendingView, SuspectView } from './components/ReviewQueueViews';
-import { SettingsView } from './components/SettingsView';
-import { SubscriptionsView } from './components/SubscriptionsView';
-import { WebPlayerModal, type WebPlayTarget } from './components/WebPlayerModal';
+import type { WebPlayTarget } from './components/WebPlayerModal';
 import { apiRequest, setAuthToken } from './lib/api';
+
+const InstantIngestView = lazy(() =>
+  import('./components/InstantIngestView').then((m) => ({ default: m.InstantIngestView }))
+);
+const MatcherSandboxView = lazy(() =>
+  import('./components/MatcherSandboxView').then((m) => ({ default: m.MatcherSandboxView }))
+);
+const MediaDetailModal = lazy(() =>
+  import('./components/MediaDetailModal').then((m) => ({ default: m.MediaDetailModal }))
+);
+const EmbyLibraryView = lazy(() =>
+  import('./components/RecordsAndLogsViews').then((m) => ({ default: m.EmbyLibraryView }))
+);
+const FoundView = lazy(() =>
+  import('./components/RecordsAndLogsViews').then((m) => ({ default: m.FoundView }))
+);
+const LogsView = lazy(() =>
+  import('./components/RecordsAndLogsViews').then((m) => ({ default: m.LogsView }))
+);
+const PendingView = lazy(() =>
+  import('./components/ReviewQueueViews').then((m) => ({ default: m.PendingView }))
+);
+const SuspectView = lazy(() =>
+  import('./components/ReviewQueueViews').then((m) => ({ default: m.SuspectView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const SubscriptionsView = lazy(() =>
+  import('./components/SubscriptionsView').then((m) => ({ default: m.SubscriptionsView }))
+);
+const WebPlayerModal = lazy(() =>
+  import('./components/WebPlayerModal').then((m) => ({ default: m.WebPlayerModal }))
+);
 import type {
   AppStatePayload,
   IngestedItem,
@@ -173,7 +200,7 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       const [st, pend, susp, ing] = await Promise.all([
-        apiRequest<AppStatePayload>('/api/state'),
+        apiRequest<AppStatePayload>('/api/state?slim=1'),
         apiRequest<{ items: PendingItem[] }>('/api/pending'),
         apiRequest<{ items: SuspectItem[] }>('/api/suspect'),
         apiRequest<{ items: IngestedItem[] }>('/api/ingested'),
@@ -262,7 +289,10 @@ export default function App() {
     [subs]
   );
   const transferredCount = useMemo(
-    () => (state?.found || []).filter((f) => f.transferred).length,
+    () =>
+      typeof state?.transferred_count === 'number'
+        ? state.transferred_count
+        : (state?.found || []).filter((f) => f.transferred).length,
     [state]
   );
 
@@ -709,118 +739,135 @@ export default function App() {
             />
           )}
 
-          {tab === 'instant' && state?.cfg && (
-            <InstantIngestView
-              cfg={state.cfg}
-              onRefresh={refreshAll}
-              onToast={pushToast}
-              onGoToEmbyProxySettings={() => {
-                setSettingsInitialTab('emby');
-                setTab('settings');
-              }}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center rounded-xl border border-slate-200 bg-white py-14 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                <RefreshCw className="mr-2 h-3.5 w-3.5 animate-spin" />
+                正在加载模块…
+              </div>
+            }
+          >
+            {tab === 'instant' && state?.cfg && (
+              <InstantIngestView
+                cfg={state.cfg}
+                onRefresh={refreshAll}
+                onToast={pushToast}
+                onGoToEmbyProxySettings={() => {
+                  setSettingsInitialTab('emby');
+                  setTab('settings');
+                }}
+              />
+            )}
 
-          {(tab === 'subs' || tab === 'done') && (
-            <SubscriptionsView
-              mode={tab === 'subs' ? 'active' : 'done'}
-              subs={subs}
-              onSelectSub={(sub) =>
-                setDetailTarget({
-                  tmdb_id: sub.tmdb_id,
-                  media_type: sub.media_type,
-                  title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
-                  year: sub.year,
-                  poster: sub.poster,
-                  overview: sub.overview,
-                })
-              }
-              onPlaySub={(sub) =>
-                setPlayTarget({
-                  tmdbId: sub.tmdb_id,
-                  mediaType: sub.media_type,
-                  title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
-                  year: sub.year,
-                  poster: sub.poster,
-                })
-              }
-              onPollSub={handlePollSub}
-              onTogglePause={handleTogglePause}
-              onSyncLibrary={handleSyncLibrary}
-              onGoToRankings={() => setTab('rank')}
-              onRefresh={refreshAll}
-              onToast={pushToast}
-            />
-          )}
+            {(tab === 'subs' || tab === 'done') && (
+              <SubscriptionsView
+                mode={tab === 'subs' ? 'active' : 'done'}
+                subs={subs}
+                onSelectSub={(sub) =>
+                  setDetailTarget({
+                    tmdb_id: sub.tmdb_id,
+                    media_type: sub.media_type,
+                    title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                    year: sub.year,
+                    poster: sub.poster,
+                    overview: sub.overview,
+                  })
+                }
+                onPlaySub={(sub) =>
+                  setPlayTarget({
+                    tmdbId: sub.tmdb_id,
+                    mediaType: sub.media_type,
+                    title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                    year: sub.year,
+                    poster: sub.poster,
+                  })
+                }
+                onPollSub={handlePollSub}
+                onTogglePause={handleTogglePause}
+                onSyncLibrary={handleSyncLibrary}
+                onGoToRankings={() => setTab('rank')}
+                onRefresh={refreshAll}
+                onToast={pushToast}
+              />
+            )}
 
-          {tab === 'pending' && (
-            <PendingView items={pendingItems} onRefresh={refreshAll} onToast={pushToast} />
-          )}
+            {tab === 'pending' && (
+              <PendingView items={pendingItems} onRefresh={refreshAll} onToast={pushToast} />
+            )}
 
-          {tab === 'suspect' && (
-            <SuspectView
-              items={suspectItems}
-              onRefresh={refreshAll}
-              onOpenSubById={handleOpenSubById}
-              onToast={pushToast}
-            />
-          )}
+            {tab === 'suspect' && (
+              <SuspectView
+                items={suspectItems}
+                onRefresh={refreshAll}
+                onOpenSubById={handleOpenSubById}
+                onToast={pushToast}
+              />
+            )}
 
-          {tab === 'found' && (
-            <FoundView subs={subs} initialItems={state?.found || []} />
-          )}
+            {tab === 'found' && (
+              <FoundView subs={subs} initialItems={state?.found || []} />
+            )}
 
-          {tab === 'emby' && (
-            <EmbyLibraryView
-              subs={subs}
-              ingestedItems={ingestedItems}
-              onOpenDetail={(media) => setDetailTarget(media)}
-              onPlayMedia={(item) => setPlayTarget(item)}
-              onSyncLibrary={handleSyncLibrary}
-              onRefreshEmby={handleRefreshEmby}
-              onToast={pushToast}
-            />
-          )}
+            {tab === 'emby' && (
+              <EmbyLibraryView
+                subs={subs}
+                ingestedItems={ingestedItems}
+                onOpenDetail={(media) => setDetailTarget(media)}
+                onPlayMedia={(item) => setPlayTarget(item)}
+                onSyncLibrary={handleSyncLibrary}
+                onRefreshEmby={handleRefreshEmby}
+                onToast={pushToast}
+              />
+            )}
 
-          {tab === 'sandbox' && (
-            <MatcherSandboxView
-              subs={subs}
-              onToast={pushToast}
-              onRefresh={refreshAll}
-            />
-          )}
+            {tab === 'sandbox' && (
+              <MatcherSandboxView
+                subs={subs}
+                onToast={pushToast}
+                onRefresh={refreshAll}
+              />
+            )}
 
-          {tab === 'logs' && <LogsView initialLogs={state?.logs || []} />}
+            {tab === 'logs' && <LogsView initialLogs={state?.logs || []} />}
 
-          {tab === 'settings' && state?.cfg && (
-            <SettingsView
-              cfg={state.cfg}
-              initialTab={settingsInitialTab}
-              onOpenInstant={() => setTab('instant')}
-              onRefresh={refreshAll}
-              onToast={pushToast}
-            />
-          )}
+            {tab === 'settings' && state?.cfg && (
+              <SettingsView
+                cfg={state.cfg}
+                initialTab={settingsInitialTab}
+                onOpenInstant={() => setTab('instant')}
+                onRefresh={refreshAll}
+                onToast={pushToast}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
-      <MediaDetailModal
-        media={detailTarget}
-        subscription={selectedSubscription}
-        onClose={() => setDetailTarget(null)}
-        onPlayMedia={(target) => {
-          setDetailTarget(null);
-          setPlayTarget(target);
-        }}
-        onRefresh={refreshAll}
-        onToast={pushToast}
-      />
+      {detailTarget && (
+        <Suspense fallback={null}>
+          <MediaDetailModal
+            media={detailTarget}
+            subscription={selectedSubscription}
+            onClose={() => setDetailTarget(null)}
+            onPlayMedia={(target) => {
+              setDetailTarget(null);
+              setPlayTarget(target);
+            }}
+            onRefresh={refreshAll}
+            onToast={pushToast}
+          />
+        </Suspense>
+      )}
 
-      <WebPlayerModal
-        target={playTarget}
-        onClose={() => setPlayTarget(null)}
-        onToast={pushToast}
-      />
+      {playTarget && (
+        <Suspense fallback={null}>
+          <WebPlayerModal
+            target={playTarget}
+            onClose={() => setPlayTarget(null)}
+            onToast={pushToast}
+          />
+        </Suspense>
+      )}
 
       <div className="pointer-events-none fixed inset-x-3 bottom-4 z-50 flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:max-w-sm">
         {toasts.map((t) => (
