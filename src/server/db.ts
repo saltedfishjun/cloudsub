@@ -30,6 +30,16 @@ export interface PersistedSnapshot {
   jobs: JobStatusItem[];
 }
 
+export interface Cloud115IndexedFile {
+  fid: string;
+  cid: string;
+  pickCode: string;
+  name: string;
+  size: number;
+  sha1?: string;
+  updatedAt?: number;
+}
+
 export class CloudSubDatabase {
   readonly dbPath: string;
   private db: DatabaseSync;
@@ -145,6 +155,25 @@ export class CloudSubDatabase {
         stage TEXT NOT NULL,
         msg TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS cloud115_folders (
+        cid TEXT PRIMARY KEY,
+        synced_at INTEGER NOT NULL DEFAULT 0,
+        item_count INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS cloud115_files (
+        fid TEXT PRIMARY KEY,
+        cid TEXT NOT NULL,
+        pick_code TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        sha1 TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cloud115_files_cid ON cloud115_files(cid);
+      CREATE INDEX IF NOT EXISTS idx_cloud115_files_sha1 ON cloud115_files(sha1);
     `);
 
     // Graceful migration if user mounts an older Python cloudsub.db
@@ -508,6 +537,288 @@ export class CloudSubDatabase {
       return { walCheckpointed: true };
     } catch {
       return { walCheckpointed: false };
+    }
+  }
+
+  // ==================== Persistent 115 File & SHA-1 Index ====================
+
+  getCloud115FolderSnapshot(cid: string): { syncedAt: number; items: Cloud115IndexedFile[] } | null {
+    const cleanCid = String(cid || '').trim();
+    if (!cleanCid) return null;
+    try {
+      const folderRow = this.db
+        .prepare('SELECT synced_at FROM cloud115_folders WHERE cid = ?')
+        .get(cleanCid) as { synced_at: number } | undefined;
+      if (!folderRow) return null;
+
+      const rows = this.db
+        .prepare('SELECT fid, cid, pick_code, name, size, sha1, updated_at FROM cloud115_files WHERE cid = ?')
+        .all(cleanCid) as Array<{
+        fid: string;
+        cid: string;
+        pick_code: string;
+        name: string;
+        size: number;
+        sha1: string;
+        updated_at: number;
+      }>;
+
+      return {
+        syncedAt: Number(folderRow.synced_at || 0),
+        items: rows.map((r) => ({
+          fid: String(r.fid || ''),
+          cid: String(r.cid || cleanCid),
+          pickCode: String(r.pick_code || ''),
+          name: String(r.name || ''),
+          size: Number(r.size || 0),
+          sha1: r.sha1 ? String(r.sha1).trim().toUpperCase() : undefined,
+          updatedAt: r.updated_at ? Number(r.updated_at) : undefined,
+        })),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  replaceCloud115FolderSnapshot(cid: string, items: Cloud115IndexedFile[]): void {
+    const cleanCid = String(cid || '').trim();
+    if (!cleanCid) return;
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare('DELETE FROM cloud115_files WHERE cid = ?').run(cleanCid);
+        const ins = this.db.prepare(`
+          INSERT INTO cloud115_files (fid, cid, pick_code, name, size, sha1, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(fid) DO UPDATE SET
+            cid = excluded.cid,
+            pick_code = excluded.pick_code,
+            name = excluded.name,
+            size = excluded.size,
+            sha1 = excluded.sha1,
+            updated_at = excluded.updated_at
+        `);
+        for (const it of items) {
+          const fid = String(it.fid || '').trim();
+          if (!fid || !it.name) continue;
+          ins.run(
+            fid,
+            cleanCid,
+            String(it.pickCode || ''),
+            String(it.name || ''),
+            Number(it.size || 0),
+            String(it.sha1 || '').trim().toUpperCase(),
+            Number(it.updatedAt || 0)
+          );
+        }
+        this.db
+          .prepare(`
+            INSERT INTO cloud115_folders (cid, synced_at, item_count)
+            VALUES (?, ?, ?)
+            ON CONFLICT(cid) DO UPDATE SET
+              synced_at = excluded.synced_at,
+              item_count = excluded.item_count
+          `)
+          .run(cleanCid, now, items.length);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal index persistence failure
+    }
+  }
+
+  upsertCloud115Files(cid: string, items: Cloud115IndexedFile[]): void {
+    const cleanCid = String(cid || '').trim();
+    if (!cleanCid || items.length === 0) return;
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const ins = this.db.prepare(`
+          INSERT INTO cloud115_files (fid, cid, pick_code, name, size, sha1, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(fid) DO UPDATE SET
+            cid = excluded.cid,
+            pick_code = excluded.pick_code,
+            name = excluded.name,
+            size = excluded.size,
+            sha1 = CASE WHEN excluded.sha1 != '' THEN excluded.sha1 ELSE cloud115_files.sha1 END,
+            updated_at = excluded.updated_at
+        `);
+        for (const it of items) {
+          const sha = String(it.sha1 || '').trim().toUpperCase();
+          const fid =
+            String(it.fid || '').trim() ||
+            (sha ? `rapid:${cleanCid}:${sha}` : `rapid:${cleanCid}:${it.name}`);
+          if (!it.name) continue;
+          ins.run(
+            fid,
+            cleanCid,
+            String(it.pickCode || ''),
+            String(it.name || ''),
+            Number(it.size || 0),
+            sha,
+            Number(it.updatedAt || now)
+          );
+        }
+        const cntRow = this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM cloud115_files WHERE cid = ?')
+          .get(cleanCid) as { cnt: number } | undefined;
+        this.db
+          .prepare(`
+            INSERT INTO cloud115_folders (cid, synced_at, item_count)
+            VALUES (?, ?, ?)
+            ON CONFLICT(cid) DO UPDATE SET
+              synced_at = excluded.synced_at,
+              item_count = excluded.item_count
+          `)
+          .run(cleanCid, now, Number(cntRow?.cnt || 0));
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal index update failure
+    }
+  }
+
+  deleteCloud115FilesByFids(fids: string[]): void {
+    const clean = [...new Set(fids.map((f) => String(f || '').trim()).filter(Boolean))];
+    if (clean.length === 0) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const delFile = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
+        const delFolderFiles = this.db.prepare('DELETE FROM cloud115_files WHERE cid = ?');
+        const delFolder = this.db.prepare('DELETE FROM cloud115_folders WHERE cid = ?');
+        for (const fid of clean) {
+          delFile.run(fid);
+          delFolderFiles.run(fid);
+          delFolder.run(fid);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  renameCloud115Files(entries: Array<{ fid: string; newName: string }>): void {
+    if (entries.length === 0) return;
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const upd = this.db.prepare('UPDATE cloud115_files SET name = ?, updated_at = ? WHERE fid = ?');
+        for (const e of entries) {
+          const fid = String(e.fid || '').trim();
+          const newName = String(e.newName || '').trim();
+          if (!fid || !newName) continue;
+          upd.run(newName, now, fid);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  moveCloud115Files(fids: string[], targetCid: string): void {
+    const cleanTarget = String(targetCid || '').trim();
+    const cleanFids = [...new Set(fids.map((f) => String(f || '').trim()).filter(Boolean))];
+    if (!cleanTarget || cleanFids.length === 0) return;
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const upd = this.db.prepare('UPDATE cloud115_files SET cid = ?, updated_at = ? WHERE fid = ?');
+        for (const fid of cleanFids) {
+          upd.run(cleanTarget, now, fid);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  ensureCloud115AccountUid(uid: string): void {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return;
+    try {
+      const prev = this.getKv<string>('cloud115_index_uid');
+      if (prev && prev !== cleanUid) {
+        this.clearCloud115Index();
+      }
+      if (prev !== cleanUid) {
+        this.setKv('cloud115_index_uid', cleanUid);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  invalidateCloud115Folder(cid: string): void {
+    const cleanCid = String(cid || '').trim();
+    if (!cleanCid) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare('DELETE FROM cloud115_files WHERE cid = ?').run(cleanCid);
+        this.db.prepare('DELETE FROM cloud115_folders WHERE cid = ?').run(cleanCid);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  clearCloud115Index(): void {
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec('DELETE FROM cloud115_files; DELETE FROM cloud115_folders;');
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  getCloud115IndexStats(): { folderCount: number; fileCount: number; sha1Count: number } {
+    try {
+      const fRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM cloud115_folders').get() as { cnt: number } | undefined;
+      const fiRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM cloud115_files').get() as { cnt: number } | undefined;
+      const sRow = this.db
+        .prepare("SELECT COUNT(DISTINCT sha1) AS cnt FROM cloud115_files WHERE sha1 != ''")
+        .get() as { cnt: number } | undefined;
+      return {
+        folderCount: Number(fRow?.cnt || 0),
+        fileCount: Number(fiRow?.cnt || 0),
+        sha1Count: Number(sRow?.cnt || 0),
+      };
+    } catch {
+      return { folderCount: 0, fileCount: 0, sha1Count: 0 };
     }
   }
 }

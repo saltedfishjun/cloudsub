@@ -79,6 +79,7 @@ import {
   merge115DuplicateFoldersReal,
   receiveAndArchive115Real,
   refreshAliTokenReal,
+  registerCloud115IndexBackend,
   runWith115Priority,
   scan115LibraryAuditReal,
   searchPanSouReal,
@@ -405,6 +406,7 @@ export class CloudSubStore {
       .filter(Boolean);
 
     this.db = new CloudSubDatabase();
+    registerCloud115IndexBackend(this.db);
 
     this.secrets = {
       tmdb_api_key: process.env.TMDB_API_KEY || '',

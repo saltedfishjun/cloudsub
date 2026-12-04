@@ -1381,9 +1381,94 @@ async function with115DirLock<T>(lockKey: string, fn: () => Promise<T>): Promise
   }
 }
 
+export interface Cloud115IndexBackend {
+  ensureCloud115AccountUid(uid: string): void;
+  getCloud115FolderSnapshot(cid: string): {
+    syncedAt: number;
+    items: Array<{
+      fid: string;
+      cid: string;
+      pickCode: string;
+      name: string;
+      size: number;
+      sha1?: string;
+      updatedAt?: number;
+    }>;
+  } | null;
+  replaceCloud115FolderSnapshot(
+    cid: string,
+    items: Array<{
+      fid: string;
+      cid: string;
+      pickCode: string;
+      name: string;
+      size: number;
+      sha1?: string;
+      updatedAt?: number;
+    }>
+  ): void;
+  upsertCloud115Files(
+    cid: string,
+    items: Array<{
+      fid: string;
+      cid: string;
+      pickCode: string;
+      name: string;
+      size: number;
+      sha1?: string;
+      updatedAt?: number;
+    }>
+  ): void;
+  deleteCloud115FilesByFids(fids: string[]): void;
+  renameCloud115Files(entries: Array<{ fid: string; newName: string }>): void;
+  moveCloud115Files(fids: string[], targetCid: string): void;
+  invalidateCloud115Folder(cid: string): void;
+  clearCloud115Index(): void;
+}
+
+let cloud115IndexBackend: Cloud115IndexBackend | null = null;
+
+export function registerCloud115IndexBackend(backend: Cloud115IndexBackend | null): void {
+  cloud115IndexBackend = backend;
+}
+
+function extract115UidFromCookie(cookie: string): string {
+  const m = String(cookie || '').match(/(?:^|;\s*)UID=([^_;\s]+)/i);
+  return m ? m[1].trim() : '';
+}
+
 export function clear115DirCache(): void {
   dirCidCache.clear();
   folderFilesCache.clear();
+}
+
+export function saveCloud115FolderSnapshot(cookie: string, cid: string, items: P115FileEntry[]): void {
+  const cleanCid = String(cid || '').trim();
+  if (!cleanCid) return;
+  const cacheKey = `${cookieHashKey(cookie)}:${cleanCid}`;
+  const now = Date.now();
+  if (folderFilesCache.size >= FOLDER_FILES_CACHE_MAX) {
+    const oldestKey = folderFilesCache.keys().next().value;
+    if (oldestKey) folderFilesCache.delete(oldestKey);
+  }
+  folderFilesCache.set(cacheKey, { items: [...items], expAt: now + FOLDER_FILES_CACHE_TTL_MS });
+
+  if (cloud115IndexBackend) {
+    const uid = extract115UidFromCookie(cookie);
+    if (uid) cloud115IndexBackend.ensureCloud115AccountUid(uid);
+    const filesOnly = items
+      .filter((it) => !it.isDir && it.fid)
+      .map((it) => ({
+        fid: it.fid,
+        cid: cleanCid,
+        pickCode: it.pickCode || '',
+        name: it.name,
+        size: it.size || 0,
+        sha1: it.sha1,
+        updatedAt: it.updatedAt,
+      }));
+    cloud115IndexBackend.replaceCloud115FolderSnapshot(cleanCid, filesOnly);
+  }
 }
 
 export async function list115FolderFilesCachedReal(
@@ -1391,19 +1476,45 @@ export async function list115FolderFilesCachedReal(
   cid: string,
   maxItems = 3000
 ): Promise<{ ok: boolean; items: P115FileEntry[]; fromCache?: boolean; rateLimited?: boolean; error?: string }> {
-  const cacheKey = `${cookieHashKey(cookie)}:${String(cid || '0')}`;
+  const cleanCid = String(cid || '0').trim() || '0';
+  const cacheKey = `${cookieHashKey(cookie)}:${cleanCid}`;
   const now = Date.now();
+
+  // Tier 1: In-memory cache (0 DB, 0 115 API)
   const cached = folderFilesCache.get(cacheKey);
   if (cached && cached.expAt > now) {
     return { ok: true, items: cached.items, fromCache: true };
   }
-  const listed = await list115AllFilesReal(cookie, cid, maxItems);
-  if (listed.ok) {
-    if (folderFilesCache.size >= FOLDER_FILES_CACHE_MAX) {
-      const oldestKey = folderFilesCache.keys().next().value;
-      if (oldestKey) folderFilesCache.delete(oldestKey);
+
+  // Tier 2: Persistent SQLite 115 SHA-1/file index (survives restarts, 0 115 API)
+  if (cloud115IndexBackend) {
+    const uid = extract115UidFromCookie(cookie);
+    if (uid) cloud115IndexBackend.ensureCloud115AccountUid(uid);
+    const snap = cloud115IndexBackend.getCloud115FolderSnapshot(cleanCid);
+    if (snap) {
+      const dbItems: P115FileEntry[] = snap.items.map((r) => ({
+        fid: r.fid,
+        cid: r.cid || cleanCid,
+        pickCode: r.pickCode,
+        name: r.name,
+        isDir: false,
+        size: r.size,
+        sha1: r.sha1,
+        updatedAt: r.updatedAt,
+      }));
+      if (folderFilesCache.size >= FOLDER_FILES_CACHE_MAX) {
+        const oldestKey = folderFilesCache.keys().next().value;
+        if (oldestKey) folderFilesCache.delete(oldestKey);
+      }
+      folderFilesCache.set(cacheKey, { items: dbItems, expAt: now + FOLDER_FILES_CACHE_TTL_MS });
+      return { ok: true, items: dbItems, fromCache: true };
     }
-    folderFilesCache.set(cacheKey, { items: [...listed.items], expAt: now + FOLDER_FILES_CACHE_TTL_MS });
+  }
+
+  // Tier 3: First-ever cold miss for this folder -> fetch from 115 once and persist into SQLite
+  const listed = await list115AllFilesReal(cookie, cleanCid, maxItems);
+  if (listed.ok) {
+    saveCloud115FolderSnapshot(cookie, cleanCid, listed.items);
   }
   return listed;
 }
@@ -1413,19 +1524,45 @@ export function mutate115FolderCache(
   cid: string,
   delta: { added?: P115FileEntry[]; removedFids?: string[] }
 ): void {
-  const cacheKey = `${cookieHashKey(cookie)}:${String(cid || '0')}`;
+  const cleanCid = String(cid || '').trim();
+  const cacheKey = `${cookieHashKey(cookie)}:${cleanCid}`;
   const cached = folderFilesCache.get(cacheKey);
-  if (!cached) return;
-  let next = cached.items;
-  if (delta.removedFids && delta.removedFids.length > 0) {
-    const rm = new Set(delta.removedFids.filter(Boolean));
-    next = next.filter((it) => !rm.has(it.fid));
+  if (cached) {
+    let next = cached.items;
+    if (delta.removedFids && delta.removedFids.length > 0) {
+      const rm = new Set(delta.removedFids.filter(Boolean));
+      next = next.filter((it) => !rm.has(it.fid));
+    }
+    if (delta.added && delta.added.length > 0) {
+      next = [...next, ...delta.added];
+    }
+    cached.items = next;
+    cached.expAt = Date.now() + FOLDER_FILES_CACHE_TTL_MS;
   }
-  if (delta.added && delta.added.length > 0) {
-    next = [...next, ...delta.added];
+
+  if (cloud115IndexBackend) {
+    const uid = extract115UidFromCookie(cookie);
+    if (uid) cloud115IndexBackend.ensureCloud115AccountUid(uid);
+    if (delta.removedFids && delta.removedFids.length > 0) {
+      cloud115IndexBackend.deleteCloud115FilesByFids(delta.removedFids);
+    }
+    if (delta.added && delta.added.length > 0 && cleanCid) {
+      const filesOnly = delta.added
+        .filter((it) => !it.isDir)
+        .map((it) => ({
+          fid: it.fid,
+          cid: cleanCid,
+          pickCode: it.pickCode || '',
+          name: it.name,
+          size: it.size || 0,
+          sha1: it.sha1,
+          updatedAt: it.updatedAt,
+        }));
+      if (filesOnly.length > 0) {
+        cloud115IndexBackend.upsertCloud115Files(cleanCid, filesOnly);
+      }
+    }
   }
-  cached.items = next;
-  cached.expAt = Date.now() + FOLDER_FILES_CACHE_TTL_MS;
 }
 
 export async function list115FilesReal(
@@ -1747,6 +1884,17 @@ export async function batchRename115Real(
     }
     renamed += chunk.length;
   }
+  if (renamed > 0) {
+    // Incrementally update renamed filenames in both SQLite index and in-memory cache
+    cloud115IndexBackend?.renameCloud115Files(entries);
+    const renameMap = new Map(entries.map((e) => [String(e.fid), e.newName.trim()]));
+    for (const cached of folderFilesCache.values()) {
+      for (const it of cached.items) {
+        const nextName = renameMap.get(it.fid);
+        if (nextName) it.name = nextName;
+      }
+    }
+  }
   return { ok: true, count: renamed };
 }
 
@@ -1792,6 +1940,15 @@ export async function move115Real(
       return { ok: false, error: req.json?.error || '115 移动文件失败' };
     }
   }
+  // Incrementally update moved file folder IDs in SQLite & remove from old memory folder caches
+  cloud115IndexBackend?.moveCloud115Files(fids, targetPid);
+  const movedSet = new Set(fids.map(String));
+  const targetSuffix = `:${String(targetPid)}`;
+  for (const [k, cached] of folderFilesCache.entries()) {
+    if (!k.endsWith(targetSuffix)) {
+      cached.items = cached.items.filter((it) => !movedSet.has(it.fid));
+    }
+  }
   return { ok: true };
 }
 
@@ -1823,6 +1980,17 @@ export async function delete115Real(
     }
     if (!req.json?.state) {
       return { ok: false, error: req.json?.error || '115 删除失败' };
+    }
+  }
+  // Incrementally remove deleted fids (and deleted folder cids) from SQLite & memory caches
+  cloud115IndexBackend?.deleteCloud115FilesByFids(fids);
+  const delSet = new Set(fids.map(String));
+  for (const [k, cached] of folderFilesCache.entries()) {
+    const cidPart = k.split(':').pop() || '';
+    if (delSet.has(cidPart)) {
+      folderFilesCache.delete(k);
+    } else {
+      cached.items = cached.items.filter((it) => !delSet.has(it.fid));
     }
   }
   return { ok: true };
@@ -2294,8 +2462,8 @@ export async function clean115DuplicateEpisodesInFolderReal(
     };
   }
 
-  // Only fall back to a live 115 list call if a candidate slated for deletion lacks a known fid (e.g. fresh rapid-upload hit)
-  if (opts?.prelistedItems && deletions.some((d) => !d.candidate.fid)) {
+  // Only fall back to a live 115 list call if a candidate slated for deletion lacks a real numeric fid (e.g. synthetic rapid:... entry)
+  if (opts?.prelistedItems && deletions.some((d) => !/^\d+$/.test(d.candidate.fid || ''))) {
     const listed = await list115AllFilesReal(cookie, folderCid, 3000);
     if (!listed.ok) {
       return {
@@ -2308,6 +2476,7 @@ export async function clean115DuplicateEpisodesInFolderReal(
         error: listed.error,
       };
     }
+    saveCloud115FolderSnapshot(cookie, folderCid, listed.items);
     videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
     deletions = select115DuplicateEpisodeDeletions(videos, mediaType, {
       deleteLowerQuality: opts?.deleteLowerQuality ?? true,
@@ -2324,7 +2493,7 @@ export async function clean115DuplicateEpisodesInFolderReal(
     }
   }
 
-  const toDeleteFids = deletions.map((d) => d.candidate.fid).filter(Boolean);
+  const toDeleteFids = deletions.map((d) => d.candidate.fid).filter((fid) => /^\d+$/.test(fid || ''));
   if (toDeleteFids.length === 0) {
     return {
       ok: true,
@@ -4656,6 +4825,7 @@ export async function scan115LibraryAuditReal(params: {
         break;
       }
       if (!sList.ok) continue;
+      saveCloud115FolderSnapshot(params.cookie, sd.fid, sList.items);
 
       if (sList.items.length === 0) {
         addIssue(
@@ -5051,6 +5221,7 @@ export async function scan115LibraryAuditReal(params: {
       return;
     }
     if (!listed.ok) return;
+    saveCloud115FolderSnapshot(params.cookie, cid, listed.items);
 
     const dirs = listed.items.filter((x) => x.isDir);
     const videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));

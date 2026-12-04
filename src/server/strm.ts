@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   delete115Real,
   list115AllFilesReal,
+  saveCloud115FolderSnapshot,
   splitCloudPathSegments,
   type LibraryRectifyExecPlan,
   type P115FileEntry,
@@ -1328,6 +1329,7 @@ export async function sync115LibraryToStrmReal(params: {
       }
       return listed.error || '列目录失败';
     }
+    saveCloud115FolderSnapshot(params.cookie, cid, listed.items);
 
     const dirs: P115FileEntry[] = [];
     for (const item of listed.items) {
