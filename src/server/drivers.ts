@@ -32,7 +32,7 @@ import {
   stripAdPromoSegments,
   type ShareOwnershipSubRef,
 } from './matcher.ts';
-import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
+import { recordStrmManifestEntry, removeStrmFilesInFolder, writeStrmFile } from './strm.ts';
 import { buildTmdbImageUrl, tmdbFetch } from './tmdbHttp.ts';
 
 const UA_115 =
@@ -1181,6 +1181,7 @@ export interface P115FileEntry {
   name: string;
   isDir: boolean;
   size: number;
+  sha1?: string;
   updatedAt?: number;
 }
 
@@ -1412,6 +1413,7 @@ export async function list115FilesReal(
       pc?: string;
       n?: string;
       s?: number;
+      sha?: string;
       te?: string | number;
       tp?: string | number;
       t?: string | number;
@@ -1451,6 +1453,7 @@ export async function list115FilesReal(
 
   const items: P115FileEntry[] = (json.data || []).map((f) => {
     const isDir = !f.fid;
+    const rawSha = typeof f.sha === 'string' ? f.sha.trim().toUpperCase() : '';
     return {
       fid: String(f.fid || f.cid || ''),
       cid: String(f.cid || ''),
@@ -1458,6 +1461,7 @@ export async function list115FilesReal(
       name: String(f.n || ''),
       isDir,
       size: Number(f.s || 0),
+      sha1: rawSha || undefined,
       updatedAt: parseTs(f.te) ?? parseTs(f.tp) ?? parseTs(f.t),
     };
   });
@@ -1841,35 +1845,133 @@ function extractSubtitleLangAndExt(subFileName: string): { stem: string; suffix:
   return { stem: baseNoExt, suffix: ext };
 }
 
-function extractEpisodeKeyFromFile(name: string, mediaType: MediaType): string | null {
+export function extractEpisodeKeyFromFile(name: string, mediaType: MediaType): string | null {
   if (mediaType === 'movie') return 'movie';
   const m = name.match(/\bS(\d{1,2})E(\d{1,4})\b/i);
   if (m) return `S${Number(m[1])}E${Number(m[2])}`;
   return null;
 }
 
+const FILE_DUP_SUFFIX_RE = /\s*[（(](\d{1,2})[)）]$/;
+
+const MEDIA_OR_STRM_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb|strm|ass|srt|ssa|sub|sup|vtt)$/i;
+
 /**
- * Scans a target 115 folder for duplicate episodes (or duplicate movie files),
- * keeps the highest-quality version (tie-break by largest file size),
- * and moves older lower-quality duplicates to 115 Recycle Bin.
+ * Parses a video or .strm filename to detect 115/OS auto-appended "(1)", "(2)" duplicate suffixes
+ * right before the file extension (without misclassifying 4-digit years like "(2019)").
  */
-export async function clean115DuplicateEpisodesInFolderReal(
-  cookie: string,
-  folderCid: string,
-  mediaType: MediaType
-): Promise<{ ok: boolean; removed: number; removedNames: string[]; error?: string }> {
-  const listed = await list115AllFilesReal(cookie, folderCid, 400);
-  if (!listed.ok) {
-    return { ok: false, removed: 0, removedNames: [], error: listed.error };
+export function stripFileDuplicateSuffix(fileName: string): {
+  canonicalStem: string;
+  ext: string;
+  isDup: boolean;
+  dupIndex: number;
+} {
+  const trimmed = String(fileName || '').trim();
+  const extMatch = trimmed.match(MEDIA_OR_STRM_EXT_RE);
+  const ext = extMatch ? extMatch[0] : '';
+  let stem = ext ? trimmed.slice(0, trimmed.length - ext.length) : trimmed;
+  let isDup = false;
+  let dupIndex = 0;
+
+  // Strip one or more trailing "(1)".."(99)" counters
+  for (let i = 0; i < 4; i++) {
+    const m = stem.match(FILE_DUP_SUFFIX_RE);
+    if (!m) break;
+    const idx = Number(m[1]);
+    if (idx < 1 || idx > 99) break;
+    const nextStem = stem.slice(0, m.index).trim();
+    if (!nextStem) break;
+    if (!isDup) dupIndex = idx;
+    isDup = true;
+    stem = nextStem;
   }
 
-  const videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
-  if (videos.length < 2) {
-    return { ok: true, removed: 0, removedNames: [] };
-  }
+  return {
+    canonicalStem: stem.toLowerCase(),
+    ext: ext.toLowerCase(),
+    isDup,
+    dupIndex,
+  };
+}
 
-  const groups = new Map<string, P115FileEntry[]>();
+export interface DuplicateEpisodeDeletion {
+  candidate: P115FileEntry;
+  best: P115FileEntry;
+  epKey: string;
+  reason: 'exact_sha1' | 'exact_suffix_copy' | 'lower_quality';
+  bestRank: number;
+  candRank: number;
+}
+
+/**
+ * Pure duplicate selector for 115 folder videos:
+ * 1) ALWAYS flags exact same-SHA1 duplicates (keeping the clean un-suffixed original filename first).
+ * 2) ALWAYS flags "(n)" auto-suffixed exact copies of the same canonical filename & ~identical size.
+ * 3) Optionally (when deleteLowerQuality=true) flags strictly lower-quality or <85% size same-episode versions.
+ *    When deleteLowerQuality=false, genuine multi-version files (e.g., 4K + 1080P with different SHA-1) are preserved.
+ */
+export function select115DuplicateEpisodeDeletions(
+  videos: P115FileEntry[],
+  mediaType: MediaType,
+  opts?: { deleteLowerQuality?: boolean }
+): DuplicateEpisodeDeletion[] {
+  if (videos.length < 2) return [];
+  const deleteLowerQuality = opts?.deleteLowerQuality !== false;
+  const deletions: DuplicateEpisodeDeletion[] = [];
+  const deletedFids = new Set<string>();
+
+  const scoreItem = (f: P115FileEntry) => ({
+    file: f,
+    rank: computeQualityRank(extractReleaseTags(f.name)),
+    dup: stripFileDuplicateSuffix(f.name),
+  });
+
+  // Sort comparator for identical-content (same SHA-1) files: ALWAYS keep the clean un-suffixed original first!
+  const compareSameContent = (
+    a: ReturnType<typeof scoreItem>,
+    b: ReturnType<typeof scoreItem>
+  ): number => {
+    if (a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
+    if (a.dup.dupIndex !== b.dup.dupIndex) return a.dup.dupIndex - b.dup.dupIndex;
+    if (b.rank !== a.rank) return b.rank - a.rank;
+    if (a.file.name.length !== b.file.name.length) return a.file.name.length - b.file.name.length;
+    const ta = a.file.updatedAt ?? Number.MAX_SAFE_INTEGER;
+    const tb = b.file.updatedAt ?? Number.MAX_SAFE_INTEGER;
+    if (ta !== tb) return ta - tb;
+    return a.file.name.localeCompare(b.file.name);
+  };
+
+  // Pass 1: Exact same-SHA1 duplicates anywhere in this folder (even if filename lacks SxxExx)
+  const shaGroups = new Map<string, P115FileEntry[]>();
   for (const v of videos) {
+    const sha = (v.sha1 || '').trim().toUpperCase();
+    if (!sha) continue;
+    const arr = shaGroups.get(sha) || [];
+    arr.push(v);
+    shaGroups.set(sha, arr);
+  }
+  for (const list of shaGroups.values()) {
+    if (list.length < 2) continue;
+    const scored = list.map(scoreItem).sort(compareSameContent);
+    const best = scored[0];
+    const epKey = extractEpisodeKeyFromFile(best.file.name, mediaType) || best.dup.canonicalStem;
+    for (const cand of scored.slice(1)) {
+      deletedFids.add(cand.file.fid);
+      deletions.push({
+        candidate: cand.file,
+        best: best.file,
+        epKey,
+        reason: 'exact_sha1',
+        bestRank: best.rank,
+        candRank: cand.rank,
+      });
+    }
+  }
+
+  // Pass 2: Episode-grouped duplicates on remaining videos (catches missing-SHA1 "(n)" copies + lower-quality upgrades)
+  const remaining = videos.filter((v) => !deletedFids.has(v.fid));
+  const groups = new Map<string, P115FileEntry[]>();
+  for (const v of remaining) {
     const key = extractEpisodeKeyFromFile(v.name, mediaType);
     if (!key) continue;
     const list = groups.get(key) || [];
@@ -1877,37 +1979,305 @@ export async function clean115DuplicateEpisodesInFolderReal(
     groups.set(key, list);
   }
 
-  const toDeleteFids: string[] = [];
-  const removedNames: string[] = [];
-
-  for (const list of groups.values()) {
+  for (const [epKey, list] of groups.entries()) {
     if (list.length < 2) continue;
-    const scored = list.map((f) => ({
-      file: f,
-      rank: computeQualityRank(extractReleaseTags(f.name)),
-    }));
+    const scored = list.map(scoreItem);
     scored.sort((a, b) => {
       if (b.rank !== a.rank) return b.rank - a.rank;
-      return b.file.size - a.file.size;
-    });
-    const best = scored[0];
-    for (const candidate of scored.slice(1)) {
-      // Only auto-remove when strictly lower quality OR significantly smaller duplicate
-      if (candidate.rank < best.rank || (candidate.rank === best.rank && candidate.file.size < best.file.size * 0.85)) {
-        toDeleteFids.push(candidate.file.fid);
-        removedNames.push(candidate.file.name);
+      const maxSize = Math.max(a.file.size, b.file.size);
+      const sizeSimilar = maxSize === 0 || Math.abs(a.file.size - b.file.size) <= maxSize * 0.02;
+      if (a.dup.canonicalStem === b.dup.canonicalStem && sizeSimilar) {
+        return compareSameContent(a, b);
       }
+      if (!sizeSimilar) return b.file.size - a.file.size;
+      if (a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
+      if (a.dup.dupIndex !== b.dup.dupIndex) return a.dup.dupIndex - b.dup.dupIndex;
+      return b.file.size - a.file.size || a.file.name.length - b.file.name.length;
+    });
+
+    const best = scored[0];
+    const kept = [best];
+
+    for (const cand of scored.slice(1)) {
+      if (deletedFids.has(cand.file.fid)) continue;
+
+      // Exact "(n)" auto-suffixed duplicate of any kept file with same canonical stem & ~identical size
+      const sameStemKeeper = kept.find((k) => {
+        if (k.dup.canonicalStem !== cand.dup.canonicalStem) return false;
+        const maxS = Math.max(k.file.size, cand.file.size);
+        return maxS === 0 || Math.abs(k.file.size - cand.file.size) <= maxS * 0.02;
+      });
+      if (sameStemKeeper && (cand.dup.isDup || !sameStemKeeper.dup.isDup)) {
+        deletedFids.add(cand.file.fid);
+        deletions.push({
+          candidate: cand.file,
+          best: sameStemKeeper.file,
+          epKey,
+          reason: 'exact_suffix_copy',
+          bestRank: sameStemKeeper.rank,
+          candRank: cand.rank,
+        });
+        continue;
+      }
+
+      // Same-rank "(n)" duplicate with nearly identical size (<= 5% diff)
+      const bestMaxS = Math.max(best.file.size, cand.file.size);
+      const nearSameSize = bestMaxS === 0 || Math.abs(best.file.size - cand.file.size) <= bestMaxS * 0.05;
+      if (cand.dup.isDup && cand.rank === best.rank && nearSameSize) {
+        deletedFids.add(cand.file.fid);
+        deletions.push({
+          candidate: cand.file,
+          best: best.file,
+          epKey,
+          reason: 'exact_suffix_copy',
+          bestRank: best.rank,
+          candRank: cand.rank,
+        });
+        continue;
+      }
+
+      // Lower-quality or significantly smaller duplicate (only when deleteLowerQuality is enabled)
+      if (
+        deleteLowerQuality &&
+        (cand.rank < best.rank ||
+          (cand.rank === best.rank && best.file.size > 0 && cand.file.size < best.file.size * 0.85))
+      ) {
+        deletedFids.add(cand.file.fid);
+        deletions.push({
+          candidate: cand.file,
+          best: best.file,
+          epKey,
+          reason: 'lower_quality',
+          bestRank: best.rank,
+          candRank: cand.rank,
+        });
+        continue;
+      }
+
+      kept.push(cand);
     }
   }
 
-  if (toDeleteFids.length === 0) {
-    return { ok: true, removed: 0, removedNames: [] };
+  return deletions;
+}
+
+/**
+ * Pre-move deduplication gate: compares incoming staged items against live files already
+ * sitting in the target 115 folder so already-archived episodes/identical SHA-1 files are
+ * never moved in to trigger 115 "(1)" "(2)" filename collisions.
+ */
+export function classifyIncomingAgainstExisting115Folder<
+  T extends { file: P115FileEntry; finalName: string; isVideo: boolean },
+>(
+  incomingItems: T[],
+  existingFiles: P115FileEntry[],
+  mediaType: MediaType
+): { keepItems: T[]; skipItems: T[]; skippedVideoCount: number } {
+  const existingVideos = existingFiles.filter((f) => !f.isDir && VIDEO_EXT_RE.test(f.name));
+  const seenSha1 = new Set<string>();
+  const seenStemMaxSize = new Map<string, { size: number; sha1: string }>();
+  const seenEpBest = new Map<string, { rank: number; size: number; sha1: string }>();
+
+  const registerVideo = (name: string, size: number, sha1Raw?: string) => {
+    const sha1 = (sha1Raw || '').trim().toUpperCase();
+    if (sha1) seenSha1.add(sha1);
+    const stem = stripFileDuplicateSuffix(name).canonicalStem;
+    const prevStem = seenStemMaxSize.get(stem);
+    if (!prevStem || size > prevStem.size) {
+      seenStemMaxSize.set(stem, { size, sha1 });
+    }
+    const epKey = extractEpisodeKeyFromFile(name, mediaType);
+    if (epKey) {
+      const rank = computeQualityRank(extractReleaseTags(name));
+      const prev = seenEpBest.get(epKey);
+      if (!prev || rank > prev.rank || (rank === prev.rank && size > prev.size)) {
+        seenEpBest.set(epKey, { rank, size, sha1 });
+      }
+    }
+  };
+
+  for (const ex of existingVideos) {
+    registerVideo(ex.name, ex.size, ex.sha1);
   }
+
+  const keepItems: T[] = [];
+  const skipItems: T[] = [];
+  const skippedVideoStems = new Set<string>();
+  const keptVideoStems = new Set<string>();
+  let skippedVideoCount = 0;
+
+  // Evaluate videos first so companion subtitles inherit the same keep/skip decision
+  for (const item of incomingItems) {
+    if (!item.isVideo) continue;
+    const sha1 = (item.file.sha1 || '').trim().toUpperCase();
+    const stem = stripFileDuplicateSuffix(item.finalName).canonicalStem;
+    const epKey = extractEpisodeKeyFromFile(item.finalName, mediaType);
+    const rank = computeQualityRank(extractReleaseTags(item.finalName));
+    const size = item.file.size || 0;
+
+    let shouldSkip = false;
+    // 1. Exact same content SHA-1 already present in target folder (or earlier in this batch)
+    if (sha1 && seenSha1.has(sha1)) {
+      shouldSkip = true;
+    }
+    // 2. Exact same target filename stem already present (unless strictly larger >1.15x different-content upgrade)
+    if (!shouldSkip) {
+      const prevStem = seenStemMaxSize.get(stem);
+      if (prevStem) {
+        const isSignificantUpgrade =
+          prevStem.size > 0 && size > prevStem.size * 1.15 && (!sha1 || sha1 !== prevStem.sha1);
+        if (!isSignificantUpgrade) {
+          shouldSkip = true;
+        }
+      }
+    }
+    // 3. Same episode already present at equal or higher quality (still allows strictly higher quality / >1.15x upgrade)
+    if (!shouldSkip && epKey) {
+      const prevEp = seenEpBest.get(epKey);
+      if (prevEp) {
+        if (rank < prevEp.rank) {
+          shouldSkip = true;
+        } else if (rank === prevEp.rank) {
+          const isSignificantUpgrade =
+            prevEp.size > 0 && size > prevEp.size * 1.15 && (!sha1 || sha1 !== prevEp.sha1);
+          if (!isSignificantUpgrade) {
+            shouldSkip = true;
+          }
+        }
+      }
+    }
+
+    if (shouldSkip) {
+      skipItems.push(item);
+      skippedVideoStems.add(stem);
+      skippedVideoCount += 1;
+    } else {
+      keepItems.push(item);
+      keptVideoStems.add(stem);
+      registerVideo(item.finalName, size, sha1);
+    }
+  }
+
+  // Evaluate companion subtitles
+  const existingSubNames = new Set(
+    existingFiles
+      .filter((f) => !f.isDir && SUBTITLE_EXT_RE.test(f.name))
+      .map((f) => f.name.trim().toLowerCase())
+  );
+  for (const item of incomingItems) {
+    if (item.isVideo) continue;
+    const subLower = item.finalName.trim().toLowerCase();
+    const { stem: subStemRaw } = extractSubtitleLangAndExt(item.finalName);
+    const subStem = stripFileDuplicateSuffix(subStemRaw).canonicalStem;
+    if (existingSubNames.has(subLower) || (skippedVideoStems.has(subStem) && !keptVideoStems.has(subStem))) {
+      skipItems.push(item);
+    } else {
+      keepItems.push(item);
+      existingSubNames.add(subLower);
+    }
+  }
+
+  return { keepItems, skipItems, skippedVideoCount };
+}
+
+/**
+ * Scans a target 115 folder for duplicate episodes (or duplicate movie files):
+ * - ALWAYS removes exact same-SHA1 and "(n)" auto-suffixed copies (keeping the clean un-suffixed original).
+ * - When deleteLowerQuality is true, ALSO moves older lower-quality duplicates to 115 Recycle Bin.
+ * - Optionally cleans matching local .strm files immediately so no dangling duplicate .strm remains.
+ */
+export async function clean115DuplicateEpisodesInFolderReal(
+  cookie: string,
+  folderCid: string,
+  mediaType: MediaType,
+  opts?: {
+    deleteLowerQuality?: boolean;
+    strmDir?: string;
+    relativeSegments?: string[];
+  }
+): Promise<{
+  ok: boolean;
+  removed: number;
+  exactRemoved: number;
+  lowerQualityRemoved: number;
+  removedNames: string[];
+  removedFids: string[];
+  error?: string;
+}> {
+  const listed = await list115AllFilesReal(cookie, folderCid, 3000);
+  if (!listed.ok) {
+    return {
+      ok: false,
+      removed: 0,
+      exactRemoved: 0,
+      lowerQualityRemoved: 0,
+      removedNames: [],
+      removedFids: [],
+      error: listed.error,
+    };
+  }
+
+  const videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
+  if (videos.length < 2) {
+    return {
+      ok: true,
+      removed: 0,
+      exactRemoved: 0,
+      lowerQualityRemoved: 0,
+      removedNames: [],
+      removedFids: [],
+    };
+  }
+
+  const deletions = select115DuplicateEpisodeDeletions(videos, mediaType, {
+    deleteLowerQuality: opts?.deleteLowerQuality ?? true,
+  });
+  if (deletions.length === 0) {
+    return {
+      ok: true,
+      removed: 0,
+      exactRemoved: 0,
+      lowerQualityRemoved: 0,
+      removedNames: [],
+      removedFids: [],
+    };
+  }
+
+  const toDeleteFids = deletions.map((d) => d.candidate.fid);
+  const removedNames = deletions.map((d) => d.candidate.name);
+  const exactRemoved = deletions.filter((d) => d.reason !== 'lower_quality').length;
+  const lowerQualityRemoved = deletions.length - exactRemoved;
+
   const del = await delete115Real(cookie, toDeleteFids);
   if (!del.ok) {
-    return { ok: false, removed: 0, removedNames: [], error: del.error };
+    return {
+      ok: false,
+      removed: 0,
+      exactRemoved: 0,
+      lowerQualityRemoved: 0,
+      removedNames: [],
+      removedFids: [],
+      error: del.error,
+    };
   }
-  return { ok: true, removed: toDeleteFids.length, removedNames };
+
+  if (opts?.strmDir && opts?.relativeSegments) {
+    removeStrmFilesInFolder({
+      strmRoot: opts.strmDir,
+      relativeSegments: opts.relativeSegments,
+      removedFileNames: removedNames,
+      removedFids: toDeleteFids,
+    });
+  }
+
+  return {
+    ok: true,
+    removed: toDeleteFids.length,
+    exactRemoved,
+    lowerQualityRemoved,
+    removedNames,
+    removedFids: toDeleteFids,
+  };
 }
 
 /**
@@ -1968,6 +2338,7 @@ export async function receiveAndArchive115Real(params: {
   renamedFiles: Array<{ oldName: string; newName: string }>;
   strmGenerated: number;
   upgradedCleaned?: number;
+  skippedExistingCount?: number;
   junkCleaned?: number;
   excludedCount?: number;
   routedOtherCount?: number;
@@ -2463,6 +2834,11 @@ export async function receiveAndArchive115Real(params: {
       };
     }
 
+    let skippedExistingCount = 0;
+    let exactDedupCleaned = 0;
+    const destFolderItemsCache = new Map<string, P115FileEntry[]>();
+    const willWipeRxFolder = Boolean(rxCid && discoveredSeries.length === 0 && !rateLimitAborted && !hitVideoCap);
+
     for (const grp of groupMap.values()) {
       const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
       if (!ensured.ok || !ensured.cid) {
@@ -2476,8 +2852,46 @@ export async function receiveAndArchive115Real(params: {
       }
       lastDestCid = ensured.cid;
 
-      // Batch rename all changed filenames in chunks of 40 (1 API call per 40 items)
-      const toRename = grp.items
+      // Pre-move live 115 folder dedup: inspect existing files in ensured.cid BEFORE moving
+      // so already-archived episodes / identical SHA-1 copies never create "(1)" "(2)" duplicates.
+      let existingInDest = destFolderItemsCache.get(ensured.cid);
+      if (!existingInDest) {
+        const destListed = await list115AllFilesReal(params.cookie, ensured.cid, 3000);
+        if (destListed.rateLimited) {
+          return {
+            ok: false,
+            receivedCount: videosToProcess.length,
+            renamedFiles,
+            strmGenerated,
+            msg: destListed.error || '115 触发频率保护，已暂停查重',
+          };
+        }
+        existingInDest = destListed.ok ? destListed.items : [];
+        destFolderItemsCache.set(ensured.cid, existingInDest);
+      }
+
+      const { keepItems, skipItems, skippedVideoCount } = classifyIncomingAgainstExisting115Folder(
+        grp.items,
+        existingInDest,
+        grp.mediaType
+      );
+      if (skippedVideoCount > 0) {
+        skippedExistingCount += skippedVideoCount;
+        archivedVideoCount = Math.max(0, archivedVideoCount - skippedVideoCount);
+      }
+      // Trash skipped redundant copies from staging when the isolated rxCid folder won't be wiped wholesale
+      if (skipItems.length > 0 && !willWipeRxFolder) {
+        await delete115Real(
+          params.cookie,
+          skipItems.map((x) => x.file.fid)
+        );
+      }
+      if (keepItems.length === 0) {
+        continue;
+      }
+
+      // Batch rename only kept items in chunks of 40 (1 API call per 40 items)
+      const toRename = keepItems
         .filter((x) => x.finalName !== x.file.name)
         .map((x) => ({ fid: x.file.fid, newName: x.finalName, oldName: x.file.name }));
       if (toRename.length > 0) {
@@ -2501,10 +2915,10 @@ export async function receiveAndArchive115Real(params: {
         }
       }
 
-      // Batch move all video + subtitle files in this season group
+      // Batch move all kept video + subtitle files in this season group
       const mv = await move115Real(
         params.cookie,
-        grp.items.map((x) => x.file.fid),
+        keepItems.map((x) => x.file.fid),
         ensured.cid
       );
       if (!mv.ok && mv.rateLimited) {
@@ -2517,22 +2931,33 @@ export async function receiveAndArchive115Real(params: {
         };
       }
 
-      // Optional: clean older lower-quality duplicates in the target folder (move to 115 Recycle Bin)
-      if (params.upgradeDeleteOld) {
-        const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType);
-        if (dedup.ok && dedup.removed > 0) {
-          upgradedCleaned += dedup.removed;
-        }
+      // Update live cache for this folder so subsequent groups targeting the same folder see moved files
+      for (const kept of keepItems) {
+        existingInDest.push({ ...kept.file, name: kept.finalName });
+      }
+
+      // ALWAYS clean exact SHA-1 / "(n)" duplicates in the target folder (even when upgradeDeleteOld=false),
+      // and additionally clean older lower-quality versions when upgradeDeleteOld=true.
+      const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType, {
+        deleteLowerQuality: Boolean(params.upgradeDeleteOld),
+        strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
+        relativeSegments: grp.targetSegments,
+      });
+      const removedFidSet = new Set<string>();
+      if (dedup.ok && dedup.removed > 0) {
+        upgradedCleaned += dedup.lowerQualityRemoved;
+        exactDedupCleaned += dedup.exactRemoved;
+        for (const rf of dedup.removedFids) removedFidSet.add(rf);
       }
 
       // 7. Automatically write .strm files + manifest entries pointing to CloudSub 302 accelerator
-      for (const { file: f, isVideo } of grp.items) {
-        if (isVideo && f.fid) archivedFids.push(f.fid);
+      for (const { file: f, isVideo } of keepItems) {
+        if (isVideo && f.fid && !removedFidSet.has(f.fid)) archivedFids.push(f.fid);
       }
       if (params.strmConfig?.enable) {
         const rootResolved = path.resolve(params.strmConfig.dir);
-        for (const { file: f, finalName, isVideo } of grp.items) {
-          if (!isVideo || !f.pickCode) continue;
+        for (const { file: f, finalName, isVideo } of keepItems) {
+          if (!isVideo || !f.pickCode || removedFidSet.has(f.fid)) continue;
           const wr = writeStrmFile({
             strmRoot: params.strmConfig.dir,
             baseUrl: params.strmConfig.baseUrl,
@@ -2567,9 +2992,9 @@ export async function receiveAndArchive115Real(params: {
       discoveredSeries.length === 0 &&
       !rateLimitAborted &&
       !hitVideoCap &&
-      (archivedVideoCount > 0 || excludedVideoFids.length > 0)
+      (archivedVideoCount > 0 || excludedVideoFids.length > 0 || skippedExistingCount > 0)
     ) {
-      // All target/routed videos & subtitles have been moved out; wipe isolated receive folder in 1 call
+      // All target/routed videos & subtitles have been moved out (or skipped as already archived); wipe isolated receive folder in 1 call
       const delRx = await delete115Real(params.cookie, [rxCid]);
       if (delRx.ok) {
         junkCleaned = junkEntries.length;
@@ -2602,6 +3027,8 @@ export async function receiveAndArchive115Real(params: {
     const extras: string[] = [];
     if (subtitleCount > 0) extras.push(`附带字幕 ${subtitleCount} 个`);
     if (routedOtherCount > 0) extras.push(`分流至其他已订阅剧集 ${routedOtherCount} 个`);
+    if (skippedExistingCount > 0) extras.push(`库内已有跳过重复 ${skippedExistingCount} 个`);
+    if (exactDedupCleaned > 0) extras.push(`清理同内容重复 ${exactDedupCleaned} 个`);
     if (excludedVideoFids.length > 0) {
       extras.push(
         `剔除非订阅无关剧 ${excludedVideoFids.length} 个${ownership.excludedFolders.length ? `（${ownership.excludedFolders.slice(0, 3).join('、')}）` : ''}`
@@ -2617,18 +3044,39 @@ export async function receiveAndArchive115Real(params: {
     if (upgradedCleaned > 0) extras.push(`洗版移入回收站旧版 ${upgradedCleaned} 个`);
     const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
 
-    if (archivedVideoCount === 0 && excludedVideoFids.length > 0 && discoveredSeries.length === 0) {
+    if (archivedVideoCount === 0 && excludedVideoFids.length > 0 && discoveredSeries.length === 0 && skippedExistingCount === 0) {
       return {
         ok: false,
         receivedCount: 0,
         renamedFiles,
         strmGenerated: 0,
         upgradedCleaned: 0,
+        skippedExistingCount: 0,
         junkCleaned,
         excludedCount: excludedVideoFids.length,
         routedOtherCount: 0,
         discoveredSeries,
         msg: `分享内 ${excludedVideoFids.length} 个视频归属校验未通过：${ownership.excludeReasonSummary || '疑似无关片源'}，已自动移入 115 回收站防止错入库`,
+      };
+    }
+
+    if (archivedVideoCount === 0 && skippedExistingCount > 0) {
+      return {
+        ok: true,
+        receivedCount: 0,
+        renamedFiles: [],
+        strmGenerated: 0,
+        upgradedCleaned,
+        skippedExistingCount,
+        junkCleaned,
+        excludedCount: excludedVideoFids.length,
+        routedOtherCount,
+        discoveredSeries,
+        finalCid: lastDestCid,
+        archivePath: formalArchivePath,
+        archivedFids: [],
+        formalStrmRelPaths: [],
+        msg: `115 分享内 ${skippedExistingCount} 个目标视频均已存在于 115 媒体库且画质不低于当前源，已自动跳过重复归档并清理暂存${extraStr}`,
       };
     }
 
@@ -2638,6 +3086,7 @@ export async function receiveAndArchive115Real(params: {
       renamedFiles,
       strmGenerated,
       upgradedCleaned,
+      skippedExistingCount,
       junkCleaned,
       excludedCount: excludedVideoFids.length,
       routedOtherCount,
@@ -3191,16 +3640,55 @@ export async function archive115StagingReal(params: {
   let archivedCount = 0;
   let strmGenerated = 0;
   let upgradedCleaned = 0;
+  let skippedDupCount = 0;
   const movedVideoFids = new Set<string>();
   const movedRootStems = new Set<string>();
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   const archivedTitlesSet = new Set<string>();
+  const stagingDestCache = new Map<string, P115FileEntry[]>();
 
   for (const grp of groupMap.values()) {
     const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
     if (!ensured.ok || !ensured.cid) continue;
 
-    const toRename = grp.items
+    let existingInDest = stagingDestCache.get(ensured.cid);
+    if (!existingInDest) {
+      const destListed = await list115AllFilesReal(params.cookie, ensured.cid, 3000);
+      if (destListed.rateLimited) {
+        rateLimitErr = destListed.error || '115 触发频率保护';
+        break;
+      }
+      existingInDest = destListed.ok ? destListed.items : [];
+      stagingDestCache.set(ensured.cid, existingInDest);
+    }
+
+    const { keepItems, skipItems, skippedVideoCount } = classifyIncomingAgainstExisting115Folder(
+      grp.items,
+      existingInDest,
+      grp.mediaType
+    );
+    if (skipItems.length > 0) {
+      const delSkip = await delete115Real(
+        params.cookie,
+        skipItems.map((x) => x.file.fid)
+      );
+      if (delSkip.rateLimited) {
+        rateLimitErr = delSkip.error || '115 触发频率保护';
+        break;
+      }
+      skippedDupCount += skippedVideoCount;
+      for (const sk of skipItems) {
+        if (sk.isVideo) {
+          movedVideoFids.add(sk.file.fid);
+          if (grp.parentCid === rootStagingCid) {
+            movedRootStems.add(sk.file.name.replace(VIDEO_EXT_RE, '').toLowerCase());
+          }
+        }
+      }
+    }
+    if (keepItems.length === 0) continue;
+
+    const toRename = keepItems
       .filter((x) => x.finalName !== x.file.name)
       .map((x) => ({ fid: x.file.fid, newName: x.finalName, oldName: x.file.name }));
     if (toRename.length > 0) {
@@ -3222,7 +3710,7 @@ export async function archive115StagingReal(params: {
 
     const mv = await move115Real(
       params.cookie,
-      grp.items.map((x) => x.file.fid),
+      keepItems.map((x) => x.file.fid),
       ensured.cid
     );
     if (!mv.ok) {
@@ -3233,7 +3721,11 @@ export async function archive115StagingReal(params: {
       continue;
     }
 
-    const movedVideos = grp.items.filter((x) => x.isVideo);
+    for (const kept of keepItems) {
+      existingInDest.push({ ...kept.file, name: kept.finalName });
+    }
+
+    const movedVideos = keepItems.filter((x) => x.isVideo);
     archivedCount += movedVideos.length;
     if (grp.displayTitle) archivedTitlesSet.add(grp.displayTitle);
     for (const mvItem of movedVideos) {
@@ -3243,14 +3735,20 @@ export async function archive115StagingReal(params: {
       }
     }
 
-    if (params.upgradeDeleteOld) {
-      const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType);
-      if (dedup.ok && dedup.removed > 0) upgradedCleaned += dedup.removed;
+    const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType, {
+      deleteLowerQuality: Boolean(params.upgradeDeleteOld),
+      strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
+      relativeSegments: grp.targetSegments,
+    });
+    const removedFidSet = new Set<string>();
+    if (dedup.ok && dedup.removed > 0) {
+      upgradedCleaned += dedup.removed;
+      for (const rf of dedup.removedFids) removedFidSet.add(rf);
     }
 
     if (params.strmConfig?.enable) {
       for (const item of movedVideos) {
-        if (!item.file.pickCode) continue;
+        if (!item.file.pickCode || removedFidSet.has(item.file.fid)) continue;
         const wr = writeStrmFile({
           strmRoot: params.strmConfig.dir,
           baseUrl: params.strmConfig.baseUrl,
@@ -3279,9 +3777,10 @@ export async function archive115StagingReal(params: {
   const junkCleaned = await cleanStagingJunkAndEmptyDirs(movedVideoFids, movedRootStems);
 
   const extras: string[] = [];
+  if (skippedDupCount > 0) extras.push(`跳过库内重复并清理 ${skippedDupCount} 个`);
   if (junkCleaned > 0) extras.push(`清理残留刮削文件 ${junkCleaned} 项`);
   if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 STRM`);
-  if (upgradedCleaned > 0) extras.push(`清理旧画质 ${upgradedCleaned} 个`);
+  if (upgradedCleaned > 0) extras.push(`清理重复/旧版 ${upgradedCleaned} 个`);
   if (unmatchedCount > 0) extras.push(`未识别保留 ${unmatchedCount} 个`);
   if (rateLimitErr) extras.push(`中途触发限流保护：${rateLimitErr}`);
   const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
@@ -3553,6 +4052,7 @@ export async function scan115LibraryAuditReal(params: {
   tmdbApiKey?: string;
   customReplaceRules?: Array<[string, string]>;
   protectedStagingFolders?: string[];
+  upgradeDeleteOld?: boolean;
   onProgress?: (p: {
     stage: string;
     currentPath: string;
@@ -4059,7 +4559,7 @@ export async function scan115LibraryAuditReal(params: {
       visitedCids.add(sd.fid);
       scannedDirs += 1;
 
-      const sList = await list115AllFilesReal(params.cookie, sd.fid, 400);
+      const sList = await list115AllFilesReal(params.cookie, sd.fid, 3000);
       if (sList.rateLimited) {
         rateLimitErr = sList.error || '115 触发频率保护';
         break;
@@ -4409,42 +4909,32 @@ export async function scan115LibraryAuditReal(params: {
         }
       }
 
-      // Check 3: Duplicate episodes (lower-quality versions) in same folder
+      // Check 3: Duplicate episodes (exact SHA-1 / "(n)" duplicates + lower-quality versions) in same folder
       const remainingVideos = batch.videos.filter((v) => !flaggedFids.has(v.fid));
       if (remainingVideos.length >= 2) {
-        const epGroups = new Map<string, P115FileEntry[]>();
-        for (const v of remainingVideos) {
-          const epKey = extractEpisodeKeyFromFile(v.name, meta.mediaType);
-          if (!epKey) continue;
-          const arr = epGroups.get(epKey) || [];
-          arr.push(v);
-          epGroups.set(epKey, arr);
-        }
-        for (const [epKey, list] of epGroups.entries()) {
-          if (list.length < 2) continue;
-          const scored = list.map((f) => ({
-            file: f,
-            rank: computeQualityRank(extractReleaseTags(f.name)),
-          }));
-          scored.sort((a, b) => (b.rank !== a.rank ? b.rank - a.rank : b.file.size - a.file.size));
-          const best = scored[0];
-          for (const cand of scored.slice(1)) {
-            if (cand.rank < best.rank || (cand.rank === best.rank && cand.file.size < best.file.size * 0.85)) {
-              addIssue(
-                {
-                  kind: 'duplicate_episode',
-                  severity: 'medium',
-                  title: `${meta.title} · ${epKey}`,
-                  currentPath: `${batch.folderPath}/${cand.file.name}`,
-                  targetPath: `移入 115 回收站（保留高规格版：${best.file.name}）`,
-                  actionLabel: '清理重复旧版',
-                  reason: `同目录存在更高规格/更大体积版本（规格分 ${best.rank} vs ${cand.rank}）`,
-                  selectedByDefault: true,
-                },
-                { op: 'trash_files', fids: [cand.file.fid] }
-              );
-            }
-          }
+        const dupCandidates = select115DuplicateEpisodeDeletions(remainingVideos, meta.mediaType, {
+          deleteLowerQuality: true,
+        });
+        for (const dup of dupCandidates) {
+          const isExact = dup.reason === 'exact_sha1' || dup.reason === 'exact_suffix_copy';
+          addIssue(
+            {
+              kind: 'duplicate_episode',
+              severity: isExact ? 'high' : 'medium',
+              title: `${meta.title} · ${dup.epKey}`,
+              currentPath: `${batch.folderPath}/${dup.candidate.name}`,
+              targetPath: `移入 115 回收站（保留：${dup.best.name}）`,
+              actionLabel: isExact ? '清理完全重复副本' : '清理重复旧版',
+              reason:
+                dup.reason === 'exact_sha1'
+                  ? `与保留文件 SHA-1 完全一致（同内容重复副本），将移入 115 回收站并同步清理对应 STRM，不影响多画质版本`
+                  : dup.reason === 'exact_suffix_copy'
+                    ? `同目录存在同名 (n) 重复副本且体积一致，保留无后缀原文件「${dup.best.name}」`
+                    : `同目录存在更高规格/更大体积版本（规格分 ${dup.bestRank} vs ${dup.candRank}）`,
+              selectedByDefault: isExact ? true : Boolean(params.upgradeDeleteOld),
+            },
+            { op: 'trash_files', fids: [dup.candidate.fid] }
+          );
         }
       }
     }
@@ -4463,7 +4953,7 @@ export async function scan115LibraryAuditReal(params: {
     const displayPath = fullPathSegs.length > 0 ? '/' + fullPathSegs.join('/') : '/';
     emitProgress('高优先级扫描 115 目录', displayPath);
 
-    const listed = await list115AllFilesReal(params.cookie, cid, 500);
+    const listed = await list115AllFilesReal(params.cookie, cid, 3000);
     if (listed.rateLimited) {
       rateLimitErr = listed.error || '115 触发频率保护';
       emitProgress('触发 115 频率保护', displayPath, rateLimitErr);
@@ -4917,9 +5407,9 @@ export async function apply115LibraryRectifyReal(params: {
 
   const mergeFolderRecursive = async (srcCid: string, dstCid: string, depth: number): Promise<{ ok: boolean; error?: string }> => {
     if (depth > 4 || srcCid === dstCid) return { ok: true };
-    const srcList = await list115AllFilesReal(params.cookie, srcCid, 500);
+    const srcList = await list115AllFilesReal(params.cookie, srcCid, 3000);
     if (!srcList.ok) return { ok: false, error: srcList.error };
-    const dstList = await list115AllFilesReal(params.cookie, dstCid, 500);
+    const dstList = await list115AllFilesReal(params.cookie, dstCid, 3000);
     if (!dstList.ok) return { ok: false, error: dstList.error };
 
     const dstDirs = dstList.items.filter((x) => x.isDir);

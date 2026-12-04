@@ -16,6 +16,7 @@ import {
   isScrapedJunkFile,
   searchTmdb,
   stripDuplicateSuffix,
+  stripFileDuplicateSuffix,
   type LibraryRectifySubCorrection,
 } from './drivers.ts';
 import {
@@ -247,6 +248,7 @@ export async function scanLocalStrmAuditReal(params: {
   tmdbBase?: string;
   tmdbApiKey?: string;
   customReplaceRules?: Array<[string, string]>;
+  upgradeDeleteOld?: boolean;
   shouldCancel?: () => boolean;
   onProgress?: (p: {
     stage: string;
@@ -1022,35 +1024,62 @@ export async function scanLocalStrmAuditReal(params: {
         }
       }
 
-      // Check C: Duplicate lower-quality episodes in the same local folder
+      // Check C: Duplicate exact "(n)" and lower-quality .strm files in the same local folder
       const remaining = batch.strms.filter((n) => !flaggedNames.has(n));
-      if (remaining.length >= 2 && meta.mediaType === 'tv') {
+      if (remaining.length >= 2) {
         const epGroups = new Map<string, string[]>();
         for (const fn of remaining) {
-          const parsed = extractEpisodeKeyFromMediaName(fn, batch.folderName);
-          if (!parsed) continue;
-          const arr = epGroups.get(parsed.key) || [];
+          const epKey =
+            meta.mediaType === 'movie'
+              ? '__MOVIE__'
+              : extractEpisodeKeyFromMediaName(fn, batch.folderName)?.key ||
+                stripFileDuplicateSuffix(fn).canonicalStem;
+          if (!epKey) continue;
+          const arr = epGroups.get(epKey) || [];
           arr.push(fn);
-          epGroups.set(parsed.key, arr);
+          epGroups.set(epKey, arr);
         }
         for (const [epKey, files] of epGroups.entries()) {
           if (files.length < 2) continue;
           const ranked = files
-            .map((fn) => ({ fn, score: computeSimpleQualityRank(fn) }))
-            .sort((a, b) => b.score - a.score || a.fn.localeCompare(b.fn));
+            .map((fn) => ({
+              fn,
+              score: computeSimpleQualityRank(fn),
+              dup: stripFileDuplicateSuffix(fn),
+            }))
+            .sort((a, b) => {
+              if (b.score !== a.score) return b.score - a.score;
+              if (a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
+              if (a.dup.dupIndex !== b.dup.dupIndex) return a.dup.dupIndex - b.dup.dupIndex;
+              if (a.fn.length !== b.fn.length) return a.fn.length - b.fn.length;
+              return a.fn.localeCompare(b.fn);
+            });
           const winner = ranked[0];
+          const kept = [winner];
           for (const loser of ranked.slice(1)) {
             const relFile = `${batch.folderRel}/${loser.fn}`;
+            const exactStemKeeper = kept.find((k) => k.dup.canonicalStem === loser.dup.canonicalStem);
+            const isExactDup = Boolean(exactStemKeeper) || (loser.dup.isDup && loser.score === winner.score);
+            if (!isExactDup && loser.score >= winner.score) {
+              kept.push(loser);
+              continue;
+            }
+            const displayEp = epKey === '__MOVIE__' ? '电影' : epKey;
+            const keepTarget = exactStemKeeper ? exactStemKeeper.fn : winner.fn;
             addIssue(
               {
                 kind: 'duplicate_episode',
-                severity: 'medium',
-                title: `${meta.title} ${epKey} 冗余版本`,
+                severity: isExactDup ? 'high' : 'medium',
+                title: isExactDup
+                  ? `${meta.title} ${displayEp} 重复副本`
+                  : `${meta.title} ${displayEp} 冗余版本`,
                 currentPath: `/${relFile}`,
-                targetPath: `保留更优版本：${winner.fn}`,
-                actionLabel: '清理本地同集低版 STRM',
-                reason: `同一目录下存在多个 ${epKey} 的 .strm 文件，保留画质/规格更优版本「${winner.fn}」`,
-                selectedByDefault: true,
+                targetPath: `保留：${keepTarget}`,
+                actionLabel: isExactDup ? '清理重复 (n) STRM' : '清理本地同集低版 STRM',
+                reason: isExactDup
+                  ? `同一目录下存在同名 (n) 重复 STRM，保留无后缀原文件「${keepTarget}」（建议同时运行 115 库矫正清理云端副本）`
+                  : `同一目录下存在多个 ${displayEp} 的 .strm 文件，保留画质/规格更优版本「${keepTarget}」`,
+                selectedByDefault: isExactDup ? true : Boolean(params.upgradeDeleteOld),
                 fileCount: 1,
               },
               { op: 'local_delete_files', relFiles: [relFile] }

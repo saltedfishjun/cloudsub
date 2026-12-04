@@ -10,12 +10,15 @@ import type {
 } from '../types/cloudsub.ts';
 import {
   aliFetchJsonGuarded,
+  classifyIncomingAgainstExisting115Folder,
   clean115DuplicateEpisodesInFolderReal,
   ensure115PathReal,
   get115RateLimitState,
   getAliRateLimitState,
+  list115AllFilesReal,
   refreshAliTokenReal,
   validateServiceUrl,
+  type P115FileEntry,
 } from './drivers.ts';
 import {
   analyzeShareVideoOwnership,
@@ -1873,6 +1876,8 @@ export async function aliShareRapidTransferTo115Real(params: {
   let lastError = '';
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   const localDirRankCache = new Map<string, Map<string, number>>();
+  const cloud115DestCache = new Map<string, P115FileEntry[]>();
+  const touchedDestFolders = new Map<string, { mediaType: MediaType; targetSegments: string[] }>();
   let aliCleanupResult: { ok: boolean; error?: string } = { ok: true };
   let trialCloudCid = '';
   const tempStrmRelPaths: string[] = [];
@@ -2075,6 +2080,45 @@ export async function aliShareRapidTransferTo115Real(params: {
         trialCloudCid = ensured.cid;
       }
 
+      // Live 115 pre-upload dedup: inspect existing files in ensured.cid (cached per folder)
+      // so identical SHA-1 or already-archived episodes never trigger rapid-upload "(1)" duplicates
+      // even when local STRM is disabled or out of sync.
+      if (!params.trialMode) {
+        let existingInDest = cloud115DestCache.get(ensured.cid);
+        if (!existingInDest) {
+          const destListed = await list115AllFilesReal(params.cookie115, ensured.cid, 3000);
+          if (destListed.rateLimited) {
+            lastError = destListed.error || '115 触发频率保护';
+            break;
+          }
+          existingInDest = destListed.ok ? destListed.items : [];
+          cloud115DestCache.set(ensured.cid, existingInDest);
+        }
+        const preCheck = classifyIncomingAgainstExisting115Folder(
+          [
+            {
+              file: {
+                fid: '',
+                cid: ensured.cid,
+                pickCode: '',
+                name: srcFile.name,
+                isDir: false,
+                size: fileSize,
+                sha1,
+              },
+              finalName: evaluated.formatted_file,
+              isVideo: true,
+            },
+          ],
+          existingInDest,
+          effMediaType
+        );
+        if (preCheck.keepItems.length === 0) {
+          skippedExistingCount += 1;
+          continue;
+        }
+      }
+
       // Lazy download URL fetcher — only invoked if 115 responds with status=7 sign_check!
       let cachedDlUrl = '';
       const fetchByteRange = async (start: number, end: number): Promise<Buffer> => {
@@ -2137,20 +2181,25 @@ export async function aliShareRapidTransferTo115Real(params: {
       if (rapid.ok && rapid.rapidHit) {
         rapidCount += 1;
         consecutiveDlFailures = 0;
+        if (!params.trialMode) {
+          const cachedList = cloud115DestCache.get(ensured.cid);
+          if (cachedList) {
+            cachedList.push({
+              fid: '',
+              cid: ensured.cid,
+              pickCode: rapid.pickCode || '',
+              name: evaluated.formatted_file,
+              isDir: false,
+              size: fileSize,
+              sha1,
+            });
+          }
+          touchedDestFolders.set(ensured.cid, { mediaType: effMediaType, targetSegments });
+        }
         if (routedSub) {
           routedOtherCount += 1;
         } else {
           renamedFiles.push({ oldName: srcFile.name, newName: evaluated.formatted_file });
-        }
-        if (params.upgradeDeleteOld) {
-          const cleanRes = await clean115DuplicateEpisodesInFolderReal(
-            params.cookie115,
-            ensured.cid,
-            effMediaType
-          );
-          if (cleanRes.ok && cleanRes.removed > 0) {
-            upgradedCleaned += cleanRes.removed;
-          }
         }
         if (params.strmConfig?.enable && rapid.pickCode) {
           const wr = writeStrmFile({
@@ -2213,6 +2262,25 @@ export async function aliShareRapidTransferTo115Real(params: {
       fileId: tempFolder.fileId,
       session: aliSession,
     });
+  }
+
+  // Post-batch exact + optional lower-quality dedup once per touched 115 folder
+  if (!params.trialMode && touchedDestFolders.size > 0) {
+    for (const [folderCid, info] of touchedDestFolders.entries()) {
+      const cleanRes = await clean115DuplicateEpisodesInFolderReal(
+        params.cookie115,
+        folderCid,
+        info.mediaType,
+        {
+          deleteLowerQuality: Boolean(params.upgradeDeleteOld),
+          strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
+          relativeSegments: info.targetSegments,
+        }
+      );
+      if (cleanRes.ok && cleanRes.removed > 0) {
+        upgradedCleaned += cleanRes.removed;
+      }
+    }
   }
 
   if (rapidCount === 0) {

@@ -348,6 +348,64 @@ export function writeStrmFile(params: {
   }
 }
 
+/**
+ * Removes local .strm files (and manifest entries) for a list of deleted 115 video filenames/fids
+ * inside a specific relative folder, without touching any other folder.
+ */
+export function removeStrmFilesInFolder(params: {
+  strmRoot: string;
+  relativeSegments: string[];
+  removedFileNames: string[];
+  removedFids?: string[];
+}): number {
+  const root = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(root)) return 0;
+  let removed = 0;
+  let manifestDirty = false;
+  const manifest = loadStrmManifest(root);
+  const fidSet = new Set((params.removedFids || []).filter(Boolean));
+
+  for (const name of params.removedFileNames) {
+    if (!name) continue;
+    try {
+      const strmPath = resolveSafeStrmPath(root, params.relativeSegments, name);
+      if (fs.existsSync(strmPath)) {
+        fs.unlinkSync(strmPath);
+        removed += 1;
+      }
+      const rel = path.relative(root, strmPath).split(path.sep).join('/');
+      if (manifest[rel]) {
+        delete manifest[rel];
+        manifestDirty = true;
+      }
+    } catch {
+      // Ignore path errors for safety
+    }
+  }
+
+  if (fidSet.size > 0) {
+    for (const [rel, entry] of Object.entries(manifest)) {
+      if (!entry?.fid || !fidSet.has(entry.fid)) continue;
+      const abs = path.resolve(root, rel);
+      if (abs.startsWith(root + path.sep) && fs.existsSync(abs)) {
+        try {
+          fs.unlinkSync(abs);
+          removed += 1;
+        } catch {
+          // ignore
+        }
+      }
+      delete manifest[rel];
+      manifestDirty = true;
+    }
+  }
+
+  if (manifestDirty) {
+    saveStrmManifest(root, manifest);
+  }
+  return removed;
+}
+
 function getStrmRootResolved(strmRoot: string): string {
   return path.resolve(strmRoot || path.resolve(process.cwd(), 'data', 'strm'));
 }
@@ -1262,7 +1320,7 @@ export async function sync115LibraryToStrmReal(params: {
     if (rateLimitErr || depth > maxDepth) return null;
     scannedDirs += 1;
 
-    const listed = await list115AllFilesReal(params.cookie, cid, 1000);
+    const listed = await list115AllFilesReal(params.cookie, cid, 3000);
     if (!listed.ok) {
       if (listed.rateLimited) {
         rateLimitErr = listed.error || '115 触发频率保护';
@@ -2398,7 +2456,7 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
     depth = 0
   ): Promise<void> => {
     if (!params.cookie?.trim() || depth > 3) return;
-    const listed = await list115AllFilesReal(params.cookie, folderCid, 500);
+    const listed = await list115AllFilesReal(params.cookie, folderCid, 3000);
     if (!listed.ok) return;
     const nowSec = Math.floor(Date.now() / 1000);
     for (const item of listed.items) {

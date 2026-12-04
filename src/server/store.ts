@@ -3880,7 +3880,7 @@ export class CloudSubStore {
     pw: string;
     note: string;
     score: number;
-  }): Promise<{ ok: boolean; record?: FoundRecord; msg: string }> {
+  }): Promise<{ ok: boolean; skippedDuplicate?: boolean; record?: FoundRecord; msg: string }> {
     const sub = this.subs.find((s) => s.id === params.subId) || this.subs.find((s) => s.tmdb_id === params.tmdbId);
     if (sub) {
       await this.enrichSubscriptionMetadata(sub);
@@ -4040,6 +4040,14 @@ export class CloudSubStore {
         if (realRes.discoveredSeries && realRes.discoveredSeries.length > 0) {
           await this.handleDiscoveredCompanionSeries(realRes.discoveredSeries);
         }
+        // If every target episode in this share already existed on 115 at >= quality,
+        // record URL as seen/deduped and do NOT inflate have_eps or send duplicate notifications!
+        if (realRes.receivedCount === 0 && (realRes.skippedExistingCount || 0) > 0) {
+          recordDeadOrDuplicateLink(realRes.msg, true);
+          if (sub) this.reconcileSubscriptionCountsFromLocalDisk(sub);
+          this.persist();
+          return { ok: true, skippedDuplicate: true, msg: realRes.msg };
+        }
       } else {
         if (this.cfg.ali_auth_circuit_open) {
           const msg = '阿里云盘认证熔断已触发，请先在「网盘与分类路径」重新扫码登录或点击重连阿里云盘';
@@ -4114,9 +4122,10 @@ export class CloudSubStore {
         // If every target episode in this share was already archived locally at >= quality,
         // do NOT record a duplicate transfer or inflate have_eps — just reconcile from disk!
         if (rapid.rapidCount === 0 && (rapid.skippedExistingCount || 0) > 0) {
+          recordDeadOrDuplicateLink(rapid.msg, true);
           if (sub) this.reconcileSubscriptionCountsFromLocalDisk(sub);
           this.persist();
-          return { ok: true, msg: rapid.msg };
+          return { ok: true, skippedDuplicate: true, msg: rapid.msg };
         }
       }
     }
@@ -6124,6 +6133,10 @@ export class CloudSubStore {
 
     // Match existing Emby library entry for episode dedup & quality upgrade (洗版) checks
     // Never cross-match two different works sharing the same title (e.g. anime vs live-action TV drama)
+    // Reconcile local STRM disk counts BEFORE candidate dedup so recently archived episodes
+    // are immediately reflected even before Emby finishes scanning (prevents double-transfer races).
+    this.reconcileSubscriptionCountsFromLocalDisk(sub);
+
     const existingLib =
       this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
       this.library.find(
@@ -6295,8 +6308,17 @@ export class CloudSubStore {
         });
         seenUrls.add(item.cand.url);
         if (xfer.ok) {
+          if (xfer.skippedDuplicate) {
+            skippedByLib += 1;
+            continue;
+          }
           transferred += 1;
           if (item.isUpgrade) upgradedCount += 1;
+          this.reconcileSubscriptionCountsFromLocalDisk(sub);
+          // Once a movie is archived or a TV series reaches total_eps, stop immediately instead of pulling a 2nd share in the same poll
+          if (sub.media_type === 'movie' || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)) {
+            break;
+          }
         } else {
           failedAttempts += 1;
         }
@@ -7221,6 +7243,7 @@ export class CloudSubStore {
         tmdbApiKey: this.secrets.tmdb_api_key,
         customReplaceRules: parsedRules.rows,
         protectedStagingFolders,
+        upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
         shouldCancel: () => this.rectifyCancelRequested,
         onProgress: (p) => {
           const q = get115QueueStats();
@@ -7317,6 +7340,7 @@ export class CloudSubStore {
       tmdbBase: this.cfg.tmdb_base,
       tmdbApiKey: this.secrets.tmdb_api_key,
       customReplaceRules: parsedRules.rows,
+      upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
       shouldCancel: () => this.rectifyCancelRequested,
       onProgress: (p) => {
         this.rectifyTask.updatedAt = nowSec();
