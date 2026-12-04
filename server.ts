@@ -2717,6 +2717,24 @@ async function startServer() {
     res.status(result.ok ? 200 : 404).json(result);
   });
 
+  app.delete('/api/instant/tasks/:id', (req, res) => {
+    const taskId = Number(req.params.id);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      res.status(400).json({ ok: false, msg: '无效的任务 ID' });
+      return;
+    }
+    const result = store.deleteInstantTaskRecord(taskId);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/instant/tasks/clear', (req, res) => {
+    const rawScope = String(req.body?.scope || 'finished');
+    const scope: 'finished' | 'failed' | 'all' =
+      rawScope === 'all' ? 'all' : rawScope === 'failed' ? 'failed' : 'finished';
+    const result = store.clearInstantTaskRecords(scope);
+    res.json(result);
+  });
+
   app.post('/api/instant/cleanup-expired', async (_req, res) => {
     const result = await store.cleanupExpiredInstantTempReal();
     res.json(result);
@@ -2738,6 +2756,7 @@ async function startServer() {
   });
 
   app.get('/api/jobs', (_req, res) => {
+    store.syncJobsWithConfig();
     res.json({ items: store.jobs, enabled: store.cfg.jobs_enable });
   });
 
@@ -2748,7 +2767,6 @@ async function startServer() {
       res.status(404).json({ ok: false, msg: '未知定时任务' });
       return;
     }
-    job.last_run_at = Math.floor(Date.now() / 1000);
     job.last_status = 'ok';
     if (key === 'emby_sync') {
       const sync = await store.syncEmbyLibraryReal();
@@ -2768,17 +2786,12 @@ async function startServer() {
       const strmRes = await store.syncStrmLibraryReal();
       job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
       job.last_summary = strmRes.msg;
-      job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
     } else if (key === 'cloud_scan') {
-      const scanRes = await store.scanStandaloneCloudLibrary();
-      let summary = scanRes.msg;
-      if (scanRes.ok && scanRes.titleCount > 0) {
-        const enrich = await store.enrichStandaloneCloudTitles(10);
-        if (enrich.enriched > 0) summary += `；${enrich.msg}`;
-      }
+      const scanRes = await store.scanStandaloneCloudLibrary({
+        autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich),
+      });
       job.last_status = scanRes.ok ? 'ok' : 'warn';
-      job.last_summary = summary;
-      job.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
+      job.last_summary = scanRes.msg;
     } else if (key === 'instant_cleanup') {
       const cleanRes = await store.cleanupExpiredInstantTempReal();
       job.last_status = cleanRes.ok ? 'ok' : 'warn';
@@ -2820,9 +2833,11 @@ async function startServer() {
       job.last_status = rep.ok ? 'ok' : 'warn';
       job.last_summary = rep.msg;
     } else {
-      job.last_summary = `手动触发执行成功（${new Date().toLocaleTimeString('zh-CN')}）`;
+      job.last_summary = `手动触发执行成功（${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）`;
       store.addLog('INFO', `定时任务:${job.name}`, `手动执行「${job.name}」完成：状态正常`);
     }
+    job.last_run_at = Math.floor(Date.now() / 1000);
+    store.syncJobsWithConfig();
     store.persist();
     res.json({ ok: true, job });
   });
@@ -3409,26 +3424,6 @@ async function startServer() {
       store.cfg.checkin_115_at = hm;
     }
 
-    const checkinJob = store.jobs.find((j) => j.key === 'checkin_115');
-    if (checkinJob) {
-      checkinJob.enabled = Boolean(store.cfg.checkin_115_enable);
-      checkinJob.interval_label = `每日 ${store.cfg.checkin_115_at || '08:30'}`;
-    }
-    const strmJob = store.jobs.find((j) => j.key === 'strm_sync');
-    if (strmJob) {
-      strmJob.enabled = Boolean(store.cfg.strm_enable) && store.cfg.emby_server_mode !== 'pure_standalone';
-      strmJob.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
-    }
-    const cloudScanJob = store.jobs.find((j) => j.key === 'cloud_scan');
-    if (cloudScanJob) {
-      cloudScanJob.enabled = store.cfg.emby_server_mode === 'pure_standalone';
-      cloudScanJob.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
-    }
-    const instantCleanJob = store.jobs.find((j) => j.key === 'instant_cleanup');
-    if (instantCleanJob) {
-      instantCleanJob.enabled = Boolean(store.cfg.instant_enable);
-    }
-
     const requiredStringFields = [
       'done_action',
       'cdir_cid',
@@ -3452,6 +3447,8 @@ async function startServer() {
         (store.cfg as unknown as Record<string, unknown>)[k] = body[k].trim();
       }
     }
+
+    store.syncJobsWithConfig();
 
     if (typeof body.tmdb_proxy === 'string') {
       const rawProxy = body.tmdb_proxy.trim();

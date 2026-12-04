@@ -480,6 +480,7 @@ export interface JobStatusItem {
   interval_label: string;
   enabled: boolean;
   last_run_at: number;
+  next_run_at?: number;
   last_status: 'ok' | 'warn' | 'idle';
   last_summary: string;
 }

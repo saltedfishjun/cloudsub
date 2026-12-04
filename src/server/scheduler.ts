@@ -2,18 +2,18 @@ import { clean115EmptyDirsReal, hasActive115Receive } from './drivers.ts';
 import { store } from './store.ts';
 
 let runningTick = false;
-let lastPollAllAt = 0;
-let lastEmbySyncAt = 0;
-let lastCleanEmptyAt = 0;
-let lastStagingAutoAt = 0;
-let lastSkipWatchAt = 0;
-let lastCheckinAttemptAt = 0;
-let lastAiReviewAt = 0;
-let lastDailyAttemptAt = 0;
-let lastStrmSyncAt = 0;
-let lastCloudScanAt = 0;
-let lastInstantCleanupAt = 0;
+const memLastAttempt: Record<string, number> = {};
 let lastLowSpecMaintAt = 0;
+
+function nowSecNow(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function getEffectiveLastRun(key: string): number {
+  const persisted = store.jobs.find((j) => j.key === key)?.last_run_at || 0;
+  const mem = memLastAttempt[key] || 0;
+  return Math.max(persisted, mem);
+}
 
 function getShanghaiNow(): { ymd: string; hm: string } {
   try {
@@ -55,11 +55,11 @@ async function runStep(stepName: string, fn: () => Promise<void> | void): Promis
 }
 
 export async function runScheduledTick(): Promise<void> {
-  const now = Math.floor(Date.now() / 1000);
+  const tickStart = nowSecNow();
 
   // Always run lightweight hourly low-spec memory & SQLite WAL housekeeping (even when polling jobs are paused)
-  if (now - lastLowSpecMaintAt >= 3600) {
-    lastLowSpecMaintAt = now;
+  if (tickStart - lastLowSpecMaintAt >= 3600) {
+    lastLowSpecMaintAt = tickStart;
     try {
       store.runLowSpecMaintenance();
     } catch {
@@ -78,17 +78,20 @@ export async function runScheduledTick(): Promise<void> {
       !isPureStandalone &&
       store.cfg.emby_url &&
       store.secrets.emby_api_key &&
-      now - lastEmbySyncAt >= embyInterval
+      nowSecNow() - getEffectiveLastRun('emby_sync') >= embyInterval
     ) {
-      lastEmbySyncAt = now;
+      memLastAttempt.emby_sync = nowSecNow();
       await runStep('Emby 媒体库定时读取', async () => {
         const syncRes = await store.syncEmbyLibraryReal();
+        const doneAt = nowSecNow();
+        memLastAttempt.emby_sync = doneAt;
         const job = store.jobs.find((j) => j.key === 'emby_sync');
         if (job) {
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = syncRes.live ? 'ok' : 'warn';
           job.last_summary = syncRes.msg;
         }
+        store.syncJobsWithConfig();
         store.persist();
       });
     }
@@ -98,27 +101,30 @@ export async function runScheduledTick(): Promise<void> {
     if (
       isPureStandalone &&
       store.secrets.cookie115.trim() &&
-      now - lastCloudScanAt >= cloudScanInterval
+      nowSecNow() - getEffectiveLastRun('cloud_scan') >= cloudScanInterval
     ) {
-      lastCloudScanAt = now;
+      memLastAttempt.cloud_scan = nowSecNow();
       await runStep('115 云端片库巡检与补刮', async () => {
-        const scanRes = await store.scanStandaloneCloudLibrary({ autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich) });
+        const scanRes = await store.scanStandaloneCloudLibrary({
+          autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich),
+        });
+        const doneAt = nowSecNow();
+        memLastAttempt.cloud_scan = doneAt;
         const job = store.jobs.find((j) => j.key === 'cloud_scan');
         if (job) {
-          job.enabled = true;
-          job.interval_label = `每 ${Math.max(1, store.cfg.job_cloud_scan_hours || 6)} 小时`;
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = scanRes.ok ? 'ok' : 'warn';
           job.last_summary = scanRes.msg;
         }
+        store.syncJobsWithConfig();
         store.persist();
       });
     }
 
     // 2. Periodic Active Subscription Polling + Done-Action Long-Cycle Upgrade Polling
     const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
-    if (store.cfg.pansou_url && now - lastPollAllAt >= pollInterval) {
-      lastPollAllAt = now;
+    if (store.cfg.pansou_url && nowSecNow() - getEffectiveLastRun('watchdog') >= pollInterval) {
+      memLastAttempt.watchdog = nowSecNow();
       await runStep('总巡检', async () => {
         const activeSubs = store.subs.filter((s) => s.status === 'active');
         for (const sub of activeSubs) {
@@ -128,8 +134,9 @@ export async function runScheduledTick(): Promise<void> {
         let donePolled = 0;
         if (store.cfg.done_action === 'keep') {
           const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
+          const nowPoll = nowSecNow();
           const dueDoneSubs = store.subs.filter(
-            (s) => s.status === 'done' && now - (s.last_poll_at || 0) >= doneIntervalSec
+            (s) => s.status === 'done' && nowPoll - (s.last_poll_at || 0) >= doneIntervalSec
           );
           for (const sub of dueDoneSubs.slice(0, 3)) {
             await store.pollSubscriptionReal(sub.id);
@@ -137,24 +144,29 @@ export async function runScheduledTick(): Promise<void> {
           }
         }
 
+        const doneAt = nowSecNow();
+        memLastAttempt.watchdog = doneAt;
         const job = store.jobs.find((j) => j.key === 'watchdog');
         if (job) {
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = 'ok';
           job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
             donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
           }`;
         }
+        store.syncJobsWithConfig();
         store.persist();
       });
     }
 
     // 2b. Periodic SkipWatch (疑似误判复核)
     const skipWatchInterval = Math.max(15, store.cfg.job_skipwatch_min || 60) * 60;
-    if (now - lastSkipWatchAt >= skipWatchInterval) {
-      lastSkipWatchAt = now;
+    if (nowSecNow() - getEffectiveLastRun('skipwatch') >= skipWatchInterval) {
+      memLastAttempt.skipwatch = nowSecNow();
       await runStep('跳过错漏巡检', () => {
         store.runSkipWatchReal();
+        memLastAttempt.skipwatch = nowSecNow();
+        store.syncJobsWithConfig();
       });
     }
 
@@ -167,17 +179,20 @@ export async function runScheduledTick(): Promise<void> {
       stagingCid !== '0' &&
       stagingCid !== libRootCid &&
       !hasActive115Receive() &&
-      now - lastStagingAutoAt >= 600
+      nowSecNow() - getEffectiveLastRun('staging_auto') >= 600
     ) {
-      lastStagingAutoAt = now;
+      memLastAttempt.staging_auto = nowSecNow();
       await runStep('中转暂存自动整理', async () => {
         const stgRes = await store.archiveStaging115(false, { auto: true });
+        const doneAt = nowSecNow();
+        memLastAttempt.staging_auto = doneAt;
         const job = store.jobs.find((j) => j.key === 'staging_auto');
         if (job) {
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = stgRes.ok ? 'ok' : 'warn';
           job.last_summary = stgRes.msg;
         }
+        store.syncJobsWithConfig();
         store.persist();
       });
     }
@@ -186,9 +201,9 @@ export async function runScheduledTick(): Promise<void> {
     const cleanInterval = Math.max(15, store.cfg.job_clean_empty_min || 60) * 60;
     if (
       (store.secrets.cookie115.trim() || store.secrets.ali_refresh_token.trim()) &&
-      now - lastCleanEmptyAt >= cleanInterval
+      nowSecNow() - getEffectiveLastRun('clean_empty') >= cleanInterval
     ) {
-      lastCleanEmptyAt = now;
+      memLastAttempt.clean_empty = nowSecNow();
       await runStep('空目录与暂存清理', async () => {
         const parts: string[] = [];
         let anyWarn = false;
@@ -208,14 +223,17 @@ export async function runScheduledTick(): Promise<void> {
           if (!aliClean.ok) anyWarn = true;
         }
 
+        const doneAt = nowSecNow();
+        memLastAttempt.clean_empty = doneAt;
         const summary = parts.join('；') || '空目录与暂存清理完成';
         const job = store.jobs.find((j) => j.key === 'clean_empty');
         if (job) {
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = anyWarn ? 'warn' : 'ok';
           job.last_summary = summary;
         }
         store.addLog(anyWarn ? 'WARN' : 'INFO', '定时清理空目录', summary);
+        store.syncJobsWithConfig();
         store.persist();
       });
     }
@@ -230,11 +248,12 @@ export async function runScheduledTick(): Promise<void> {
       if (
         store.cfg.checkin_115_last_date !== ymd &&
         hm >= targetHm &&
-        now - lastCheckinAttemptAt >= 3600
+        nowSecNow() - (memLastAttempt.checkin_115 || 0) >= 3600
       ) {
-        lastCheckinAttemptAt = now;
+        memLastAttempt.checkin_115 = nowSecNow();
         await runStep('115 每日自动签到', async () => {
           await store.checkin115Now();
+          store.syncJobsWithConfig();
         });
       }
     }
@@ -244,11 +263,13 @@ export async function runScheduledTick(): Promise<void> {
     if (
       store.cfg.llm_base.trim() &&
       store.pending.some((p) => p.state === 'wait') &&
-      now - lastAiReviewAt >= aiInterval
+      nowSecNow() - getEffectiveLastRun('ai') >= aiInterval
     ) {
-      lastAiReviewAt = now;
+      memLastAttempt.ai = nowSecNow();
       await runStep('AI 巡检归纳', async () => {
         await store.runAiPendingReview();
+        memLastAttempt.ai = nowSecNow();
+        store.syncJobsWithConfig();
       });
     }
 
@@ -259,11 +280,12 @@ export async function runScheduledTick(): Promise<void> {
     if (
       store.cfg.daily_report_last_date !== ymd &&
       hm >= dailyTargetHm &&
-      now - lastDailyAttemptAt >= 3600
+      nowSecNow() - (memLastAttempt.daily || 0) >= 3600
     ) {
-      lastDailyAttemptAt = now;
+      memLastAttempt.daily = nowSecNow();
       await runStep('每日日报', async () => {
         await store.runDailyReport();
+        store.syncJobsWithConfig();
       });
     }
 
@@ -273,37 +295,39 @@ export async function runScheduledTick(): Promise<void> {
       !isPureStandalone &&
       store.cfg.strm_enable &&
       store.secrets.cookie115.trim() &&
-      now - lastStrmSyncAt >= strmInterval
+      nowSecNow() - getEffectiveLastRun('strm_sync') >= strmInterval
     ) {
-      lastStrmSyncAt = now;
+      memLastAttempt.strm_sync = nowSecNow();
       await runStep('STRM 全量对账同步', async () => {
         const strmRes = await store.syncStrmLibraryReal();
+        const doneAt = nowSecNow();
+        memLastAttempt.strm_sync = doneAt;
         const job = store.jobs.find((j) => j.key === 'strm_sync');
         if (job) {
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
           job.last_summary = strmRes.msg;
-          job.interval_label = `每 ${Math.max(1, store.cfg.job_strm_sync_hours || 6)} 小时`;
         }
+        store.syncJobsWithConfig();
         store.persist();
       });
     }
 
     // 8. Periodic Instant Temp STRM Expiration Cleanup (every 15 minutes)
-    if (store.cfg.instant_enable && now - lastInstantCleanupAt >= 900) {
-      lastInstantCleanupAt = now;
+    if (store.cfg.instant_enable && nowSecNow() - getEffectiveLastRun('instant_cleanup') >= 900) {
+      memLastAttempt.instant_cleanup = nowSecNow();
       await runStep('即时点播临时清理', async () => {
         const cleanRes = await store.cleanupExpiredInstantTempReal();
+        const doneAt = nowSecNow();
+        memLastAttempt.instant_cleanup = doneAt;
         const job = store.jobs.find((j) => j.key === 'instant_cleanup');
         if (job) {
-          job.enabled = Boolean(store.cfg.instant_enable);
-          job.last_run_at = now;
+          job.last_run_at = doneAt;
           job.last_status = cleanRes.ok ? 'ok' : 'warn';
           job.last_summary = cleanRes.msg;
         }
-        if (cleanRes.cleanedTasks > 0) {
-          store.persist();
-        }
+        store.syncJobsWithConfig();
+        store.persist();
       });
     }
   } finally {

@@ -11,8 +11,9 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
-import { apiRequest, formatRelative } from '../lib/api';
+import { apiRequest, formatDateTime, formatRelative } from '../lib/api';
 import type {
   InstantIngestTask,
   SafeConfig,
@@ -96,6 +97,7 @@ export function InstantIngestView({
   const [tempSubdir, setTempSubdir] = useState<string>(cfg.instant_temp_subdir || '_temp');
   const [ttlHours, setTtlHours] = useState<number>(cfg.instant_temp_ttl_hours ?? 24);
   const [autoSubscribe, setAutoSubscribe] = useState<boolean>(Boolean(cfg.instant_auto_subscribe));
+  const [showSettings, setShowSettings] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -106,6 +108,8 @@ export function InstantIngestView({
   const [queryInput, setQueryInput] = useState('');
   const [triggering, setTriggering] = useState(false);
   const [cleaningExpired, setCleaningExpired] = useState(false);
+  const [clearingRecords, setClearingRecords] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<number | null>(null);
   const [confirmRejectId, setConfirmRejectId] = useState<number | null>(null);
   const [filter, setFilter] = useState<TaskFilter>('all');
@@ -331,6 +335,41 @@ export function InstantIngestView({
     }
   };
 
+  const handleDeleteRecord = async (taskId: number) => {
+    setBusyTaskId(taskId);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>(`/api/instant/tasks/${taskId}`, {
+        method: 'DELETE',
+      });
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      onToast(res.msg);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleClearRecords = async (scope: 'finished' | 'failed' | 'all') => {
+    setClearingRecords(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; removed: number; msg: string }>(
+        '/api/instant/tasks/clear',
+        {
+          method: 'POST',
+          body: JSON.stringify({ scope }),
+        }
+      );
+      setConfirmClearAll(false);
+      onToast(res.msg);
+      await fetchTasks(true);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setClearingRecords(false);
+    }
+  };
+
   const counts = useMemo(() => {
     let active = 0;
     let archived = 0;
@@ -374,8 +413,8 @@ export function InstantIngestView({
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Emby 虚拟片库 · 先试看后订阅
             </h2>
-            <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              在 Emby 反代端口首页挂载可自选的虚拟片库（默认使用豆瓣 / Bangumi 国内热播源，无需 TMDB Key 即可开箱展示，也可切换双源融合或 TMDB 全库），并在普通搜索中追加全网虚拟片源。点击「播放」先临时试看，达标自动转正订阅；点击原生「❤️ 收藏」可快速订阅，面板直接订阅默认受防误删保护。
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              播放即临时试看，达标自动转正订阅；点 ❤️ 收藏可快速订阅。
             </p>
           </div>
 
@@ -484,42 +523,62 @@ export function InstantIngestView({
         )}
       </section>
 
-      {/* 2. Organized Settings Panel (2 Primary Groups + Collapsible Advanced Storage) */}
-      <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 space-y-1">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              虚拟片库与试看订阅设置
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              试看资源仅暂存于 115 暂存目录与本地临时 STRM；未达转正阈值且未点 ❤️ 收藏的片源将在到期后自动清理，不污染正式片库。
-            </p>
-          </div>
+      {/* 2. Collapsible Settings Panel */}
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            aria-expanded={showSettings}
+            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+          >
+            <ChevronDown
+              className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 ${
+                showSettings ? '' : '-rotate-90'
+              }`}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  虚拟片库与试看订阅设置
+                </h2>
+                <span className="truncate font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                  {instantEnable ? '已开启' : '已关闭'} ·{' '}
+                  {virtualSource === 'douban' ? '国内热播' : virtualSource === 'hybrid' ? '双源融合' : 'TMDB'} ·{' '}
+                  {virtualLibsEnable ? `${selectedLibs.length} 个片库` : '仅搜索注入'} · 试看 {watchPromoteMin} 分钟转正
+                </span>
+              </div>
+            </div>
+          </button>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               disabled={cleaningExpired}
               onClick={handleCleanExpired}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Clock className="h-3.5 w-3.5" />
               {cleaningExpired ? '清理中…' : '清理过期临时'}
             </button>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={handleSaveInstantConfig}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
-            >
-              <Save className="h-3.5 w-3.5" />
-              {saving ? '保存中…' : '保存点播设置'}
-            </button>
+            {showSettings && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSaveInstantConfig}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saving ? '保存中…' : '保存点播设置'}
+              </button>
+            )}
           </div>
         </div>
 
+        {showSettings && (
+        <div className="border-t border-slate-100 px-4 py-4 sm:px-6 sm:py-5 dark:border-slate-800/80">
         {/* Group A: Virtual Library Display & Catalog Depth */}
-        <div className="mt-5 space-y-4">
+        <div className="space-y-4">
           <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
             一、虚拟片库与展示扩充
           </div>
@@ -617,7 +676,7 @@ export function InstantIngestView({
           {virtualLibsEnable && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span>勾选要在 Emby 首页展示的虚拟片库（在 Emby 内按类型或年份筛选时将自动向榜单源动态补拉更多影片）：</span>
+                <span>勾选要在 Emby 首页展示的虚拟片库：</span>
                 <span className="font-mono tabular-nums">已选 {selectedLibs.length} / {VIRTUAL_LIBRARY_OPTIONS.length}</span>
               </div>
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
@@ -727,8 +786,8 @@ export function InstantIngestView({
             </label>
           </div>
 
-          <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-            防误删说明：在 CloudSub 面板主动添加的订阅会标记为「面板订阅」，开启保护后即使在 Emby 中误点取消 ❤️ 收藏也不会被删除；而在 Emby 中通过 ❤️ 收藏 / 试看转正 / 无源点播创建的订阅仍可随时在 Emby 中取消 ❤️ 退订。
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            开启保护后，在 Emby 取消 ❤️ 仅退订 Emby 触发的订阅，不影响面板主动添加的订阅。
           </p>
         </div>
 
@@ -792,8 +851,10 @@ export function InstantIngestView({
 
         {autoSubscribe && cfg.done_action !== 'keep' && (
           <p className="mt-3 text-xs text-amber-700 dark:text-amber-400">
-            提示：当前系统设置中的完结策略不是「完结后保留低频洗版」，建议在「系统设置 → 匹配与命名」改回「保留低频洗版」以启用自动洗版。
+            提示：建议将完结策略设为「保留并长周期洗版」以启用自动洗版。
           </p>
+        )}
+        </div>
         )}
       </section>
 
@@ -828,13 +889,56 @@ export function InstantIngestView({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <input
               value={listFilterKw}
               onChange={(e) => setListFilterKw(e.target.value)}
               placeholder="筛选片名或路径…"
-              className="w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs sm:w-48 dark:border-slate-700 dark:bg-slate-950"
+              className="w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs sm:w-44 dark:border-slate-700 dark:bg-slate-950"
             />
+            {tasks.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  disabled={clearingRecords}
+                  onClick={() => void handleClearRecords('finished')}
+                  title="清理已完成、已订阅、未成功或已清临时的历史记录（不删云盘文件与订阅）"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  清理已结束
+                </button>
+                {!confirmClearAll ? (
+                  <button
+                    type="button"
+                    disabled={clearingRecords}
+                    onClick={() => setConfirmClearAll(true)}
+                    title="清空全部非进行中的点播历史记录（不删云盘文件与订阅）"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-rose-600 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    清空记录
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={clearingRecords}
+                      onClick={() => void handleClearRecords('all')}
+                      className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {clearingRecords ? '清空中…' : '确认清空记录'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(false)}
+                      className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-600 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
             <button
               type="button"
               onClick={() => void fetchTasks(false)}
@@ -921,7 +1025,7 @@ export function InstantIngestView({
                       <span>{sourceLabel}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">
-                        触发 {formatRelative(task.created_at)}
+                        {formatDateTime(task.created_at)}（{formatRelative(task.created_at)}）
                       </span>
                       {task.watched_sec && task.watched_sec > 0 ? (
                         <>
@@ -1019,6 +1123,19 @@ export function InstantIngestView({
                           取消
                         </button>
                       </>
+                    )}
+
+                    {task.status !== 'searching' && confirmRejectId !== task.id && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDeleteRecord(task.id)}
+                        title="仅删除此条点播历史记录（不影响云盘文件与订阅）"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        删记录
+                      </button>
                     )}
                   </div>
                 </div>

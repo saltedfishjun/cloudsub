@@ -1305,36 +1305,36 @@ export class CloudSubStore {
         name: '总巡检',
         interval_label: '每 30 分钟',
         enabled: true,
-        last_run_at: t - 900,
-        last_status: 'ok',
-        last_summary: '订阅 6 条 · 待确认 3 条 · Emby 库 8 部作品（333 个媒体文件）· 近窗口 ERROR 0 条',
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '尚未执行，等待后台调度或手动触发',
       },
       {
         key: 'emby_sync',
         name: 'Emby 媒体库定时读取',
         interval_label: '每 30 分钟',
         enabled: true,
-        last_run_at: t - 1020,
-        last_status: 'ok',
-        last_summary: '已读取 Emby 电影/剧集/动漫/纪录片四大分区，与订阅缺集进度完全对齐',
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '定期读取 Emby 媒体库并与订阅缺集进度对齐',
       },
       {
         key: 'skipwatch',
         name: '跳过错漏',
         interval_label: '每 60 分钟',
         enabled: true,
-        last_run_at: t - 2100,
-        last_status: 'warn',
-        last_summary: '发现 2 个连续 ≥2 轮跳过/未命中订阅，已写入疑似误判队列',
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '检测连续跳过或未命中的订阅并写入疑似误判队列',
       },
       {
         key: 'clean_empty',
         name: '空目录与暂存清理',
         interval_label: '每 60 分钟',
         enabled: true,
-        last_run_at: t - 1500,
-        last_status: 'ok',
-        last_summary: '已清理 2 个归档后残留的 115 空目录及过期阿里秒传暂存',
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '定期清理 115 空目录、过期暂存与阿里秒传暂存',
       },
       {
         key: 'staging_auto',
@@ -1342,26 +1342,26 @@ export class CloudSubStore {
         interval_label: '每 10 分钟',
         enabled: true,
         last_run_at: 0,
-        last_status: 'ok',
-        last_summary: '定时扫描 115 中转暂存目录，自动识别归档手动放入的影视并清理刮削残留',
+        last_status: 'idle',
+        last_summary: '定时扫描 115 中转暂存目录，自动识别归档影视文件',
       },
       {
         key: 'strm_sync',
         name: 'STRM 全量对账同步',
         interval_label: '每 6 小时',
         enabled: true,
-        last_run_at: t - 5400,
-        last_status: 'ok',
-        last_summary: '定期全量对账 115 媒体库与本地 STRM/外挂字幕，并清理云盘已删的孤立条目',
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '定期全量对账 115 媒体库与本地 STRM/外挂字幕',
       },
       {
         key: 'cloud_scan',
         name: '115 云端片库直连索引',
         interval_label: '每 6 小时',
-        enabled: true,
+        enabled: false,
         last_run_at: 0,
-        last_status: 'ok',
-        last_summary: '定时扫描 115 媒体库目录并刷新免 STRM 直连索引与 TMDB 海报元数据',
+        last_status: 'idle',
+        last_summary: '纯独立模式下定时扫描 115 媒体库并后台分批补刮元数据',
       },
       {
         key: 'instant_cleanup',
@@ -1369,17 +1369,17 @@ export class CloudSubStore {
         interval_label: '每 15 分钟',
         enabled: true,
         last_run_at: 0,
-        last_status: 'ok',
-        last_summary: '自动清理超期的临时点播 .strm 目录，不影响已归档正式库与已完成订阅',
+        last_status: 'idle',
+        last_summary: '自动清理超期的临时点播目录，不影响正式片库与订阅',
       },
       {
         key: 'daily',
         name: '每日日报',
         interval_label: '每日 09:00',
         enabled: true,
-        last_run_at: t - 18000,
-        last_status: 'ok',
-        last_summary: '昨日完成 4 次自动归档并触发 Emby 刷新，已推送汇总',
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '每日汇总归档进度、片库状态与告警并推送企微',
       },
       {
         key: 'checkin_115',
@@ -1387,17 +1387,17 @@ export class CloudSubStore {
         interval_label: '每日 08:30',
         enabled: true,
         last_run_at: 0,
-        last_status: 'ok',
+        last_status: 'idle',
         last_summary: '尚未执行签到（登录非网页端 115 后自动每日打卡）',
       },
       {
         key: 'ai',
         name: 'AI 巡检归纳',
         interval_label: '每 180 分钟',
-        enabled: true,
-        last_run_at: t - 6000,
-        last_status: 'ok',
-        last_summary: '9B 归纳：直连归档链路顺畅，仅「雪线谜踪」必含词 REMUX 偏严',
+        enabled: false,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '配置 LLM 后定时核验待确认队列中的擦边候选',
       },
     ];
 
@@ -1598,42 +1598,7 @@ export class CloudSubStore {
           }
         }
       }
-      const checkinJob = this.jobs.find((j) => j.key === 'checkin_115');
-      if (checkinJob) {
-        checkinJob.enabled = Boolean(this.cfg.checkin_115_enable);
-        checkinJob.interval_label = `每日 ${this.cfg.checkin_115_at || '08:30'}`;
-      }
-      const strmJob = this.jobs.find((j) => j.key === 'strm_sync');
-      if (strmJob) {
-        strmJob.enabled = Boolean(this.cfg.strm_enable) && this.cfg.emby_server_mode !== 'pure_standalone';
-        strmJob.interval_label = `每 ${Math.max(1, this.cfg.job_strm_sync_hours || 6)} 小时`;
-      }
-      const existingCloudScanJob = this.jobs.find((j) => j.key === 'cloud_scan');
-      if (existingCloudScanJob) {
-        existingCloudScanJob.enabled = this.cfg.emby_server_mode === 'pure_standalone';
-        existingCloudScanJob.interval_label = `每 ${Math.max(1, this.cfg.job_cloud_scan_hours || 6)} 小时`;
-      } else {
-        this.jobs.push({
-          key: 'cloud_scan',
-          name: '115 云端片库巡检与补刮',
-          interval_label: `每 ${Math.max(1, this.cfg.job_cloud_scan_hours || 6)} 小时`,
-          enabled: this.cfg.emby_server_mode === 'pure_standalone',
-          last_run_at: 0,
-          last_status: 'ok',
-          last_summary: '纯独立模式下自动巡检 115 片库索引并后台分批补刮海报与简介',
-        });
-      }
-      if (!this.jobs.some((j) => j.key === 'instant_cleanup')) {
-        this.jobs.push({
-          key: 'instant_cleanup',
-          name: '即时点播临时清理',
-          interval_label: '每 15 分钟',
-          enabled: Boolean(this.cfg.instant_enable),
-          last_run_at: 0,
-          last_status: 'ok',
-          last_summary: '自动清理超期的临时点播 .strm 目录，不影响已归档正式库与已完成订阅',
-        });
-      }
+      this.syncJobsWithConfig();
       this.subs = (snap.subs || []).map((s) => {
         const display = (s.official || s.title || '').trim() || `TMDB #${s.tmdb_id}`;
         return { ...s, title: (s.title || display).trim(), official: display };
@@ -1798,6 +1763,138 @@ export class CloudSubStore {
     }
   }
 
+  private computeNextDailyShanghaiEpoch(targetHm: string, lastDateYmd?: string): number {
+    const safeHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(targetHm) ? targetHm : '09:00';
+    const [hh, mm] = safeHm.split(':').map((n) => Number(n));
+    const nowMs = Date.now();
+    // Asia/Shanghai is fixed UTC+8 (no DST)
+    const shOffsetMs = 8 * 3600 * 1000;
+    const shNow = new Date(nowMs + shOffsetMs);
+    const y = shNow.getUTCFullYear();
+    const m = shNow.getUTCMonth();
+    const d = shNow.getUTCDate();
+    const todayYmd = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    let targetUtcMs = Date.UTC(y, m, d, hh, mm, 0) - shOffsetMs;
+    if (lastDateYmd === todayYmd || targetUtcMs <= nowMs) {
+      targetUtcMs += 24 * 3600 * 1000;
+    }
+    return Math.floor(targetUtcMs / 1000);
+  }
+
+  /**
+   * Keeps every scheduled job's interval_label, enabled state, and next_run_at
+   * strictly aligned with `this.cfg` and `this.secrets`.
+   */
+  syncJobsWithConfig(): void {
+    const isPureStandalone = this.cfg.emby_server_mode === 'pure_standalone';
+    const pollMin = Math.max(5, Number(this.cfg.poll_interval_min || 30));
+    const embyMin = Math.max(5, Number(this.cfg.job_emby_sync_min || 30));
+    const skipMin = Math.max(15, Number(this.cfg.job_skipwatch_min || 60));
+    const cleanMin = Math.max(15, Number(this.cfg.job_clean_empty_min || 60));
+    const strmHours = Math.max(1, Number(this.cfg.job_strm_sync_hours || 6));
+    const cloudScanHours = Math.max(1, Number(this.cfg.job_cloud_scan_hours || 6));
+    const aiMin = Math.max(30, Number(this.cfg.job_ai_review_min || 180));
+    const dailyAt = /^([01]\d|2[0-3]):[0-5]\d$/.test(this.cfg.job_daily_at || '')
+      ? this.cfg.job_daily_at
+      : '09:00';
+    const checkinAt = /^([01]\d|2[0-3]):[0-5]\d$/.test(this.cfg.checkin_115_at || '')
+      ? this.cfg.checkin_115_at
+      : '08:30';
+    const stagingCid = String(this.cfg.cdir_cid || '').trim();
+    const libRootCid = String(this.cfg.library_root_cid || '').trim();
+    const now = nowSec();
+    const schedOn = Boolean(this.cfg.jobs_enable);
+
+    const nextInterval = (lastRun: number, intervalSec: number, enabled: boolean): number | undefined => {
+      if (!schedOn || !enabled) return undefined;
+      if (!lastRun || lastRun <= 0) return now + 60;
+      const target = lastRun + intervalSec;
+      return target > now ? target : now + 60;
+    };
+
+    for (const job of this.jobs) {
+      switch (job.key) {
+        case 'watchdog': {
+          job.interval_label = `每 ${pollMin} 分钟`;
+          job.enabled = Boolean(this.cfg.pansou_url.trim());
+          job.next_run_at = nextInterval(job.last_run_at, pollMin * 60, job.enabled);
+          break;
+        }
+        case 'emby_sync': {
+          job.interval_label = `每 ${embyMin} 分钟`;
+          job.enabled =
+            !isPureStandalone && Boolean(this.cfg.emby_url.trim() && this.secrets.emby_api_key.trim());
+          job.next_run_at = nextInterval(job.last_run_at, embyMin * 60, job.enabled);
+          break;
+        }
+        case 'skipwatch': {
+          job.interval_label = `每 ${skipMin} 分钟`;
+          job.enabled = true;
+          job.next_run_at = nextInterval(job.last_run_at, skipMin * 60, job.enabled);
+          break;
+        }
+        case 'clean_empty': {
+          job.interval_label = `每 ${cleanMin} 分钟`;
+          job.enabled = Boolean(this.secrets.cookie115.trim() || this.secrets.ali_refresh_token.trim());
+          job.next_run_at = nextInterval(job.last_run_at, cleanMin * 60, job.enabled);
+          break;
+        }
+        case 'staging_auto': {
+          job.interval_label = '每 10 分钟';
+          job.enabled = Boolean(
+            this.secrets.cookie115.trim() && stagingCid && stagingCid !== '0' && stagingCid !== libRootCid
+          );
+          job.next_run_at = nextInterval(job.last_run_at, 600, job.enabled);
+          break;
+        }
+        case 'strm_sync': {
+          job.interval_label = `每 ${strmHours} 小时`;
+          job.enabled =
+            !isPureStandalone && Boolean(this.cfg.strm_enable && this.secrets.cookie115.trim());
+          job.next_run_at = nextInterval(job.last_run_at, strmHours * 3600, job.enabled);
+          break;
+        }
+        case 'cloud_scan': {
+          job.interval_label = `每 ${cloudScanHours} 小时`;
+          job.enabled = isPureStandalone && Boolean(this.secrets.cookie115.trim());
+          job.next_run_at = nextInterval(job.last_run_at, cloudScanHours * 3600, job.enabled);
+          break;
+        }
+        case 'instant_cleanup': {
+          job.interval_label = '每 15 分钟';
+          job.enabled = Boolean(this.cfg.instant_enable);
+          job.next_run_at = nextInterval(job.last_run_at, 900, job.enabled);
+          break;
+        }
+        case 'daily': {
+          job.interval_label = `每日 ${dailyAt}`;
+          job.enabled = true;
+          job.next_run_at = schedOn
+            ? this.computeNextDailyShanghaiEpoch(dailyAt, this.cfg.daily_report_last_date)
+            : undefined;
+          break;
+        }
+        case 'checkin_115': {
+          job.interval_label = `每日 ${checkinAt}`;
+          job.enabled = Boolean(this.cfg.checkin_115_enable && this.secrets.cookie115.trim());
+          job.next_run_at =
+            schedOn && job.enabled
+              ? this.computeNextDailyShanghaiEpoch(checkinAt, this.cfg.checkin_115_last_date)
+              : undefined;
+          break;
+        }
+        case 'ai': {
+          job.interval_label = `每 ${aiMin} 分钟`;
+          job.enabled = Boolean(this.cfg.llm_base.trim());
+          job.next_run_at = nextInterval(job.last_run_at, aiMin * 60, job.enabled);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
   clearDemoData(): void {
     this.subs = [];
     this.found = [];
@@ -1808,6 +1905,12 @@ export class CloudSubStore {
     this.archiveLedger = [];
     this.instantTasks = [];
     this.logs = [];
+    for (const job of this.jobs) {
+      job.last_run_at = 0;
+      job.last_status = 'idle';
+      job.last_summary = '尚未执行，等待后台调度或手动触发';
+    }
+    this.syncJobsWithConfig();
     this.addLog('INFO', '纯净重置', '已清空内置演示数据并保留网盘/服务配置，系统已进入纯净生产状态');
     this.persist();
   }
@@ -5728,6 +5831,55 @@ export class CloudSubStore {
     return { ok: true, msg: task.stage_msg };
   }
 
+  /**
+   * Deletes a single on-demand playback task history record without touching formal 115 media files or subscriptions.
+   */
+  deleteInstantTaskRecord(taskId: number): { ok: boolean; msg: string } {
+    const idx = this.instantTasks.findIndex((t) => t.id === taskId);
+    if (idx === -1) {
+      return { ok: false, msg: '未找到对应的点播记录' };
+    }
+    const task = this.instantTasks[idx];
+    if (task.status === 'searching') {
+      return { ok: false, msg: '该任务正在搜片处理中，请稍候完成后再删除记录' };
+    }
+    this.instantTasks.splice(idx, 1);
+    this.persist();
+    return { ok: true, msg: `已删除点播记录《${task.title || task.query}》` };
+  }
+
+  /**
+   * Batch clears non-running on-demand playback task records (leaves cloud files & subscriptions untouched).
+   */
+  clearInstantTaskRecords(scope: 'finished' | 'failed' | 'all' = 'finished'): {
+    ok: boolean;
+    removed: number;
+    msg: string;
+  } {
+    const before = this.instantTasks.length;
+    this.instantTasks = this.instantTasks.filter((t) => {
+      if (t.status === 'searching') return true;
+      if (scope === 'all') return false;
+      if (scope === 'failed') {
+        return t.status !== 'failed' && t.status !== 'rejected';
+      }
+      // scope === 'finished': remove archived, subscribed, failed, rejected, or already-cleaned temp_ready
+      if (t.status === 'temp_ready' && !t.cleaned_at) return true;
+      return false;
+    });
+    const removed = before - this.instantTasks.length;
+    if (removed > 0) {
+      this.persist();
+    }
+    const label =
+      scope === 'all' ? '全部可清理' : scope === 'failed' ? '未成功/已剔除' : '已完成/失效';
+    return {
+      ok: true,
+      removed,
+      msg: removed > 0 ? `已清理 ${removed} 条${label}点播记录` : `没有可清理的${label}点播记录`,
+    };
+  }
+
   async syncEmbyLibraryReal(): Promise<{ items: number; files: number; live: boolean; msg: string }> {
     // Pure Standalone Mode: 115 Cloud Library is the authoritative truth source (no external Emby required)
     if (this.cfg.emby_server_mode === 'pure_standalone') {
@@ -7850,11 +8002,12 @@ export class CloudSubStore {
     if (rl.backoffRemainingSec > 0) rlNotes.push(`115 限流退避剩余 ${rl.backoffRemainingSec}s`);
     if (aliRl.backoffRemainingSec > 0) rlNotes.push(`阿里限流退避剩余 ${aliRl.backoffRemainingSec}s`);
 
+    const visibleLibCount = this.getVisibleLibraryItems().length;
     const lines = [
       `统计日期：${today}`,
       `近 24h 自动归档：${Math.max(archived24h, transferred24h)} 次`,
       `追更中订阅：${activeCount} 条 · 已完结：${doneCount} 条 · 待确认：${waitPending} 条`,
-      `Emby 片库：${this.library.length} 部（${this.getLibraryFileTotal()} 文件）· 本地 STRM：${strmCount} 个`,
+      `Emby 片库：${visibleLibCount} 部（${this.getLibraryFileTotal()} 文件）· 本地 STRM：${strmCount} 个`,
       `115 签到状态：${this.cfg.checkin_115_last_date === today ? `今日已签（${this.cfg.checkin_115_last_msg || '成功'}）` : this.cfg.checkin_115_last_msg || '今日未签'}`,
       `近 24h 告警/错误日志：${warnErr24h} 条${rlNotes.length > 0 ? ` · ${rlNotes.join(' · ')}` : ''}`,
     ];
@@ -7872,7 +8025,7 @@ export class CloudSubStore {
         btnText: '进面板',
         fields: [
           { label: '订阅状态', value: `追更中 ${activeCount} · 已完结 ${doneCount} · 待确认 ${waitPending}`, icon: '📌', highlight: true },
-          { label: '媒体片库', value: `Emby ${this.library.length} 部（${this.getLibraryFileTotal()} 文件）· STRM ${strmCount} 个`, icon: '🎬' },
+          { label: '媒体片库', value: `Emby ${visibleLibCount} 部（${this.getLibraryFileTotal()} 文件）· STRM ${strmCount} 个`, icon: '🎬' },
           {
             label: '115 签到',
             value:

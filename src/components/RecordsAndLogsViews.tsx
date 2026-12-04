@@ -12,7 +12,13 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
-import { apiRequest, formatDateTime, formatRelative, formatTime, isSafeHttpHref } from '../lib/api';
+import {
+  apiRequest,
+  formatDateTime,
+  formatDateTimeWithSec,
+  formatRelative,
+  isSafeHttpHref,
+} from '../lib/api';
 import type {
   CloudEnrichJobState,
   CloudLibraryViewSummary,
@@ -1203,7 +1209,7 @@ export function LogsView({ initialLogs }: LogsViewProps) {
                   className="flex flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-baseline sm:gap-3"
                 >
                   <span className="shrink-0 tabular-nums text-slate-500">
-                    {formatTime(entry.ts)}
+                    {formatDateTimeWithSec(entry.ts)}
                   </span>
                   <span className={`w-12 shrink-0 font-semibold ${color}`}>{entry.level}</span>
                   <span className="shrink-0 text-slate-400">[{entry.stage}]</span>
