@@ -5633,6 +5633,9 @@ export class CloudSubStore {
         apiKey: this.secrets.emby_api_key,
       });
       if (real.ok) {
+        if (real.warning) {
+          this.addLog('WARN', 'Emby完整性告警', real.warning);
+        }
         const filteredItems = real.items.filter((item) => !this.isInstantTempLibraryItem(item));
         const excludedTempCount = real.items.length - filteredItems.length;
         this.library = filteredItems;

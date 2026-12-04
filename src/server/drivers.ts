@@ -5700,7 +5700,7 @@ async function getEmbyAdminUid(embyUrl: string, apiKey: string): Promise<string 
 export async function fetchEmbyLibraryReal(params: {
   embyUrl: string;
   apiKey: string;
-}): Promise<{ ok: boolean; items: LibraryItem[]; error?: string }> {
+}): Promise<{ ok: boolean; items: LibraryItem[]; warning?: string; error?: string }> {
   const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
   const key = (params.apiKey || '').trim();
   if (!base || !key) {
@@ -5710,11 +5710,6 @@ export async function fetchEmbyLibraryReal(params: {
   if (!chk.ok) return { ok: false, items: [], error: `Emby 地址无效：${chk.reason}` };
 
   try {
-    const uid = await getEmbyAdminUid(base, key);
-    if (!uid) {
-      return { ok: false, items: [], error: '无法获取 Emby 管理员用户（请核对 Emby 地址与 API Key）' };
-    }
-
     interface RawEmbyTitle {
       Id?: string;
       Name?: string;
@@ -5730,10 +5725,13 @@ export async function fetchEmbyLibraryReal(params: {
       ImageTags?: { Primary?: string };
     }
 
+    const warnings: string[] = [];
     const rawItems: RawEmbyTitle[] = [];
     const TITLE_PAGE_SIZE = 500;
     const MAX_TITLES = 20000;
     let titleStart = 0;
+    let reportedTitleTotal = 0;
+    let titlePagesOk = true;
     while (titleStart < MAX_TITLES) {
       const qs = new URLSearchParams({
         api_key: key,
@@ -5745,7 +5743,7 @@ export async function fetchEmbyLibraryReal(params: {
         StartIndex: String(titleStart),
         Limit: String(TITLE_PAGE_SIZE),
       });
-      const res = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${qs.toString()}`, {
+      const res = await fetch(`${base}/emby/Items?${qs.toString()}`, {
         headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
         signal: AbortSignal.timeout(25000),
       });
@@ -5753,6 +5751,7 @@ export async function fetchEmbyLibraryReal(params: {
         if (rawItems.length === 0) {
           return { ok: false, items: [], error: `Emby Items API HTTP ${res.status}` };
         }
+        titlePagesOk = false;
         break;
       }
       const json = (await res.json()) as {
@@ -5762,10 +5761,16 @@ export async function fetchEmbyLibraryReal(params: {
       const page = Array.isArray(json.Items) ? json.Items : [];
       rawItems.push(...page);
       const totalRecords = Number(json.TotalRecordCount || 0);
+      if (totalRecords > reportedTitleTotal) reportedTitleTotal = totalRecords;
       titleStart += page.length;
       if (page.length === 0 || (totalRecords > 0 && titleStart >= totalRecords) || page.length < TITLE_PAGE_SIZE) {
         break;
       }
+    }
+    if (!titlePagesOk || (reportedTitleTotal > 0 && rawItems.length < reportedTitleTotal)) {
+      warnings.push(
+        `Emby 影视主列表拉取不完整（已获取 ${rawItems.length} / 服务端上报 ${reportedTitleTotal} 部）`
+      );
     }
 
     const hasSeries = rawItems.some((it) => it.Type === 'Series');
@@ -5773,6 +5778,8 @@ export async function fetchEmbyLibraryReal(params: {
     const seriesSpecialEps = new Map<string, Set<string>>();
     const seriesTotalEpFiles = new Map<string, number>();
     let realEpisodeQueryOk = false;
+    let reportedEpisodeTotal = 0;
+    let fetchedEpisodeRows = 0;
 
     if (hasSeries) {
       try {
@@ -5787,11 +5794,12 @@ export async function fetchEmbyLibraryReal(params: {
             IncludeItemTypes: 'Episode',
             IsMissing: 'false',
             IsVirtualUnaired: 'false',
-            Fields: 'ParentIndexNumber,IndexNumber,SeriesId,Path',
+            Fields: 'ParentIndexNumber,IndexNumber,SeriesId,Path,LocationType',
             StartIndex: String(epStart),
             Limit: String(EP_PAGE_SIZE),
           });
-          const epRes = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${epQs.toString()}`, {
+          // Use global /emby/Items endpoint (avoids Emby /Users/{uid}/Items user-scoped episode truncation)
+          const epRes = await fetch(`${base}/emby/Items?${epQs.toString()}`, {
             headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
             signal: AbortSignal.timeout(30000),
           });
@@ -5811,6 +5819,7 @@ export async function fetchEmbyLibraryReal(params: {
             TotalRecordCount?: number;
           };
           const epPage = Array.isArray(epJson.Items) ? epJson.Items : [];
+          fetchedEpisodeRows += epPage.length;
           for (const ep of epPage) {
             if (String(ep.LocationType || '').toLowerCase() === 'virtual') continue;
             const sid = String(ep.SeriesId || '');
@@ -5845,6 +5854,7 @@ export async function fetchEmbyLibraryReal(params: {
             }
           }
           const totalEpRecords = Number(epJson.TotalRecordCount || 0);
+          if (totalEpRecords > reportedEpisodeTotal) reportedEpisodeTotal = totalEpRecords;
           epStart += epPage.length;
           if (
             epPage.length === 0 ||
@@ -5855,8 +5865,14 @@ export async function fetchEmbyLibraryReal(params: {
           }
         }
         realEpisodeQueryOk = allPagesOk;
+        if (!allPagesOk || (reportedEpisodeTotal > 0 && fetchedEpisodeRows < reportedEpisodeTotal)) {
+          warnings.push(
+            `Emby 剧集分集拉取不完整（已获取 ${fetchedEpisodeRows} / 服务端上报 ${reportedEpisodeTotal} 集）`
+          );
+        }
       } catch {
         realEpisodeQueryOk = false;
+        warnings.push('Emby 剧集分集查询超时或中断，已临时回退至剧集汇总计数');
       }
     }
 
@@ -5941,7 +5957,11 @@ export async function fetchEmbyLibraryReal(params: {
       });
     }
 
-    return { ok: true, items: out };
+    return {
+      ok: true,
+      items: out,
+      warning: warnings.length > 0 ? warnings.join('；') : undefined,
+    };
   } catch (err) {
     return { ok: false, items: [], error: (err as Error).message };
   }
