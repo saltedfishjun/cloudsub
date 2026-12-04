@@ -76,11 +76,12 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
     }
   };
 
-  const handleCheckAll = async (autoPruneDead = false) => {
+  const handleCheckAll = async (autoPruneDead = true) => {
     setCheckingAll(true);
     try {
       const res = await apiRequest<{
         ok: boolean;
+        pruned?: number;
         items: PendingItem[];
         msg: string;
       }>('/api/pending/check', {
@@ -104,11 +105,12 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
     try {
       const res = await apiRequest<{
         ok: boolean;
+        pruned?: number;
         items: PendingItem[];
         msg: string;
       }>('/api/pending/check', {
         method: 'POST',
-        body: JSON.stringify({ id, force: true }),
+        body: JSON.stringify({ id, force: true, autoPruneDead: true }),
       });
       if (Array.isArray(res.items)) {
         setLocalItems(res.items);
@@ -121,6 +123,10 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
             : `验活结果：${updated.link_check_msg || '链接状态已更新'}`,
           updated.link_status === 'dead' ? 'error' : 'info'
         );
+      } else if ((res.pruned || 0) > 0) {
+        setDismissedIds((prev) => new Set(prev).add(id));
+        onToast('验活结果：该分享链接已失效，已自动从待确认队列剔除', 'error');
+        void onRefresh();
       } else {
         onToast(res.msg);
       }
@@ -188,12 +194,21 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
       return;
     }
 
+    const hasFreshVerifiedOk =
+      item.link_status === 'ok' &&
+      Boolean(item.link_checked_at) &&
+      Math.floor(Date.now() / 1000) - Number(item.link_checked_at || 0) < 24 * 3600;
+
     const label =
       action === 'sub'
         ? item.from_staging
           ? '高优先级处理中：正在新增订阅并归档 115 暂存…'
-          : '高优先级处理中：正在验活分享链接、新增订阅并转存归档…'
-        : '高优先级处理中：正在验活分享链接并执行转存归档…';
+          : hasFreshVerifiedOk
+            ? '高优先级处理中：链接已验活，正在新增订阅并直接转存归档…'
+            : '高优先级处理中：正在验活分享链接、新增订阅并转存归档…'
+        : hasFreshVerifiedOk
+          ? '高优先级处理中：链接已验活，正在直接执行转存归档…'
+          : '高优先级处理中：正在验活分享链接并执行转存归档…';
 
     setProcessingMap((prev) => ({ ...prev, [id]: { action, label } }));
     onToast(`已受理《${item.title}》高优先级处理…`);
@@ -211,11 +226,8 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
       const errMsg = (err as Error).message || '处理失败';
       const status = (err as Error & { status?: number }).status;
       if (status === 410 || /链接已失效|已取消|已过期|无效/.test(errMsg)) {
-        setLocalItems((prev) =>
-          prev.map((x) =>
-            x.id === id ? { ...x, link_status: 'dead', link_check_msg: errMsg } : x
-          )
-        );
+        setDismissedIds((prev) => new Set(prev).add(id));
+        void onRefresh();
       }
       onToast(errMsg, 'error');
     } finally {
@@ -268,25 +280,15 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
           <button
             type="button"
             disabled={checkingAll || pruningDead}
-            onClick={() => void handleCheckAll(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            onClick={() => void handleCheckAll(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
           >
             {checkingAll ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <ShieldCheck className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
             )}
-            {checkingAll ? '正在逐条验活…' : '一键验活全部'}
-          </button>
-
-          <button
-            type="button"
-            disabled={checkingAll || pruningDead}
-            onClick={() => void handleCheckAll(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${checkingAll ? 'animate-spin' : ''}`} />
-            验活并自动清死链
+            {checkingAll ? '正在逐条验活并剔除死链…' : '一键验活并自动清死链'}
           </button>
 
           {stats.dead > 0 && (

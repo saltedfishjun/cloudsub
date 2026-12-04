@@ -396,6 +396,10 @@ export function MediaDetailModal({
                         year: detail?.year || media.year,
                         poster,
                         autoTrial: !playCtx?.found,
+                        prefetchedCandidates:
+                          !playCtx?.found && candidates.length > 0
+                            ? candidates.filter((c) => c.valid !== 'dead').slice(0, 30)
+                            : undefined,
                       })
                     }
                     className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-sky-500 whitespace-nowrap shrink-0"

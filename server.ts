@@ -19,6 +19,7 @@ import {
   fetchEmbyViewsWithPostersReal,
   fetchTmdbDetail,
   fetchTmdbRankings,
+  isValidCloudShareUrl,
   list115DirsReal,
   listAliDirsReal,
   refreshAliTokenReal,
@@ -96,6 +97,7 @@ import type {
   LogLevel,
   MediaCategory,
   MediaRegion,
+  PanSouItem,
   RankingCategoryKey,
   RankingItem,
   RankingSourceMode,
@@ -703,21 +705,29 @@ async function startServer() {
   app.get('/api/pansou', async (req, res) => {
     const kw = String(req.query.kw || '').trim();
     const showAll = req.query.all === '1';
+    const forceRefresh = req.query.refresh === '1';
 
     let items = store.getPanSouCandidates(kw);
     let source = 'demo';
 
     if (store.cfg.pansou_url.trim() && kw) {
-      const live = await searchPanSouReal({
-        pansouUrl: store.cfg.pansou_url,
-        kw,
-        checkLinks: true,
-      });
-      if (live.ok) {
-        items = live.items;
+      const cached = !forceRefresh ? store.getPanSouSearchCache(kw, 5 * 60 * 1000) : null;
+      if (cached && cached.checkedLinks) {
+        items = cached.items;
         source = 'pansou';
       } else {
-        store.addLog('WARN', 'PanSou搜源', `实时搜源「${kw}」失败：${live.error}`);
+        const live = await searchPanSouReal({
+          pansouUrl: store.cfg.pansou_url,
+          kw,
+          checkLinks: true,
+        });
+        if (live.ok) {
+          items = live.items;
+          source = 'pansou';
+          store.setPanSouSearchCache(kw, live.items, true);
+        } else {
+          store.addLog('WARN', 'PanSou搜源', `实时搜源「${kw}」失败：${live.error}`);
+        }
       }
     }
 
@@ -890,7 +900,7 @@ async function startServer() {
   app.post('/api/pending/check', async (req, res) => {
     const id = Number(req.body?.id || 0) || undefined;
     const force = Boolean(req.body?.force);
-    const autoPruneDead = Boolean(req.body?.autoPruneDead);
+    const autoPruneDead = req.body?.autoPruneDead !== false;
     const result = await store.checkPendingLinksReal({ id, force, autoPruneDead });
     res.json(result);
   });
@@ -916,27 +926,58 @@ async function startServer() {
       return;
     }
 
+    const PENDING_LINK_REUSE_SEC = 24 * 3600;
+    const isDeadTransferError = (msg: string) =>
+      /链接已失效|分享已取消|分享不存在|分享链接无效|已过期|已取消|提取码错误|访问码错误/.test(msg);
+
     await runWith115Priority('high', async () => {
-      // Pre-flight live share link check before attempting transfer (unless held in 115 staging)
+      // Reuse recent live-check result (<= 24h) so background-verified pending items transfer immediately without redundant re-check
       if (!item.from_staging) {
-        const chk = await verifyShareLinkAliveReal({
-          url: item.url,
-          pw: item.pw,
-          cloud: item.cloud,
-          cookie115: store.secrets.cookie115,
-          pansouUrl: store.cfg.pansou_url,
-        });
-        item.link_status = chk.status;
-        item.link_check_msg = chk.msg;
-        item.link_checked_at = Math.floor(Date.now() / 1000);
-        if (chk.status === 'dead') {
+        const now = Math.floor(Date.now() / 1000);
+        if (item.link_status === 'dead') {
+          item.state = 'ignored';
+          store.addLog('INFO', '待确认清理死链', `条目 #${item.id}《${item.title}》链接已失效，已自动剔除`);
           store.persist();
           res.status(410).json({
             ok: false,
             dead: true,
-            msg: `该分享链接已失效，无法转存：${chk.msg}`,
+            pruned: true,
+            msg: `该分享链接已失效并已自动剔除：${item.link_check_msg || '分享已取消或过期'}`,
           });
           return;
+        }
+        const canReuseVerifiedOk =
+          item.link_status === 'ok' &&
+          Boolean(item.link_checked_at) &&
+          now - Number(item.link_checked_at || 0) < PENDING_LINK_REUSE_SEC;
+
+        if (!canReuseVerifiedOk) {
+          const chk = await verifyShareLinkAliveReal({
+            url: item.url,
+            pw: item.pw,
+            cloud: item.cloud,
+            cookie115: store.secrets.cookie115,
+            pansouUrl: store.cfg.pansou_url,
+          });
+          item.link_status = chk.status;
+          item.link_check_msg = chk.msg;
+          item.link_checked_at = Math.floor(Date.now() / 1000);
+          if (chk.status === 'dead') {
+            item.state = 'ignored';
+            store.addLog(
+              'INFO',
+              '待确认清理死链',
+              `条目 #${item.id}《${item.title}》转存前验活失效（${chk.msg}），已自动剔除`
+            );
+            store.persist();
+            res.status(410).json({
+              ok: false,
+              dead: true,
+              pruned: true,
+              msg: `该分享链接已失效并已自动剔除：${chk.msg}`,
+            });
+            return;
+          }
         }
       }
 
@@ -977,6 +1018,20 @@ async function startServer() {
           score: item.score,
         });
         if (!result.ok) {
+          if (isDeadTransferError(result.msg || '')) {
+            item.link_status = 'dead';
+            item.link_check_msg = result.msg;
+            item.link_checked_at = Math.floor(Date.now() / 1000);
+            item.state = 'ignored';
+            store.persist();
+            res.status(410).json({
+              ok: false,
+              dead: true,
+              pruned: true,
+              msg: `已新增订阅，但该分享链接已失效并已自动剔除：${result.msg}`,
+            });
+            return;
+          }
           res.status(502).json({ ok: false, msg: result.msg });
           return;
         }
@@ -1005,6 +1060,20 @@ async function startServer() {
         score: item.score,
       });
       if (!result.ok) {
+        if (isDeadTransferError(result.msg || '')) {
+          item.link_status = 'dead';
+          item.link_check_msg = result.msg;
+          item.link_checked_at = Math.floor(Date.now() / 1000);
+          item.state = 'ignored';
+          store.persist();
+          res.status(410).json({
+            ok: false,
+            dead: true,
+            pruned: true,
+            msg: `该分享链接已失效并已自动剔除：${result.msg}`,
+          });
+          return;
+        }
         res.status(502).json({ ok: false, msg: result.msg });
         return;
       }
@@ -2496,6 +2565,7 @@ async function startServer() {
       media_type?: 'movie' | 'tv';
       season?: number;
       episode?: number;
+      prefetched_candidates?: unknown;
     };
     const tmdbId = Number(body.tmdb_id || 0);
     const mediaType = body.media_type === 'tv' ? 'tv' : 'movie';
@@ -2503,11 +2573,41 @@ async function startServer() {
       res.status(400).json({ ok: false, msg: '缺少影片 TMDB / 豆瓣 ID' });
       return;
     }
+
+    const prefetchedCandidates: PanSouItem[] = [];
+    if (Array.isArray(body.prefetched_candidates)) {
+      for (const raw of body.prefetched_candidates.slice(0, 30)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const r = raw as Record<string, unknown>;
+        const cloud = r.cloud === '115' || r.cloud === 'aliyun' ? r.cloud : null;
+        const url = typeof r.url === 'string' ? r.url.trim().slice(0, 500) : '';
+        const valid =
+          r.valid === 'ok' || r.valid === 'dead' || r.valid === 'unknown' ? r.valid : 'unknown';
+        if (!cloud || !url || valid === 'dead' || !isValidCloudShareUrl(url)) continue;
+        prefetchedCandidates.push({
+          id: typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 64) : `pf_${prefetchedCandidates.length}`,
+          cloud,
+          url,
+          pw: typeof r.pw === 'string' ? r.pw.trim().slice(0, 32) : '',
+          note: typeof r.note === 'string' ? r.note.trim().slice(0, 300) : '',
+          datetime: typeof r.datetime === 'string' ? r.datetime.trim().slice(0, 64) : '',
+          valid,
+          vmsg: typeof r.vmsg === 'string' ? r.vmsg.trim().slice(0, 120) : '',
+          score: Number.isFinite(Number(r.score)) ? Number(r.score) : 0,
+          size_gb: Number.isFinite(Number(r.size_gb)) ? Number(r.size_gb) : undefined,
+          tags: Array.isArray(r.tags)
+            ? r.tags.filter((t): t is string => typeof t === 'string').slice(0, 10)
+            : [],
+        });
+      }
+    }
+
     const outcome = await store.resolveVirtualEmbyPlayReal({
       mediaType,
       tmdbId,
       season: body.season ? Number(body.season) : undefined,
       episode: body.episode ? Number(body.episode) : undefined,
+      prefetchedCandidates: prefetchedCandidates.length > 0 ? prefetchedCandidates : undefined,
     });
     if (outcome.outcome === 'stream' && outcome.pickCode) {
       const trialItemId = `cs_tmdb_${mediaType}_${tmdbId}${body.season ? `_s${body.season}` : ''}${body.episode ? `_e${body.episode}` : ''}`;

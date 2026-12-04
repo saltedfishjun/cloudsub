@@ -22,6 +22,7 @@ import {
 import { apiRequest } from '../lib/api';
 import type {
   MediaType,
+  PanSouItem,
   WebPlaybackContextPayload,
   WebPlayEpisodeOption,
   WebPlayStreamPayload,
@@ -36,6 +37,7 @@ export interface WebPlayTarget {
   year?: string;
   poster?: string;
   autoTrial?: boolean;
+  prefetchedCandidates?: PanSouItem[];
 }
 
 interface WebPlayerModalProps {
@@ -271,11 +273,16 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
       if (!tmdbId) return;
       const safeSeason = Math.max(0, Math.min(99, Math.floor(season || 1)));
       const safeEpisode = Math.max(1, Math.min(999, Math.floor(episode || 1)));
+      const hasPrefetched = Boolean(target?.prefetchedCandidates && target.prefetchedCandidates.length > 0);
       setTrialLoading(true);
       setTrialMsg(
-        mediaType === 'tv'
-          ? `正在 PanSou 检索第 ${safeSeason} 季第 ${safeEpisode} 集并秒传至 115 临时目录，请稍候（通常 5-15 秒）...`
-          : '正在 PanSou 检索并秒传至 115 临时目录，请稍候（通常 5-15 秒）...'
+        hasPrefetched
+          ? mediaType === 'tv'
+            ? `已复用刚检索到的网盘片源，正在秒传第 ${safeSeason} 季第 ${safeEpisode} 集至 115 临时目录，请稍候...`
+            : '已复用刚检索到的网盘片源，正在秒传至 115 临时目录，请稍候...'
+          : mediaType === 'tv'
+            ? `正在 PanSou 检索第 ${safeSeason} 季第 ${safeEpisode} 集并秒传至 115 临时目录，请稍候（通常 5-15 秒）...`
+            : '正在 PanSou 检索并秒传至 115 临时目录，请稍候（通常 5-15 秒）...'
       );
       setPlayerError('');
       try {
@@ -293,6 +300,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
             media_type: mediaType,
             season: mediaType === 'tv' ? safeSeason : undefined,
             episode: mediaType === 'tv' ? safeEpisode : undefined,
+            prefetched_candidates: hasPrefetched ? target?.prefetchedCandidates?.slice(0, 30) : undefined,
           }),
         });
         if (res.ok && res.pickCode) {
@@ -338,7 +346,7 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
         setTrialLoading(false);
       }
     },
-    [loadStreamForPickCode, target?.title]
+    [loadStreamForPickCode, target?.title, target?.prefetchedCandidates]
   );
 
   // Fetch playback context whenever modal target changes

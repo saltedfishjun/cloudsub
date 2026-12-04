@@ -366,6 +366,10 @@ export class CloudSubStore {
   };
   private rectifyCancelRequested = false;
   private virtualPlayInFlight = new Map<string, Promise<VirtualPlayOutcome>>();
+  private pansouSearchCache = new Map<
+    string,
+    { items: PanSouItem[]; checkedLinks: boolean; cachedAt: number }
+  >();
   private tmdbStatusRefreshAt = new Map<number, number>();
   private promotingVirtualKeys = new Set<string>();
   private standaloneServerIdCache = '';
@@ -4231,11 +4235,53 @@ export class CloudSubStore {
    *     or `processing` if still transferring in background.
    *   - No resource found -> automatically adds the TMDB item to CloudSub subscriptions ("另类订阅") and returns `subscribed`.
    */
+  private normalizePanSouCacheKey(kw: string): string {
+    return String(kw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+  }
+
+  setPanSouSearchCache(kw: string, items: PanSouItem[], checkedLinks = false): void {
+    const key = this.normalizePanSouCacheKey(kw);
+    if (!key) return;
+    const cloned = items.slice(0, 60).map((it) => ({ ...it }));
+    this.pansouSearchCache.set(key, {
+      items: cloned,
+      checkedLinks,
+      cachedAt: Date.now(),
+    });
+    if (this.pansouSearchCache.size > 80) {
+      const oldestKey = this.pansouSearchCache.keys().next().value;
+      if (oldestKey) this.pansouSearchCache.delete(oldestKey);
+    }
+  }
+
+  getPanSouSearchCache(
+    kw: string,
+    maxAgeMs = 10 * 60 * 1000
+  ): { items: PanSouItem[]; checkedLinks: boolean; cachedAt: number } | null {
+    const key = this.normalizePanSouCacheKey(kw);
+    if (!key) return null;
+    const hit = this.pansouSearchCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.cachedAt > maxAgeMs) {
+      this.pansouSearchCache.delete(key);
+      return null;
+    }
+    return {
+      items: hit.items.map((it) => ({ ...it })),
+      checkedLinks: hit.checkedLinks,
+      cachedAt: hit.cachedAt,
+    };
+  }
+
   resolveVirtualEmbyPlayReal(params: {
     mediaType: MediaType;
     tmdbId: number;
     season?: number;
     episode?: number;
+    prefetchedCandidates?: PanSouItem[];
   }): Promise<VirtualPlayOutcome> {
     const key = `${params.mediaType}:${params.tmdbId}:${params.season ?? 0}:${params.episode ?? 0}`;
     const existing = this.virtualPlayInFlight.get(key);
@@ -4259,6 +4305,7 @@ export class CloudSubStore {
     tmdbId: number;
     season?: number;
     episode?: number;
+    prefetchedCandidates?: PanSouItem[];
   }): Promise<VirtualPlayOutcome> {
     // 1. Instant 0ms hit if this movie or episode already exists on disk (formal archive or _temp)
     if (this.cfg.strm_dir?.trim()) {
@@ -4380,6 +4427,7 @@ export class CloudSubStore {
         trialOnly,
         isVirtualPlay: true,
         autoSubscribeOnNoResource: Boolean(this.cfg.instant_no_source_auto_sub),
+        prefetchedCandidates: params.prefetchedCandidates,
         onEarlyOutcome: (out) => finish({ ...out, taskId: task.id }),
       }).then(() => {
         if (!settled) {
@@ -4781,6 +4829,7 @@ export class CloudSubStore {
         pw?: string;
         note?: string;
       };
+      prefetchedCandidates?: PanSouItem[];
       onEarlyOutcome?: (outcome: VirtualPlayOutcome) => void;
     }
   ): Promise<void> {
@@ -4987,72 +5036,143 @@ export class CloudSubStore {
         chosenPw = opts.existingShare.pw || '';
         chosenNote = opts.existingShare.note || title;
       } else {
-        if (!this.cfg.pansou_url.trim()) {
-          await handleNoResource('未配置 PanSou 搜索地址');
-          return;
-        }
-
-        const psRes = await searchPanSouReal({
-          pansouUrl: this.cfg.pansou_url,
-          kw: title,
-        });
-        if (!psRes.ok || psRes.items.length === 0) {
-          await handleNoResource(psRes.error || `PanSou 暂未搜到《${title}》的网盘资源`);
-          return;
-        }
-
         const canAli = Boolean(this.secrets.ali_refresh_token.trim() && !this.cfg.ali_auth_circuit_open);
 
-        const scored = psRes.items
-          .filter((it) => (it.cloud === '115' || (it.cloud === 'aliyun' && canAli)) && isValidCloudShareUrl(it.url))
-          .map((it) => {
-            const m = evaluateMatchAndNaming({
-              subTitle: title,
-              subYear: year,
-              tmdbId,
-              mediaType,
-              genres,
-              region,
-              overview,
-              note: it.note,
-              excludeWords: this.cfg.exclude_words,
-              noiseWords: this.cfg.noise_words,
-              minScore: Math.max(0.55, this.cfg.min_score - 0.1),
-              categoryDirs: this.cfg.category_dirs,
-              customReplaceRules: customRules,
-              seasonMap,
+        const scoreAndPick = async (rawItems: PanSouItem[], skipVerifiedOkCheck: boolean) => {
+          const scored = rawItems
+            .filter(
+              (it) =>
+                it.valid !== 'dead' &&
+                (it.cloud === '115' || (it.cloud === 'aliyun' && canAli)) &&
+                isValidCloudShareUrl(it.url)
+            )
+            .map((it) => {
+              const m = evaluateMatchAndNaming({
+                subTitle: title,
+                subYear: year,
+                tmdbId,
+                mediaType,
+                genres,
+                region,
+                overview,
+                note: it.note,
+                excludeWords: this.cfg.exclude_words,
+                noiseWords: this.cfg.noise_words,
+                minScore: Math.max(0.55, this.cfg.min_score - 0.1),
+                categoryDirs: this.cfg.category_dirs,
+                customReplaceRules: customRules,
+                seasonMap,
+              });
+              // Prefer 115 slightly over Aliyun for faster instant playback, and prefer already-verified live links
+              const rankScore =
+                m.score +
+                (it.cloud === '115' ? 0.06 : 0) +
+                (m.quality_rank >= 40 ? 0.04 : 0) +
+                (it.valid === 'ok' ? 0.03 : 0);
+              return { item: it, match: m, rankScore };
+            })
+            .filter((x) => x.match.score >= Math.max(0.55, this.cfg.min_score - 0.12) && x.match.verdict !== 'rejected')
+            .sort((a, b) => b.rankScore - a.rankScore);
+
+          if (scored.length === 0) {
+            return { scoredCount: 0, chosen: null as (typeof scored)[number] | null };
+          }
+
+          let picked: (typeof scored)[number] | null = null;
+          let fallbackUnknown: (typeof scored)[number] | null = null;
+          for (const cand of scored.slice(0, 6)) {
+            // Reuse fresh liveness result from /api/pansou (checkLinks: true) or prefetched detail modal
+            if (skipVerifiedOkCheck && cand.item.valid === 'ok') {
+              picked = cand;
+              break;
+            }
+            const v = await verifyShareLinkAliveReal({
+              cloud: cand.item.cloud,
+              url: cand.item.url,
+              pw: cand.item.pw,
+              cookie115: this.secrets.cookie115,
             });
-            // Prefer 115 slightly over Aliyun for faster instant playback
-            const rankScore = m.score + (it.cloud === '115' ? 0.06 : 0) + (m.quality_rank >= 40 ? 0.04 : 0);
-            return { item: it, match: m, rankScore };
-          })
-          .filter((x) => x.match.score >= Math.max(0.55, this.cfg.min_score - 0.12) && x.match.verdict !== 'rejected')
-          .sort((a, b) => b.rankScore - a.rankScore);
+            if (v.status === 'ok') {
+              cand.item.valid = 'ok';
+              picked = cand;
+              break;
+            }
+            if (v.status === 'dead') {
+              cand.item.valid = 'dead';
+            }
+            if (v.status === 'unknown' && !fallbackUnknown) {
+              fallbackUnknown = cand;
+            }
+          }
+          return { scoredCount: scored.length, chosen: picked || fallbackUnknown };
+        };
 
-        if (scored.length === 0) {
-          await handleNoResource(`搜到 ${psRes.items.length} 条结果，但暂未匹配到符合要求的 115/阿里资源`);
-          return;
-        }
+        const prefetched = (opts?.prefetchedCandidates || []).filter(
+          (it) => it && isValidCloudShareUrl(it.url) && it.valid !== 'dead'
+        );
+        const cachedHit =
+          prefetched.length === 0
+            ? this.getPanSouSearchCache(title, 10 * 60 * 1000) ||
+              (searchTitle && searchTitle !== title
+                ? this.getPanSouSearchCache(searchTitle, 10 * 60 * 1000)
+                : null)
+            : null;
 
-        let chosen: (typeof scored)[number] | null = null;
-        let fallbackUnknown: (typeof scored)[number] | null = null;
-        for (const cand of scored.slice(0, 6)) {
-          const v = await verifyShareLinkAliveReal({
-            cloud: cand.item.cloud,
-            url: cand.item.url,
-            pw: cand.item.pw,
-            cookie115: this.secrets.cookie115,
+        let chosenResult: Awaited<ReturnType<typeof scoreAndPick>> | null = null;
+        let reusedCandidates = false;
+
+        if (prefetched.length > 0) {
+          reusedCandidates = true;
+          updateTask({
+            stage_msg: `已复用刚检索到的 ${prefetched.length} 条网盘候选，正在锁定最佳片源…`,
           });
-          if (v.status === 'ok') {
-            chosen = cand;
-            break;
+          this.addLog(
+            'INFO',
+            '即时点播',
+            `《${title}》直接复用详情页已搜到的 ${prefetched.length} 条网盘候选，跳过重复 PanSou 搜索`
+          );
+          chosenResult = await scoreAndPick(prefetched, true);
+        } else if (cachedHit && cachedHit.items.length > 0) {
+          reusedCandidates = true;
+          updateTask({
+            stage_msg: `命中近期 PanSou 搜源缓存（${cachedHit.items.length} 条），正在锁定最佳片源…`,
+          });
+          this.addLog(
+            'INFO',
+            '即时点播',
+            `《${title}》命中近期 PanSou 搜源缓存（${cachedHit.items.length} 条），跳过重复搜索`
+          );
+          chosenResult = await scoreAndPick(cachedHit.items, cachedHit.checkedLinks);
+        }
+
+        // Fall back to live PanSou search only when no prefetched/cached candidates yielded a usable share
+        if (!chosenResult?.chosen) {
+          if (!this.cfg.pansou_url.trim()) {
+            await handleNoResource('未配置 PanSou 搜索地址');
+            return;
           }
-          if (v.status === 'unknown' && !fallbackUnknown) {
-            fallbackUnknown = cand;
+          if (reusedCandidates) {
+            updateTask({
+              stage_msg: `缓存候选中未命中可用片源，正在重新检索《${title}》网盘资源…`,
+            });
+          }
+          const psRes = await searchPanSouReal({
+            pansouUrl: this.cfg.pansou_url,
+            kw: title,
+          });
+          if (!psRes.ok || psRes.items.length === 0) {
+            await handleNoResource(psRes.error || `PanSou 暂未搜到《${title}》的网盘资源`);
+            return;
+          }
+          this.setPanSouSearchCache(title, psRes.items, false);
+          chosenResult = await scoreAndPick(psRes.items, false);
+          if (chosenResult.scoredCount === 0) {
+            await handleNoResource(`搜到 ${psRes.items.length} 条结果，但暂未匹配到符合要求的 115/阿里资源`);
+            return;
           }
         }
-        chosen = chosen || fallbackUnknown;
 
+        const chosen = chosenResult.chosen;
         if (!chosen) {
           await handleNoResource('候选网盘分享链接验活均已失效');
           return;
@@ -6288,9 +6408,11 @@ export class CloudSubStore {
         else unknown += 1;
       }
 
-      if (opts?.autoPruneDead) {
+      const autoPruneDead = opts?.autoPruneDead !== false;
+      if (autoPruneDead) {
         for (const item of targets) {
-          if (item.state === 'wait' && item.link_status === 'dead') {
+          const isBadUrl = !item.from_staging && !isValidCloudShareUrl(item.url);
+          if (item.state === 'wait' && (item.link_status === 'dead' || isBadUrl)) {
             item.state = 'ignored';
             pruned += 1;
           }
@@ -6299,7 +6421,7 @@ export class CloudSubStore {
 
       const msg =
         pruned > 0
-          ? `验活完成：共检测 ${checked} 条，有效 ${alive} 条，已自动清理失效死链 ${pruned} 条`
+          ? `验活完成：共检测 ${checked} 条，有效 ${alive} 条，已自动剔除失效死链 ${pruned} 条`
           : `验活完成：共检测 ${checked} 条，有效 ${alive} 条，已失效 ${dead} 条，未知 ${unknown} 条`;
       this.addLog('INFO', '待确认验活', msg);
       this.persist();
