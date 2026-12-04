@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { delete115Real, list115AllFilesReal, type P115FileEntry } from './drivers.ts';
+import {
+  delete115Real,
+  list115AllFilesReal,
+  splitCloudPathSegments,
+  type LibraryRectifyExecPlan,
+  type P115FileEntry,
+} from './drivers.ts';
 import { m115Decode, m115Encode, m115GenerateKey } from './m115Crypto.ts';
 
 const UA_115 =
@@ -346,7 +352,7 @@ function getStrmRootResolved(strmRoot: string): string {
   return path.resolve(strmRoot || path.resolve(process.cwd(), 'data', 'strm'));
 }
 
-function loadStrmManifest(strmRoot: string): Record<string, StrmManifestEntry> {
+export function loadStrmManifest(strmRoot: string): Record<string, StrmManifestEntry> {
   const root = getStrmRootResolved(strmRoot);
   const manifestPath = path.join(root, STRM_MANIFEST_FILE);
   if (!fs.existsSync(manifestPath)) return {};
@@ -358,7 +364,7 @@ function loadStrmManifest(strmRoot: string): Record<string, StrmManifestEntry> {
   }
 }
 
-function saveStrmManifest(strmRoot: string, manifest: Record<string, StrmManifestEntry>): void {
+export function saveStrmManifest(strmRoot: string, manifest: Record<string, StrmManifestEntry>): void {
   const root = getStrmRootResolved(strmRoot);
   if (!fs.existsSync(root)) fs.mkdirSync(root, { recursive: true });
   const anchorPath = path.join(root, STRM_ANCHOR_FILE);
@@ -1630,6 +1636,7 @@ export function countLocalArchivedEpisodesForShow(params: {
   tmdbId?: number;
   title: string;
   official?: string;
+  alias?: string;
   year?: string;
   mediaType: 'movie' | 'tv';
   skipTopDirs?: string[];
@@ -1668,9 +1675,27 @@ export function countLocalArchivedEpisodesForShow(params: {
   };
   addNorm(params.official);
   addNorm(params.title);
+  if (params.alias) {
+    for (const part of params.alias.split(/[/|、,，]/)) {
+      addNorm(part);
+    }
+  }
 
   const tmdbMatchedDirs: string[] = [];
   const nameMatchedDirs: string[] = [];
+
+  const isMoviePartitionDir = (absDir: string): boolean => {
+    const rel = path.relative(rootResolved, absDir).split(path.sep);
+    const top = (rel[0] || '').toLowerCase();
+    const sub = (rel[1] || '').toLowerCase();
+    return /^(?:电影|movies?|film)$/i.test(top) || /电影/.test(sub);
+  };
+
+  const isTvPartitionDir = (absDir: string): boolean => {
+    const rel = path.relative(rootResolved, absDir).split(path.sep);
+    const top = (rel[0] || '').toLowerCase();
+    return /^(?:剧集|电视剧|tv|series|shows?|动漫|动画|anime|纪录片|documentary|综艺)$/i.test(top);
+  };
 
   const findShowDirs = (dir: string, depth: number) => {
     if (depth > 4) return;
@@ -1703,7 +1728,20 @@ export function countLocalArchivedEpisodesForShow(params: {
   };
 
   findShowDirs(rootResolved, 0);
-  const matchedDirs = tmdbMatchedDirs.length > 0 ? tmdbMatchedDirs : nameMatchedDirs;
+  // Filter TMDB matches against opposite mediaType partition (TMDB Movie IDs and TV IDs share numeric space!)
+  const filteredTmdbDirs = tmdbMatchedDirs.filter((d) => {
+    if (params.mediaType === 'tv' && isMoviePartitionDir(d)) {
+      // Only allow if folder name also matches our show title (e.g. a genuinely misclassified dir before rectify)
+      const normDir = normalizeFolderMatchKey(path.basename(d));
+      return Boolean(normDir && candidateNormNames.has(normDir));
+    }
+    if (params.mediaType === 'movie' && isTvPartitionDir(d)) {
+      const normDir = normalizeFolderMatchKey(path.basename(d));
+      return Boolean(normDir && candidateNormNames.has(normDir));
+    }
+    return true;
+  });
+  const matchedDirs = filteredTmdbDirs.length > 0 ? filteredTmdbDirs : nameMatchedDirs;
   if (matchedDirs.length === 0) return empty;
 
   const regularSet = new Set<string>();
@@ -2180,6 +2218,491 @@ export function listLocalStrmEpisodesForMedia(params: {
     folderPath: resolvedFolder,
   };
 }
+
+function safeMoveFileSync(srcPath: string, dstPath: string): void {
+  const parent = path.dirname(dstPath);
+  if (!fs.existsSync(parent)) {
+    fs.mkdirSync(parent, { recursive: true });
+  }
+  if (fs.existsSync(dstPath) && path.resolve(srcPath) !== path.resolve(dstPath)) {
+    try {
+      fs.unlinkSync(dstPath);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    fs.renameSync(srcPath, dstPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EXDEV') {
+      fs.copyFileSync(srcPath, dstPath);
+      fs.unlinkSync(srcPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+function pruneEmptyAncestorDirs(startDir: string, rootResolved: string): void {
+  let cur = path.resolve(startDir);
+  while (cur.startsWith(rootResolved + path.sep) && cur !== rootResolved) {
+    try {
+      const ents = fs.readdirSync(cur);
+      if (ents.length === 0) {
+        fs.rmdirSync(cur);
+        cur = path.dirname(cur);
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
+function cloudPathToLocalStrmRelSegments(cloudPath: string, libraryRootPath: string): string[] | null {
+  const cloudSegs = splitCloudPathSegments(cloudPath);
+  const rootSegs = splitCloudPathSegments(libraryRootPath);
+  if (rootSegs.length === 0) return cloudSegs;
+  if (cloudSegs.length < rootSegs.length) return null;
+  for (let i = 0; i < rootSegs.length; i++) {
+    if (cloudSegs[i].toLowerCase() !== rootSegs[i].toLowerCase()) {
+      return null;
+    }
+  }
+  return cloudSegs.slice(rootSegs.length);
+}
+
+function resolveSafeLocalDir(rootResolved: string, rawSegments: string[]): string | null {
+  const safeSegs = rawSegments.filter((s) => s.trim() !== '').map(sanitizeFsSegment);
+  if (safeSegs.length === 0) return null;
+  const full = path.resolve(rootResolved, ...safeSegs);
+  if (!full.startsWith(rootResolved + path.sep)) return null;
+  return full;
+}
+
+/**
+ * Targeted local STRM synchronization for ONLY the items executed during 115 Library Rectification.
+ * Avoids full-library 115 traversal when rectifying 1 or a few items:
+ * - Moves/merges/renames/deletes matching local `.strm` (and companion subtitles) directly on disk
+ * - Keeps `.cloudsub_strm_manifest.json` in sync
+ * - Only queries 115 for a specific target show folder if the item had no local `.strm` yet (e.g. archived from outside library)
+ */
+export async function syncLocalStrmForRectifiedPlansReal(params: {
+  strmRoot: string;
+  baseUrl: string;
+  secret: string;
+  cookie?: string;
+  libraryRootCid?: string;
+  libraryRootPath: string;
+  executed: Array<{
+    id: string;
+    kind: string;
+    currentPath: string;
+    targetPath: string;
+    plan: LibraryRectifyExecPlan;
+  }>;
+}): Promise<{
+  ok: boolean;
+  moved: number;
+  createdOrUpdated: number;
+  removed: number;
+  msg: string;
+}> {
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) {
+    fs.mkdirSync(rootResolved, { recursive: true });
+  }
+  const manifest = loadStrmManifest(rootResolved);
+  let manifestDirty = false;
+  let moved = 0;
+  let createdOrUpdated = 0;
+  let removed = 0;
+
+  const toRel = (absPath: string) => path.relative(rootResolved, absPath).split(path.sep).join('/');
+
+  const moveOrMergeLocalDir = (srcAbs: string, dstAbs: string): number => {
+    if (path.resolve(srcAbs) === path.resolve(dstAbs)) return 0;
+    if (!srcAbs.startsWith(rootResolved + path.sep) || !dstAbs.startsWith(rootResolved + path.sep)) return 0;
+    if (!fs.existsSync(srcAbs)) return 0;
+
+    let count = 0;
+    const walkMove = (curSrc: string, curDst: string, depth: number) => {
+      if (depth > 6) return;
+      if (!fs.existsSync(curDst)) fs.mkdirSync(curDst, { recursive: true });
+      let ents: fs.Dirent[];
+      try {
+        ents = fs.readdirSync(curSrc, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of ents) {
+        const sPath = path.join(curSrc, ent.name);
+        const dPath = path.join(curDst, ent.name);
+        if (ent.isDirectory()) {
+          walkMove(sPath, dPath, depth + 1);
+          try {
+            if (fs.readdirSync(sPath).length === 0) fs.rmdirSync(sPath);
+          } catch {
+            // ignore
+          }
+        } else if (ent.isFile()) {
+          const oldRel = toRel(sPath);
+          const newRel = toRel(dPath);
+          safeMoveFileSync(sPath, dPath);
+          if (ent.name.toLowerCase().endsWith('.strm')) {
+            count += 1;
+            const prevEntry = manifest[oldRel];
+            if (prevEntry) {
+              delete manifest[oldRel];
+              manifest[newRel] = { ...prevEntry, relPath: newRel };
+              manifestDirty = true;
+            }
+          }
+        }
+      }
+    };
+
+    walkMove(srcAbs, dstAbs, 0);
+    try {
+      if (fs.existsSync(srcAbs) && fs.readdirSync(srcAbs).length === 0) {
+        fs.rmdirSync(srcAbs);
+      }
+    } catch {
+      // ignore
+    }
+    pruneEmptyAncestorDirs(path.dirname(srcAbs), rootResolved);
+    return count;
+  };
+
+  const resolve115FolderCidBySegs = async (segs: string[]): Promise<string | null> => {
+    if (!params.cookie?.trim()) return null;
+    let curCid = params.libraryRootCid || '0';
+    for (const seg of segs) {
+      const listed = await list115AllFilesReal(params.cookie, curCid, 500);
+      if (!listed.ok) return null;
+      const found = listed.items.find(
+        (it) => it.isDir && it.name.trim().toLowerCase() === seg.trim().toLowerCase()
+      );
+      if (!found) return null;
+      curCid = found.fid;
+    }
+    return curCid;
+  };
+
+  const syncSingle115Folder = async (
+    folderCid: string,
+    relSegs: string[],
+    onlyFids?: Set<string>,
+    depth = 0
+  ): Promise<void> => {
+    if (!params.cookie?.trim() || depth > 3) return;
+    const listed = await list115AllFilesReal(params.cookie, folderCid, 500);
+    if (!listed.ok) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const item of listed.items) {
+      if (item.isDir) {
+        if (!onlyFids) {
+          await syncSingle115Folder(item.fid, [...relSegs, item.name], undefined, depth + 1);
+        }
+      } else if (VIDEO_EXT_RE.test(item.name) && item.pickCode) {
+        if (onlyFids && !onlyFids.has(item.fid)) continue;
+        const wr = writeStrmFile({
+          strmRoot: rootResolved,
+          baseUrl: params.baseUrl,
+          secret: params.secret,
+          relativeSegments: relSegs,
+          mediaFileName: item.name,
+          pickCode: item.pickCode,
+        });
+        if (wr.ok && wr.strmPath) {
+          if (wr.changed) createdOrUpdated += 1;
+          const relPath = toRel(wr.strmPath);
+          manifest[relPath] = {
+            relPath,
+            fid: item.fid,
+            pickCode: item.pickCode,
+            fileName: item.name,
+            syncedAt: nowSec,
+          };
+          manifestDirty = true;
+        }
+      }
+    }
+  };
+
+  const findManifestEntryByFid = (fid: string): StrmManifestEntry | undefined => {
+    for (const entry of Object.values(manifest)) {
+      if (entry.fid === fid) return entry;
+    }
+    return undefined;
+  };
+
+  const moveCompanionSubtitles = (oldStrmPath: string, newStrmPath: string) => {
+    const oldDir = path.dirname(oldStrmPath);
+    const newDir = path.dirname(newStrmPath);
+    const oldStem = path.basename(oldStrmPath, '.strm').toLowerCase();
+    const newStem = path.basename(newStrmPath, '.strm');
+    if (!oldStem || !fs.existsSync(oldDir)) return;
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(oldDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (!ent.isFile() || !SUBTITLE_EXT_RE.test(ent.name)) continue;
+      const lower = ent.name.toLowerCase();
+      if (lower.startsWith(oldStem)) {
+        const suffix = ent.name.slice(oldStem.length);
+        const srcSub = path.join(oldDir, ent.name);
+        const dstSub = path.join(newDir, `${newStem}${suffix}`);
+        if (dstSub.startsWith(rootResolved + path.sep)) {
+          try {
+            safeMoveFileSync(srcSub, dstSub);
+          } catch {
+            // ignore subtitle move error
+          }
+        }
+      }
+    }
+  };
+
+  const removeDirRecursiveSafe = (absDir: string): number => {
+    if (!absDir.startsWith(rootResolved + path.sep) || !fs.existsSync(absDir)) return 0;
+    let count = 0;
+    const walkDel = (d: string, depth: number) => {
+      if (depth > 6) return;
+      let ents: fs.Dirent[];
+      try {
+        ents = fs.readdirSync(d, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of ents) {
+        const p = path.join(d, ent.name);
+        if (ent.isDirectory()) {
+          walkDel(p, depth + 1);
+          try {
+            fs.rmdirSync(p);
+          } catch {
+            // ignore
+          }
+        } else if (ent.isFile()) {
+          const rel = toRel(p);
+          try {
+            fs.unlinkSync(p);
+            if (ent.name.toLowerCase().endsWith('.strm')) count += 1;
+            if (manifest[rel]) {
+              delete manifest[rel];
+              manifestDirty = true;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    walkDel(absDir, 0);
+    try {
+      if (fs.existsSync(absDir) && fs.readdirSync(absDir).length === 0) {
+        fs.rmdirSync(absDir);
+      }
+    } catch {
+      // ignore
+    }
+    pruneEmptyAncestorDirs(path.dirname(absDir), rootResolved);
+    return count;
+  };
+
+  for (const item of params.executed) {
+    const plan = item.plan;
+    if (plan.op === 'move_or_merge_dir') {
+      const srcSegs = cloudPathToLocalStrmRelSegments(item.currentPath, params.libraryRootPath);
+      const dstSegs = [...plan.targetSubCatSegments, plan.canonicalShowDir];
+      const dstAbs = resolveSafeLocalDir(rootResolved, dstSegs);
+      const srcAbs = srcSegs ? resolveSafeLocalDir(rootResolved, srcSegs) : null;
+      if (srcAbs && dstAbs && fs.existsSync(srcAbs)) {
+        moved += moveOrMergeLocalDir(srcAbs, dstAbs);
+      } else if (dstAbs && params.cookie?.trim()) {
+        // Source had no local STRM yet (e.g. came from outside library) -> sync ONLY this single target show dir
+        const targetCid = (await resolve115FolderCidBySegs(dstSegs)) || plan.fid;
+        if (targetCid) {
+          await syncSingle115Folder(targetCid, dstSegs);
+        }
+      }
+    } else if (plan.op === 'merge_dup_dir') {
+      const srcSegs = cloudPathToLocalStrmRelSegments(item.currentPath, params.libraryRootPath);
+      const dstSegs =
+        srcSegs && srcSegs.length > 0
+          ? [...srcSegs.slice(0, -1), plan.cleanName]
+          : cloudPathToLocalStrmRelSegments(item.targetPath, params.libraryRootPath);
+      const srcAbs = srcSegs ? resolveSafeLocalDir(rootResolved, srcSegs) : null;
+      const dstAbs = dstSegs ? resolveSafeLocalDir(rootResolved, dstSegs) : null;
+      if (srcAbs && dstAbs && fs.existsSync(srcAbs)) {
+        moved += moveOrMergeLocalDir(srcAbs, dstAbs);
+      } else if (dstSegs && params.cookie?.trim()) {
+        const targetCid = plan.dstCid || (await resolve115FolderCidBySegs(dstSegs));
+        if (targetCid) {
+          await syncSingle115Folder(targetCid, dstSegs);
+        }
+      }
+    } else if (plan.op === 'route_video_to_sub') {
+      const renameMap = new Map(plan.renames.map((r) => [r.fid, r.newName]));
+      const missingFids = new Set<string>();
+      const curSegs = cloudPathToLocalStrmRelSegments(item.currentPath, params.libraryRootPath);
+
+      for (const fid of plan.fids) {
+        const mfEntry = findManifestEntryByFid(fid);
+        let srcStrmAbs: string | null = null;
+        let origFileName = '';
+
+        if (mfEntry) {
+          const cand = path.resolve(rootResolved, mfEntry.relPath);
+          if (cand.startsWith(rootResolved + path.sep) && fs.existsSync(cand)) {
+            srcStrmAbs = cand;
+            origFileName = mfEntry.fileName || path.basename(cand, '.strm');
+          }
+        }
+        // Fallback: derive local .strm path directly from item.currentPath if it points to the video file
+        if (!srcStrmAbs && curSegs && curSegs.length >= 2) {
+          const rawFile = curSegs[curSegs.length - 1];
+          if (VIDEO_EXT_RE.test(rawFile)) {
+            try {
+              const cand = resolveSafeStrmPath(rootResolved, curSegs.slice(0, -1), rawFile);
+              if (fs.existsSync(cand)) {
+                srcStrmAbs = cand;
+                origFileName = rawFile;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const targetName = renameMap.get(fid) || origFileName;
+        if (srcStrmAbs && targetName) {
+          // Only move video .strm (subtitles in plan.fids are handled via companion move or skipped if not in manifest)
+          if (SUBTITLE_EXT_RE.test(targetName)) continue;
+          try {
+            const dstStrmAbs = resolveSafeStrmPath(rootResolved, plan.targetSegments, targetName);
+            const oldRel = toRel(srcStrmAbs);
+            const newRel = toRel(dstStrmAbs);
+            safeMoveFileSync(srcStrmAbs, dstStrmAbs);
+            moveCompanionSubtitles(srcStrmAbs, dstStrmAbs);
+            pruneEmptyAncestorDirs(path.dirname(srcStrmAbs), rootResolved);
+            moved += 1;
+            const prev = manifest[oldRel];
+            if (prev) {
+              delete manifest[oldRel];
+              manifest[newRel] = {
+                ...prev,
+                relPath: newRel,
+                fileName: targetName,
+                syncedAt: Math.floor(Date.now() / 1000),
+              };
+              manifestDirty = true;
+            }
+          } catch {
+            missingFids.add(fid);
+          }
+        } else {
+          missingFids.add(fid);
+        }
+      }
+
+      if (missingFids.size > 0 && params.cookie?.trim()) {
+        const targetCid = await resolve115FolderCidBySegs(plan.targetSegments);
+        if (targetCid) {
+          await syncSingle115Folder(targetCid, plan.targetSegments, missingFids);
+        }
+      }
+    } else if (plan.op === 'trash_files') {
+      const removedPaths = new Set<string>();
+      for (const fid of plan.fids) {
+        for (const [rel, entry] of Object.entries(manifest)) {
+          if (entry.fid === fid) {
+            const abs = path.resolve(rootResolved, rel);
+            if (abs.startsWith(rootResolved + path.sep) && fs.existsSync(abs)) {
+              try {
+                fs.unlinkSync(abs);
+                removed += 1;
+                removedPaths.add(abs);
+                pruneEmptyAncestorDirs(path.dirname(abs), rootResolved);
+              } catch {
+                // ignore
+              }
+            }
+            delete manifest[rel];
+            manifestDirty = true;
+          }
+        }
+      }
+
+      const curSegs = cloudPathToLocalStrmRelSegments(item.currentPath, params.libraryRootPath);
+      if (curSegs && curSegs.length > 0) {
+        const last = curSegs[curSegs.length - 1];
+        if (VIDEO_EXT_RE.test(last)) {
+          try {
+            const strmAbs = resolveSafeStrmPath(rootResolved, curSegs.slice(0, -1), last);
+            if (!removedPaths.has(strmAbs) && fs.existsSync(strmAbs)) {
+              fs.unlinkSync(strmAbs);
+              removed += 1;
+              const rel = toRel(strmAbs);
+              if (manifest[rel]) {
+                delete manifest[rel];
+                manifestDirty = true;
+              }
+              pruneEmptyAncestorDirs(path.dirname(strmAbs), rootResolved);
+            }
+          } catch {
+            // ignore
+          }
+        } else {
+          const dirOrFileAbs = resolveSafeLocalDir(rootResolved, curSegs);
+          if (dirOrFileAbs && fs.existsSync(dirOrFileAbs)) {
+            try {
+              const st = fs.statSync(dirOrFileAbs);
+              if (st.isDirectory() && item.kind === 'empty_or_junk') {
+                removed += removeDirRecursiveSafe(dirOrFileAbs);
+              } else if (st.isFile()) {
+                fs.unlinkSync(dirOrFileAbs);
+                const rel = toRel(dirOrFileAbs);
+                if (manifest[rel]) {
+                  delete manifest[rel];
+                  manifestDirty = true;
+                }
+                pruneEmptyAncestorDirs(path.dirname(dirOrFileAbs), rootResolved);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (manifestDirty) {
+    saveStrmManifest(rootResolved, manifest);
+  }
+
+  const parts: string[] = [];
+  if (moved > 0) parts.push(`移动/更新 ${moved} 个`);
+  if (createdOrUpdated > 0) parts.push(`新增 ${createdOrUpdated} 个`);
+  if (removed > 0) parts.push(`清理 ${removed} 个`);
+  const summary = parts.length > 0 ? `已定向同步本地 STRM（${parts.join('，')}）` : '本地 STRM 无需变动';
+
+  return {
+    ok: true,
+    moved,
+    createdOrUpdated,
+    removed,
+    msg: summary,
+  };
+}
+
 
 
 

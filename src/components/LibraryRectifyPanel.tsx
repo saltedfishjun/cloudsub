@@ -10,6 +10,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   Loader2,
   Play,
   Plus,
@@ -67,6 +68,11 @@ const KIND_META: Record<
     badgeClass:
       'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300',
   },
+  broken_strm: {
+    label: '失效 STRM',
+    badgeClass:
+      'border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300',
+  },
   empty_or_junk: {
     label: '空目录/残留',
     badgeClass:
@@ -83,7 +89,7 @@ function formatElapsed(startedAtSec: number, nowMs: number): string {
 }
 
 export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelProps) {
-  const [scanMode, setScanMode] = useState<'full' | 'multi'>('full');
+  const [scanMode, setScanMode] = useState<'full' | 'multi' | 'local_strm'>('full');
   const [selectedRoots, setSelectedRoots] = useState<LibraryRectifyTargetRoot[]>([]);
 
   // 115 multi-path directory browser state
@@ -247,7 +253,12 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
     setSubmitting(true);
     setCancelling(false);
     try {
-      const payload = scanMode === 'multi' ? { targetRoots: selectedRoots } : {};
+      const payload =
+        scanMode === 'local_strm'
+          ? { scope: 'local_strm' }
+          : scanMode === 'multi'
+            ? { scope: 'cloud_115', targetRoots: selectedRoots }
+            : { scope: 'cloud_115' };
       const res = await apiRequest<{
         ok: boolean;
         started: boolean;
@@ -380,7 +391,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                115 媒体库扫描矫正与人工核验
+                媒体库扫描矫正与人工核验
               </h2>
               <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
                 <Zap className="h-3 w-3" />
@@ -388,7 +399,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              手动触发后自动插队优先于后台巡检，实时回传当前扫描目录与检出数量；扫描完全只读，人工逐条勾选确认后再执行规整。
+              支持 115 云端全库/多路径核验与本地 STRM 磁盘核验；扫描完全只读，云端矫正后仅定向同步受影响项的本地 STRM，不再全量重扫。
             </p>
           </div>
 
@@ -404,7 +415,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                默认全库扫描
+                115 全库扫描
               </button>
               <button
                 type="button"
@@ -421,7 +432,20 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                手动多选路径 ({selectedRoots.length})
+                115 手动多选 ({selectedRoots.length})
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setScanMode('local_strm')}
+                className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
+                  scanMode === 'local_strm'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <HardDrive className="h-3.5 w-3.5" />
+                本地 STRM 核验
               </button>
             </div>
 
@@ -433,6 +457,8 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
             >
               {scanning || submitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : scanMode === 'local_strm' ? (
+                <HardDrive className="h-3.5 w-3.5" />
               ) : (
                 <ScanSearch className="h-3.5 w-3.5" />
               )}
@@ -440,12 +466,20 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                 ? '正在实时扫描…'
                 : submitting
                   ? '正在提交…'
-                  : scanMode === 'multi'
-                    ? '扫描已选路径'
-                    : '一键扫描全库'}
+                  : scanMode === 'local_strm'
+                    ? '扫描本地 STRM'
+                    : scanMode === 'multi'
+                      ? '扫描已选路径'
+                      : '一键扫描全库'}
             </button>
           </div>
         </div>
+
+        {scanMode === 'local_strm' && (
+          <div className="mt-3 rounded-lg border border-violet-200/80 bg-violet-50/50 px-3.5 py-2.5 text-xs text-violet-900 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-200">
+            纯本地磁盘核验（零 115 接口消耗）：自动排查本地 STRM 目录中的历史错分区目录、重复 <span className="font-mono">(1)</span> 目录、同集多版冗余 STRM、签名或基址失效的 STRM、错剧混入及空目录/刮削残留，勾选后原地安全修复并自动刷新 Emby。
+          </div>
+        )}
 
         {/* Live Progress Panel (shown immediately upon starting scan/apply) */}
         {taskState && (taskState.phase === 'scanning' || taskState.phase === 'applying') && (
@@ -795,6 +829,7 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
                     [
                       ['all', '全部'],
                       ['misclassified_dir', '分类错位'],
+                      ['broken_strm', '失效 STRM'],
                       ['mixed_wrong_video', '疑似错剧'],
                       ['duplicate_dir', '重复目录'],
                       ['duplicate_episode', '同集多版'],

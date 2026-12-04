@@ -2895,8 +2895,12 @@ async function startServer() {
   });
 
   app.post('/api/library/rectify/scan/start', (req, res) => {
-    const targetRoots = parseRectifyRoots(req.body?.targetRoots);
-    const started = store.startLibraryRectifyScan(targetRoots.length > 0 ? targetRoots : undefined);
+    const scope = req.body?.scope === 'local_strm' ? 'local_strm' : 'cloud_115';
+    const targetRoots = scope === 'local_strm' ? [] : parseRectifyRoots(req.body?.targetRoots);
+    const started = store.startLibraryRectifyScan(
+      targetRoots.length > 0 ? targetRoots : undefined,
+      scope
+    );
     res.json(started);
   });
 
@@ -2914,6 +2918,12 @@ async function startServer() {
   });
 
   app.post('/api/library/rectify/scan', async (req, res) => {
+    const scope = req.body?.scope === 'local_strm' ? 'local_strm' : 'cloud_115';
+    if (scope === 'local_strm') {
+      const result = await store.scanLibraryRectifyLocalStrm();
+      res.status(result.ok ? 200 : 400).json(result);
+      return;
+    }
     const targetRoots = parseRectifyRoots(req.body?.targetRoots);
     const result = await store.scanLibraryRectify115(targetRoots.length > 0 ? targetRoots : undefined);
     res.status(result.ok ? 200 : 400).json(result);

@@ -5715,40 +5715,59 @@ export async function fetchEmbyLibraryReal(params: {
       return { ok: false, items: [], error: '无法获取 Emby 管理员用户（请核对 Emby 地址与 API Key）' };
     }
 
-    const qs = new URLSearchParams({
-      api_key: key,
-      Recursive: 'true',
-      IncludeItemTypes: 'Movie,Series',
-      Fields: 'Path,ProductionYear,ProviderIds,Genres,ChildCount,RecursiveItemCount,DateCreated,MediaSources',
-      SortBy: 'DateCreated',
-      SortOrder: 'Descending',
-      Limit: '500',
-    });
-    const res = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${qs.toString()}`, {
-      headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
-      signal: AbortSignal.timeout(25000),
-    });
-    if (!res.ok) {
-      return { ok: false, items: [], error: `Emby Items API HTTP ${res.status}` };
+    interface RawEmbyTitle {
+      Id?: string;
+      Name?: string;
+      Type?: string;
+      ProductionYear?: number;
+      Path?: string;
+      Genres?: string[];
+      ProviderIds?: Record<string, string>;
+      RecursiveItemCount?: number;
+      ChildCount?: number;
+      DateCreated?: string;
+      MediaSources?: Array<{ Size?: number; Name?: string }>;
+      ImageTags?: { Primary?: string };
     }
-    const json = (await res.json()) as {
-      Items?: Array<{
-        Id?: string;
-        Name?: string;
-        Type?: string;
-        ProductionYear?: number;
-        Path?: string;
-        Genres?: string[];
-        ProviderIds?: Record<string, string>;
-        RecursiveItemCount?: number;
-        ChildCount?: number;
-        DateCreated?: string;
-        MediaSources?: Array<{ Size?: number; Name?: string }>;
-        ImageTags?: { Primary?: string };
-      }>;
-    };
 
-    const rawItems = json.Items || [];
+    const rawItems: RawEmbyTitle[] = [];
+    const TITLE_PAGE_SIZE = 500;
+    const MAX_TITLES = 20000;
+    let titleStart = 0;
+    while (titleStart < MAX_TITLES) {
+      const qs = new URLSearchParams({
+        api_key: key,
+        Recursive: 'true',
+        IncludeItemTypes: 'Movie,Series',
+        Fields: 'Path,ProductionYear,ProviderIds,Genres,ChildCount,RecursiveItemCount,DateCreated,MediaSources',
+        SortBy: 'DateCreated',
+        SortOrder: 'Descending',
+        StartIndex: String(titleStart),
+        Limit: String(TITLE_PAGE_SIZE),
+      });
+      const res = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${qs.toString()}`, {
+        headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+        signal: AbortSignal.timeout(25000),
+      });
+      if (!res.ok) {
+        if (rawItems.length === 0) {
+          return { ok: false, items: [], error: `Emby Items API HTTP ${res.status}` };
+        }
+        break;
+      }
+      const json = (await res.json()) as {
+        Items?: RawEmbyTitle[];
+        TotalRecordCount?: number;
+      };
+      const page = Array.isArray(json.Items) ? json.Items : [];
+      rawItems.push(...page);
+      const totalRecords = Number(json.TotalRecordCount || 0);
+      titleStart += page.length;
+      if (page.length === 0 || (totalRecords > 0 && titleStart >= totalRecords) || page.length < TITLE_PAGE_SIZE) {
+        break;
+      }
+    }
+
     const hasSeries = rawItems.some((it) => it.Type === 'Series');
     const seriesRegularEps = new Map<string, Set<string>>();
     const seriesSpecialEps = new Map<string, Set<string>>();
@@ -5757,20 +5776,29 @@ export async function fetchEmbyLibraryReal(params: {
 
     if (hasSeries) {
       try {
-        const epQs = new URLSearchParams({
-          api_key: key,
-          Recursive: 'true',
-          IncludeItemTypes: 'Episode',
-          IsMissing: 'false',
-          IsVirtualUnaired: 'false',
-          Fields: 'ParentIndexNumber,IndexNumber,SeriesId,Path',
-          Limit: '20000',
-        });
-        const epRes = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${epQs.toString()}`, {
-          headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
-          signal: AbortSignal.timeout(25000),
-        });
-        if (epRes.ok) {
+        const EP_PAGE_SIZE = 2000;
+        const MAX_EPISODES = 250000;
+        let epStart = 0;
+        let allPagesOk = true;
+        while (epStart < MAX_EPISODES) {
+          const epQs = new URLSearchParams({
+            api_key: key,
+            Recursive: 'true',
+            IncludeItemTypes: 'Episode',
+            IsMissing: 'false',
+            IsVirtualUnaired: 'false',
+            Fields: 'ParentIndexNumber,IndexNumber,SeriesId,Path',
+            StartIndex: String(epStart),
+            Limit: String(EP_PAGE_SIZE),
+          });
+          const epRes = await fetch(`${base}/emby/Users/${encodeURIComponent(uid)}/Items?${epQs.toString()}`, {
+            headers: { Accept: 'application/json', 'User-Agent': UA_WEB },
+            signal: AbortSignal.timeout(30000),
+          });
+          if (!epRes.ok) {
+            allPagesOk = false;
+            break;
+          }
           const epJson = (await epRes.json()) as {
             Items?: Array<{
               Id?: string;
@@ -5780,9 +5808,10 @@ export async function fetchEmbyLibraryReal(params: {
               Path?: string;
               LocationType?: string;
             }>;
+            TotalRecordCount?: number;
           };
-          realEpisodeQueryOk = true;
-          for (const ep of epJson.Items || []) {
+          const epPage = Array.isArray(epJson.Items) ? epJson.Items : [];
+          for (const ep of epPage) {
             if (String(ep.LocationType || '').toLowerCase() === 'virtual') continue;
             const sid = String(ep.SeriesId || '');
             if (!sid) continue;
@@ -5815,7 +5844,17 @@ export async function fetchEmbyLibraryReal(params: {
               set.add(dedupKey);
             }
           }
+          const totalEpRecords = Number(epJson.TotalRecordCount || 0);
+          epStart += epPage.length;
+          if (
+            epPage.length === 0 ||
+            (totalEpRecords > 0 && epStart >= totalEpRecords) ||
+            epPage.length < EP_PAGE_SIZE
+          ) {
+            break;
+          }
         }
+        realEpisodeQueryOk = allPagesOk;
       } catch {
         realEpisodeQueryOk = false;
       }
@@ -5856,9 +5895,13 @@ export async function fetchEmbyLibraryReal(params: {
           : realEpisodeQueryOk
             ? (seriesSpecialEps.get(id)?.size ?? 0)
             : 0;
+      const movieSourceCount =
+        mediaType === 'movie' && Array.isArray(raw.MediaSources) && raw.MediaSources.length > 0
+          ? raw.MediaSources.length
+          : 1;
       const fileCount =
         mediaType === 'movie'
-          ? 1
+          ? movieSourceCount
           : realEpisodeQueryOk
             ? (seriesTotalEpFiles.get(id) ?? regularCount + specialCount)
             : regularCount;

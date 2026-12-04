@@ -829,6 +829,7 @@ export type LibraryRectifyKind =
   | 'mixed_wrong_video'
   | 'duplicate_episode'
   | 'loose_video_archive'
+  | 'broken_strm'
   | 'empty_or_junk';
 
 export interface LibraryRectifyItem {
@@ -847,6 +848,7 @@ export interface LibraryRectifyItem {
 export interface LibraryRectifyScanResult {
   ok: boolean;
   scanId: string;
+  scope?: 'cloud_115' | 'local_strm';
   scannedRoots: LibraryRectifyTargetRoot[];
   scannedDirs: number;
   scannedShows: number;
@@ -870,7 +872,7 @@ export interface LibraryRectifyApplyResult {
 export interface LibraryRectifyTaskState {
   phase: 'idle' | 'scanning' | 'applying' | 'done' | 'error' | 'cancelled';
   jobId: string;
-  mode: 'full' | 'multi';
+  mode: 'full' | 'multi' | 'local_strm';
   startedAt: number;
   updatedAt: number;
   stageLabel: string;

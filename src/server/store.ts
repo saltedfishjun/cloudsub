@@ -130,9 +130,15 @@ import {
   resolvePickCodeFromEmbyMediaPath,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
+  syncLocalStrmForRectifiedPlansReal,
   writeStrmFile,
   type LocalStrmPlayEpisode,
 } from './strm.ts';
+import {
+  applyLocalStrmRectifyReal,
+  scanLocalStrmAuditReal,
+  type LocalStrmRectifyExecPlan,
+} from './localStrmRectify.ts';
 import {
   maskProxyUrlForDisplay,
   setTmdbNetworkConfig,
@@ -330,8 +336,10 @@ export class CloudSubStore {
     string,
     {
       createdAt: number;
+      scope: 'cloud_115' | 'local_strm';
       items: LibraryRectifyItem[];
       plans: Record<string, LibraryRectifyExecPlan>;
+      localPlans?: Record<string, LocalStrmRectifyExecPlan>;
     }
   >();
 
@@ -358,6 +366,7 @@ export class CloudSubStore {
   };
   private rectifyCancelRequested = false;
   private virtualPlayInFlight = new Map<string, Promise<VirtualPlayOutcome>>();
+  private tmdbStatusRefreshAt = new Map<number, number>();
   private promotingVirtualKeys = new Set<string>();
   private standaloneServerIdCache = '';
   private standaloneCloudTitlesCache: CloudMediaTitle[] | null = null;
@@ -2976,7 +2985,10 @@ export class CloudSubStore {
    * when genres are generic/empty, region is '其他', or a TV show lacks its per-season episode map
    * (used for mapping absolute episode numbers like One Piece E1100 -> S21E14).
    */
-  async enrichSubscriptionMetadata(sub: Subscription): Promise<void> {
+  async enrichSubscriptionMetadata(
+    sub: Subscription,
+    opts?: { forceRefreshStatus?: boolean }
+  ): Promise<void> {
     const needsGenres =
       !Array.isArray(sub.genres) ||
       sub.genres.length === 0 ||
@@ -2997,7 +3009,15 @@ export class CloudSubStore {
       sub.region === '其他' ||
       (sub.region === '华语' && (aliasLooksWestern || smartRegionCheck !== '华语'));
     const needsSeasonMap = sub.media_type === 'tv' && (!Array.isArray(sub.season_map) || sub.season_map.length === 0);
-    const needsStatus = !sub.tmdb_status;
+    const lastStatusRefresh = this.tmdbStatusRefreshAt.get(sub.id) || 0;
+    const statusRefreshCooldownMs = 6 * 60 * 60 * 1000;
+    const statusRefreshEligible =
+      Boolean(opts?.forceRefreshStatus) || Date.now() - lastStatusRefresh > statusRefreshCooldownMs;
+    const needsStatus =
+      !sub.tmdb_status ||
+      (this.isOngoingSeries(sub) &&
+        statusRefreshEligible &&
+        (Boolean(opts?.forceRefreshStatus) || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)));
     if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus) return;
 
     // Bridge synthetic Douban/Bangumi ID to canonical TMDB ID when TMDB API Key is available
@@ -3030,6 +3050,7 @@ export class CloudSubStore {
         tmdbId: sub.tmdb_id,
       });
       if (detail.ok && detail.item) {
+        this.tmdbStatusRefreshAt.set(sub.id, Date.now());
         if (detail.item.genres.length > 0 && needsGenres) {
           sub.genres = detail.item.genres;
         }
@@ -3039,15 +3060,22 @@ export class CloudSubStore {
         if (!sub.alias && detail.item.original_title) {
           sub.alias = detail.item.original_title;
         }
-        if (detail.item.episodes && detail.item.episodes > sub.total_eps) {
-          sub.total_eps = detail.item.episodes;
-          sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+        const nextStatus = (detail.item.tmdb_status || '').trim();
+        const isNowEnded = /^(?:ended|canceled|cancelled)$/i.test(nextStatus);
+        if (detail.item.episodes && detail.item.episodes > 0) {
+          if (
+            detail.item.episodes > sub.total_eps ||
+            (isNowEnded && sub.total_eps > detail.item.episodes && sub.have_eps >= detail.item.episodes)
+          ) {
+            sub.total_eps = detail.item.episodes;
+            sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+          }
         }
         if (detail.item.season_map && detail.item.season_map.length > 0) {
           sub.season_map = detail.item.season_map;
         }
-        if (detail.item.tmdb_status) {
-          sub.tmdb_status = detail.item.tmdb_status;
+        if (nextStatus) {
+          sub.tmdb_status = nextStatus;
         }
         if (!sub.poster && detail.item.poster) {
           sub.poster = detail.item.poster;
@@ -3082,7 +3110,9 @@ export class CloudSubStore {
    * Computes the authoritative real deduplicated episode count for a subscription from the
    * local STRM archive directory (excluding temporary instant-ingest folders like `_temp`).
    */
-  getRealLocalArchivedCounts(sub: Pick<Subscription, 'tmdb_id' | 'title' | 'official' | 'year' | 'media_type'>) {
+  getRealLocalArchivedCounts(
+    sub: Pick<Subscription, 'tmdb_id' | 'title' | 'official' | 'alias' | 'year' | 'media_type'>
+  ) {
     if (!this.cfg.strm_enable || !this.cfg.strm_dir?.trim()) {
       return null;
     }
@@ -3094,6 +3124,7 @@ export class CloudSubStore {
       tmdbId: sub.tmdb_id,
       title: sub.title,
       official: sub.official,
+      alias: sub.alias,
       year: sub.year,
       mediaType: sub.media_type,
       skipTopDirs: skipDirs,
@@ -5608,6 +5639,7 @@ export class CloudSubStore {
         const t = nowSec();
         const subsSnapshot = this.subs.slice();
         let reopenedCount = 0;
+        let tmdbStatusChecked = 0;
         for (const sub of subsSnapshot) {
           const subCat = classifyMediaCategory({
             mediaType: sub.media_type,
@@ -5618,18 +5650,30 @@ export class CloudSubStore {
             alias: sub.alias,
             overview: sub.overview,
           }).category;
+          const subNormNames = new Set(
+            [sub.official, sub.title, ...(sub.alias || '').split(/[/|、,，]/)]
+              .map((s) => normalizeText(s || ''))
+              .filter((s) => s.length >= 2)
+          );
           const lib =
-            this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
             this.library.find(
               (l) =>
-                (!l.tmdb_id || !sub.tmdb_id) &&
                 l.media_type === sub.media_type &&
-                l.category === subCat &&
-                l.title.toLowerCase() === (sub.official || sub.title).toLowerCase()
-            );
+                l.tmdb_id > 0 &&
+                sub.tmdb_id > 0 &&
+                l.tmdb_id === sub.tmdb_id
+            ) ||
+            this.library.find((l) => {
+              if (l.media_type !== sub.media_type) return false;
+              const nt = normalizeText(l.title || '');
+              if (!nt || !subNormNames.has(nt)) return false;
+              if (l.year && sub.year && Math.abs(Number(l.year) - Number(sub.year)) > 1) return false;
+              return l.category === subCat || !sub.year || l.year === sub.year;
+            });
           const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
           const localReal = this.getRealLocalArchivedCounts(sub);
-          if (localReal) {
+          const useLocalReal = Boolean(localReal && (localReal.totalFiles > 0 || !lib || lib.have_eps === 0));
+          if (useLocalReal && localReal) {
             // Local deduplicated STRM files on disk are the authoritative truth (prevents Emby metadata inflation)
             sub.have_eps = localReal.regularCount;
             sub.special_eps = localReal.specialCount;
@@ -5649,6 +5693,18 @@ export class CloudSubStore {
             sub.have_eps = 0;
             sub.special_eps = 0;
             sub.missing_eps = effTotal > 0 ? effTotal : 1;
+          }
+          // Refresh stale 'Returning Series' TMDB status when a TV show has caught up so ended shows can actually mark done
+          if (
+            sub.missing_eps === 0 &&
+            this.isOngoingSeries(sub) &&
+            this.secrets.tmdb_api_key.trim() &&
+            tmdbStatusChecked < 15
+          ) {
+            tmdbStatusChecked += 1;
+            await this.enrichSubscriptionMetadata(sub);
+            const updatedEffTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
+            sub.missing_eps = updatedEffTotal > 0 ? Math.max(0, updatedEffTotal - sub.have_eps) : 0;
           }
           const pol = this.applyCompletionPolicy(sub);
           if (pol.reopened) reopenedCount += 1;
@@ -6939,6 +6995,7 @@ export class CloudSubStore {
 
       this.rectifyScanCache.set(scanId, {
         createdAt: Date.now(),
+        scope: 'cloud_115',
         items: res.items,
         plans: res.plans,
       });
@@ -6956,11 +7013,101 @@ export class CloudSubStore {
     return {
       ok: res.ok,
       scanId,
+      scope: 'cloud_115',
       scannedRoots: res.scannedRoots,
       scannedDirs: res.scannedDirs,
       scannedShows: res.scannedShows,
       scannedVideos: res.scannedVideos,
       rateLimited: res.rateLimited,
+      items: res.items,
+      msg: res.msg,
+    };
+  }
+
+  async scanLibraryRectifyLocalStrm(): Promise<LibraryRectifyScanResult> {
+    const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
+    const skipDirs = ['_temp'];
+    const customTemp = (this.cfg.instant_temp_subdir || '').trim();
+    if (customTemp && !skipDirs.includes(customTemp)) skipDirs.push(customTemp);
+
+    const res = await scanLocalStrmAuditReal({
+      strmRoot: this.cfg.strm_dir,
+      strmBaseUrl: this.cfg.strm_base_url,
+      strmSecret: this.secrets.strm_secret,
+      skipTopDirs: skipDirs,
+      subs: this.subs,
+      categoryDirs: this.cfg.category_dirs,
+      tmdbBase: this.cfg.tmdb_base,
+      tmdbApiKey: this.secrets.tmdb_api_key,
+      customReplaceRules: parsedRules.rows,
+      shouldCancel: () => this.rectifyCancelRequested,
+      onProgress: (p) => {
+        this.rectifyTask.updatedAt = nowSec();
+        this.rectifyTask.stageLabel = p.stage;
+        this.rectifyTask.currentPath = p.currentPath;
+        this.rectifyTask.scannedDirs = p.scannedDirs;
+        this.rectifyTask.scannedShows = p.scannedShows;
+        this.rectifyTask.scannedVideos = p.scannedVideos;
+        this.rectifyTask.foundIssues = p.foundIssues;
+        if (p.event) {
+          this.rectifyTask.recentEvents = [
+            { ts: nowSec(), text: p.event },
+            ...this.rectifyTask.recentEvents,
+          ].slice(0, 8);
+        }
+      },
+    });
+
+    const scanId = `lscan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    if (res.ok) {
+      for (const corr of res.subCorrections || []) {
+        const sub = this.subs.find((s) => s.id === corr.subId);
+        if (!sub) continue;
+        const prevRegion = sub.region;
+        if (corr.region && corr.region !== sub.region) sub.region = corr.region;
+        if (corr.alias && !sub.alias) sub.alias = corr.alias;
+        if (corr.genres && corr.genres.length > 0) sub.genres = corr.genres;
+        if (
+          corr.tmdbId &&
+          corr.tmdbId > 0 &&
+          !this.subs.some((o) => o.id !== sub.id && o.tmdb_id === corr.tmdbId && o.media_type === sub.media_type)
+        ) {
+          sub.tmdb_id = corr.tmdbId;
+        }
+        if (corr.region && corr.region !== prevRegion) {
+          this.addLog(
+            'INFO',
+            '订阅分区纠偏',
+            `本地 STRM 核验已自动修正订阅《${sub.official || sub.title}》区域：${prevRegion} → ${corr.region}`
+          );
+        }
+      }
+
+      this.rectifyScanCache.set(scanId, {
+        createdAt: Date.now(),
+        scope: 'local_strm',
+        items: res.items,
+        plans: {},
+        localPlans: res.plans,
+      });
+      if (this.rectifyScanCache.size > 3) {
+        const oldestKey = [...this.rectifyScanCache.entries()].sort(
+          (a, b) => a[1].createdAt - b[1].createdAt
+        )[0]?.[0];
+        if (oldestKey) this.rectifyScanCache.delete(oldestKey);
+      }
+    }
+
+    this.addLog(res.ok ? 'INFO' : 'WARN', '本地 STRM 核验', res.msg);
+    this.persist();
+    return {
+      ok: res.ok,
+      scanId,
+      scope: 'local_strm',
+      scannedRoots: res.scannedRoots,
+      scannedDirs: res.scannedDirs,
+      scannedShows: res.scannedShows,
+      scannedVideos: res.scannedVideos,
       items: res.items,
       msg: res.msg,
     };
@@ -6990,7 +7137,10 @@ export class CloudSubStore {
     return { ok: true, msg: '已发送停止信号，正在保留已检出的条目…', task: this.getLibraryRectifyTaskState() };
   }
 
-  startLibraryRectifyScan(targetRoots?: LibraryRectifyTargetRoot[]): {
+  startLibraryRectifyScan(
+    targetRoots?: LibraryRectifyTargetRoot[],
+    scope: 'cloud_115' | 'local_strm' = 'cloud_115'
+  ): {
     ok: boolean;
     started: boolean;
     msg: string;
@@ -7006,7 +7156,12 @@ export class CloudSubStore {
     }
     const now = nowSec();
     const jobId = `rjob_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-    const mode: 'full' | 'multi' = targetRoots && targetRoots.length > 0 ? 'multi' : 'full';
+    const isLocal = scope === 'local_strm';
+    const mode: 'full' | 'multi' | 'local_strm' = isLocal
+      ? 'local_strm'
+      : targetRoots && targetRoots.length > 0
+        ? 'multi'
+        : 'full';
     const q = get115QueueStats();
     this.rectifyCancelRequested = false;
     this.rectifyTask = {
@@ -7015,10 +7170,14 @@ export class CloudSubStore {
       mode,
       startedAt: now,
       updatedAt: now,
-      stageLabel: q.backoffRemainingSec > 0
-        ? `115 风控冷却中（剩余 ${q.backoffRemainingSec}s）`
-        : '高优先级插队就绪 · 正在连接 115',
-      currentPath: targetRoots?.[0]?.path || this.cfg.library_root_path || '/媒体库',
+      stageLabel: isLocal
+        ? '正在扫描本地 STRM 磁盘目录…'
+        : q.backoffRemainingSec > 0
+          ? `115 风控冷却中（剩余 ${q.backoffRemainingSec}s）`
+          : '高优先级插队就绪 · 正在连接 115',
+      currentPath: isLocal
+        ? this.cfg.strm_dir || '/data/strm'
+        : targetRoots?.[0]?.path || this.cfg.library_root_path || '/媒体库',
       scannedDirs: 0,
       scannedShows: 0,
       scannedVideos: 0,
@@ -7029,12 +7188,13 @@ export class CloudSubStore {
       appliedFailed: 0,
       queueWaitHigh: q.highQueued,
       queueWaitNormal: q.normalQueued,
-      backoffSec: q.backoffRemainingSec,
+      backoffSec: isLocal ? 0 : q.backoffRemainingSec,
       recentEvents: [
         {
           ts: now,
-          text:
-            mode === 'multi'
+          text: isLocal
+            ? `已启动本地 STRM 只读核验（零 115 接口消耗，扫描目录：${this.cfg.strm_dir || 'data/strm'}）`
+            : mode === 'multi'
               ? `已受理高优先级多路径扫描（${targetRoots!.length} 个路径），优先于后台轮询执行`
               : '已受理高优先级全库只读扫描，优先于后台轮询执行',
         },
@@ -7044,7 +7204,11 @@ export class CloudSubStore {
       errorMsg: undefined,
     };
 
-    void this.scanLibraryRectify115(targetRoots)
+    const runPromise = isLocal
+      ? this.scanLibraryRectifyLocalStrm()
+      : this.scanLibraryRectify115(targetRoots);
+
+    void runPromise
       .then((scanResult) => {
         const doneAt = nowSec();
         this.rectifyTask.updatedAt = doneAt;
@@ -7076,7 +7240,9 @@ export class CloudSubStore {
     return {
       ok: true,
       started: true,
-      msg: '已受理高优先级扫描任务，正在实时读取 115 目录…',
+      msg: isLocal
+        ? '已启动本地 STRM 磁盘核验，正在逐目录检查…'
+        : '已受理高优先级扫描任务，正在实时读取 115 目录…',
       task: this.getLibraryRectifyTaskState(),
     };
   }
@@ -7118,13 +7284,16 @@ export class CloudSubStore {
     }
 
     const now = nowSec();
+    const isLocal = cached.scope === 'local_strm';
     this.rectifyTask = {
       ...this.rectifyTask,
       phase: 'applying',
       jobId: `ra_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
       startedAt: now,
       updatedAt: now,
-      stageLabel: `高优先级执行矫正 (0/${uniqIds.length})`,
+      stageLabel: isLocal
+        ? `正在执行本地 STRM 矫正 (0/${uniqIds.length})`
+        : `高优先级执行矫正 (0/${uniqIds.length})`,
       currentPath: `准备执行 ${uniqIds.length} 项矫正`,
       appliedDone: 0,
       appliedTotal: uniqIds.length,
@@ -7133,7 +7302,12 @@ export class CloudSubStore {
       applyResult: undefined,
       errorMsg: undefined,
       recentEvents: [
-        { ts: now, text: `已受理高优先级矫正执行（共 ${uniqIds.length} 项）` },
+        {
+          ts: now,
+          text: isLocal
+            ? `已受理本地 STRM 矫正执行（共 ${uniqIds.length} 项，纯本地磁盘操作）`
+            : `已受理高优先级矫正执行（共 ${uniqIds.length} 项）`,
+        },
         ...this.rectifyTask.recentEvents,
       ].slice(0, 8),
     };
@@ -7166,7 +7340,9 @@ export class CloudSubStore {
     return {
       ok: true,
       started: true,
-      msg: `已受理高优先级矫正任务（${uniqIds.length} 项），正在实时执行…`,
+      msg: isLocal
+        ? `已启动本地 STRM 矫正任务（${uniqIds.length} 项）…`
+        : `已受理高优先级矫正任务（${uniqIds.length} 项），正在实时执行…`,
       task: this.getLibraryRectifyTaskState(),
     };
   }
@@ -7185,17 +7361,107 @@ export class CloudSubStore {
         strmSynced: false,
         embyRefreshed: false,
         results: [],
-        msg: '本次扫描缓存已过期或不存在，请先重新执行一次「扫描媒体库」',
+        msg: '本次扫描缓存已过期或不存在，请先重新执行一次扫描',
       };
     }
 
     const uniqIds = [...new Set((itemIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
-    const selectedItems: Array<{ id: string; title: string; plan: LibraryRectifyExecPlan }> = [];
+
+    // Branch A: Local STRM Rectification (pure local disk operations, zero 115 API calls)
+    if (cached.scope === 'local_strm') {
+      const selectedLocal: Array<{ id: string; title: string; plan: LocalStrmRectifyExecPlan }> = [];
+      for (const id of uniqIds) {
+        const plan = cached.localPlans?.[id];
+        const meta = cached.items.find((x) => x.id === id);
+        if (plan && meta) {
+          selectedLocal.push({ id, title: meta.title, plan });
+        }
+      }
+      if (selectedLocal.length === 0) {
+        return {
+          ok: false,
+          totalSelected: 0,
+          succeeded: 0,
+          failed: 0,
+          strmSynced: false,
+          embyRefreshed: false,
+          results: [],
+          msg: '未勾选任何可执行的本地 STRM 矫正条目',
+        };
+      }
+
+      const localExec = await applyLocalStrmRectifyReal({
+        strmRoot: this.cfg.strm_dir,
+        strmBaseUrl: this.cfg.strm_base_url,
+        strmSecret: this.secrets.strm_secret,
+        selectedItems: selectedLocal,
+        onProgress: (p) => {
+          this.rectifyTask.updatedAt = nowSec();
+          this.rectifyTask.stageLabel = p.stage;
+          this.rectifyTask.currentPath = p.currentPath;
+          this.rectifyTask.appliedDone = p.done;
+          this.rectifyTask.appliedTotal = p.total;
+          this.rectifyTask.appliedSucceeded = p.succeeded;
+          this.rectifyTask.appliedFailed = p.failed;
+          if (p.event) {
+            this.rectifyTask.recentEvents = [
+              { ts: nowSec(), text: p.event },
+              ...this.rectifyTask.recentEvents,
+            ].slice(0, 8);
+          }
+        },
+      });
+
+      const doneIds = new Set(localExec.results.filter((r) => r.ok).map((r) => r.id));
+      for (const id of doneIds) {
+        if (cached.localPlans) delete cached.localPlans[id];
+      }
+
+      let embyRefreshed = false;
+      if (localExec.succeeded > 0) {
+        this.reconcileAllSubscriptionsRealCounts({ silent: true });
+        if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+          this.rectifyTask.stageLabel = '正在通知 Emby 刷新媒体库…';
+          this.rectifyTask.updatedAt = nowSec();
+          const embyRes = await triggerEmbyRefreshReal({
+            embyUrl: this.cfg.emby_url,
+            apiKey: this.secrets.emby_api_key,
+          });
+          embyRefreshed = Boolean(embyRes.ok);
+        }
+      }
+
+      const finalMsg = embyRefreshed ? `${localExec.msg}（已触发 Emby 刷新）` : localExec.msg;
+      this.addLog(localExec.ok ? 'INFO' : 'WARN', '本地 STRM 矫正执行', finalMsg);
+      this.persist();
+      return {
+        ...localExec,
+        embyRefreshed,
+        msg: finalMsg,
+      };
+    }
+
+    // Branch B: 115 Cloud Library Rectification + Targeted Single/Affected-Item STRM Sync
+    const selectedItems: Array<{
+      id: string;
+      title: string;
+      kind: string;
+      currentPath: string;
+      targetPath: string;
+      plan: LibraryRectifyExecPlan;
+    }> = [];
     for (const id of uniqIds) {
       const plan = cached.plans[id];
       const meta = cached.items.find((x) => x.id === id);
       if (plan && meta) {
-        selectedItems.push({ id, title: meta.title, plan });
+        selectedItems.push({
+          id,
+          title: meta.title,
+          kind: meta.kind,
+          currentPath: meta.currentPath,
+          targetPath: meta.targetPath,
+          plan,
+        });
       }
     }
 
@@ -7216,7 +7482,7 @@ export class CloudSubStore {
       apply115LibraryRectifyReal({
         cookie: this.secrets.cookie115,
         libraryRootCid: this.cfg.library_root_cid || '0',
-        selectedItems,
+        selectedItems: selectedItems.map((s) => ({ id: s.id, title: s.title, plan: s.plan })),
         onProgress: (p) => {
           const q = get115QueueStats();
           this.rectifyTask.updatedAt = nowSec();
@@ -7246,13 +7512,27 @@ export class CloudSubStore {
     }
 
     let strmSynced = false;
+    let strmSyncNote = '';
     let embyRefreshed = false;
     if (execRes.succeeded > 0) {
-      if (this.cfg.strm_enable && this.secrets.cookie115.trim()) {
-        this.rectifyTask.stageLabel = '正在同步更新本地 STRM…';
+      if (this.cfg.strm_enable) {
+        this.rectifyTask.stageLabel = '正在定向同步已矫正项的本地 STRM…';
         this.rectifyTask.updatedAt = nowSec();
-        const strmRes = await this.syncStrmLibraryReal();
-        strmSynced = Boolean(strmRes.ok);
+        const executedSucceeded = selectedItems.filter((s) => doneIds.has(s.id));
+        const targetedRes = await runWith115Priority('high', () =>
+          syncLocalStrmForRectifiedPlansReal({
+            strmRoot: this.cfg.strm_dir,
+            baseUrl: this.cfg.strm_base_url,
+            secret: this.secrets.strm_secret,
+            cookie: this.secrets.cookie115,
+            libraryRootCid: this.cfg.library_root_cid || '0',
+            libraryRootPath: this.cfg.library_root_path || '/媒体库',
+            executed: executedSucceeded,
+          })
+        );
+        strmSynced = Boolean(targetedRes.ok);
+        strmSyncNote = targetedRes.msg;
+        this.reconcileAllSubscriptionsRealCounts({ silent: true });
       }
       if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
         this.rectifyTask.stageLabel = '正在通知 Emby 刷新媒体库…';
@@ -7266,7 +7546,7 @@ export class CloudSubStore {
     }
 
     const extras: string[] = [];
-    if (strmSynced) extras.push('已同步更新本地 STRM');
+    if (strmSynced) extras.push(strmSyncNote || '已定向同步本地 STRM');
     if (embyRefreshed) extras.push('已触发 Emby 刷新');
     const finalMsg = extras.length > 0 ? `${execRes.msg}（${extras.join('，')}）` : execRes.msg;
 
