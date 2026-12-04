@@ -15,7 +15,8 @@ import {
   ensure115PathReal,
   get115RateLimitState,
   getAliRateLimitState,
-  list115AllFilesReal,
+  list115FolderFilesCachedReal,
+  mutate115FolderCache,
   refreshAliTokenReal,
   validateServiceUrl,
   type P115FileEntry,
@@ -2086,12 +2087,12 @@ export async function aliShareRapidTransferTo115Real(params: {
       if (!params.trialMode) {
         let existingInDest = cloud115DestCache.get(ensured.cid);
         if (!existingInDest) {
-          const destListed = await list115AllFilesReal(params.cookie115, ensured.cid, 3000);
+          const destListed = await list115FolderFilesCachedReal(params.cookie115, ensured.cid, 3000);
           if (destListed.rateLimited) {
             lastError = destListed.error || '115 触发频率保护';
             break;
           }
-          existingInDest = destListed.ok ? destListed.items : [];
+          existingInDest = destListed.ok ? [...destListed.items] : [];
           cloud115DestCache.set(ensured.cid, existingInDest);
         }
         const preCheck = classifyIncomingAgainstExisting115Folder(
@@ -2182,18 +2183,20 @@ export async function aliShareRapidTransferTo115Real(params: {
         rapidCount += 1;
         consecutiveDlFailures = 0;
         if (!params.trialMode) {
+          const addedEntry: P115FileEntry = {
+            fid: '',
+            cid: ensured.cid,
+            pickCode: rapid.pickCode || '',
+            name: evaluated.formatted_file,
+            isDir: false,
+            size: fileSize,
+            sha1,
+          };
           const cachedList = cloud115DestCache.get(ensured.cid);
           if (cachedList) {
-            cachedList.push({
-              fid: '',
-              cid: ensured.cid,
-              pickCode: rapid.pickCode || '',
-              name: evaluated.formatted_file,
-              isDir: false,
-              size: fileSize,
-              sha1,
-            });
+            cachedList.push(addedEntry);
           }
+          mutate115FolderCache(params.cookie115, ensured.cid, { added: [addedEntry] });
           touchedDestFolders.set(ensured.cid, { mediaType: effMediaType, targetSegments });
         }
         if (routedSub) {
@@ -2264,7 +2267,7 @@ export async function aliShareRapidTransferTo115Real(params: {
     });
   }
 
-  // Post-batch exact + optional lower-quality dedup once per touched 115 folder
+  // Post-batch exact + optional lower-quality dedup runs purely in memory first (0 extra list calls when no dupes)
   if (!params.trialMode && touchedDestFolders.size > 0) {
     for (const [folderCid, info] of touchedDestFolders.entries()) {
       const cleanRes = await clean115DuplicateEpisodesInFolderReal(
@@ -2275,6 +2278,7 @@ export async function aliShareRapidTransferTo115Real(params: {
           deleteLowerQuality: Boolean(params.upgradeDeleteOld),
           strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
           relativeSegments: info.targetSegments,
+          prelistedItems: cloud115DestCache.get(folderCid),
         }
       );
       if (cleanRes.ok && cleanRes.removed > 0) {

@@ -1185,8 +1185,11 @@ export interface P115FileEntry {
   updatedAt?: number;
 }
 
-// In-process serialized lock & short-lived CID cache to prevent concurrent mkdir races / (1) duplicates
+// In-process serialized lock & short-lived CID/folder-listing caches to prevent concurrent mkdir races & redundant 115 list calls
 const dirCidCache = new Map<string, { cid: string; expAt: number }>();
+const folderFilesCache = new Map<string, { items: P115FileEntry[]; expAt: number }>();
+const FOLDER_FILES_CACHE_TTL_MS = 10 * 60 * 1000;
+const FOLDER_FILES_CACHE_MAX = 200;
 const dirLockChains = new Map<string, Promise<unknown>>();
 
 // Global 115 API 2-tier priority rate limiter & risk-control exponential backoff
@@ -1380,6 +1383,49 @@ async function with115DirLock<T>(lockKey: string, fn: () => Promise<T>): Promise
 
 export function clear115DirCache(): void {
   dirCidCache.clear();
+  folderFilesCache.clear();
+}
+
+export async function list115FolderFilesCachedReal(
+  cookie: string,
+  cid: string,
+  maxItems = 3000
+): Promise<{ ok: boolean; items: P115FileEntry[]; fromCache?: boolean; rateLimited?: boolean; error?: string }> {
+  const cacheKey = `${cookieHashKey(cookie)}:${String(cid || '0')}`;
+  const now = Date.now();
+  const cached = folderFilesCache.get(cacheKey);
+  if (cached && cached.expAt > now) {
+    return { ok: true, items: cached.items, fromCache: true };
+  }
+  const listed = await list115AllFilesReal(cookie, cid, maxItems);
+  if (listed.ok) {
+    if (folderFilesCache.size >= FOLDER_FILES_CACHE_MAX) {
+      const oldestKey = folderFilesCache.keys().next().value;
+      if (oldestKey) folderFilesCache.delete(oldestKey);
+    }
+    folderFilesCache.set(cacheKey, { items: [...listed.items], expAt: now + FOLDER_FILES_CACHE_TTL_MS });
+  }
+  return listed;
+}
+
+export function mutate115FolderCache(
+  cookie: string,
+  cid: string,
+  delta: { added?: P115FileEntry[]; removedFids?: string[] }
+): void {
+  const cacheKey = `${cookieHashKey(cookie)}:${String(cid || '0')}`;
+  const cached = folderFilesCache.get(cacheKey);
+  if (!cached) return;
+  let next = cached.items;
+  if (delta.removedFids && delta.removedFids.length > 0) {
+    const rm = new Set(delta.removedFids.filter(Boolean));
+    next = next.filter((it) => !rm.has(it.fid));
+  }
+  if (delta.added && delta.added.length > 0) {
+    next = [...next, ...delta.added];
+  }
+  cached.items = next;
+  cached.expAt = Date.now() + FOLDER_FILES_CACHE_TTL_MS;
 }
 
 export async function list115FilesReal(
@@ -2194,6 +2240,7 @@ export async function clean115DuplicateEpisodesInFolderReal(
     deleteLowerQuality?: boolean;
     strmDir?: string;
     relativeSegments?: string[];
+    prelistedItems?: P115FileEntry[];
   }
 ): Promise<{
   ok: boolean;
@@ -2204,20 +2251,24 @@ export async function clean115DuplicateEpisodesInFolderReal(
   removedFids: string[];
   error?: string;
 }> {
-  const listed = await list115AllFilesReal(cookie, folderCid, 3000);
-  if (!listed.ok) {
-    return {
-      ok: false,
-      removed: 0,
-      exactRemoved: 0,
-      lowerQualityRemoved: 0,
-      removedNames: [],
-      removedFids: [],
-      error: listed.error,
-    };
+  let sourceItems = opts?.prelistedItems;
+  if (!sourceItems) {
+    const listed = await list115AllFilesReal(cookie, folderCid, 3000);
+    if (!listed.ok) {
+      return {
+        ok: false,
+        removed: 0,
+        exactRemoved: 0,
+        lowerQualityRemoved: 0,
+        removedNames: [],
+        removedFids: [],
+        error: listed.error,
+      };
+    }
+    sourceItems = listed.items;
   }
 
-  const videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
+  let videos = sourceItems.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
   if (videos.length < 2) {
     return {
       ok: true,
@@ -2229,7 +2280,7 @@ export async function clean115DuplicateEpisodesInFolderReal(
     };
   }
 
-  const deletions = select115DuplicateEpisodeDeletions(videos, mediaType, {
+  let deletions = select115DuplicateEpisodeDeletions(videos, mediaType, {
     deleteLowerQuality: opts?.deleteLowerQuality ?? true,
   });
   if (deletions.length === 0) {
@@ -2243,7 +2294,47 @@ export async function clean115DuplicateEpisodesInFolderReal(
     };
   }
 
-  const toDeleteFids = deletions.map((d) => d.candidate.fid);
+  // Only fall back to a live 115 list call if a candidate slated for deletion lacks a known fid (e.g. fresh rapid-upload hit)
+  if (opts?.prelistedItems && deletions.some((d) => !d.candidate.fid)) {
+    const listed = await list115AllFilesReal(cookie, folderCid, 3000);
+    if (!listed.ok) {
+      return {
+        ok: false,
+        removed: 0,
+        exactRemoved: 0,
+        lowerQualityRemoved: 0,
+        removedNames: [],
+        removedFids: [],
+        error: listed.error,
+      };
+    }
+    videos = listed.items.filter((x) => !x.isDir && VIDEO_EXT_RE.test(x.name));
+    deletions = select115DuplicateEpisodeDeletions(videos, mediaType, {
+      deleteLowerQuality: opts?.deleteLowerQuality ?? true,
+    });
+    if (deletions.length === 0) {
+      return {
+        ok: true,
+        removed: 0,
+        exactRemoved: 0,
+        lowerQualityRemoved: 0,
+        removedNames: [],
+        removedFids: [],
+      };
+    }
+  }
+
+  const toDeleteFids = deletions.map((d) => d.candidate.fid).filter(Boolean);
+  if (toDeleteFids.length === 0) {
+    return {
+      ok: true,
+      removed: 0,
+      exactRemoved: 0,
+      lowerQualityRemoved: 0,
+      removedNames: [],
+      removedFids: [],
+    };
+  }
   const removedNames = deletions.map((d) => d.candidate.name);
   const exactRemoved = deletions.filter((d) => d.reason !== 'lower_quality').length;
   const lowerQualityRemoved = deletions.length - exactRemoved;
@@ -2260,6 +2351,8 @@ export async function clean115DuplicateEpisodesInFolderReal(
       error: del.error,
     };
   }
+
+  mutate115FolderCache(cookie, folderCid, { removedFids: toDeleteFids });
 
   if (opts?.strmDir && opts?.relativeSegments) {
     removeStrmFilesInFolder({
@@ -2836,7 +2929,6 @@ export async function receiveAndArchive115Real(params: {
 
     let skippedExistingCount = 0;
     let exactDedupCleaned = 0;
-    const destFolderItemsCache = new Map<string, P115FileEntry[]>();
     const willWipeRxFolder = Boolean(rxCid && discoveredSeries.length === 0 && !rateLimitAborted && !hitVideoCap);
 
     for (const grp of groupMap.values()) {
@@ -2852,23 +2944,18 @@ export async function receiveAndArchive115Real(params: {
       }
       lastDestCid = ensured.cid;
 
-      // Pre-move live 115 folder dedup: inspect existing files in ensured.cid BEFORE moving
-      // so already-archived episodes / identical SHA-1 copies never create "(1)" "(2)" duplicates.
-      let existingInDest = destFolderItemsCache.get(ensured.cid);
-      if (!existingInDest) {
-        const destListed = await list115AllFilesReal(params.cookie, ensured.cid, 3000);
-        if (destListed.rateLimited) {
-          return {
-            ok: false,
-            receivedCount: videosToProcess.length,
-            renamedFiles,
-            strmGenerated,
-            msg: destListed.error || '115 触发频率保护，已暂停查重',
-          };
-        }
-        existingInDest = destListed.ok ? destListed.items : [];
-        destFolderItemsCache.set(ensured.cid, existingInDest);
+      // Pre-move 115 folder dedup using process-level 10-min TTL cache (avoids redundant 115 list API calls)
+      const destListed = await list115FolderFilesCachedReal(params.cookie, ensured.cid, 3000);
+      if (destListed.rateLimited) {
+        return {
+          ok: false,
+          receivedCount: videosToProcess.length,
+          renamedFiles,
+          strmGenerated,
+          msg: destListed.error || '115 触发频率保护，已暂停查重',
+        };
       }
+      const existingInDest = destListed.ok ? [...destListed.items] : [];
 
       const { keepItems, skipItems, skippedVideoCount } = classifyIncomingAgainstExisting115Folder(
         grp.items,
@@ -2931,17 +3018,21 @@ export async function receiveAndArchive115Real(params: {
         };
       }
 
-      // Update live cache for this folder so subsequent groups targeting the same folder see moved files
-      for (const kept of keepItems) {
-        existingInDest.push({ ...kept.file, name: kept.finalName });
-      }
+      // Update process-level folder cache in memory so neither post-move dedup nor subsequent transfers re-list 115
+      const movedEntries: P115FileEntry[] = keepItems.map((kept) => ({
+        ...kept.file,
+        cid: ensured.cid!,
+        name: kept.finalName,
+      }));
+      existingInDest.push(...movedEntries);
+      mutate115FolderCache(params.cookie, ensured.cid, { added: movedEntries });
 
-      // ALWAYS clean exact SHA-1 / "(n)" duplicates in the target folder (even when upgradeDeleteOld=false),
-      // and additionally clean older lower-quality versions when upgradeDeleteOld=true.
+      // Post-move dedup runs purely in memory against existingInDest (0 extra list calls; only calls delete115Real if dupes exist)
       const dedup = await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, grp.mediaType, {
         deleteLowerQuality: Boolean(params.upgradeDeleteOld),
         strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
         relativeSegments: grp.targetSegments,
+        prelistedItems: existingInDest,
       });
       const removedFidSet = new Set<string>();
       if (dedup.ok && dedup.removed > 0) {
@@ -3645,22 +3736,17 @@ export async function archive115StagingReal(params: {
   const movedRootStems = new Set<string>();
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   const archivedTitlesSet = new Set<string>();
-  const stagingDestCache = new Map<string, P115FileEntry[]>();
 
   for (const grp of groupMap.values()) {
     const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
     if (!ensured.ok || !ensured.cid) continue;
 
-    let existingInDest = stagingDestCache.get(ensured.cid);
-    if (!existingInDest) {
-      const destListed = await list115AllFilesReal(params.cookie, ensured.cid, 3000);
-      if (destListed.rateLimited) {
-        rateLimitErr = destListed.error || '115 触发频率保护';
-        break;
-      }
-      existingInDest = destListed.ok ? destListed.items : [];
-      stagingDestCache.set(ensured.cid, existingInDest);
+    const destListed = await list115FolderFilesCachedReal(params.cookie, ensured.cid, 3000);
+    if (destListed.rateLimited) {
+      rateLimitErr = destListed.error || '115 触发频率保护';
+      break;
     }
+    const existingInDest = destListed.ok ? [...destListed.items] : [];
 
     const { keepItems, skipItems, skippedVideoCount } = classifyIncomingAgainstExisting115Folder(
       grp.items,
@@ -3721,9 +3807,13 @@ export async function archive115StagingReal(params: {
       continue;
     }
 
-    for (const kept of keepItems) {
-      existingInDest.push({ ...kept.file, name: kept.finalName });
-    }
+    const movedEntries: P115FileEntry[] = keepItems.map((kept) => ({
+      ...kept.file,
+      cid: ensured.cid!,
+      name: kept.finalName,
+    }));
+    existingInDest.push(...movedEntries);
+    mutate115FolderCache(params.cookie, ensured.cid, { added: movedEntries });
 
     const movedVideos = keepItems.filter((x) => x.isVideo);
     archivedCount += movedVideos.length;
@@ -3739,6 +3829,7 @@ export async function archive115StagingReal(params: {
       deleteLowerQuality: Boolean(params.upgradeDeleteOld),
       strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
       relativeSegments: grp.targetSegments,
+      prelistedItems: existingInDest,
     });
     const removedFidSet = new Set<string>();
     if (dedup.ok && dedup.removed > 0) {
