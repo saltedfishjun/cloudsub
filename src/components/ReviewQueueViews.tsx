@@ -28,9 +28,19 @@ interface PendingViewProps {
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
+function formatBytesShort(bytes: number): string {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
 export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
   const [localItems, setLocalItems] = useState<PendingItem[]>(items);
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(new Set());
+  const [expandedFileIds, setExpandedFileIds] = useState<Set<number>>(new Set());
   const [processingMap, setProcessingMap] = useState<Record<number, { action: string; label: string }>>({});
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<number | null>(null);
@@ -199,16 +209,27 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
       Boolean(item.link_checked_at) &&
       Math.floor(Date.now() / 1000) - Number(item.link_checked_at || 0) < 24 * 3600;
 
+    const hasDirectStagedFiles = Boolean(item.staging_files && item.staging_files.length > 0);
     const label =
       action === 'sub'
         ? item.from_staging
-          ? '高优先级处理中：正在新增订阅并归档 115 暂存…'
-          : hasFreshVerifiedOk
-            ? '高优先级处理中：链接已验活，正在新增订阅并直接转存归档…'
-            : '高优先级处理中：正在验活分享链接、新增订阅并转存归档…'
-        : hasFreshVerifiedOk
-          ? '高优先级处理中：链接已验活，正在直接执行转存归档…'
-          : '高优先级处理中：正在验活分享链接并执行转存归档…';
+          ? hasDirectStagedFiles
+            ? '高优先级处理中：正在新增订阅并按已记录文件清单直接归档（免扫盘）…'
+            : '高优先级处理中：正在新增订阅并定向查找该剧暂存文件归档…'
+          : item.cloud === 'aliyun' && hasDirectStagedFiles
+            ? '高优先级处理中：正在新增订阅并按已记录阿里文件清单直接秒传（免扫目录）…'
+            : hasFreshVerifiedOk
+              ? '高优先级处理中：链接已验活，正在新增订阅并直接转存归档…'
+              : '高优先级处理中：正在验活分享链接、新增订阅并转存归档…'
+        : item.from_staging
+          ? hasDirectStagedFiles
+            ? '高优先级处理中：正在按已记录文件清单直接归档（免扫盘）…'
+            : '高优先级处理中：正在定向查找该剧暂存文件归档…'
+          : item.cloud === 'aliyun' && hasDirectStagedFiles
+            ? '高优先级处理中：正在按已记录阿里文件清单直接秒传（免扫目录）…'
+            : hasFreshVerifiedOk
+              ? '高优先级处理中：链接已验活，正在直接执行转存归档…'
+              : '高优先级处理中：正在验活分享链接并执行转存归档…';
 
     setProcessingMap((prev) => ({ ...prev, [id]: { action, label } }));
     onToast(`已受理《${item.title}》高优先级处理…`);
@@ -393,6 +414,81 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
                       {item.ai_verdict}
                     </div>
                   </div>
+
+                  {item.staging_files && item.staging_files.length > 0 ? (() => {
+                    const stagedFiles = item.staging_files;
+                    const videoFiles = stagedFiles.filter((f) => !f.isSubtitle);
+                    const subFiles = stagedFiles.filter((f) => f.isSubtitle);
+                    const totalSize = stagedFiles.reduce((acc, f) => acc + Number(f.size || 0), 0);
+                    const isExpanded = expandedFileIds.has(item.id);
+                    const toggleFiles = () => {
+                      setExpandedFileIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(item.id)) next.delete(item.id);
+                        else next.add(item.id);
+                        return next;
+                      });
+                    };
+                    const isAliShare = !item.from_staging && item.cloud === 'aliyun';
+                    return (
+                      <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-700/80 dark:bg-slate-800/50">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-slate-700 dark:text-slate-200">
+                            {isAliShare ? '已记录阿里分享明细：' : '已记录 115 暂存明细：'}
+                            <strong className="font-mono tabular-nums">{videoFiles.length}</strong> 个视频
+                            {subFiles.length > 0 ? ` + ${subFiles.length} 个字幕` : ''}
+                            {totalSize > 0 ? ` · 共 ${formatBytesShort(totalSize)}` : ''}
+                            <span className="ml-1.5 text-emerald-700 dark:text-emerald-400">
+                              {isAliShare ? '（确认时免扫目录直秒传）' : '（确认时免扫盘直归档）'}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={toggleFiles}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-sky-600 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-500/10"
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronUp className="h-3.5 w-3.5" />
+                                收起文件列表
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="h-3.5 w-3.5" />
+                                展开文件列表
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        {isExpanded && (
+                          <div className="mt-2 max-h-44 space-y-1 overflow-y-auto border-t border-slate-200/70 pt-2 font-mono text-[11px] dark:border-slate-700/70">
+                            {stagedFiles.map((f) => (
+                              <div
+                                key={f.fid}
+                                className="flex items-start justify-between gap-3 text-slate-600 dark:text-slate-300"
+                              >
+                                <span className="min-w-0 break-all">
+                                  {f.isSubtitle ? '[字幕] ' : ''}
+                                  {f.name}
+                                </span>
+                                <span className="shrink-0 tabular-nums text-slate-400">
+                                  {formatBytesShort(f.size)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })() : item.from_staging ? (
+                    <div className="rounded-lg border border-amber-200/80 bg-amber-50/60 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+                      历史 115 暂存条目（创建时未记录文件清单）：确认时将仅定向查找该剧目录或回退至原分享链接，不会触发全盘扫描。
+                    </div>
+                  ) : item.cloud === 'aliyun' && item.note.includes('【同系列发现】') ? (
+                    <div className="rounded-lg border border-amber-200/80 bg-amber-50/60 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+                      历史阿里同系列条目（创建时未记录文件清单）：确认时将定向查找目标目录并复用分享缓存，避免重复全量扫盘。
+                    </div>
+                  ) : null}
 
                   {proc && (
                     <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">

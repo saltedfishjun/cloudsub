@@ -32,6 +32,7 @@ import type {
   MediaType,
   PanSouItem,
   PendingItem,
+  PendingStagedFileRef,
   PosterDeliveryMode,
   RankingItem,
   SafeConfig,
@@ -61,6 +62,7 @@ import {
 import {
   apply115LibraryRectifyReal,
   archive115StagingReal,
+  archivePendingStagedItem115Real,
   callLlmReal,
   checkEmbyConnectionReal,
   checkin115Real,
@@ -3616,12 +3618,19 @@ export class CloudSubStore {
           ? tmdbMatched
             ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
             : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
-          : tmdbMatched
-            ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
-            : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
+          : cand.stagingFiles && cand.stagingFiles.length > 0
+            ? tmdbMatched
+              ? '已记录阿里分享文件清单（含 SHA1），确认后免扫目录直接秒传入库'
+              : '已记录阿里分享文件清单（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+            : tmdbMatched
+              ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
+              : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
         state: 'wait',
         from_staging: cand.fromStaging,
         source_sub_title: cand.sourceSubTitle,
+        staging_rx_cid: cand.stagingRxCid,
+        staging_folder_cids: cand.stagingFolderCids,
+        staging_files: cand.stagingFiles,
         link_status: linkStatus,
         link_check_msg: linkCheckMsg,
         link_checked_at: linkCheckedAt,
@@ -3884,6 +3893,8 @@ export class CloudSubStore {
     pw: string;
     note: string;
     score: number;
+    prelistedAliFiles?: PendingStagedFileRef[];
+    targetFolderHint?: string;
   }): Promise<{ ok: boolean; skippedDuplicate?: boolean; record?: FoundRecord; msg: string }> {
     const sub = this.subs.find((s) => s.id === params.subId) || this.subs.find((s) => s.tmdb_id === params.tmdbId);
     if (sub) {
@@ -4105,6 +4116,8 @@ export class CloudSubStore {
             baseUrl: this.cfg.strm_base_url,
             secret: this.secrets.strm_secret,
           },
+          prelistedFiles: params.prelistedAliFiles,
+          targetFolderHint: params.targetFolderHint,
         });
         if (!rapid.ok) {
           if (isPermanentShareFailure(rapid.msg)) {
@@ -7268,6 +7281,88 @@ export class CloudSubStore {
           badge: isAuto ? '中转自动整理' : '存量归档',
           title: `中转目录自动归档 ${res.archivedCount} 个视频`,
           subtitle: `${titleLabel} · ${epLabel}`,
+          jumpUrl: this.cfg.public_url,
+          btnText: '查看入库记录',
+          fields,
+          detailItems: epInfo.items,
+          footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
+        });
+      }
+    }
+
+    this.persist();
+    return res;
+  }
+
+  async archivePendingStagingItem115(item: PendingItem, sub: Subscription) {
+    const stagingCid = String(this.cfg.cdir_cid || '').trim();
+    const libRootCid = String(this.cfg.library_root_cid || '').trim();
+    const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
+    const rawMatch = item.note.match(/【同系列发现】([^（(]+)/);
+    const rawFolderHint = rawMatch?.[1]?.trim() || item.title;
+
+    const res = await archivePendingStagedItem115Real({
+      cookie: this.secrets.cookie115,
+      stagingCid,
+      libraryRootCid: libRootCid || '0',
+      sub,
+      categoryDirs: this.cfg.category_dirs,
+      customReplaceRules: parsedRules.rows,
+      upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+      stagingFiles: item.staging_files,
+      stagingFolderCids: item.staging_folder_cids,
+      stagingRxCid: item.staging_rx_cid,
+      rawFolderHint,
+      strmConfig: {
+        enable: this.cfg.strm_enable,
+        dir: this.cfg.strm_dir,
+        baseUrl: this.cfg.strm_base_url,
+        secret: this.secrets.strm_secret,
+      },
+    });
+
+    this.addLog(
+      res.ok ? 'INFO' : 'WARN',
+      res.usedDirectFileList ? '待确认直归档' : '待确认定向归档',
+      `《${sub.official || sub.title}》：${res.msg}`
+    );
+
+    if (res.ok && res.archivedCount > 0) {
+      let embyRefreshed = false;
+      if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
+        const embyRes = await triggerEmbyRefreshReal({
+          embyUrl: this.cfg.emby_url,
+          apiKey: this.secrets.emby_api_key,
+        });
+        embyRefreshed = Boolean(embyRes.ok);
+      }
+
+      if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+        const title = sub.official || sub.title;
+        const epInfo = summarizeArchivedEpisodes({
+          mediaType: sub.media_type,
+          renamedFiles: res.renamedFiles || [],
+        });
+        const epLabel = epInfo.count > 0 ? epInfo.summary : `共 ${res.archivedCount} 个视频`;
+        const fields: Array<{ label: string; value: string; icon?: string; highlight?: boolean }> = [
+          { label: '归档作品', value: `《${title}》`, icon: '🎬', highlight: true },
+          { label: '本次入库', value: epLabel, icon: '🎞️', highlight: true },
+        ];
+        if (res.archivePath) {
+          fields.push({ label: '入库路径', value: res.archivePath, icon: '📁' });
+        }
+        if (res.strmGenerated > 0) {
+          fields.push({ label: 'STRM 生成', value: `${res.strmGenerated} 个 302 播放入口`, icon: '⚡' });
+        }
+        if (embyRefreshed) {
+          fields.push({ label: 'Emby 刷新', value: '已触发媒体库刷新', icon: '📺' });
+        }
+        void this.sendWecomNotice({
+          kind: 'archive',
+          badge: '待确认归档',
+          title: `《${title}》定向归档 ${res.archivedCount} 个视频`,
+          subtitle: epLabel,
+          posterUrl: sub.poster || item.poster,
           jumpUrl: this.cfg.public_url,
           btnText: '查看入库记录',
           fields,

@@ -106,6 +106,7 @@ import type {
   RankingCategoryKey,
   RankingItem,
   RankingSourceMode,
+  Subscription,
   WecomMsgStyle,
 } from './src/types/cloudsub.ts';
 
@@ -998,6 +999,50 @@ async function startServer() {
         }
       }
 
+      const hasShareUrl = isValidCloudShareUrl(String(item.url || '').trim());
+
+      const tryDirectStagingArchive = async (
+        targetSub: Subscription,
+        createdNewSub: boolean
+      ): Promise<'handled' | 'fallback_to_share'> => {
+        const stgRes = await store.archivePendingStagingItem115(item, targetSub);
+        if (stgRes.ok) {
+          item.state = 'done';
+          store.persist();
+          res.json({
+            ok: true,
+            msg: createdNewSub
+              ? `已新增订阅《${targetSub.official || targetSub.title}》并完成归档：${stgRes.msg}`
+              : stgRes.msg,
+          });
+          return 'handled';
+        }
+        if (stgRes.stagingMissing && hasShareUrl) {
+          store.addLog(
+            'INFO',
+            '待确认回退分享转存',
+            `《${targetSub.official || targetSub.title}》暂存文件未命中（${stgRes.msg}），自动回退至原分享链接转存`
+          );
+          return 'fallback_to_share';
+        }
+        store.persist();
+        res.status(502).json({
+          ok: false,
+          msg: createdNewSub
+            ? `已新增订阅《${targetSub.official || targetSub.title}》，但暂存归档未完成（已保留待确认条以便重试）：${stgRes.msg}`
+            : stgRes.msg,
+        });
+        return 'handled';
+      };
+
+      const aliCompanionMatch = item.note.match(/【同系列发现】([^（(]+)/);
+      const aliTargetFolderHint =
+        item.cloud === 'aliyun' && aliCompanionMatch?.[1] ? aliCompanionMatch[1].trim() : undefined;
+      const prelistedAliFiles =
+        item.cloud === 'aliyun' && item.staging_files && item.staging_files.length > 0
+          ? item.staging_files
+          : undefined;
+
       if (act === 'sub') {
         const sub = store.addSubscription({
           tmdb_id: item.tmdb_id || 700000 + item.id,
@@ -1010,14 +1055,8 @@ async function startServer() {
         item.sub_id = sub.id;
 
         if (item.from_staging && store.secrets.cookie115.trim()) {
-          const stgRes = await store.archiveStaging115(false);
-          item.state = 'done';
-          store.persist();
-          res.json({
-            ok: true,
-            msg: `已新增订阅《${sub.official || sub.title}》并整理暂存区：${stgRes.msg}`,
-          });
-          return;
+          const outcome = await tryDirectStagingArchive(sub, true);
+          if (outcome === 'handled') return;
         }
 
         const result = await store.executeTransferReal({
@@ -1033,6 +1072,8 @@ async function startServer() {
           pw: item.pw,
           note: item.note,
           score: item.score,
+          prelistedAliFiles,
+          targetFolderHint: aliTargetFolderHint,
         });
         if (!result.ok) {
           if (isDeadTransferError(result.msg || '')) {
@@ -1062,6 +1103,11 @@ async function startServer() {
       }
 
       const sub = store.subs.find((s) => s.id === item.sub_id);
+      if (item.from_staging && sub && store.secrets.cookie115.trim()) {
+        const outcome = await tryDirectStagingArchive(sub, false);
+        if (outcome === 'handled') return;
+      }
+
       const result = await store.executeTransferReal({
         subId: item.sub_id || 0,
         tmdbId: item.tmdb_id || sub?.tmdb_id,
@@ -1075,6 +1121,8 @@ async function startServer() {
         pw: item.pw,
         note: item.note,
         score: item.score,
+        prelistedAliFiles,
+        targetFolderHint: aliTargetFolderHint,
       });
       if (!result.ok) {
         if (isDeadTransferError(result.msg || '')) {

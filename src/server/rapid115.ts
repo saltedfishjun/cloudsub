@@ -5,6 +5,7 @@ import type {
   MediaCategory,
   MediaRegion,
   MediaType,
+  PendingStagedFileRef,
   Subscription,
   TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
@@ -27,6 +28,7 @@ import {
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
   isAdPollutedFileName,
+  normalizeText,
   stripAdPromoSegments,
 } from './matcher.ts';
 import {
@@ -574,12 +576,39 @@ export function parseAliShareUrl(
 
 interface AliShareFile {
   fileId: string;
+  parentFileId?: string;
   name: string;
   size: number;
   sha1: string;
   type: 'file' | 'folder';
   relFolders: string[];
   parentHint: string;
+}
+
+// Short-lived in-memory cache for Aliyun share listings so confirming multiple legacy pending items
+// from the same share never re-crawls the share tree and triggers Aliyun rate-limiting.
+const aliShareVideosCache = new Map<string, { files: AliShareFile[]; expAt: number }>();
+const ALI_SHARE_CACHE_TTL_MS = 30 * 60 * 1000;
+const ALI_SHARE_CACHE_MAX = 24;
+
+function getCachedAliShareVideos(shareId: string, parentFileId: string): AliShareFile[] | null {
+  const key = `${shareId}::${parentFileId || 'root'}`;
+  const hit = aliShareVideosCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expAt) {
+    aliShareVideosCache.delete(key);
+    return null;
+  }
+  return hit.files;
+}
+
+function setCachedAliShareVideos(shareId: string, parentFileId: string, files: AliShareFile[]): void {
+  const key = `${shareId}::${parentFileId || 'root'}`;
+  if (aliShareVideosCache.size >= ALI_SHARE_CACHE_MAX && !aliShareVideosCache.has(key)) {
+    const oldestKey = aliShareVideosCache.keys().next().value;
+    if (oldestKey) aliShareVideosCache.delete(oldestKey);
+  }
+  aliShareVideosCache.set(key, { files, expAt: Date.now() + ALI_SHARE_CACHE_TTL_MS });
 }
 
 async function getAliShareTokenReal(
@@ -756,15 +785,47 @@ export async function listAliShareVideosReal(params: {
   parentFileId: string;
   maxDepth?: number;
   maxFiles?: number;
-}): Promise<{ ok: boolean; files: AliShareFile[]; rateLimited?: boolean; error?: string }> {
+  targetFolderHint?: string;
+}): Promise<{ ok: boolean; files: AliShareFile[]; rateLimited?: boolean; fromCache?: boolean; error?: string }> {
   const maxDepth = params.maxDepth ?? 4;
   const maxFiles = params.maxFiles ?? 2000;
+  const hintNorm = normalizeText(String(params.targetFolderHint || '').trim());
+  const matchesHint = (text: string): boolean => {
+    if (!hintNorm || hintNorm.length < 2) return false;
+    const n = normalizeText(text);
+    if (!n || n.length < 2) return false;
+    return n.includes(hintNorm) || hintNorm.includes(n);
+  };
+
+  // Serve from in-memory share cache first when available (0 Aliyun API calls!)
+  const cachedAll = getCachedAliShareVideos(params.shareId, params.parentFileId || 'root');
+  if (cachedAll && cachedAll.length > 0) {
+    if (hintNorm.length >= 2) {
+      const matched = cachedAll.filter(
+        (f) => f.relFolders.some((seg) => matchesHint(seg)) || matchesHint(f.name)
+      );
+      if (matched.length > 0) {
+        return { ok: true, files: matched.slice(0, maxFiles), fromCache: true };
+      }
+    } else {
+      return { ok: true, files: cachedAll.slice(0, maxFiles), fromCache: true };
+    }
+  }
+
   const videos: AliShareFile[] = [];
   let rateLimitErr = '';
 
-  const walk = async (parentId: string, relFolders: string[], depth: number): Promise<string | null> => {
+  const walk = async (
+    parentId: string,
+    relFolders: string[],
+    depth: number,
+    insideMatchedBranch: boolean
+  ): Promise<string | null> => {
     if (rateLimitErr || depth > maxDepth || videos.length >= maxFiles) return null;
     let marker = '';
+    const pageDirs: Array<{ fid: string; name: string }> = [];
+    const pageFiles: Array<{ fid: string; name: string; size: number; sha1: string }> = [];
+
     for (let page = 0; page < 50 && videos.length < maxFiles && !rateLimitErr; page++) {
       const req = await aliFetchJsonGuarded<{
         items?: Array<{
@@ -810,32 +871,63 @@ export async function listAliShareVideosReal(params: {
       }
 
       for (const it of json.items) {
-        if (rateLimitErr) break;
         const fid = String(it.file_id || '');
         const name = String(it.name || '');
         if (!fid || !name) continue;
         if (it.type === 'folder') {
-          const isAdOnlyDir = isAdPollutedFileName(name) && stripAdPromoSegments(name).length < 2;
-          const nextRel = isAdOnlyDir ? relFolders : [...relFolders, name];
-          const subErr = await walk(fid, nextRel, depth + 1);
-          if (rateLimitErr) return rateLimitErr;
-          if (subErr && videos.length === 0) return subErr;
+          pageDirs.push({ fid, name });
         } else if (VIDEO_EXT_RE.test(name)) {
-          videos.push({
-            fileId: fid,
+          pageFiles.push({
+            fid,
             name,
             size: Number(it.size || 0),
             sha1: String(it.content_hash || '').toUpperCase(),
-            type: 'file',
-            relFolders,
-            parentHint: relFolders.join(' '),
           });
-          if (videos.length >= maxFiles) break;
         }
       }
 
       marker = String(json.next_marker || '');
       if (!marker) break;
+    }
+
+    for (const pf of pageFiles) {
+      if (videos.length >= maxFiles) break;
+      if (hintNorm.length >= 2 && !insideMatchedBranch && !matchesHint(pf.name)) {
+        continue;
+      }
+      videos.push({
+        fileId: pf.fid,
+        parentFileId: parentId || 'root',
+        name: pf.name,
+        size: pf.size,
+        sha1: pf.sha1,
+        type: 'file',
+        relFolders,
+        parentHint: relFolders.join(' '),
+      });
+    }
+
+    // Targeted folder pruning when targetFolderHint is set (for legacy Aliyun pending items):
+    // If any sibling folder matches the hint, ONLY recurse into matching folder(s) — never crawl unrelated shows!
+    let dirsToWalk = pageDirs;
+    if (hintNorm.length >= 2 && !insideMatchedBranch && pageDirs.length > 0) {
+      const matchedDirs = pageDirs.filter((d) => matchesHint(d.name));
+      if (matchedDirs.length > 0) {
+        dirsToWalk = matchedDirs;
+      } else if (depth >= 1 && pageDirs.length > 3) {
+        // Avoid crawling deep multi-show subtrees unrelated to the target hint
+        dirsToWalk = [];
+      }
+    }
+
+    for (const dir of dirsToWalk) {
+      if (rateLimitErr || videos.length >= maxFiles) break;
+      const isAdOnlyDir = isAdPollutedFileName(dir.name) && stripAdPromoSegments(dir.name).length < 2;
+      const nextRel = isAdOnlyDir ? relFolders : [...relFolders, dir.name];
+      const nextMatched = insideMatchedBranch || (hintNorm.length >= 2 && matchesHint(dir.name));
+      const subErr = await walk(dir.fid, nextRel, depth + 1, nextMatched);
+      if (rateLimitErr) return rateLimitErr;
+      if (subErr && videos.length === 0) return subErr;
     }
     return null;
   };
@@ -853,9 +945,15 @@ export async function listAliShareVideosReal(params: {
     }
   }
 
-  const err = await walk(params.parentFileId || 'root', initialRelFolders, 0);
+  const initialMatched = hintNorm.length >= 2 && initialRelFolders.some((seg) => matchesHint(seg));
+  const err = await walk(params.parentFileId || 'root', initialRelFolders, 0, initialMatched);
   if (rateLimitErr) {
     return { ok: false, files: videos, rateLimited: true, error: rateLimitErr };
+  }
+
+  // Cache full (unfiltered) share listings for subsequent legacy pending confirmations
+  if (!hintNorm && videos.length > 0) {
+    setCachedAliShareVideos(params.shareId, params.parentFileId || 'root', videos);
   }
 
   // Fallback for single-file Aliyun shares (or direct file_id links) where list_by_share(root) yields 0 items
@@ -907,7 +1005,8 @@ export async function listAliShareVideosReal(params: {
         if (item.type === 'folder' && fid !== params.parentFileId) {
           const isAdOnly = isAdPollutedFileName(item.name) && stripAdPromoSegments(item.name).length < 2;
           const nextRel = isAdOnly ? hintFolders : [...hintFolders, item.name];
-          await walk(String(item.file_id), nextRel, 1);
+          const nextMatched = hintNorm.length >= 2 && nextRel.some((seg) => matchesHint(seg));
+          await walk(String(item.file_id), nextRel, 1, nextMatched);
           return videos.length > 0;
         }
       }
@@ -1658,6 +1757,8 @@ export async function aliShareRapidTransferTo115Real(params: {
     targetSeason?: number;
     targetEpisode?: number;
   };
+  prelistedFiles?: PendingStagedFileRef[];
+  targetFolderHint?: string;
   onFileRapidReady?: (info: { pickCode: string; fileName: string; seasonDir?: string }) => void;
 }): Promise<{
   ok: boolean;
@@ -1747,7 +1848,7 @@ export async function aliShareRapidTransferTo115Real(params: {
     }
   }
 
-  // 2. Get share_token & list video files in the share
+  // 2. Get share_token & obtain target video files (0 directory list calls when prelistedFiles is provided!)
   const stRes = await getAliShareTokenReal(parsedShare.shareId, params.sharePw?.trim() || parsedShare.pwd);
   if (!stRes.ok || !stRes.shareToken) {
     return {
@@ -1759,39 +1860,64 @@ export async function aliShareRapidTransferTo115Real(params: {
     };
   }
 
-  const listRes = await listAliShareVideosReal({
-    shareId: parsedShare.shareId,
-    shareToken: stRes.shareToken,
-    parentFileId: parsedShare.parentFileId,
-    maxFiles: 2000,
-  });
-  if (!listRes.ok || listRes.files.length === 0) {
-    return {
-      ok: false,
-      rapidCount: 0,
-      missedCount: 0,
-      strmGenerated: 0,
-      msg: listRes.error || '阿里云盘分享中未发现可秒传的视频文件',
-    };
+  const recordedPrelisted: AliShareFile[] = (params.prelistedFiles || [])
+    .filter((f) => f && f.fid && !f.isSubtitle && VIDEO_EXT_RE.test(f.name))
+    .map((f) => ({
+      fileId: f.fid,
+      parentFileId: f.cid || parsedShare.parentFileId || 'root',
+      name: f.name,
+      size: Number(f.size || 0),
+      sha1: String(f.sha1 || '').toUpperCase(),
+      type: 'file' as const,
+      relFolders:
+        Array.isArray(f.relFolders) && f.relFolders.length > 0
+          ? f.relFolders
+          : f.parentHint
+            ? [f.parentHint]
+            : [],
+      parentHint: f.parentHint || (Array.isArray(f.relFolders) ? f.relFolders.join(' ') : ''),
+    }));
+  const usedDirectFileList = recordedPrelisted.length > 0;
+
+  let shareFiles: AliShareFile[];
+  if (usedDirectFileList) {
+    shareFiles = recordedPrelisted;
+  } else {
+    const listRes = await listAliShareVideosReal({
+      shareId: parsedShare.shareId,
+      shareToken: stRes.shareToken,
+      parentFileId: parsedShare.parentFileId,
+      maxFiles: 2000,
+      targetFolderHint: params.targetFolderHint,
+    });
+    if (!listRes.ok || listRes.files.length === 0) {
+      return {
+        ok: false,
+        rapidCount: 0,
+        missedCount: 0,
+        strmGenerated: 0,
+        msg: listRes.error || '阿里云盘分享中未发现可秒传的视频文件',
+      };
+    }
+    shareFiles = listRes.files;
   }
 
-  // 3. Create isolated temp folder in user's Aliyun Drive
-  const tempFolder = await createAliTempFolderReal({
-    accessToken: aliAuth.accessToken,
-    driveId: aliAuth.driveId,
-    parentFileId: params.aliParentId || 'root',
-    folderName: `CloudSub_Rapid_${Date.now()}`,
-    session: aliSession,
-  });
-  if (!tempFolder.ok || !tempFolder.fileId) {
-    return {
-      ok: false,
-      rapidCount: 0,
-      missedCount: 0,
-      strmGenerated: 0,
-      msg: tempFolder.error || '无法在阿里云盘创建秒传暂存目录',
-    };
-  }
+  // 3. Lazily create isolated temp folder in user's Aliyun Drive ONLY when a file actually needs copying
+  let tempFolderId = '';
+  const ensureAliTempFolder = async (): Promise<{ ok: boolean; fileId?: string; error?: string }> => {
+    if (tempFolderId) return { ok: true, fileId: tempFolderId };
+    const created = await createAliTempFolderReal({
+      accessToken: aliAuth.accessToken!,
+      driveId: aliAuth.driveId!,
+      parentFileId: params.aliParentId || 'root',
+      folderName: `CloudSub_Rapid_${Date.now()}`,
+      session: aliSession,
+    });
+    if (created.ok && created.fileId) {
+      tempFolderId = created.fileId;
+    }
+    return created;
+  };
 
   const cls = classifyMediaCategory({
     mediaType: params.mediaType,
@@ -1805,63 +1931,95 @@ export async function aliShareRapidTransferTo115Real(params: {
   });
 
   // 4. Multi-show & format-conflict share ownership filtering before copying into Aliyun temp
-  const ownership = analyzeShareVideoOwnership({
-    entries: listRes.files.map((f) => ({
-      id: f.fileId,
-      relFolders: f.relFolders,
-      fileName: f.name,
-    })),
-    targetSub: {
-      id: params.sourceSubId || 0,
-      title: params.title,
-      alias: params.alias,
-      year: params.year,
-      status: 'active',
-      mediaType: params.mediaType,
-      category: cls.category,
-      subCategory: cls.subCategory,
-      hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
-      counterpartYear: params.counterpartYear,
-    },
-    allSubs: (params.allSubs || []).map((s) => {
-      const sCls = classifyMediaCategory({
-        mediaType: s.media_type,
-        genres: s.genres,
-        region: s.region,
-        categoryOverride: s.category_override,
-        title: s.official || s.title,
-        alias: s.alias,
-        overview: s.overview,
+  // (Skipped when user explicitly confirmed a recorded prelisted file set from Pending queue)
+  const ownership = usedDirectFileList
+    ? {
+        decisions: new Map(shareFiles.map((f) => [f.fileId, { action: 'keep_target' as const }])),
+        discoveredGroups: [] as Array<{
+          rawFolderName: string;
+          cleanedTitle: string;
+          year?: string;
+          mediaTypeGuess: MediaType;
+          fileCount: number;
+          relationReason: string;
+        }>,
+        excludeReasonSummary: '',
+      }
+    : analyzeShareVideoOwnership({
+        entries: shareFiles.map((f) => ({
+          id: f.fileId,
+          relFolders: f.relFolders,
+          fileName: f.name,
+        })),
+        targetSub: {
+          id: params.sourceSubId || 0,
+          title: params.title,
+          alias: params.alias,
+          year: params.year,
+          status: 'active',
+          mediaType: params.mediaType,
+          category: cls.category,
+          subCategory: cls.subCategory,
+          hasCrossFormatCounterpart: params.hasCrossFormatCounterpart,
+          counterpartYear: params.counterpartYear,
+        },
+        allSubs: (params.allSubs || []).map((s) => {
+          const sCls = classifyMediaCategory({
+            mediaType: s.media_type,
+            genres: s.genres,
+            region: s.region,
+            categoryOverride: s.category_override,
+            title: s.official || s.title,
+            alias: s.alias,
+            overview: s.overview,
+          });
+          return {
+            id: s.id,
+            title: s.official || s.title,
+            alias: s.alias,
+            year: s.year,
+            status: s.status,
+            mediaType: s.media_type,
+            category: sCls.category,
+            subCategory: sCls.subCategory,
+          };
+        }),
+        customReplaceRules: params.customReplaceRules,
+        shareNote: params.shareNote,
       });
-      return {
-        id: s.id,
-        title: s.official || s.title,
-        alias: s.alias,
-        year: s.year,
-        status: s.status,
-        mediaType: s.media_type,
-        category: sCls.category,
-        subCategory: sCls.subCategory,
-      };
-    }),
-    customReplaceRules: params.customReplaceRules,
-    shareNote: params.shareNote,
-  });
 
-  const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => ({
-    rawFolderName: g.rawFolderName,
-    cleanedTitle: g.cleanedTitle,
-    year: g.year,
-    mediaTypeGuess: g.mediaTypeGuess,
-    fileCount: g.fileCount,
-    relationReason: g.relationReason,
-    sourceSubId: params.sourceSubId || 0,
-    sourceSubTitle: params.title,
-    cloud: 'aliyun',
-    shareUrl: params.shareUrl,
-    sharePw: params.sharePw?.trim() || parsedShare.pwd,
-    fromStaging: false,
-  }));
+  const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => {
+    const groupVideos = shareFiles.filter((f) => {
+      const d = ownership.decisions.get(f.fileId);
+      return d?.action === 'discover_companion' && d.rawFolderName === g.rawFolderName;
+    });
+    const stagingFiles: PendingStagedFileRef[] = groupVideos.map((f) => ({
+      fid: f.fileId,
+      cid: f.parentFileId || parsedShare.parentFileId || 'root',
+      name: f.name,
+      size: Number(f.size || 0),
+      sha1: f.sha1 || undefined,
+      parentHint: f.parentHint || g.rawFolderName || undefined,
+      relFolders: f.relFolders.length > 0 ? f.relFolders : [g.rawFolderName],
+      isSubtitle: false,
+    }));
+
+    return {
+      rawFolderName: g.rawFolderName,
+      cleanedTitle: g.cleanedTitle,
+      year: g.year,
+      mediaTypeGuess: g.mediaTypeGuess,
+      fileCount: g.fileCount,
+      relationReason: g.relationReason,
+      sourceSubId: params.sourceSubId || 0,
+      sourceSubTitle: params.title,
+      cloud: 'aliyun',
+      shareUrl: params.shareUrl,
+      sharePw: params.sharePw?.trim() || parsedShare.pwd,
+      fromStaging: false,
+      stagingFiles: stagingFiles.length > 0 ? stagingFiles : undefined,
+    };
+  });
 
   const catRootName = cls.categoryFolder;
   const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
@@ -1894,15 +2052,15 @@ export async function aliShareRapidTransferTo115Real(params: {
 
   // In trialMode, prioritize the exact requested episode (if TV) and stop after 1 rapid-hit video
   const orderedFiles = (() => {
-    if (!params.trialMode || !trialTargetEpKey) return listRes.files;
-    const exact: typeof listRes.files = [];
-    const rest: typeof listRes.files = [];
-    for (const f of listRes.files) {
+    if (!params.trialMode || !trialTargetEpKey) return shareFiles;
+    const exact: typeof shareFiles = [];
+    const rest: typeof shareFiles = [];
+    for (const f of shareFiles) {
       const ep = extractEpisodeKeyFromMediaName(f.name, f.relFolders.join(' '));
       if (ep?.key === trialTargetEpKey) exact.push(f);
       else rest.push(f);
     }
-    return exact.length > 0 ? [...exact, ...rest] : listRes.files;
+    return exact.length > 0 ? [...exact, ...rest] : shareFiles;
   })();
 
   try {
@@ -2028,6 +2186,68 @@ export async function aliShareRapidTransferTo115Real(params: {
         }
       }
 
+      // Resolve 115 target folder & run DB/cache-backed 115 dedup BEFORE copying into Aliyun temp
+      // so already-archived files skip Aliyun temp creation, copy, and meta API calls completely!
+      const ensured = params.trialMode
+        ? trialCloudCid
+          ? { ok: true, cid: trialCloudCid, error: undefined }
+          : await ensure115PathReal(params.cookie115, params.trialMode.temp115Cid, [
+              `_cs_try_${Date.now()}_${safeTrialShowDir.slice(0, 32)}`,
+            ])
+        : await ensure115PathReal(params.cookie115, params.libraryRootCid, targetSegments);
+      if (!ensured.ok || !ensured.cid) {
+        missedCount += 1;
+        lastError = ensured.error || '创建 115 目标归档目录失败';
+        if (get115RateLimitState().backoffRemainingSec > 0) break;
+        continue;
+      }
+      if (params.trialMode && !trialCloudCid) {
+        trialCloudCid = ensured.cid;
+      }
+
+      if (!params.trialMode) {
+        let existingInDest = cloud115DestCache.get(ensured.cid);
+        if (!existingInDest) {
+          const destListed = await list115FolderFilesCachedReal(params.cookie115, ensured.cid, 3000);
+          if (destListed.rateLimited) {
+            lastError = destListed.error || '115 触发频率保护';
+            break;
+          }
+          existingInDest = destListed.ok ? [...destListed.items] : [];
+          cloud115DestCache.set(ensured.cid, existingInDest);
+        }
+        const preCheck = classifyIncomingAgainstExisting115Folder(
+          [
+            {
+              file: {
+                fid: '',
+                cid: ensured.cid,
+                pickCode: '',
+                name: srcFile.name,
+                isDir: false,
+                size: srcFile.size,
+                sha1: srcFile.sha1 || undefined,
+              },
+              finalName: evaluated.formatted_file,
+              isVideo: true,
+            },
+          ],
+          existingInDest,
+          effMediaType
+        );
+        if (preCheck.keepItems.length === 0) {
+          skippedExistingCount += 1;
+          continue;
+        }
+      }
+
+      const tempFolder = await ensureAliTempFolder();
+      if (!tempFolder.ok || !tempFolder.fileId) {
+        missedCount += 1;
+        lastError = tempFolder.error || '无法在阿里云盘创建秒传暂存目录';
+        break;
+      }
+
       // Copy into Aliyun temp folder so we have authoritative SHA1 + download URL for sign_check
       const copied = await copyAliShareFileReal({
         accessToken: aliAuth.accessToken,
@@ -2064,38 +2284,10 @@ export async function aliShareRapidTransferTo115Real(params: {
         continue;
       }
 
-      const ensured = params.trialMode
-        ? trialCloudCid
-          ? { ok: true, cid: trialCloudCid, error: undefined }
-          : await ensure115PathReal(params.cookie115, params.trialMode.temp115Cid, [
-              `_cs_try_${Date.now()}_${safeTrialShowDir.slice(0, 32)}`,
-            ])
-        : await ensure115PathReal(params.cookie115, params.libraryRootCid, targetSegments);
-      if (!ensured.ok || !ensured.cid) {
-        missedCount += 1;
-        lastError = ensured.error || '创建 115 目标归档目录失败';
-        if (get115RateLimitState().backoffRemainingSec > 0) break;
-        continue;
-      }
-      if (params.trialMode && !trialCloudCid) {
-        trialCloudCid = ensured.cid;
-      }
-
-      // Live 115 pre-upload dedup: inspect existing files in ensured.cid (cached per folder)
-      // so identical SHA-1 or already-archived episodes never trigger rapid-upload "(1)" duplicates
-      // even when local STRM is disabled or out of sync.
-      if (!params.trialMode) {
-        let existingInDest = cloud115DestCache.get(ensured.cid);
-        if (!existingInDest) {
-          const destListed = await list115FolderFilesCachedReal(params.cookie115, ensured.cid, 3000);
-          if (destListed.rateLimited) {
-            lastError = destListed.error || '115 触发频率保护';
-            break;
-          }
-          existingInDest = destListed.ok ? [...destListed.items] : [];
-          cloud115DestCache.set(ensured.cid, existingInDest);
-        }
-        const preCheck = classifyIncomingAgainstExisting115Folder(
+      // Re-check SHA1 dedup if srcFile didn't include SHA1 before copying
+      if (!params.trialMode && !srcFile.sha1 && sha1) {
+        const existingInDest = cloud115DestCache.get(ensured.cid) || [];
+        const shaCheck = classifyIncomingAgainstExisting115Folder(
           [
             {
               file: {
@@ -2114,7 +2306,7 @@ export async function aliShareRapidTransferTo115Real(params: {
           existingInDest,
           effMediaType
         );
-        if (preCheck.keepItems.length === 0) {
+        if (shaCheck.keepItems.length === 0) {
           skippedExistingCount += 1;
           continue;
         }
@@ -2261,13 +2453,15 @@ export async function aliShareRapidTransferTo115Real(params: {
       }
     }
   } finally {
-    // Always permanently delete temporary Aliyun staging folder (bypassing recycle bin)
-    aliCleanupResult = await deleteAliFilePermanentlyReal({
-      accessToken: aliAuth.accessToken,
-      driveId: aliAuth.driveId,
-      fileId: tempFolder.fileId,
-      session: aliSession,
-    });
+    // Always permanently delete temporary Aliyun staging folder if created (bypassing recycle bin)
+    if (tempFolderId) {
+      aliCleanupResult = await deleteAliFilePermanentlyReal({
+        accessToken: aliAuth.accessToken,
+        driveId: aliAuth.driveId,
+        fileId: tempFolderId,
+        session: aliSession,
+      });
+    }
   }
 
   // Post-batch exact + optional lower-quality dedup runs purely in memory first (0 extra list calls when no dupes)
@@ -2317,11 +2511,12 @@ export async function aliShareRapidTransferTo115Real(params: {
       discoveredSeries,
       msg: allExcluded
         ? `阿里云盘分享内 ${excludedCount} 个视频归属校验未通过：${ownership.excludeReasonSummary || '疑似无关片源'}（已自动过滤防止错入库）`
-        : `阿里云盘 → 115 秒传未命中（共 ${listRes.files.length} 个视频）：${lastError || '115 秒传库暂未收录'}`,
+        : `阿里云盘 → 115 秒传未命中（共 ${shareFiles.length} 个视频）：${lastError || '115 秒传库暂未收录'}`,
     };
   }
 
   const extras: string[] = [];
+  if (usedDirectFileList) extras.push('免扫目录直秒传');
   if (skippedExistingCount > 0) extras.push(`跳过已归档 ${skippedExistingCount} 集`);
   if (routedOtherCount > 0) extras.push(`分流其他订阅 ${routedOtherCount} 个`);
   if (excludedCount > 0) extras.push(`剔除无关剧 ${excludedCount} 个`);
@@ -2331,9 +2526,11 @@ export async function aliShareRapidTransferTo115Real(params: {
   if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 302 STRM`);
   if (missedCount > 0) extras.push(`另有 ${missedCount} 个未命中秒传库`);
   const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
-  const cleanupNote = aliCleanupResult.ok
-    ? '已直接彻底删除阿里暂存目录'
-    : `阿里暂存目录彻底删除未成功（${aliCleanupResult.error || '将由定时清理重试'}）`;
+  const cleanupNote = !tempFolderId
+    ? '无需创建阿里暂存目录'
+    : aliCleanupResult.ok
+      ? '已直接彻底删除阿里暂存目录'
+      : `阿里暂存目录彻底删除未成功（${aliCleanupResult.error || '将由定时清理重试'}）`;
 
   return {
     ok: true,
@@ -2351,6 +2548,6 @@ export async function aliShareRapidTransferTo115Real(params: {
     tempDirRel: trialTempDirRel,
     msg: params.trialMode
       ? `阿里云盘 → 115 试看秒传完成（${rapidCount} 个视频，暂存未入正式库），${cleanupNote}`
-      : `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${listRes.files.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
+      : `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${shareFiles.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
   };
 }

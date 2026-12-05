@@ -334,6 +334,18 @@ export interface PanSouItem {
   tags: string[];
 }
 
+export interface PendingStagedFileRef {
+  fid: string;
+  cid: string;
+  pickCode?: string;
+  name: string;
+  size: number;
+  sha1?: string;
+  parentHint?: string;
+  relFolders?: string[];
+  isSubtitle?: boolean;
+}
+
 export interface PendingItem {
   id: number;
   sub_id: number | null;
@@ -352,6 +364,9 @@ export interface PendingItem {
   state: 'wait' | 'done' | 'ignored' | 'failed';
   from_staging?: boolean;
   source_sub_title?: string;
+  staging_rx_cid?: string;
+  staging_folder_cids?: string[];
+  staging_files?: PendingStagedFileRef[];
   link_status?: 'ok' | 'dead' | 'unknown';
   link_check_msg?: string;
   link_checked_at?: number;
@@ -371,6 +386,9 @@ export interface DiscoveredSeriesCandidate {
   shareUrl: string;
   sharePw: string;
   fromStaging: boolean;
+  stagingRxCid?: string;
+  stagingFolderCids?: string[];
+  stagingFiles?: PendingStagedFileRef[];
 }
 
 export interface SuspectCandidateSample {
