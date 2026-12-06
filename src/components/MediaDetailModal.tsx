@@ -50,6 +50,7 @@ export function MediaDetailModal({
   const [detail, setDetail] = useState<RankingItem | null>(null);
   const [playCtx, setPlayCtx] = useState<WebPlaybackContextPayload | null>(null);
   const [candidates, setCandidates] = useState<PanSouItem[]>([]);
+  const [searchedKeywords, setSearchedKeywords] = useState<string[]>([]);
   const [loadingPs, setLoadingPs] = useState(false);
   const [showAllPs, setShowAllPs] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -90,14 +91,27 @@ export function MediaDetailModal({
     if (!media || !effectivePanSouKw) return;
     let cancelled = false;
     setLoadingPs(true);
-    apiRequest<{ items: PanSouItem[] }>(
-      `/api/pansou?kw=${encodeURIComponent(effectivePanSouKw)}&all=${showAllPs ? '1' : '0'}`
-    )
+    const qs = new URLSearchParams({
+      kw: effectivePanSouKw,
+      all: showAllPs ? '1' : '0',
+      tmdb_id: String(media.tmdb_id || 0),
+      media_type: media.media_type,
+    });
+    if (subscription?.alias?.trim()) {
+      qs.set('alias', subscription.alias.trim());
+    }
+    apiRequest<{ items: PanSouItem[]; searched_keywords?: string[] }>(`/api/pansou?${qs.toString()}`)
       .then((res) => {
-        if (!cancelled) setCandidates(res.items || []);
+        if (!cancelled) {
+          setCandidates(res.items || []);
+          setSearchedKeywords(Array.isArray(res.searched_keywords) ? res.searched_keywords : []);
+        }
       })
       .catch(() => {
-        if (!cancelled) setCandidates([]);
+        if (!cancelled) {
+          setCandidates([]);
+          setSearchedKeywords([]);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingPs(false);
@@ -105,7 +119,7 @@ export function MediaDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [media, effectivePanSouKw, showAllPs]);
+  }, [media, effectivePanSouKw, showAllPs, subscription?.alias]);
 
   useEffect(() => {
     if (subscription) {
@@ -498,15 +512,22 @@ export function MediaDetailModal({
             </div>
 
             {activePanel === 'resources' && (
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
-                <input
-                  type="checkbox"
-                  checked={showAllPs}
-                  onChange={(e) => setShowAllPs(e.target.checked)}
-                  className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
-                />
-                显示已过滤噪声项
-              </label>
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
+                {searchedKeywords.length > 1 && (
+                  <span className="text-slate-500 dark:text-slate-400">
+                    已同步检索：{searchedKeywords.join(' / ')}
+                  </span>
+                )}
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={showAllPs}
+                    onChange={(e) => setShowAllPs(e.target.checked)}
+                    className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  显示已过滤噪声项
+                </label>
+              </div>
             )}
           </div>
 

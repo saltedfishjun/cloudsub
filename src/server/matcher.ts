@@ -1660,13 +1660,69 @@ export const BUILTIN_CJK_TITLE_SYNONYM_GROUPS: string[][] = [
   ['一拳超人', 'One-Punch Man'],
   ['刀剑神域', 'Sword Art Online'],
   ['我的英雄学院', 'My Hero Academia'],
+  ['哆啦A梦', '机器猫', '小叮当', 'Doraemon'],
+  ['蜡笔小新', '蠟筆小新', 'Crayon Shin-chan'],
+  ['犬夜叉', 'Inuyasha'],
+  ['网球王子', '網球王子', 'The Prince of Tennis'],
+  ['灌篮高手', '男儿当入樽', 'Slam Dunk'],
+  ['圣斗士星矢', '聖鬥士星矢', 'Saint Seiya'],
+  ['美少女战士', '美少女戰士', 'Sailor Moon'],
+  ['幽游白书', '幽遊白書', 'Yu Yu Hakusho'],
+  ['新世纪福音战士', 'Neon Genesis Evangelion'],
+  ['机动战士高达', '机动战士敢达', 'Gundam'],
+  ['宝可梦', '神奇宝贝', '宠物小精灵', '精灵宝可梦', '口袋妖怪', 'Pokemon'],
+  ['数码宝贝', '数码暴龙', 'Digimon'],
+  ['游戏王', '遊戲王', 'Yu-Gi-Oh'],
+  ['关于我转生变成史莱姆这档事', '转生史莱姆'],
+  ['无职转生', '无职转生～到了异世界就拿出真本事～'],
+  ['为美好的世界献上祝福', '美好世界'],
+  ['Re：从零开始的异世界生活', '从零开始的异世界生活'],
+  ['辉夜大小姐想让我告白', '辉夜姬想让人告白'],
+  ['胆大党', '超自然武装当哒当', '当哒当', 'DAN DA DAN'],
+  ['药屋少女的呢喃', '药师少女的独语', '藥師少女的獨語'],
+  ['迷宫饭', '迷宮飯', 'Delicious in Dungeon'],
+  ['我独自升级', '我獨自升級', 'Solo Leveling'],
+  ['蓝色监狱', '藍色監獄', 'Blue Lock'],
+  ['怪兽8号', '怪獸8號', 'Kaiju No. 8'],
+  ['坂本日常', '坂本DAYS', 'SAKAMOTO DAYS'],
   ['瑞克和莫蒂', 'Rick and Morty'],
   ['绝命毒师', 'Breaking Bad'],
+  ['风骚律师', '绝命律师', 'Better Call Saul'],
   ['权力的游戏', 'Game of Thrones'],
   ['怪奇物语', 'Stranger Things'],
   ['黑袍纠察队', 'The Boys'],
+  ['纸钞屋', '纸房子', 'Money Heist'],
+  ['鱿鱼游戏', '魷魚遊戲', 'Squid Game'],
+  ['生活大爆炸', '宅男行不行', 'The Big Bang Theory'],
+  ['老友记', '六人行', 'Friends'],
+  ['越狱', '越狱风云', 'Prison Break'],
+  ['神探夏洛克', '新福尔摩斯', 'Sherlock'],
+  ['行尸走肉', '阴尸路', 'The Walking Dead'],
+  ['真探', '无间警探', 'True Detective'],
+  ['浴血黑帮', '剃刀党', 'Peaky Blinders'],
+  ['最后生还者', '最后的生还者', 'The Last of Us'],
   ['千与千寻', '神隐少女', 'Spirited Away'],
+  ['你的名字。', '你的名字', 'Your Name'],
+  ['铃芽之旅', '铃芽户缔', 'Suzume'],
   ['肖申克的救赎', '刺激1995', '月黑高飞', 'The Shawshank Redemption'],
+  ['盗梦空间', '全面启动', '潜行凶间', 'Inception'],
+  ['星际穿越', '星际效应', 'Interstellar'],
+  ['疯狂动物城', '动物方城市', '优兽大都会', 'Zootopia'],
+  ['寻梦环游记', '可可夜总会', '玩转极乐园', 'Coco'],
+  ['头脑特工队', '脑筋急转弯', '玩转脑朋友', 'Inside Out'],
+  ['冰雪奇缘', '魔雪奇缘', 'Frozen'],
+  ['银河护卫队', '星际异攻队', 'Guardians of the Galaxy'],
+  ['黑客帝国', '骇客任务', 'The Matrix'],
+  ['指环王', '魔戒', 'The Lord of the Rings'],
+  ['哈利·波特', '哈利波特', 'Harry Potter'],
+  ['加勒比海盗', '神鬼奇航', 'Pirates of the Caribbean'],
+  ['速度与激情', '玩命关头', '狂野时速', 'Fast & Furious'],
+  ['碟中谍', '不可能的任务', '职业特工队', 'Mission: Impossible'],
+  ['终结者', '魔鬼终结者', '未来战士', 'The Terminator'],
+  ['生化危机', '恶灵古堡', 'Resident Evil'],
+  ['瞬息全宇宙', '妈的多重宇宙', '奇异女侠玩救宇宙', 'Everything Everywhere All at Once'],
+  ['寄生虫', '寄生上流', '上流寄生族', 'Parasite'],
+  ['沙丘', '沙丘魔堡', 'Dune'],
 ];
 
 const SYNONYM_GROUP_BY_NORM = new Map<string, string[]>();
@@ -1683,6 +1739,312 @@ export function getBuiltinTitleSynonyms(rawTitle: string): string[] {
   const k = normalizeText(rawTitle);
   if (!k) return [];
   return SYNONYM_GROUP_BY_NORM.get(k) || [];
+}
+
+/**
+ * Lightweight Traditional -> Simplified CJK character fold used strictly as a deduplication key
+ * for PanSou search keywords so we do not waste a search slot on "海賊王" when "海贼王" is already queued.
+ */
+const TRAD_TO_SIMP_PAIRS =
+  '賊贼龍龙進进擊击偵侦滅灭術术迴回戰战鋼钢鍊炼師师銀银種种間间諜谍蓮莲體体獸兽號号監监獄狱獨独級级飯饭藥药語语復复聯联遊游戲戏蠟蜡筆笔網网聖圣鬥斗書书風风雲云殺杀夢梦國国愛爱時时動动畫画電电鏈链鋸锯魷鱿魚鱼紙纸鈔钞絕绝權权俠侠盜盗啟启瘋疯尋寻環环頭头腦脑護护衛卫隊队機机貓猫寶宝貝贝數数碼码終终結结惡恶靈灵屍尸陰阴華华麗丽萬万無无與与為为從从開开點点東东長长門门問问題题學学園园島岛傳传記记錄录歲岁聲声聽听見见親亲讓让說说請请誰谁變变實实對对將将當当發发現现經经總总線线給给紅红藍蓝綠绿黃黄裏里裡里這这個个們们來来過过還还運运遠远邊边關关難难雙双離离雜杂飛飞館馆馬马騎骑鳥鸟鳴鸣齊齐齒齿龜龟俠侠駭骇異异宮宫獨独劍剑獵猎隱隐救救贖赎偵侦夢梦盜盗號号監监獄狱藥药師师獨独語语';
+const TRAD_TO_SIMP_MAP = new Map<string, string>();
+for (let i = 0; i + 1 < TRAD_TO_SIMP_PAIRS.length; i += 2) {
+  TRAD_TO_SIMP_MAP.set(TRAD_TO_SIMP_PAIRS[i], TRAD_TO_SIMP_PAIRS[i + 1]);
+}
+
+function foldTradSimpForSearchDedup(text: string): string {
+  const norm = normalizeText(text);
+  let out = '';
+  for (const ch of norm) {
+    out += TRAD_TO_SIMP_MAP.get(ch) || ch;
+  }
+  return out;
+}
+
+function hasTradChars(text: string): boolean {
+  for (const ch of text) {
+    const simp = TRAD_TO_SIMP_MAP.get(ch);
+    if (simp && simp !== ch) return true;
+  }
+  return false;
+}
+
+const GENERIC_SEARCH_ALIAS_BLOCKLIST = new Set([
+  '电影',
+  '动画',
+  '动漫',
+  '剧集',
+  '综艺',
+  '纪录片',
+  '特别篇',
+  '剧场版',
+  '合集',
+  '全集',
+  '第一季',
+  '第二季',
+  '第三季',
+  '推子',
+  '猎人',
+  '萌王',
+  'the',
+  'one',
+  'two',
+  'red',
+  'blue',
+  'dark',
+  'love',
+  'life',
+  'home',
+  'show',
+  'movie',
+  'series',
+  'part',
+  'season',
+  'eva',
+  're0',
+]);
+
+function cleanAliasCandidate(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^[【\[「『《]+/, '')
+    .replace(/[】\]」』》]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isChineseAlias(text: string): boolean {
+  return /[\u4e00-\u9fff]/.test(text);
+}
+
+function isPureKanaOrHangul(text: string): boolean {
+  return !isChineseAlias(text) && /[\u3040-\u30ff\uac00-\ud7af]/.test(text) && !/[A-Za-z]{4,}/.test(text);
+}
+
+function isSafeAliasCandidate(raw: string, opts?: { allowShortLatin?: boolean }): boolean {
+  const cleaned = cleanAliasCandidate(raw);
+  if (!cleaned || cleaned.length > 36) return false;
+  if (/^\d{2,6}$/.test(cleaned)) return false;
+  if (/(?:1080p|2160p|4k|hdr|bdrip|web-?dl|第\s*\d+\s*[季集话]|season\s*\d+|完整版|未删减|粤语版|国语版)/i.test(cleaned)) {
+    return false;
+  }
+  const norm = normalizeText(cleaned);
+  if (!norm || GENERIC_SEARCH_ALIAS_BLOCKLIST.has(norm) || GENERIC_SEARCH_ALIAS_BLOCKLIST.has(cleaned.toLowerCase())) {
+    return false;
+  }
+  const cjkCount = (cleaned.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (cjkCount > 0) {
+    // Require at least 2 CJK chars (e.g. "死神", "龙珠", "魔戒", "三体", "沙丘", "海贼王")
+    return cjkCount >= 2;
+  }
+  // Reject non-Chinese non-Latin scripts (pure Japanese kana / Korean hangul / Cyrillic / Arabic) for Chinese PanSou search
+  if (isPureKanaOrHangul(cleaned)) return false;
+  const latinLetters = (cleaned.match(/[A-Za-z]/g) || []).length;
+  if (latinLetters === 0) return false;
+  const nonAscii = (cleaned.match(/[^\x00-\x7f]/g) || []).length;
+  if (nonAscii > 2 && latinLetters < 4) return false;
+  if (opts?.allowShortLatin) return latinLetters >= 4;
+  // For Latin aliases, require >= 2 significant words OR >= 6 letters to avoid noisy generic words
+  const words = cleaned.split(/[\s:：\-–—×·]+/).filter((w) => /[A-Za-z]{2,}/.test(w));
+  return words.length >= 2 || latinLetters >= 6;
+}
+
+/**
+ * Splits a comma/slash-delimited alias string into clean unique entries.
+ */
+export function splitAliasList(alias?: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(alias || '').split(/[,，/|｜;；]/)) {
+    const cleaned = part.trim();
+    const key = normalizeText(cleaned);
+    if (!cleaned || !key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+/**
+ * Extracts safe, high-signal Chinese & mainstream English aliases from built-in synonym groups
+ * and official TMDB `/alternative_titles`, filtering out foreign/noisy/redundant entries.
+ */
+export function extractSafeTmdbAliases(params: {
+  primaryTitle: string;
+  originalTitle?: string;
+  tmdbAltTitles?: string[];
+  existingAlias?: string;
+  maxAutoAliases?: number;
+}): string[] {
+  const primary = String(params.primaryTitle || '').trim();
+  const primaryFold = foldTradSimpForSearchDedup(primary);
+  const maxAuto = Math.max(1, Math.min(10, params.maxAutoAliases ?? 5));
+
+  const seenExact = new Set<string>();
+  const seenFold = new Set<string>();
+  if (primary) {
+    seenExact.add(normalizeText(primary));
+    seenFold.add(primaryFold);
+  }
+  for (const existing of splitAliasList(params.existingAlias)) {
+    seenExact.add(normalizeText(existing));
+    seenFold.add(foldTradSimpForSearchDedup(existing));
+  }
+
+  const cjkOut: string[] = [];
+  const latinOut: string[] = [];
+
+  const consider = (raw: string, allowLatin: boolean) => {
+    const cleaned = cleanAliasCandidate(raw);
+    if (!isSafeAliasCandidate(cleaned)) return;
+    const exactKey = normalizeText(cleaned);
+    const foldKey = foldTradSimpForSearchDedup(cleaned);
+    if (!exactKey || !foldKey || seenExact.has(exactKey) || seenFold.has(foldKey)) return;
+
+    if (isChineseAlias(cleaned)) {
+      if (cjkOut.length >= maxAuto) return;
+      seenExact.add(exactKey);
+      seenFold.add(foldKey);
+      cjkOut.push(cleaned);
+    } else if (allowLatin && latinOut.length < 1) {
+      seenExact.add(exactKey);
+      seenFold.add(foldKey);
+      latinOut.push(cleaned);
+    }
+  };
+
+  // 1. Canonical built-in synonyms (Simplified Chinese first, then others)
+  const builtins = getBuiltinTitleSynonyms(primary);
+  for (const b of builtins) {
+    if (isChineseAlias(b) && !hasTradChars(b)) consider(b, false);
+  }
+  for (const b of builtins) {
+    if (isChineseAlias(b)) consider(b, false);
+  }
+
+  // 2. Official TMDB alternative_titles (already sorted CN -> HK -> TW -> SG -> US/GB -> JP/KR)
+  const tmdbAlts = Array.isArray(params.tmdbAltTitles) ? params.tmdbAltTitles : [];
+  // Prefer Simplified Chinese concise titles first, then HK/TW Chinese aliases
+  const tmdbCjkSimp = tmdbAlts.filter((t) => isChineseAlias(t) && !hasTradChars(t) && cleanAliasCandidate(t).length <= 16);
+  const tmdbCjkOther = tmdbAlts.filter((t) => isChineseAlias(t) && cleanAliasCandidate(t).length <= 20);
+  for (const t of tmdbCjkSimp) consider(t, false);
+  for (const t of tmdbCjkOther) consider(t, false);
+
+  // 3. Clean English/Latin alias from built-ins, originalTitle, or TMDB alt titles (at most 1)
+  for (const b of builtins) {
+    if (!isChineseAlias(b)) consider(b, true);
+  }
+  if (params.originalTitle) {
+    consider(params.originalTitle, true);
+  }
+  for (const t of tmdbAlts) {
+    if (!isChineseAlias(t)) consider(t, true);
+  }
+
+  return [...cjkOut, ...latinOut].slice(0, maxAuto);
+}
+
+/**
+ * Merges user-entered aliases with newly discovered safe aliases without duplicating or erasing user entries.
+ */
+export function mergeAliasStrings(existingAlias: string | undefined, extraAliases: string[], maxTotal = 8): string {
+  const out: string[] = [];
+  const seenExact = new Set<string>();
+  for (const raw of [...splitAliasList(existingAlias), ...extraAliases]) {
+    const cleaned = raw.trim();
+    const k = normalizeText(cleaned);
+    if (!cleaned || !k || seenExact.has(k)) continue;
+    seenExact.add(k);
+    out.push(cleaned);
+    if (out.length >= maxTotal) break;
+  }
+  return out.join(', ');
+}
+
+/**
+ * Builds the deduplicated ordered list of PanSou search keywords for a title.
+ * Always keeps the canonical TMDB title first, and proactively adds high-signal Chinese alternate
+ * titles (user aliases, built-in canonical synonyms like 航海王 -> 海贼王, and TMDB alternative_titles)
+ * so PanSou discovery is never blind to uploader naming conventions while staying rate-limit friendly.
+ */
+export function buildPanSouSearchKeywords(params: {
+  primaryTitle: string;
+  alias?: string;
+  tmdbAltTitles?: string[];
+  region?: MediaRegion | string;
+  maxKeywords?: number;
+}): string[] {
+  const primary = String(params.primaryTitle || '').trim();
+  if (!primary) return [];
+  const maxKeywords = Math.max(1, Math.min(5, params.maxKeywords ?? 3));
+
+  const out: string[] = [primary];
+  const seenExact = new Set<string>([normalizeText(primary)]);
+  const seenFold = new Set<string>([foldTradSimpForSearchDedup(primary)]);
+
+  const tryPush = (raw: string, opts?: { allowShortLatin?: boolean }): boolean => {
+    if (out.length >= maxKeywords) return false;
+    const cleaned = cleanAliasCandidate(raw);
+    if (!isSafeAliasCandidate(cleaned, opts)) return false;
+    const exactKey = normalizeText(cleaned);
+    const foldKey = foldTradSimpForSearchDedup(cleaned);
+    if (!exactKey || !foldKey || seenExact.has(exactKey) || seenFold.has(foldKey)) return false;
+    seenExact.add(exactKey);
+    seenFold.add(foldKey);
+    out.push(cleaned);
+    return true;
+  };
+
+  // Strip decorative punctuation variant if primary has middle dots / brackets (e.g. "【我推的孩子】" -> "我推的孩子")
+  const primaryCleaned = cleanAliasCandidate(primary);
+  if (primaryCleaned && primaryCleaned !== primary && normalizeText(primaryCleaned) !== normalizeText(primary)) {
+    tryPush(primaryCleaned);
+  }
+
+  const userAliases = splitAliasList(params.alias);
+
+  // 1. User-configured Chinese aliases (highest priority after primary)
+  for (const a of userAliases) {
+    if (isChineseAlias(a)) tryPush(a);
+  }
+
+  // 2. Canonical built-in Simplified Chinese synonyms (e.g. 航海王 -> 海贼王, 境·界 -> 死神, 链锯人 -> 电锯人)
+  const builtins = getBuiltinTitleSynonyms(primary);
+  for (const b of builtins) {
+    if (isChineseAlias(b) && !hasTradChars(b)) tryPush(b);
+  }
+  for (const b of builtins) {
+    if (isChineseAlias(b)) tryPush(b);
+  }
+
+  // 3. Verified TMDB Chinese alternative titles (CN/HK/TW/SG, concise Simplified first)
+  const tmdbAlts = Array.isArray(params.tmdbAltTitles) ? params.tmdbAltTitles : [];
+  const tmdbCjkSimp = tmdbAlts.filter(
+    (t) => isChineseAlias(t) && !hasTradChars(t) && cleanAliasCandidate(t).length <= 16
+  );
+  const tmdbCjkOther = tmdbAlts.filter((t) => isChineseAlias(t) && cleanAliasCandidate(t).length <= 18);
+  for (const t of tmdbCjkSimp) tryPush(t);
+  for (const t of tmdbCjkOther) tryPush(t);
+
+  // 4. Clean English/Latin alias ONLY when helpful (avoid querying useless English titles for domestic Chinese shows)
+  const isDomesticChinese = params.region === '华语';
+  if (!isDomesticChinese && out.length < Math.min(2, maxKeywords)) {
+    for (const a of userAliases) {
+      if (!isChineseAlias(a) && tryPush(a, { allowShortLatin: false })) break;
+    }
+    if (out.length < Math.min(2, maxKeywords)) {
+      for (const b of builtins) {
+        if (!isChineseAlias(b) && tryPush(b, { allowShortLatin: false })) break;
+      }
+    }
+    if (out.length < Math.min(2, maxKeywords)) {
+      for (const t of tmdbAlts) {
+        if (!isChineseAlias(t) && tryPush(t, { allowShortLatin: false })) break;
+      }
+    }
+  }
+
+  return out;
 }
 
 /**

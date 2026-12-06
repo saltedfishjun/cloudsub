@@ -97,6 +97,7 @@ import {
   detectTmdbCrossFormatConflictReal,
   fetchEmbyItemPlayableSourcesReal,
   fetchEmbyLibraryReal,
+  fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
   get115QueueStats,
   get115RateLimitState,
@@ -124,15 +125,19 @@ import {
 } from './drivers.ts';
 import {
   buildCompanionTmdbQueries,
+  buildPanSouSearchKeywords,
   classifyMediaCategory,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
+  extractSafeTmdbAliases,
   inferSmartRegion,
   isGenericCompanionContainerFolder,
   isNoiseOrEpisodeRangeTitle,
+  mergeAliasStrings,
   normalizeText,
   parseWordsReplaceText,
   scoreCompanionTmdbCandidate,
+  splitAliasList,
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal, pruneRapid115Caches } from './rapid115.ts';
 import { embyProxyManager } from './embyProxy.ts';
@@ -416,6 +421,8 @@ export class CloudSubStore {
     { items: PanSouItem[]; checkedLinks: boolean; cachedAt: number }
   >();
   private tmdbStatusRefreshAt = new Map<number, number>();
+  private tmdbAliasRefreshAt = new Map<number, number>();
+  private manualAliasEditedSubIds = new Set<number>();
   private promotingVirtualKeys = new Set<string>();
   private standaloneServerIdCache = '';
   private standaloneCloudTitlesCache: CloudMediaTitle[] | null = null;
@@ -3299,7 +3306,16 @@ export class CloudSubStore {
       (this.isOngoingSeries(sub) &&
         statusRefreshEligible &&
         (Boolean(opts?.forceRefreshStatus) || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)));
-    if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus) return;
+    const lastAliasRefresh = this.tmdbAliasRefreshAt.get(sub.id) || 0;
+    const aliasRefreshCooldownMs = 12 * 60 * 60 * 1000;
+    const aliasManuallyEdited = this.manualAliasEditedSubIds.has(sub.id);
+    const hasChineseAliasAlready = splitAliasList(sub.alias).some((a) => /[\u4e00-\u9fff]/.test(a));
+    const needsAliases =
+      !aliasManuallyEdited &&
+      (!hasChineseAliasAlready || Date.now() - lastAliasRefresh > aliasRefreshCooldownMs) &&
+      (lastAliasRefresh === 0 || Date.now() - lastAliasRefresh > aliasRefreshCooldownMs);
+
+    if (!needsGenres && !needsRegion && !needsSeasonMap && !needsStatus && !needsAliases) return;
 
     // Bridge synthetic Douban/Bangumi ID to canonical TMDB ID when TMDB API Key is available
     if (this.secrets.tmdb_api_key.trim() && isSyntheticExternalId(sub.tmdb_id)) {
@@ -3323,7 +3339,15 @@ export class CloudSubStore {
       }
     }
 
-    if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && !isSyntheticExternalId(sub.tmdb_id) && sub.tmdb_id < 9000000) {
+    let detailOriginalTitle = '';
+    const needsDetailCall = needsGenres || needsRegion || needsSeasonMap || needsStatus;
+    if (
+      needsDetailCall &&
+      this.secrets.tmdb_api_key.trim() &&
+      sub.tmdb_id > 0 &&
+      !isSyntheticExternalId(sub.tmdb_id) &&
+      sub.tmdb_id < 9000000
+    ) {
       const detail = await fetchTmdbDetail({
         base: this.cfg.tmdb_base,
         apiKey: this.secrets.tmdb_api_key,
@@ -3332,6 +3356,7 @@ export class CloudSubStore {
       });
       if (detail.ok && detail.item) {
         this.tmdbStatusRefreshAt.set(sub.id, Date.now());
+        detailOriginalTitle = detail.item.original_title || '';
         if (detail.item.genres.length > 0 && needsGenres) {
           sub.genres = detail.item.genres;
         }
@@ -3367,6 +3392,35 @@ export class CloudSubStore {
       }
     }
 
+    // Automatically enrich safe Chinese & common aliases from built-in synonym groups + TMDB alternative_titles
+    if (needsAliases) {
+      this.tmdbAliasRefreshAt.set(sub.id, Date.now());
+      let tmdbAltTitles: string[] = [];
+      if (
+        this.secrets.tmdb_api_key.trim() &&
+        sub.tmdb_id > 0 &&
+        !isSyntheticExternalId(sub.tmdb_id) &&
+        sub.tmdb_id < 9000000
+      ) {
+        tmdbAltTitles = await fetchTmdbAlternativeTitles({
+          base: this.cfg.tmdb_base,
+          apiKey: this.secrets.tmdb_api_key,
+          mediaType: sub.media_type,
+          tmdbId: sub.tmdb_id,
+        });
+      }
+      const discoveredAliases = extractSafeTmdbAliases({
+        primaryTitle: sub.official || sub.title,
+        originalTitle: detailOriginalTitle,
+        tmdbAltTitles,
+        existingAlias: sub.alias,
+        maxAutoAliases: 5,
+      });
+      if (discoveredAliases.length > 0) {
+        sub.alias = mergeAliasStrings(sub.alias, discoveredAliases, 8);
+      }
+    }
+
     // Apply safe smart region fallback only when still '其他'
     sub.region = inferSmartRegion({
       region: sub.region,
@@ -3375,6 +3429,108 @@ export class CloudSubStore {
       overview: sub.overview,
     });
     this.persist();
+  }
+
+  markSubscriptionAliasManuallyEdited(subId: number): void {
+    this.manualAliasEditedSubIds.add(subId);
+    this.tmdbAliasRefreshAt.set(subId, Date.now());
+  }
+
+  /**
+   * Executes parallel PanSou queries across the primary TMDB title and high-signal Chinese/common aliases
+   * (e.g. "航海王" + "海贼王"), merging and deduplicating candidates by share URL.
+   */
+  async searchPanSouMultiKeywords(params: {
+    primaryTitle: string;
+    alias?: string;
+    tmdbId?: number;
+    mediaType?: 'movie' | 'tv';
+    region?: MediaRegion | string;
+    checkLinks?: boolean;
+    maxKeywords?: number;
+    tmdbAltTitles?: string[];
+  }): Promise<{
+    ok: boolean;
+    items: PanSouItem[];
+    error?: string;
+    keywords: string[];
+    hitKeywords: string[];
+    tmdbAltTitles: string[];
+  }> {
+    const primaryTitle = String(params.primaryTitle || '').trim();
+    if (!primaryTitle || !this.cfg.pansou_url.trim()) {
+      return { ok: false, items: [], error: '未配置 PanSou 搜索地址', keywords: [], hitKeywords: [], tmdbAltTitles: [] };
+    }
+
+    let tmdbAltTitles = Array.isArray(params.tmdbAltTitles) ? params.tmdbAltTitles : [];
+    const tmdbId = Number(params.tmdbId || 0);
+    if (
+      tmdbAltTitles.length === 0 &&
+      tmdbId > 0 &&
+      !isSyntheticExternalId(tmdbId) &&
+      tmdbId < 9000000 &&
+      this.secrets.tmdb_api_key.trim()
+    ) {
+      tmdbAltTitles = await fetchTmdbAlternativeTitles({
+        base: this.cfg.tmdb_base,
+        apiKey: this.secrets.tmdb_api_key,
+        mediaType: params.mediaType === 'movie' ? 'movie' : 'tv',
+        tmdbId,
+      });
+    }
+
+    const keywords = buildPanSouSearchKeywords({
+      primaryTitle,
+      alias: params.alias,
+      tmdbAltTitles,
+      region: params.region,
+      maxKeywords: params.maxKeywords ?? 3,
+    });
+    if (keywords.length === 0) {
+      return { ok: false, items: [], error: '搜索关键词为空', keywords: [], hitKeywords: [], tmdbAltTitles };
+    }
+
+    const results = await Promise.all(
+      keywords.map(async (kw) => {
+        const res = await searchPanSouReal({
+          pansouUrl: this.cfg.pansou_url,
+          kw,
+          checkLinks: params.checkLinks,
+        });
+        return { kw, res };
+      })
+    );
+
+    const byUrl = new Map<string, PanSouItem>();
+    const hitKeywords: string[] = [];
+    let anyOk = false;
+    let firstError = '';
+
+    for (const { kw, res } of results) {
+      if (!res.ok) {
+        if (!firstError && res.error) firstError = res.error;
+        continue;
+      }
+      anyOk = true;
+      if (res.items.length > 0) hitKeywords.push(kw);
+      for (const item of res.items) {
+        const existing = byUrl.get(item.url);
+        if (!existing) {
+          byUrl.set(item.url, item);
+        } else if (existing.valid !== 'ok' && item.valid === 'ok') {
+          byUrl.set(item.url, item);
+        }
+      }
+    }
+
+    return {
+      ok: anyOk,
+      items: Array.from(byUrl.values()),
+      error: anyOk ? undefined : firstError || 'PanSou 搜索失败',
+      keywords,
+      hitKeywords,
+      tmdbAltTitles,
+    };
   }
 
   /**
@@ -5424,6 +5580,27 @@ export class CloudSubStore {
         chosenNote = opts.existingShare.note || title;
       } else {
         const canAli = Boolean(this.secrets.ali_refresh_token.trim() && !this.cfg.ali_auth_circuit_open);
+        const matchedSubForAlias = this.subs.find(
+          (s) => (tmdbId > 0 && s.tmdb_id === tmdbId && s.media_type === mediaType) || (s.official || s.title) === title
+        );
+        const instantTmdbAltTitles =
+          tmdbId > 0 && !isSyntheticExternalId(tmdbId) && tmdbId < 9000000 && this.secrets.tmdb_api_key.trim()
+            ? await fetchTmdbAlternativeTitles({
+                base: this.cfg.tmdb_base,
+                apiKey: this.secrets.tmdb_api_key,
+                mediaType,
+                tmdbId,
+              })
+            : [];
+        const instantAlias = mergeAliasStrings(
+          matchedSubForAlias?.alias,
+          extractSafeTmdbAliases({
+            primaryTitle: title,
+            tmdbAltTitles: instantTmdbAltTitles,
+            existingAlias: matchedSubForAlias?.alias,
+          }),
+          8
+        );
 
         const scoreAndPick = async (rawItems: PanSouItem[], skipVerifiedOkCheck: boolean) => {
           const scored = rawItems
@@ -5436,6 +5613,7 @@ export class CloudSubStore {
             .map((it) => {
               const m = evaluateMatchAndNaming({
                 subTitle: title,
+                alias: instantAlias,
                 subYear: year,
                 tmdbId,
                 mediaType,
@@ -5532,7 +5710,7 @@ export class CloudSubStore {
           chosenResult = await scoreAndPick(cachedHit.items, cachedHit.checkedLinks);
         }
 
-        // Fall back to live PanSou search only when no prefetched/cached candidates yielded a usable share
+        // Fall back to live PanSou multi-alias search only when no prefetched/cached candidates yielded a usable share
         if (!chosenResult?.chosen) {
           if (!this.cfg.pansou_url.trim()) {
             await handleNoResource('未配置 PanSou 搜索地址');
@@ -5543,9 +5721,15 @@ export class CloudSubStore {
               stage_msg: `缓存候选中未命中可用片源，正在重新检索《${title}》网盘资源…`,
             });
           }
-          const psRes = await searchPanSouReal({
-            pansouUrl: this.cfg.pansou_url,
-            kw: title,
+          const psRes = await this.searchPanSouMultiKeywords({
+            primaryTitle: title,
+            alias: instantAlias,
+            tmdbId,
+            mediaType,
+            region,
+            checkLinks: false,
+            maxKeywords: 2,
+            tmdbAltTitles: instantTmdbAltTitles,
           });
           if (!psRes.ok || psRes.items.length === 0) {
             await handleNoResource(psRes.error || `PanSou 暂未搜到《${title}》的网盘资源`);
@@ -6299,44 +6483,64 @@ export class CloudSubStore {
       return { ok: true, msg };
     }
 
-    const ps = await searchPanSouReal({
-      pansouUrl: this.cfg.pansou_url,
-      kw: displayTitle,
+    // Enrich metadata & official TMDB alternative_titles BEFORE PanSou search so alternate uploader names (e.g. 航海王 <-> 海贼王) are queried on the very first poll
+    await this.enrichSubscriptionMetadata(sub);
+
+    const multiPs = await this.searchPanSouMultiKeywords({
+      primaryTitle: displayTitle,
+      alias: sub.alias,
+      tmdbId: sub.tmdb_id,
+      mediaType: sub.media_type,
+      region: sub.region,
       checkLinks: true,
+      maxKeywords: 3,
     });
-    if (!ps.ok) {
-      const msg = `《${displayTitle}》PanSou 搜索失败：${ps.error}`;
+    if (!multiPs.ok) {
+      const msg = `《${displayTitle}》PanSou 搜索失败：${multiPs.error}`;
       this.addLog('WARN', 'PanSou搜源', msg);
       this.persist();
       return { ok: false, msg };
     }
 
-    await this.enrichSubscriptionMetadata(sub);
-
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
     const seenUrls = new Set(this.found.map((f) => f.url));
 
-    // Merge primary PanSou results + Alias fallback search when primary yields 0 usable unseen items
-    const mergedItems: PanSouItem[] = [...ps.items];
-    let aliasUsed = '';
-    const primaryUsableCount = mergedItems.filter(
+    // Merge primary + Chinese/alias PanSou results (already deduplicated by URL)
+    const mergedItems: PanSouItem[] = [...multiPs.items];
+    const queriedKeywords: string[] = [...multiPs.keywords];
+    const effectiveAlias = mergeAliasStrings(
+      sub.alias,
+      extractSafeTmdbAliases({
+        primaryTitle: displayTitle,
+        tmdbAltTitles: multiPs.tmdbAltTitles,
+        existingAlias: sub.alias,
+        maxAutoAliases: 6,
+      }),
+      10
+    );
+
+    // Secondary English/Latin alias fallback ONLY if primary + Chinese alias queries returned very few usable unseen items
+    const usableUnseenCount = mergedItems.filter(
       (c) => c.valid !== 'dead' && !seenUrls.has(c.url)
     ).length;
-    if (primaryUsableCount === 0 && sub.alias.trim()) {
-      const firstAlias = sub.alias
-        .split(/[,，/|｜]/)
-        .map((a) => a.trim())
-        .find((a) => a.length >= 2 && a.toLowerCase() !== displayTitle.toLowerCase());
-      if (firstAlias) {
-        const aliasPs = await searchPanSouReal({
+    if (usableUnseenCount < 3 && sub.region !== '华语') {
+      const queriedNorms = new Set(queriedKeywords.map((k) => normalizeText(k)));
+      const englishFallback = splitAliasList(effectiveAlias).find(
+        (a) =>
+          !/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(a) &&
+          (a.match(/[A-Za-z]/g) || []).length >= 5 &&
+          !queriedNorms.has(normalizeText(a))
+      );
+      if (englishFallback) {
+        const engPs = await searchPanSouReal({
           pansouUrl: this.cfg.pansou_url,
-          kw: firstAlias,
+          kw: englishFallback,
           checkLinks: true,
         });
-        if (aliasPs.ok && aliasPs.items.length > 0) {
-          aliasUsed = firstAlias;
+        queriedKeywords.push(englishFallback);
+        if (engPs.ok && engPs.items.length > 0) {
           const existingUrlSet = new Set(mergedItems.map((m) => m.url));
-          for (const item of aliasPs.items) {
+          for (const item of engPs.items) {
             if (!existingUrlSet.has(item.url)) {
               existingUrlSet.add(item.url);
               mergedItems.push(item);
@@ -6352,7 +6556,7 @@ export class CloudSubStore {
       region: sub.region,
       categoryOverride: sub.category_override,
       title: displayTitle,
-      alias: sub.alias,
+      alias: effectiveAlias,
       overview: sub.overview,
     });
 
@@ -6373,11 +6577,18 @@ export class CloudSubStore {
       );
     }
 
-    // For anime subscriptions, also query "${displayTitle} 动漫" when general results may be flooded by a same-name live-action TV drama
-    if (subCls.category === '动漫' && !/动漫|动画|国漫|番剧/.test(displayTitle)) {
+    // For anime subscriptions, also query "<title> 动漫" when there is a same-name live-action drama conflict or sparse candidates
+    const preferredCjkKw =
+      queriedKeywords.find((k) => k !== displayTitle && /[\u4e00-\u9fff]/.test(k)) || displayTitle;
+    if (
+      subCls.category === '动漫' &&
+      !/动漫|动画|国漫|番剧/.test(preferredCjkKw) &&
+      (crossConflict.hasConflict || mergedItems.length < 15)
+    ) {
+      const animeSuffixKw = crossConflict.hasConflict ? `${displayTitle} 动漫` : `${preferredCjkKw} 动漫`;
       const animePs = await searchPanSouReal({
         pansouUrl: this.cfg.pansou_url,
-        kw: `${displayTitle} 动漫`,
+        kw: animeSuffixKw,
         checkLinks: true,
       });
       if (animePs.ok && animePs.items.length > 0) {
@@ -6446,7 +6657,7 @@ export class CloudSubStore {
       if (cand.valid === 'dead' || seenUrls.has(cand.url)) continue;
       const evalRes = evaluateMatchAndNaming({
         subTitle: displayTitle,
-        alias: sub.alias,
+        alias: effectiveAlias,
         subYear: sub.year,
         yearStrict: sub.year_strict,
         tmdbId: sub.tmdb_id,
@@ -6698,7 +6909,7 @@ export class CloudSubStore {
     }
 
     const extraNotes: string[] = [];
-    if (aliasUsed) extraNotes.push(`别名兜底「${aliasUsed}」`);
+    if (queriedKeywords.length > 1) extraNotes.push(`多译名搜源「${queriedKeywords.join(' / ')}」`);
     if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
     if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
     if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);

@@ -25,7 +25,6 @@ import {
   refreshAliTokenReal,
   resetAliRateLimitState,
   runWith115Priority,
-  searchPanSouReal,
   searchTmdb,
   triggerEmbyRefreshReal,
   uploadEmbyLibraryCoverReal,
@@ -344,10 +343,10 @@ async function startServer() {
       return;
     }
     if (store.cfg.pansou_url.trim()) {
-      const live = await searchPanSouReal({
-        pansouUrl: store.cfg.pansou_url,
-        kw,
+      const live = await store.searchPanSouMultiKeywords({
+        primaryTitle: kw,
         checkLinks: false,
+        maxKeywords: 2,
       });
       if (live.ok) {
         const items = live.items.map((x) => ({
@@ -358,7 +357,7 @@ async function startServer() {
           datetime: x.datetime,
           state: x.valid,
         }));
-        res.json({ items, source: 'pansou' });
+        res.json({ items, source: 'pansou', searched_keywords: live.keywords });
         return;
       }
     }
@@ -727,24 +726,44 @@ async function startServer() {
     const kw = String(req.query.kw || '').trim();
     const showAll = req.query.all === '1';
     const forceRefresh = req.query.refresh === '1';
+    const tmdbId = Number(req.query.tmdb_id || 0);
+    const mediaType: 'movie' | 'tv' = req.query.media_type === 'movie' ? 'movie' : 'tv';
+    const reqAlias = String(req.query.alias || '').trim();
+
+    const matchedSub = store.subs.find(
+      (s) =>
+        (tmdbId > 0 && s.tmdb_id === tmdbId && s.media_type === mediaType) ||
+        (kw && (s.official || s.title).trim().toLowerCase() === kw.toLowerCase())
+    );
+    const effectiveTmdbId = tmdbId > 0 ? tmdbId : matchedSub?.tmdb_id || 0;
+    const effectiveMediaType = tmdbId > 0 ? mediaType : matchedSub?.media_type || mediaType;
+    const effectiveAlias = [reqAlias, matchedSub?.alias || ''].filter(Boolean).join(', ');
+    const cacheKey = `${kw}|${effectiveTmdbId}|${effectiveAlias}`;
 
     let items = store.getPanSouCandidates(kw);
     let source = 'demo';
+    let searchedKeywords: string[] = kw ? [kw] : [];
 
     if (store.cfg.pansou_url.trim() && kw) {
-      const cached = !forceRefresh ? store.getPanSouSearchCache(kw, 5 * 60 * 1000) : null;
+      const cached = !forceRefresh ? store.getPanSouSearchCache(cacheKey, 5 * 60 * 1000) : null;
       if (cached && cached.checkedLinks) {
         items = cached.items;
         source = 'pansou';
       } else {
-        const live = await searchPanSouReal({
-          pansouUrl: store.cfg.pansou_url,
-          kw,
+        const live = await store.searchPanSouMultiKeywords({
+          primaryTitle: kw,
+          alias: effectiveAlias,
+          tmdbId: effectiveTmdbId,
+          mediaType: effectiveMediaType,
+          region: matchedSub?.region,
           checkLinks: true,
+          maxKeywords: 3,
         });
         if (live.ok) {
           items = live.items;
           source = 'pansou';
+          searchedKeywords = live.keywords;
+          store.setPanSouSearchCache(cacheKey, live.items, true);
           store.setPanSouSearchCache(kw, live.items, true);
         } else {
           store.addLog('WARN', 'PanSou搜源', `实时搜源「${kw}」失败：${live.error}`);
@@ -759,7 +778,7 @@ async function startServer() {
         .filter(Boolean);
       items = items.filter((x) => !noise.some((w) => x.note.toLowerCase().includes(w)));
     }
-    res.json({ items, source });
+    res.json({ items, source, searched_keywords: searchedKeywords });
   });
 
   app.post('/api/subscriptions', async (req, res) => {
@@ -822,7 +841,13 @@ async function startServer() {
       sub.title = req.body.title.trim();
       sub.official = req.body.title.trim();
     }
-    if (typeof req.body.alias === 'string') sub.alias = req.body.alias.trim();
+    if (typeof req.body.alias === 'string') {
+      const nextAlias = req.body.alias.trim();
+      if (nextAlias !== (sub.alias || '').trim()) {
+        store.markSubscriptionAliasManuallyEdited(sub.id);
+      }
+      sub.alias = nextAlias;
+    }
     if (typeof req.body.include_words === 'string') sub.include_words = req.body.include_words.trim();
     if (typeof req.body.exclude_words === 'string') sub.exclude_words = req.body.exclude_words.trim();
     if (typeof req.body.year === 'string') sub.year = req.body.year.trim();

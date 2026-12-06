@@ -589,13 +589,26 @@ export async function fetchTmdbAlternativeTitles(params: {
       : Array.isArray(json.titles)
         ? json.titles
         : [];
+    const regionPriority = (iso?: string): number => {
+      const code = String(iso || '').toUpperCase();
+      if (code === 'CN') return 0;
+      if (code === 'HK') return 1;
+      if (code === 'TW') return 2;
+      if (code === 'SG') return 3;
+      if (code === 'US' || code === 'GB') return 4;
+      if (code === 'JP' || code === 'KR') return 5;
+      return 6;
+    };
+    const sortedRaw = [...rawList].sort(
+      (a, b) => regionPriority(a?.iso_3166_1) - regionPriority(b?.iso_3166_1)
+    );
     const titles = Array.from(
       new Set(
-        rawList
+        sortedRaw
           .map((x) => String(x?.title || '').trim())
           .filter((t) => t.length >= 2)
       )
-    ).slice(0, 40);
+    ).slice(0, 48);
     tmdbAltTitlesCache.set(cacheKey, { expiresAt: now + TMDB_ALT_TITLES_TTL_MS, titles });
     if (tmdbAltTitlesCache.size > 500) {
       const oldest = tmdbAltTitlesCache.keys().next().value;
