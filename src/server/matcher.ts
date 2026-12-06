@@ -193,7 +193,7 @@ const RELEASE_TAG_PATTERNS: Record<string, RegExp> = {
 };
 
 const QUAL_STRIP_RE =
-  /(8k|4320p?|4k|2160p?|1440p?|2k|1080p?|720p?|480p|uhd|remux|blu-?ray|bluray|bdmv|bd(?:25|50|66|100)|bdrip|web-?dl|web-?rip|webrip|hdtv|hevc|h\.?265|x265|avc|h\.?264|x264|av1|10bit|12bit|dolby\s?vision|dovi|杜比视界|杜比全景声|hdr10\+|hdr10|hdrvivid|hdr|imax|60fps|60帧|dts[\s._-]?hd(?:[\s._-]?ma)?|dts[.:]?x|truehd|atmos|ddp|dd\+|flac|aac|特效字幕|简繁|简中|繁中|中英|双语|中字|国语|粤语|内嵌|内封|官种|高码率|蓝光|高清|更新至?\d+集?|全\d+集|完结|合集版?|已刮削|年番\d*)/gi;
+  /(8k|4320p?|4k|2160p?|1440p?|2k|(?:hd)?1080p?|(?:hd)?720p?|480p|uhd|remux|blu-?ray|bluray|bdmv|bd(?:25|50|66|100)|bdrip|web-?dl|web-?rip|webrip|hdtv|hevc|h\.?265|x265|avc|h\.?264|x264|av1|10bit|12bit|dolby\s?vision|dovi|杜比视界|杜比全景声|hdr10\+|hdr10|hdrvivid|hdr|imax|60fps|60帧|dts[\s._-]?hd(?:[\s._-]?ma)?|dts[.:]?x|truehd|atmos|ddp|dd\+|flac|aac|特效字幕|简[\s/、·]*繁(?:[\s/、·]*(?:中字幕|中字|字幕|中))?|简中(?:字幕|字)?|繁中(?:字幕|字)?|简繁|简中|繁中|中英|双语(?:字幕)?|中文(?:字幕)?|中字|国语|粤语|(?:内嵌|内封|外挂)(?:字幕)?|官种|高码率|蓝光原盘|蓝光|原盘|高清|更新至?\d+集?|全\d+集|完结|合集版?|已刮削|年番\d*)/gi;
 
 // Strict special markers (TV/Anime ONLY; ASCII tokens MUST be boundary-delimited so words like
 // Spider/Space/Speed/Despicable/Download/Road/Nova NEVER falsely trigger Season 00!)
@@ -307,13 +307,13 @@ const DISCOVERY_BRACKET_NOISE_RE =
   /[\[【][^\]】]*(?:字幕组?|压制|GB|MB|TB|4K|2160|1080|720|HDR|DV|DoVi|Atmos|DDP|高码|国语|双语|中字|简繁|特效|未删减|蓝光|原盘|全集|合集|更新至|完结)[^\]】]*[\]】]/gi;
 
 const DISCOVERY_EXTRA_NOISE_RE =
-  /\b(?:DV|DoVi|P[578]|Profile\s*\d|HDR10\+?|HDR|HLG|DDP|DD\+|AAC|AC3|DTS(?:-?HD)?|TrueHD|Atmos|FLAC|MA|5\.1|7\.1|2\.0|10bit|8bit|HEVC|H\.?265|H\.?264|AVC|x265|x264|WEB-?DL|WEBRip|BluRay|BDRip|REMUX|HQ|NF|AMZN|DSNP|MAX|ATVP|HMAX|60fps|120fps)\b/gi;
+  /(?<![A-Za-z0-9])(?:DV|DoVi|P[578]|Profile\s*\d|HDR10\+?|HDR|HLG|DDP|DD\+|AAC|ACC|AC3|DTS(?:-?HD)?|TrueHD|Atmos|FLAC|MA|5\.1|7\.1|2\.0|10bit|8bit|HEVC|H\.?265|H\.?264|AVC|x265|x264|WEB-?DL|WEBRip|BluRay|BDRip|REMUX|HQ|NF|AMZN|DSNP|MAX|ATVP|HMAX|60fps|120fps|JAP|JPN|CHS|CHT|BIG5|CHI|ZHO|ENG|KOR|SUB|RAW)(?![A-Za-z0-9])/gi;
 
 const EPISODE_RANGE_ONLY_RE =
-  /^(?:第\s*)?(?:EP?|S\d{1,2}E)?\s*\d{1,4}\s*[-~～_至到]\s*(?:EP?|S\d{1,2}E)?\s*\d{1,4}\s*[集话期部卷季]?$/i;
+  /^(?:第\s*)?(?:EP?|S\d{1,2}E)?\s*\d{1,4}\s*[-~～_至到]\s*(?:(?:EP?|S\d{1,2}E)?\s*\d{1,4}|最新|至今|完结|更新中?)\s*[集话期部卷季]?$/i;
 
 const PURE_NOISE_OR_RANGE_RE =
-  /^(?:\d{1,4}|\d{1,4}\s*[-~～_至到\s]\s*\d{1,4}\s*[集话期部卷季]?|(?:EP?|第)\s*\d{1,4}(?:\s*[-~～_至到]\s*(?:EP?)?\d{1,4})?\s*[集话]?|S\d{1,2}(?:\s*[-~～至到]\s*S?\d{1,2})?|(?:part|disc|cd|vol|volume)\s*\d{1,3}|更新至?\s*\d{1,4}\s*[集话]?|全\s*\d{1,4}\s*[集话]?)$/i;
+  /^(?:\d{1,4}|\d{1,4}\s*[-~～_至到\s]\s*(?:\d{1,4}|最新|至今|完结|更新中?)\s*[集话期部卷季]?|(?:EP?|第)\s*\d{1,4}(?:\s*[-~～_至到]\s*(?:(?:EP?)?\d{1,4}|最新|至今|完结))?\s*[集话]?|S\d{1,2}(?:\s*[-~～至到]\s*S?\d{1,2})?|(?:part|disc|cd|vol|volume)\s*\d{1,3}|更新至?\s*\d{1,4}\s*[集话]?|全\s*\d{1,4}\s*[集话]?)$/i;
 
 const AD_PROMO_BRACKET_RE =
   /[【\[（(][^】\]）)]*(?:神秘的哥哥|玩偶哥|点击头像|订阅优质|优质资源|防失联|防走丢|防和谐|公众号|微信号?|扫码|加群|进群|免费领|电报群?|资源群|夸克群|阿里群|115群|q{1,2}\s*频道|tg\s*频道|telegram|频道号?|防迷路)[^】\]）)]*[】\]）)]/gi;
@@ -357,7 +357,7 @@ export function stripAdPromoSegments(raw: string): string {
 }
 
 const SEASON_ONLY_FOLDER_RE =
-  /^(?:season\s*\d{1,2}|s\d{1,2}(?:\s*[-~～至到]\s*s?\d{1,2})?|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集)(?:\s*[+＋&＆/、和与及]\s*(?:season\s*\d{1,2}|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集))*$/i;
+  /^(?:season\s*\d{1,2}|s\d{1,2}(?:\s*[-~～至到]\s*s?\d{1,2})?|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|总集篇|特别编辑版|重制版|人物志|角色志|番外篇?|终章|中章|正片|全集|合集)(?:\s*[+＋&＆/、和与及]\s*(?:season\s*\d{1,2}|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|总集篇|特别编辑版|重制版|人物志|角色志|番外篇?|终章|中章|正片|全集|合集))*$/i;
 
 const MAIN_SERIES_BONUS_NOTE_RE =
   /[（(【\[]?\s*(?:含|附带?|带|外加|\+)\s*[^）)】\]]*(?:终章|中章|特别篇|番外篇?|SP\d*|OVA\d*|OAD\d*|前篇|后篇|总集篇)[^）)】\]]*[）)】\]]?/gi;
@@ -400,8 +400,21 @@ export function cleanTitleForDiscovery(
   const sanitizedRaw = String(rawFolderName || '').replace(INVISIBLE_BIDI_RE, '');
   const adCleaned = isAdPollutedFileName(sanitizedRaw) ? stripAdPromoSegments(sanitizedRaw) : sanitizedRaw;
   const replaced = applyWordsReplace(adCleaned || sanitizedRaw, customRules);
-  const cleaned = replaced
-    .replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i, '')
+  const noExt = replaced.replace(/\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i, '');
+  // Trim trailing scene/fansub metadata tail starting at resolution when followed by codec/source/audio/sub tags
+  // (e.g. "ONE PIECE 剧场版13：黄金城（2016）.HD1080P.X264.AAC.Japanese.CHS.Adans" -> "ONE PIECE 剧场版13：黄金城（2016）")
+  const techTailMatch = noExt.match(
+    /^(.{2,}?)[\s._\-]+(?:hd)?(?:4320p|2160p|1080p|720p|4k|uhd)[\s._\-]+(.*)$/i
+  );
+  const withoutTechTail =
+    techTailMatch &&
+    (/[\u4e00-\u9fff]{2,}|[a-z]{4,}/i.test(techTailMatch[1])) &&
+    /(?:x26[45]|h\.?26[45]|hevc|avc|aac|dts|bluray|blu-?ray|bdrip|web-?dl|remux|chs|cht|japanese|10bit|ddp)/i.test(
+      techTailMatch[2]
+    )
+      ? techTailMatch[1]
+      : noExt;
+  const cleaned = withoutTechTail
     .replace(DISCOVERY_BRACKET_NOISE_RE, ' ')
     .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
     .replace(/\b\d+(?:\.\d+)?\s*(?:GB|MB|TB)\b/gi, ' ')
@@ -412,6 +425,7 @@ export function cleanTitleForDiscovery(
     .replace(/\b(?:5\.1|7\.1|2\.0)\b/g, ' ')
     .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
     .replace(/[._\[\]【】()（）]+/g, ' ')
+    .replace(/[\-—–]+$/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned || stripResidualEmojis(restoreCensoredEmojis(adCleaned || sanitizedRaw)).trim() || sanitizedRaw.trim();
@@ -1406,7 +1420,7 @@ export function evaluateCandidatePriorityAndDedup(params: {
 // ============================================================================
 
 const STRUCTURAL_FOLDER_RE =
-  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|番外篇?|终章|中章|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|影视合集|国漫|动漫|动画|剧集|电视剧|纪录片|资源|视频|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?)$/i;
+  /^(?:season\s*\d+|s\d{1,2}|第?\s*[0-9一二三四五六七八九十]+\s*[季部篇期卷]|年番\s*\d*|sp\d*|ova\d*|oad\d*|specials?|extras?|特别篇|总集篇|特别编辑版|重制版|人物志|角色志|番外篇?|终章|中章|正片|全集|合集|国漫合集|动漫合集|动画合集|剧集合集|影视合集|国漫|动漫|动画|剧集|电视剧|纪录片|资源|视频|花絮|特典|4k|2160p|1080p|720p|hdr|dv|杜比视界?|国语|双语|中字|字幕|内嵌字幕?|内封字幕?|外挂字幕?|蓝光原盘|原盘|bd|remux|web-?dl|高码率|60fps|60帧|\d{1,4}\s*[-~至到]\s*(?:\d{1,4}|最新|至今|完结|更新中?)\s*[集话]?|更新至?\d+[集话]?|全\d+[集话]?)$/i;
 
 // Note: 特别篇/终章/番外 belong to the subscribed main series (routed to Season 00/Season XX), NOT separate franchise movies!
 const COMPANION_KEYWORD_RE = /(剧场版|电影版|大电影|前传|外传|衍生|movie)/i;
@@ -1418,26 +1432,27 @@ const GENERIC_COMPANION_CONTAINER_TOKEN_RE =
   /(?:电影版|大电影|剧场版|动画电影|电影|影片|正片|全集|全部|合集|最新|历年|经典|系列|外传|前传|番外篇?|特别篇|衍生|总集篇|短片|附加|特典|movies?|films?|theatrical|spinoffs?|specials?|ova\d*|oad\d*|extras?|bonus|collection|complete|all|new|latest|含|附|带|及|与|和|全|部|集|话)/gi;
 
 const BONUS_EXTRA_CLIP_RE =
-  /(?:片头曲|片尾曲|主题曲|插曲|预告片?|先导预告|花絮|彩蛋|(?<![a-z])(?:pv|cm)\s*\d*(?![a-z])|(?<![a-z])(?:nc)?(?:op|ed)\s*\d*(?![a-z]))/i;
+  /(?:片头曲|片尾曲|主题曲|插曲|预告片?|先导预告|先导片|宣传祭|宣传片|试看|抢先看|特报|番宣|花絮|彩蛋|(?<![a-z])(?:pv|cm)\s*\d*(?![a-z])|(?<![a-z])(?:nc)?(?:op|ed)\s*\d*(?![a-z]))/i;
 
 const EPISODIC_FILE_RE =
   /(?:S\d{1,2}E\d{1,4}|第\s*\d{1,4}\s*[集话期]|(?:^|[\s._\-\[\(])E[Pp]?\d{1,4}(?:$|[\s._\-\]\)]))/i;
 
 const IN_SERIES_SEASON_OR_SPECIAL_RE =
-  /(?:\bSeason\s*\d{1,2}\b|\bS\d{1,2}\b|第\s*[0-9一二三四五六七八九十]+\s*[季部卷]|年番\s*\d*|特别篇|终章|中章|番外篇?|\bSP\d*\b|\bOVA\d*\b|\bOAD\d*\b)/i;
+  /(?:\bSeason\s*\d{1,2}\b|\bS\d{1,2}\b|第\s*[0-9一二三四五六七八九十]+\s*[季部卷]|年番\s*\d*|特别篇|总集篇|特别编辑版|重制版|人物志|角色志|终章|中章|番外篇?|\bSP\d*\b|\bOVA\d*\b|\bOAD\d*\b)/i;
 
 /**
  * Detects generic companion/movie container folders that hold multiple movies or theatrical releases
  * without naming a specific title themselves (e.g. "！电影+最新2023大电影", "电影+2023最新大电影",
- * "历年剧场版合集 (2010-2023)", "剧场版", "大电影 4K", "电影合集").
- * Such containers must NEVER enter 待确认 as a folder name; their inner files or subfolders must be
- * unpacked and matched individually.
+ * "历年剧场版合集 (2010-2023)", "剧场版", "ONE PIECE 剧场版-内嵌字幕", "海贼王剧场版全集").
+ * When `franchiseHints` is supplied (known parent show title/aliases), a container folder of the form
+ * "<FranchiseName> + 剧场版/大电影/电影 + [quality/subtitle/collection noise]" is ALSO recognized as a
+ * generic movie container (so its inner movies are unpacked individually rather than entering 待确认 as a folder).
  */
-export function isGenericCompanionContainerFolder(raw: string): boolean {
+export function isGenericCompanionContainerFolder(raw: string, franchiseHints?: string[]): boolean {
   const noBidi = String(raw || '').replace(INVISIBLE_BIDI_RE, '');
   if (!noBidi.trim()) return false;
   const adStripped = isAdPollutedFileName(noBidi) ? stripAdPromoSegments(noBidi) : noBidi;
-  const pre = stripResidualEmojis(restoreCensoredEmojis(adStripped || noBidi))
+  let pre = stripResidualEmojis(restoreCensoredEmojis(adStripped || noBidi))
     .replace(DISCOVERY_BRACKET_NOISE_RE, ' ')
     .replace(MAIN_SERIES_BONUS_NOTE_RE, ' ')
     .replace(/[【】\[\]()（）]/g, ' ')
@@ -1448,12 +1463,34 @@ export function isGenericCompanionContainerFolder(raw: string): boolean {
     .trim();
   if (!pre || !GENERIC_COMPANION_CONTAINER_KW_RE.test(pre)) return false;
 
-  const residual = pre
-    .replace(GENERIC_COMPANION_CONTAINER_TOKEN_RE, ' ')
-    .replace(/\d{1,4}\s*[-~～至到]\s*\d{1,4}/g, ' ')
-    .replace(/[\d\s!！?？~～·•#*_—\-+＋&＆/\\、,，.。:：;；"'`<>|]+/g, '')
-    .trim();
-  return residual.length === 0;
+  const stripToResidual = (text: string): string =>
+    text
+      .replace(GENERIC_COMPANION_CONTAINER_TOKEN_RE, ' ')
+      .replace(/\d{1,4}\s*[-~～至到]\s*(?:\d{1,4}|最新|至今|完结)/g, ' ')
+      .replace(/[\d\s!！?？~～·•#*_—\-+＋&＆/\\、,，.。:：;；"'`<>|]+/g, '')
+      .trim();
+
+  if (stripToResidual(pre).length === 0) return true;
+
+  // Also detect "<FranchiseName> 剧场版/大电影 [合集/内嵌字幕]" containers (no individual movie subtitle)
+  if (franchiseHints && franchiseHints.length > 0) {
+    let withoutFranchise = pre;
+    const sortedHints = [...franchiseHints]
+      .map((h) =>
+        stripResidualEmojis(restoreCensoredEmojis(String(h || '')))
+          .replace(/^[A-Za-z](?=[\u4e00-\u9fff])/, '')
+          .trim()
+      )
+      .filter((h) => h.length >= 2)
+      .sort((a, b) => b.length - a.length);
+    for (const h of sortedHints) {
+      const esc = h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      withoutFranchise = withoutFranchise.replace(new RegExp(esc, 'gi'), ' ');
+    }
+    if (stripToResidual(withoutFranchise).length === 0) return true;
+  }
+
+  return false;
 }
 
 export function isStructuralFolderName(raw: string): boolean {
@@ -1827,8 +1864,23 @@ export function hasShareEntryFormatOrYearConflict(
     if (hasLiveAction && !hasAnime) return true;
     const subY = parseInt(sub.year || '', 10);
     const entY = entYearStr ? parseInt(entYearStr, 10) : NaN;
-    if (Number.isFinite(subY) && Number.isFinite(entY) && !hasAnime && !hasMultiSeason) {
-      if (entY < subY || entY - subY >= 2) return true;
+    const isInSeriesSpecialOrSeason =
+      SPECIAL_STRONG_RE.test(text) || IN_SERIES_SEASON_OR_SPECIAL_RE.test(text);
+    // Long-running anime TV series (e.g. One Piece 1999-2026, Detective Conan 1996-2026) legitimately
+    // have later-year seasons & specials (and pilot specials 1 year prior). Never reject specials or
+    // ongoing TV anime episodes purely by year gap unless there is a known cross-format counterpart!
+    if (
+      Number.isFinite(subY) &&
+      Number.isFinite(entY) &&
+      !hasAnime &&
+      !hasMultiSeason &&
+      !isInSeriesSpecialOrSeason
+    ) {
+      if (sub.mediaType === 'tv') {
+        if (entY < subY - 1) return true;
+      } else if (entY < subY || entY - subY >= 2) {
+        return true;
+      }
     }
   } else if (sub.category === '剧集' || sub.category === '电影') {
     if (isAnimatedMovie) {
@@ -1838,7 +1890,9 @@ export function hasShareEntryFormatOrYearConflict(
     }
     const subY = parseInt(sub.year || '', 10);
     const entY = entYearStr ? parseInt(entYearStr, 10) : NaN;
-    if (Number.isFinite(subY) && Number.isFinite(entY) && !hasMultiSeason) {
+    const isTvSpecial =
+      sub.mediaType === 'tv' && (SPECIAL_STRONG_RE.test(text) || IN_SERIES_SEASON_OR_SPECIAL_RE.test(text));
+    if (Number.isFinite(subY) && Number.isFinite(entY) && !hasMultiSeason && !isTvSpecial) {
       if (Math.abs(entY - subY) >= 2) return true;
     }
   }
@@ -1957,6 +2011,7 @@ export function analyzeShareVideoOwnership(params: {
     containerFolder: string;
     inCompanionContainer: boolean;
     isFromFlatContainer: boolean;
+    isMainSeriesPack: boolean;
     explicitYear: string;
     cleanedTitle: string;
     entries: ShareVideoOwnershipInput[];
@@ -1971,6 +2026,13 @@ export function analyzeShareVideoOwnership(params: {
 
   const buckets = new Map<string, FolderBucket>();
   const otherSubs = allSubs.filter((s) => s.id !== targetSub.id);
+  const franchiseHintsBase = [
+    targetSub.title,
+    ...String(targetSub.alias || '')
+      .split(/[,，/|｜;；]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ];
 
   const shareNoteSim = shareNote.trim()
     ? computeTitleSimilarityFast(shareNote, targetSub.title, targetSub.alias || '', customReplaceRules)
@@ -1982,8 +2044,13 @@ export function analyzeShareVideoOwnership(params: {
 
   for (const ent of entries) {
     const nonStruct = ent.relFolders.filter((seg) => !isStructuralFolderName(seg));
+    const localFranchiseHints = [
+      ...franchiseHintsBase,
+      ...nonStruct.slice(0, -1),
+    ];
+    const isContainerSeg = (seg: string) => isGenericCompanionContainerFolder(seg, localFranchiseHints);
     const lastNonStruct = nonStruct[nonStruct.length - 1] || '';
-    const isFlatGenericContainer = Boolean(lastNonStruct && isGenericCompanionContainerFolder(lastNonStruct));
+    const isFlatGenericContainer = Boolean(lastNonStruct && isContainerSeg(lastNonStruct));
 
     let rawFolder = '';
     let parentShowFolder = '';
@@ -1994,37 +2061,38 @@ export function analyzeShareVideoOwnership(params: {
     let key = '__root__';
 
     if (isFlatGenericContainer) {
-      // Unpack flat video files inside generic movie/theatrical containers (e.g. "！电影+最新2023大电影")
-      // so individual movies are matched/discovered instead of enqueueing the generic container folder!
+      // Unpack flat video files inside generic movie/theatrical containers (e.g. "！电影+最新2023大电影",
+      // "剧场版", "ONE PIECE 剧场版-内嵌字幕") so individual movies are matched/discovered instead of
+      // enqueueing the generic container folder!
       if (BONUS_EXTRA_CLIP_RE.test(ent.fileName)) {
         decisions.set(ent.id, {
           action: 'exclude_unrelated',
           rawFolderName: ent.fileName,
           cleanedTitle: cleanTitleForDiscovery(ent.fileName, customReplaceRules),
           excludeReason: 'format_year_conflict',
-          excludeDetail: `跳过影片目录中的 OP/ED/花絮/预告片段（${ent.fileName}）`,
+          excludeDetail: `跳过影片目录中的 OP/ED/花絮/预告/试看片段（${ent.fileName}）`,
         });
         continue;
       }
-      const precedingTitles = nonStruct
-        .slice(0, -1)
-        .filter((seg) => !isGenericCompanionContainerFolder(seg));
+      const precedingTitles = nonStruct.slice(0, -1).filter((seg) => !isContainerSeg(seg));
       parentShowFolder = precedingTitles[precedingTitles.length - 1] || '';
-      containerFolder = lastNonStruct;
+      const firstContainer = nonStruct.find((seg) => isContainerSeg(seg)) || lastNonStruct;
+      containerFolder = firstContainer;
       inCompanionContainer = true;
       isFromFlatContainer = true;
       const fileCleaned = cleanTitleForDiscovery(ent.fileName, customReplaceRules);
       const fileNorm = normalizeText(fileCleaned);
       rawFolder = fileCleaned || ent.fileName;
       entryExplicitYear = extractExplicitYearFromText(ent.fileName);
-      key = `${nonStruct.join('/')}///__file__::${fileNorm || ent.id}`;
+      // Merge identical movie titles across nested generic containers (e.g. "剧场版/" and "剧场版/ONE PIECE 剧场版-内嵌字幕/")
+      key = `${parentShowFolder}///__companion_file__::${fileNorm || ent.id}`;
     } else {
-      const genericIdx = nonStruct.findIndex((seg) => isGenericCompanionContainerFolder(seg));
+      const genericIdx = nonStruct.findIndex((seg) => isContainerSeg(seg));
       if (genericIdx >= 0) {
         containerFolder = nonStruct[genericIdx];
         inCompanionContainer = true;
       }
-      const titleFolders = nonStruct.filter((seg) => !isGenericCompanionContainerFolder(seg));
+      const titleFolders = nonStruct.filter((seg) => !isContainerSeg(seg));
       rawFolder = titleFolders[titleFolders.length - 1] || '';
       parentShowFolder = titleFolders.length >= 2 ? titleFolders[titleFolders.length - 2] : '';
       key = rawFolder
@@ -2059,8 +2127,8 @@ export function analyzeShareVideoOwnership(params: {
       const normCleaned = normalizeText(cleanedTitle);
       const isNoiseFolder = isNoiseOrEpisodeRangeTitle(rawFolder) || isNoiseOrEpisodeRangeTitle(cleanedTitle);
       const hasCompanionKw = COMPANION_KEYWORD_RE.test(rawFolder) || COMPANION_KEYWORD_RE.test(cleanedTitle);
-      // Main-series season/special pack (e.g. "灵笼S1（含终章+特别篇）", "一拳超人 Season 02 4K", "灵笼 终章+特别篇")
-      // belongs directly to the subscribed show itself, NOT a separate companion/spinoff!
+      // Main-series season/special pack (e.g. "灵笼S1（含终章+特别篇）", "一拳超人 Season 02 4K",
+      // "鱼人岛篇特别编辑版", "灵笼 终章+特别篇") belongs directly to the subscribed show itself!
       const isMainSeriesSeasonOrSpecialPack =
         !inCompanionContainer &&
         !hasCompanionKw &&
@@ -2071,7 +2139,7 @@ export function analyzeShareVideoOwnership(params: {
 
       const strippedTargetFromCleaned = normTarget ? normCleaned.replace(normTarget, '') : normCleaned;
       const strippedMainSeriesNotes = strippedTargetFromCleaned
-        .replace(/(剧场版|电影版|大电影|前传|外传|衍生|特别篇|终章|中章|番外篇?|正片|全集|合集|含|movie|ova\d*|oad\d*|sp\d*|season\d+|s\d{1,2}|第?[0-9一二三四五六七八九十]+[季部卷])/gi, '')
+        .replace(/(剧场版|电影版|大电影|前传|外传|衍生|特别篇|总集篇|特别编辑版|重制版|人物志|终章|中章|番外篇?|正片|全集|合集|含|movie|ova\d*|oad\d*|sp\d*|season\d+|s\d{1,2}|第?[0-9一二三四五六七八九十]+[季部卷])/gi, '')
         .trim();
       const hasDistinctSpinoffSubtitle = strippedMainSeriesNotes.length >= 2;
 
@@ -2106,7 +2174,7 @@ export function analyzeShareVideoOwnership(params: {
         normCleaned.length >= 2 &&
         !IN_SERIES_SEASON_OR_SPECIAL_RE.test(rawFolder) &&
         !isStructuralFolderName(rawFolder) &&
-        !isGenericCompanionContainerFolder(rawFolder);
+        !isContainerSeg(rawFolder);
 
       const isContainerCompanionCandidate =
         inCompanionContainer &&
@@ -2130,6 +2198,7 @@ export function analyzeShareVideoOwnership(params: {
         containerFolder,
         inCompanionContainer,
         isFromFlatContainer,
+        isMainSeriesPack: isMainSeriesSeasonOrSpecialPack,
         explicitYear: entryExplicitYear,
         cleanedTitle,
         entries: [],
@@ -2443,7 +2512,8 @@ export function analyzeShareVideoOwnership(params: {
     }
 
     // 4. Multi-show share bundle where target show IS present, and this bucket does NOT match target
-    if (isMultiShowBundle && hasTargetBucket && bucket.targetSim < 0.52) {
+    // Never exclude main-series season/arc/special-edition packs (e.g. "鱼人岛篇特别编辑版") inside target show!
+    if (isMultiShowBundle && hasTargetBucket && !bucket.isMainSeriesPack && bucket.targetSim < 0.52) {
       const isNoise =
         isNoiseOrEpisodeRangeTitle(bucket.rawFolder) || isNoiseOrEpisodeRangeTitle(bucket.cleanedTitle);
       const normT = normalizeText(targetSub.title);
@@ -2603,5 +2673,351 @@ export function analyzeShareVideoOwnership(params: {
     discoveredGroups,
   };
 }
+
+const COMPANION_INSTALLMENT_RE =
+  /(?:剧场版|電影版|电影版|大电影|大電影|the\s*movie|movie|film)\s*(?:第?\s*\d{1,3}\s*[部集弹弾話话]?)?/gi;
+const COMPANION_INSTALLMENT_SUBTITLE_RE =
+  /^(.*?)(?:剧场版|電影版|电影版|大电影|大電影|the\s*movie|movie|film)\s*(?:第?\s*\d{1,3}\s*[部集弹弾話话]?)?\s*[:：\-—·\s]+(.+)$/i;
+
+export interface CompanionTmdbQueryPlan {
+  queries: Array<{ kw: string; year?: string }>;
+  prefix: string;
+  subtitleOnly: string;
+  strippedInstallment: string;
+  franchiseQualifiedTitle: string;
+  needsFranchisePrefix: boolean;
+  franchiseTokens: string[];
+}
+
+function escapeRegExpSimple(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function countCjkChars(raw: string): number {
+  return (String(raw || '').match(/[\u4e00-\u9fff]/g) || []).length;
+}
+
+/**
+ * Builds prioritized TMDB query candidates for discovered companion movies/spin-offs.
+ * Handles installment patterns like "ONE PIECE 剧场版01：黄金岛大冒险" -> ["航海王 黄金岛大冒险", "黄金岛大冒险", "ONE PIECE (2000)", ...]
+ * and short Latin subtitles like "ONE PIECE 剧场版12：Z" -> ["ONE PIECE FILM Z", "ONE PIECE (2012)", ...].
+ */
+export function buildCompanionTmdbQueries(params: {
+  cleanedTitle: string;
+  sourceSubTitle?: string;
+  sourceAliases?: string[];
+  year?: string;
+}): CompanionTmdbQueryPlan {
+  const cleanedTitle = String(params.cleanedTitle || '').trim();
+  const sourceSubTitle = String(params.sourceSubTitle || '').trim();
+  const cleanYear = /^(?:19|20)\d{2}$/.test(String(params.year || '').trim())
+    ? String(params.year || '').trim()
+    : undefined;
+  const normClean = normalizeText(cleanedTitle);
+  const normSource = normalizeText(sourceSubTitle);
+  const needsFranchisePrefix = Boolean(
+    normSource && normSource.length >= 2 && !normClean.includes(normSource)
+  );
+  const franchiseQualifiedTitle = needsFranchisePrefix
+    ? `${sourceSubTitle} ${cleanedTitle}`.trim()
+    : cleanedTitle;
+
+  let prefix = '';
+  let subtitleOnly = '';
+  const instMatch = cleanedTitle.match(COMPANION_INSTALLMENT_SUBTITLE_RE);
+  if (instMatch) {
+    prefix = (instMatch[1] || '').replace(/[:：\-—·\s]+$/g, '').trim();
+    subtitleOnly = (instMatch[2] || '').replace(/^[:：\-—·\s]+/g, '').trim();
+  } else {
+    const colonIdx = cleanedTitle.search(/[:：]/);
+    if (colonIdx > 0 && colonIdx < cleanedTitle.length - 1) {
+      const left = cleanedTitle.slice(0, colonIdx).replace(COMPANION_INSTALLMENT_RE, ' ').trim();
+      const right = cleanedTitle.slice(colonIdx + 1).trim();
+      if (right.length >= 1) {
+        prefix = left.replace(/[:：\-—·\s]+$/g, '').trim();
+        subtitleOnly = right.replace(/^[:：\-—·\s]+/g, '').trim();
+      }
+    }
+  }
+
+  const strippedInstallment = cleanedTitle
+    .replace(COMPANION_INSTALLMENT_RE, ' ')
+    .replace(/[:：\-—·]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const franchiseTokenSet = new Set<string>();
+  const addFranchiseToken = (raw: string) => {
+    const n = normalizeText(raw);
+    if (n.length >= 2) franchiseTokenSet.add(n);
+  };
+  addFranchiseToken(sourceSubTitle);
+  addFranchiseToken(prefix);
+  for (const al of params.sourceAliases || []) {
+    for (const part of String(al || '').split(/[,，/｜|;\n]+/)) {
+      addFranchiseToken(part.trim());
+    }
+  }
+  const franchiseTokens = Array.from(franchiseTokenSet);
+
+  // Pick a CJK alias (e.g. "航海王") if different from sourceSubTitle (e.g. "海贼王")
+  const cjkAliases = (params.sourceAliases || [])
+    .flatMap((a) => String(a || '').split(/[,，/｜|;\n]+/))
+    .map((a) => a.trim())
+    .filter((a) => countCjkChars(a) >= 2 && normalizeText(a) !== normSource);
+
+  const queries: Array<{ kw: string; year?: string }> = [];
+  const seen = new Set<string>();
+  const pushQ = (kw: string, year?: string) => {
+    const k = kw.replace(/\s+/g, ' ').trim();
+    if (!k) return;
+    const dedup = `${k.toLowerCase()}::${year || ''}`;
+    if (seen.has(dedup)) return;
+    seen.add(dedup);
+    queries.push(year ? { kw: k, year } : { kw: k });
+  };
+
+  const subCjk = countCjkChars(subtitleOnly);
+  if (subtitleOnly && subCjk >= 2) {
+    // Prefer subtitle-driven queries first because TMDB zh-CN titles rarely include "剧场版01："
+    if (prefix && countCjkChars(prefix) >= 2) {
+      pushQ(`${prefix} ${subtitleOnly}`);
+    }
+    if (cjkAliases[0]) {
+      pushQ(`${cjkAliases[0]} ${subtitleOnly}`);
+    }
+    pushQ(subtitleOnly);
+    if (sourceSubTitle) {
+      pushQ(`${sourceSubTitle} ${subtitleOnly}`);
+    }
+    if (strippedInstallment && strippedInstallment !== cleanedTitle) {
+      pushQ(strippedInstallment);
+    }
+    // Year-scoped franchise query guarantees finding the official TMDB entry even when Chinese subtitle wording differs
+    if (cleanYear && (prefix || cjkAliases[0] || sourceSubTitle)) {
+      pushQ(prefix || cjkAliases[0] || sourceSubTitle, cleanYear);
+    }
+    pushQ(cleanedTitle);
+  } else if (subtitleOnly && /^[a-z0-9\s\-+&'.]{1,20}$/i.test(subtitleOnly)) {
+    // Short Latin subtitle like "Z", "RED", "GOLD", "STAMPEDE", "3D"
+    const latinPrefix = prefix && /[a-z]/i.test(prefix) ? prefix : '';
+    if (latinPrefix) {
+      pushQ(`${latinPrefix} FILM ${subtitleOnly}`);
+      pushQ(`${latinPrefix} ${subtitleOnly}`, cleanYear);
+      if (cleanYear) pushQ(latinPrefix, cleanYear);
+    }
+    if (cjkAliases[0]) {
+      pushQ(`${cjkAliases[0]} ${subtitleOnly}`, cleanYear);
+    }
+    if (sourceSubTitle) {
+      pushQ(`${sourceSubTitle} ${subtitleOnly}`, cleanYear);
+    }
+    if (strippedInstallment && strippedInstallment !== cleanedTitle) {
+      pushQ(strippedInstallment);
+    }
+    pushQ(cleanedTitle);
+  } else {
+    if (needsFranchisePrefix) {
+      pushQ(franchiseQualifiedTitle);
+    }
+    if (strippedInstallment && strippedInstallment !== cleanedTitle) {
+      pushQ(strippedInstallment, cleanYear);
+    }
+    pushQ(cleanedTitle);
+    if (cleanYear && (prefix || sourceSubTitle)) {
+      pushQ(prefix || sourceSubTitle, cleanYear);
+    }
+  }
+
+  return {
+    queries: queries.slice(0, 6),
+    prefix,
+    subtitleOnly,
+    strippedInstallment,
+    franchiseQualifiedTitle,
+    needsFranchisePrefix,
+    franchiseTokens,
+  };
+}
+
+function computeCjkBigramDice(a: string, b: string): number {
+  const ca = a.match(/[\u4e00-\u9fff]/g) || [];
+  const cb = b.match(/[\u4e00-\u9fff]/g) || [];
+  if (ca.length < 2 || cb.length < 2) return 0;
+  const setA = new Set<string>();
+  for (let i = 0; i < ca.length - 1; i++) setA.add(ca[i] + ca[i + 1]);
+  const setB = new Set<string>();
+  for (let i = 0; i < cb.length - 1; i++) setB.add(cb[i] + cb[i + 1]);
+  let inter = 0;
+  for (const bg of setA) {
+    if (setB.has(bg)) inter += 1;
+  }
+  return (2 * inter) / (setA.size + setB.size);
+}
+
+function extractCandidateSubtitle(candTitle: string, franchiseTokens: string[]): string {
+  const raw = String(candTitle || '').trim();
+  const colonIdx = raw.search(/[:：]/);
+  if (colonIdx > 0 && colonIdx < raw.length - 1) {
+    return raw.slice(colonIdx + 1).trim();
+  }
+  // Handle forms without colon like "航海王之黄金城" or "猪猪侠之终极决战"
+  let stripped = raw;
+  const sorted = [...franchiseTokens].sort((a, b) => b.length - a.length);
+  for (const ft of sorted) {
+    if (ft.length >= 2) {
+      const idx = normalizeText(stripped).indexOf(ft);
+      if (idx === 0) {
+        stripped = stripped.replace(new RegExp(`^${escapeRegExpSimple(ft)}[之的\\s·\\-—]*`, 'i'), '').trim();
+        break;
+      }
+    }
+  }
+  return stripped || raw;
+}
+
+/**
+ * Scores a TMDB candidate against a discovered companion movie/spin-off item.
+ * Combines base title similarity, stripped-installment similarity, subtitle-to-subtitle CJK/Latin scoring,
+ * franchise alignment, and year compatibility (penalizing >= 2 year mismatch and preventing bare-franchise
+ * original titles like "ONE PIECE" from hijacking other movies in the same franchise).
+ */
+export function scoreCompanionTmdbCandidate(params: {
+  cleanedTitle: string;
+  year?: string;
+  sourceSubTitle?: string;
+  plan: CompanionTmdbQueryPlan;
+  candidate: {
+    title: string;
+    original_title?: string;
+    year?: string;
+    media_type?: 'movie' | 'tv';
+  };
+  customRules?: Array<[string, string]>;
+}): number {
+  const { cleanedTitle, year, sourceSubTitle, plan, candidate, customRules } = params;
+  const candYearNum = /^(?:19|20)\d{2}$/.test(String(year || '').trim())
+    ? parseInt(String(year).trim(), 10)
+    : 0;
+  const hitYearNum = /^(?:19|20)\d{2}$/.test(String(candidate.year || '').trim())
+    ? parseInt(String(candidate.year).trim(), 10)
+    : 0;
+  const hasBothYears = candYearNum > 0 && hitYearNum > 0;
+  const yearDiff = hasBothYears ? Math.abs(candYearNum - hitYearNum) : 0;
+  const exactYearMatch = hasBothYears && yearDiff === 0;
+  const yearCompatible = !hasBothYears || yearDiff <= 1;
+
+  const normSource = normalizeText(sourceSubTitle || '');
+  const normClean = normalizeText(cleanedTitle);
+  const normStripped = normalizeText(plan.strippedInstallment || '');
+  const normCandTitle = normalizeText(candidate.title);
+  const normCandOrig = normalizeText(candidate.original_title || '');
+
+  const candidateMatchesFranchise = plan.franchiseTokens.some(
+    (ft) => ft.length >= 2 && (normCandTitle.includes(ft) || normCandOrig.includes(ft))
+  );
+
+  let sim = 0;
+
+  if (plan.subtitleOnly) {
+    // When the item specifies a distinct movie subtitle (e.g. "ONE PIECE 剧场版02：发条岛冒险"),
+    // NEVER let a shared franchise prefix ("ONE PIECE" / "航海王") inflate unrelated movies in the same franchise.
+    // Score directly on exact full-title match OR subtitle-to-subtitle match!
+    if (
+      yearCompatible &&
+      (normClean === normCandTitle || (normStripped && normStripped === normCandTitle))
+    ) {
+      sim = 0.98;
+    }
+
+    const normSub = normalizeText(plan.subtitleOnly);
+    const candSub = extractCandidateSubtitle(candidate.title, plan.franchiseTokens);
+    const normCandSub = normalizeText(candSub);
+    const subCjkChars = plan.subtitleOnly.match(/[\u4e00-\u9fff]/g) || [];
+    if (subCjkChars.length >= 2 && normSub) {
+      if (yearCompatible) {
+        if (normCandSub && normSub === normCandSub) {
+          sim = Math.max(sim, candidateMatchesFranchise ? 0.98 : 0.9);
+        } else if (
+          (normCandSub && normCandSub.includes(normSub)) ||
+          (normCandSub.length >= 3 && normSub.includes(normCandSub))
+        ) {
+          if (candidateMatchesFranchise || subCjkChars.length >= 4) {
+            sim = Math.max(sim, 0.94);
+          } else if (subCjkChars.length >= 3) {
+            sim = Math.max(sim, 0.82);
+          }
+        } else if (candidateMatchesFranchise) {
+          // Compare subtitle-to-subtitle directly using CJK char recall + bigram Dice
+          // Handles translation variants like "发条岛冒险" vs "发条岛的冒险", "狂欢男爵与秘密之岛" vs "狂欢男爵与神秘岛"
+          const targetForCompare = candSub || candidate.title;
+          let matchedChars = 0;
+          for (const ch of subCjkChars) {
+            if (targetForCompare.includes(ch)) matchedChars += 1;
+          }
+          const recall = matchedChars / subCjkChars.length;
+          const bigramDice = computeCjkBigramDice(plan.subtitleOnly, targetForCompare);
+          const combined = recall * 0.58 + bigramDice * 0.42;
+          if (recall >= 0.72 && bigramDice >= 0.4) {
+            sim = Math.max(sim, Math.min(0.95, 0.65 + combined * 0.32));
+          } else if (recall >= 0.65 && (exactYearMatch || bigramDice >= 0.22)) {
+            sim = Math.max(sim, 0.58 + combined * 0.34);
+          } else if (recall >= 0.45 && exactYearMatch) {
+            sim = Math.max(sim, 0.65 + combined * 0.3);
+          }
+        }
+      }
+    } else if (/^[a-z0-9\s\-+&'.]{1,20}$/i.test(plan.subtitleOnly.trim()) && candidateMatchesFranchise && yearCompatible) {
+      const tokenRe = new RegExp(
+        `(^|[^a-z0-9])${escapeRegExpSimple(plan.subtitleOnly.trim())}([^a-z0-9]|$)`,
+        'i'
+      );
+      if (tokenRe.test(candidate.title) || tokenRe.test(candidate.original_title || '')) {
+        sim = Math.max(sim, exactYearMatch ? 0.95 : 0.86);
+      }
+    }
+  } else {
+    sim = computeTitleSimilarityFast(
+      cleanedTitle,
+      candidate.title,
+      candidate.original_title || '',
+      customRules
+    );
+
+    if (plan.strippedInstallment && plan.strippedInstallment !== cleanedTitle) {
+      const sInst = computeTitleSimilarityFast(
+        plan.strippedInstallment,
+        candidate.title,
+        candidate.original_title || '',
+        customRules
+      );
+      if (sInst > sim) sim = sInst;
+    }
+
+    if (plan.needsFranchisePrefix) {
+      const prefixedSim = computeTitleSimilarityFast(
+        plan.franchiseQualifiedTitle,
+        candidate.title,
+        candidate.original_title || '',
+        customRules
+      );
+      if (prefixedSim > sim) sim = prefixedSim;
+      if (normSource && normClean && normCandTitle.includes(normSource) && normCandTitle.includes(normClean)) {
+        sim = Math.max(sim, 0.92);
+      }
+    }
+  }
+
+  if (exactYearMatch && sim >= 0.52) {
+    sim = Math.min(1.15, sim + 0.08);
+  } else if (hasBothYears && yearDiff >= 2) {
+    // Prevent a movie from another year in the same franchise from hijacking this entry
+    sim = Math.max(0, sim - 0.25);
+  }
+
+  return sim;
+}
+
+
 
 

@@ -61,9 +61,12 @@ import {
   sendJsonWithEtag,
 } from './src/server/httpCompression.ts';
 import {
+  buildCompanionTmdbQueries,
   classifyMediaCategory,
   evaluateMatchAndNaming,
+  isGenericCompanionContainerFolder,
   parseWordsReplaceText,
+  scoreCompanionTmdbCandidate,
   WORDS_REPLACE_DEFAULT,
 } from './src/server/matcher.ts';
 import { startBackgroundScheduler } from './src/server/scheduler.ts';
@@ -1044,6 +1047,102 @@ async function startServer() {
           : undefined;
 
       if (act === 'sub') {
+        const sourceSubHints = [item.source_sub_title || ''].filter(Boolean);
+        if (item.source_sub_title) {
+          const srcSub = store.subs.find(
+            (s) => s.official === item.source_sub_title || s.title === item.source_sub_title
+          );
+          if (srcSub?.alias) {
+            for (const p of srcSub.alias.split(/[,，/｜|;\n]+/)) {
+              if (p.trim()) sourceSubHints.push(p.trim());
+            }
+          }
+        }
+
+        // If this pending item was created without a TMDB match, retry resolving a real TMDB entry before subscribing
+        if (!item.tmdb_id && store.secrets.tmdb_api_key.trim()) {
+          const customRules = parseWordsReplaceText(store.wordsReplaceText).rows;
+          const queryPlan = buildCompanionTmdbQueries({
+            cleanedTitle: item.title,
+            sourceSubTitle: item.source_sub_title || '',
+            sourceAliases: sourceSubHints,
+            year: item.year,
+          });
+          const searchKind = item.media_type === 'movie' ? 'movie' : 'multi';
+          let bestHit: {
+            tmdb_id: number;
+            title: string;
+            original_title?: string;
+            year: string;
+            poster: string;
+            media_type: 'movie' | 'tv';
+          } | null = null;
+          let bestSim = 0;
+          for (const qObj of queryPlan.queries) {
+            let sr = await searchTmdb({
+              base: store.cfg.tmdb_base,
+              apiKey: store.secrets.tmdb_api_key,
+              kw: qObj.kw,
+              kind: searchKind,
+              year: qObj.year,
+            });
+            if ((!sr.ok || sr.items.length === 0) && qObj.year) {
+              sr = await searchTmdb({
+                base: store.cfg.tmdb_base,
+                apiKey: store.secrets.tmdb_api_key,
+                kw: qObj.kw,
+                kind: searchKind,
+              });
+            }
+            if (sr.ok && sr.items.length > 0) {
+              for (const candHit of sr.items.slice(0, 8)) {
+                const sim = scoreCompanionTmdbCandidate({
+                  cleanedTitle: item.title,
+                  year: item.year,
+                  sourceSubTitle: item.source_sub_title || '',
+                  plan: queryPlan,
+                  candidate: candHit,
+                  customRules,
+                });
+                if (sim > bestSim) {
+                  bestSim = sim;
+                  bestHit = candHit;
+                }
+              }
+            }
+            if (bestHit && bestSim >= 0.85) break;
+          }
+          if (bestHit && bestSim >= 0.58) {
+            item.tmdb_id = bestHit.tmdb_id;
+            item.title = bestHit.title;
+            item.year = bestHit.year || item.year;
+            item.poster = bestHit.poster || item.poster;
+            item.media_type = bestHit.media_type;
+          }
+        }
+
+        // Prevent creating bogus synthetic 700000+ subscriptions for unmatched movie collection folders
+        if (!item.tmdb_id) {
+          const stagedVideoCount = item.staging_files
+            ? item.staging_files.filter((f) => !f.isSubtitle).length
+            : 0;
+          const noteCountMatch = item.note.match(/共\s*(\d+)\s*个视频/);
+          const notedVideoCount = noteCountMatch ? parseInt(noteCountMatch[1], 10) : 0;
+          const isGenericCollectionTitle =
+            isGenericCompanionContainerFolder(item.title, sourceSubHints) ||
+            (/(?:剧场版|大电影|电影合集|剧场合集)/i.test(item.title) && !/[:：]/.test(item.title));
+          if (
+            isGenericCollectionTitle ||
+            (item.media_type === 'movie' && Math.max(stagedVideoCount, notedVideoCount) >= 3)
+          ) {
+            res.status(400).json({
+              ok: false,
+              msg: `「${item.title}」未匹配到真实 TMDB 作品且疑似多片合集目录，已拦截以防创建无效订阅；请忽略该条目或前往搜索页手动订阅具体影片`,
+            });
+            return;
+          }
+        }
+
         const sub = store.addSubscription({
           tmdb_id: item.tmdb_id || 700000 + item.id,
           media_type: item.media_type,

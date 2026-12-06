@@ -494,17 +494,27 @@ export async function searchTmdb(params: {
   apiKey: string;
   kw: string;
   kind: 'multi' | 'tv' | 'movie';
+  year?: string;
 }): Promise<{ ok: boolean; items: RankingItem[]; error?: string }> {
   if (!params.apiKey.trim()) {
     return { ok: false, items: [], error: '未配置 TMDB API Key' };
   }
   try {
     const ep = params.kind === 'movie' ? '/search/movie' : params.kind === 'tv' ? '/search/tv' : '/search/multi';
-    const req = buildTmdbRequest(params.base, params.apiKey.trim(), ep, {
+    const queryParams: Record<string, string> = {
       query: params.kw,
       include_adult: 'false',
       page: '1',
-    });
+    };
+    const cleanYear = String(params.year || '').trim();
+    if (/^(?:19|20)\d{2}$/.test(cleanYear)) {
+      if (params.kind === 'movie') {
+        queryParams.year = cleanYear;
+      } else if (params.kind === 'tv') {
+        queryParams.first_air_date_year = cleanYear;
+      }
+    }
+    const req = buildTmdbRequest(params.base, params.apiKey.trim(), ep, queryParams);
     const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
     if (!res.ok) return { ok: false, items: [], error: `TMDB HTTP ${res.status}` };
     const json = (await res.json()) as { results?: Array<Record<string, unknown>> };

@@ -95,8 +95,8 @@ import {
   type LibraryRectifyExecPlan,
 } from './drivers.ts';
 import {
+  buildCompanionTmdbQueries,
   classifyMediaCategory,
-  computeTitleSimilarityFast,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   inferSmartRegion,
@@ -104,6 +104,7 @@ import {
   isNoiseOrEpisodeRangeTitle,
   normalizeText,
   parseWordsReplaceText,
+  scoreCompanionTmdbCandidate,
 } from './matcher.ts';
 import { aliShareRapidTransferTo115Real, cleanAliTempDirReal, pruneRapid115Caches } from './rapid115.ts';
 import { embyProxyManager } from './embyProxy.ts';
@@ -3394,15 +3395,61 @@ export class CloudSubStore {
       { status: 'ok' | 'dead' | 'unknown'; msg: string; checkedAt: number }
     >();
 
+    const mergeStagedFilesIntoPending = (
+      existing: PendingItem,
+      incoming?: PendingStagedFileRef[]
+    ): boolean => {
+      if (!incoming || incoming.length === 0) return false;
+      const cur = existing.staging_files ? [...existing.staging_files] : [];
+      const seenFid = new Set(cur.map((f) => f.fid));
+      let addedFiles = 0;
+      for (const f of incoming) {
+        if (!f.fid || seenFid.has(f.fid)) continue;
+        seenFid.add(f.fid);
+        cur.push(f);
+        addedFiles += 1;
+      }
+      if (addedFiles > 0) {
+        existing.staging_files = cur;
+        const videoCount = cur.filter((f) => !f.isSubtitle).length || cur.length;
+        existing.note = existing.note.replace(/共\s*\d+\s*个视频/, `共 ${videoCount} 个视频`);
+        return true;
+      }
+      return false;
+    };
+
     for (const cand of discovered) {
+      const normSourceTitle = normalizeText(cand.sourceSubTitle || '');
+      const sourceSub = this.subs.find(
+        (s) =>
+          normalizeText(s.official || s.title) === normSourceTitle ||
+          normalizeText(s.title) === normSourceTitle
+      );
+      const sourceAliases: string[] = [];
+      if (sourceSub) {
+        if (sourceSub.official && sourceSub.official !== cand.sourceSubTitle) {
+          sourceAliases.push(sourceSub.official);
+        }
+        if (sourceSub.title && sourceSub.title !== cand.sourceSubTitle) {
+          sourceAliases.push(sourceSub.title);
+        }
+        if (sourceSub.alias) {
+          for (const part of sourceSub.alias.split(/[,，/｜|;\n]+/)) {
+            const p = part.trim();
+            if (p) sourceAliases.push(p);
+          }
+        }
+      }
+      const franchiseHints = [cand.sourceSubTitle, ...sourceAliases].filter(Boolean);
+
       // Guard 1: Reject pure episode-range / quality / noise / generic movie container folder names
-      // (e.g. "1-80", "1-110", "！电影+最新2023大电影", "剧场版")
+      // (e.g. "1-80", "1-110", "！电影+最新2023大电影", "剧场版", "ONE PIECE 剧场版-内嵌字幕")
       if (
         isNoiseOrEpisodeRangeTitle(cand.cleanedTitle) ||
-        isGenericCompanionContainerFolder(cand.cleanedTitle) ||
+        isGenericCompanionContainerFolder(cand.cleanedTitle, franchiseHints) ||
         (!cand.rawFolderName.includes(' / ') &&
           (isNoiseOrEpisodeRangeTitle(cand.rawFolderName) ||
-            isGenericCompanionContainerFolder(cand.rawFolderName)))
+            isGenericCompanionContainerFolder(cand.rawFolderName, franchiseHints)))
       ) {
         continue;
       }
@@ -3454,13 +3501,14 @@ export class CloudSubStore {
       }
 
       // Skip if already subscribed or already waiting in pending queue (pre-TMDB check)
+      const queryPlan = buildCompanionTmdbQueries({
+        cleanedTitle: cand.cleanedTitle,
+        sourceSubTitle: cand.sourceSubTitle,
+        sourceAliases,
+        year: cand.year,
+      });
       const normSource = normalizeText(cand.sourceSubTitle || '');
-      const needsFranchisePrefix = Boolean(
-        normSource && normSource.length >= 2 && !normClean.includes(normSource)
-      );
-      const franchiseQualifiedTitle = needsFranchisePrefix
-        ? `${cand.sourceSubTitle.trim()} ${cand.cleanedTitle}`.trim()
-        : cand.cleanedTitle;
+      const needsFranchisePrefix = queryPlan.needsFranchisePrefix;
 
       const matchesExistingSub = (normName: string, tmdbId?: number) =>
         this.subs.some((s) => {
@@ -3480,13 +3528,16 @@ export class CloudSubStore {
 
       if (matchesExistingSub(normClean)) continue;
 
-      const alreadyPendingPre = this.pending.some(
+      const existingPendingPre = this.pending.find(
         (p) =>
           p.state === 'wait' &&
           (normalizeText(p.title) === normClean ||
             (p.sub_id === null && p.note.includes(cand.rawFolderName)))
       );
-      if (alreadyPendingPre) continue;
+      if (existingPendingPre) {
+        mergeStagedFilesIntoPending(existingPendingPre, cand.stagingFiles);
+        continue;
+      }
 
       let resolvedTitle = cand.cleanedTitle;
       let resolvedYear = cand.year || '';
@@ -3497,27 +3548,31 @@ export class CloudSubStore {
 
       if (this.secrets.tmdb_api_key.trim()) {
         const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
-        // When inner filenames omit the franchise name (e.g. "终极决战.mp4" inside 《猪猪侠》),
-        // search franchise-prefixed title FIRST ("猪猪侠 终极决战") so TMDB resolves 《猪猪侠之终极决战》
-        // instead of an unrelated movie sharing the subtitle!
-        const searchQueries = needsFranchisePrefix
-          ? [franchiseQualifiedTitle, cand.cleanedTitle]
-          : [cand.cleanedTitle];
-        const candidatePool: RankingItem[] = [];
         const seenTmdb = new Set<string>();
+        let bestHit: RankingItem | null = null;
+        let bestSim = 0;
 
-        for (const q of searchQueries) {
+        for (const qObj of queryPlan.queries) {
           let sr = await searchTmdb({
             base: this.cfg.tmdb_base,
             apiKey: this.secrets.tmdb_api_key,
-            kw: q,
+            kw: qObj.kw,
             kind: searchKind,
+            year: qObj.year,
           });
+          if ((!sr.ok || sr.items.length === 0) && qObj.year) {
+            sr = await searchTmdb({
+              base: this.cfg.tmdb_base,
+              apiKey: this.secrets.tmdb_api_key,
+              kw: qObj.kw,
+              kind: searchKind,
+            });
+          }
           if ((!sr.ok || sr.items.length === 0) && searchKind !== 'multi') {
             sr = await searchTmdb({
               base: this.cfg.tmdb_base,
               apiKey: this.secrets.tmdb_api_key,
-              kw: q,
+              kw: qObj.kw,
               kind: 'multi',
             });
           }
@@ -3526,79 +3581,61 @@ export class CloudSubStore {
               const dedupKey = `${item.media_type}:${item.tmdb_id}`;
               if (!seenTmdb.has(dedupKey)) {
                 seenTmdb.add(dedupKey);
-                candidatePool.push(item);
+                const sim = scoreCompanionTmdbCandidate({
+                  cleanedTitle: cand.cleanedTitle,
+                  year: cand.year,
+                  sourceSubTitle: cand.sourceSubTitle,
+                  plan: queryPlan,
+                  candidate: item,
+                  customRules,
+                });
+                if (sim > bestSim) {
+                  bestSim = sim;
+                  bestHit = item;
+                }
               }
             }
           }
-          if (candidatePool.length > 0 && q === franchiseQualifiedTitle) {
-            // Check if franchise-qualified query already yielded a strong hit before running fallback
-            const hasStrongHit = candidatePool.some((c) => {
-              const s1 = computeTitleSimilarityFast(
-                franchiseQualifiedTitle,
-                c.title,
-                c.original_title || '',
-                customRules
-              );
-              const nC = normalizeText(c.title);
-              return s1 >= 0.72 || (nC.includes(normSource) && nC.includes(normClean));
-            });
-            if (hasStrongHit) break;
+          // Stop querying early once we have a high-confidence match
+          if (bestHit && bestSim >= 0.85) {
+            break;
           }
         }
 
-        if (candidatePool.length > 0) {
-          // NEVER blindly take candidatePool[0]: require similarity >= 0.58 so unrelated movies cannot hijack the entry
-          let bestHit: RankingItem | null = null;
-          let bestSim = 0;
-          for (const candidate of candidatePool) {
-            let sim = computeTitleSimilarityFast(
-              cand.cleanedTitle,
-              candidate.title,
-              candidate.original_title || '',
-              customRules
-            );
-            if (needsFranchisePrefix) {
-              const prefixedSim = computeTitleSimilarityFast(
-                franchiseQualifiedTitle,
-                candidate.title,
-                candidate.original_title || '',
-                customRules
-              );
-              if (prefixedSim > sim) sim = prefixedSim;
-              const normCandTitle = normalizeText(candidate.title);
-              if (normCandTitle.includes(normSource) && normCandTitle.includes(normClean)) {
-                sim = Math.max(sim, 0.92);
-              }
-            }
-            if (cand.year && candidate.year === cand.year && sim >= 0.52) {
-              sim = Math.min(1.15, sim + 0.08);
-            }
-            if (sim > bestSim) {
-              bestSim = sim;
-              bestHit = candidate;
-            }
-          }
-          if (bestHit && bestSim >= 0.58) {
-            resolvedTitle = bestHit.title;
-            resolvedYear = bestHit.year || resolvedYear;
-            resolvedPoster = bestHit.poster;
-            resolvedTmdbId = bestHit.tmdb_id;
-            resolvedMediaType = bestHit.media_type;
-            tmdbMatched = true;
-          }
+        if (bestHit && bestSim >= 0.58) {
+          resolvedTitle = bestHit.title;
+          resolvedYear = bestHit.year || resolvedYear;
+          resolvedPoster = bestHit.poster;
+          resolvedTmdbId = bestHit.tmdb_id;
+          resolvedMediaType = bestHit.media_type;
+          tmdbMatched = true;
         }
       }
 
-      // Post-TMDB dedup check (e.g. "终极决战" resolved to 《猪猪侠之终极决战》 which is already subscribed or pending)
+      // Guard 3: Never push unmatched multi-file movie folders (e.g. "ONE PIECE 剧场版-内嵌字幕" with 14 files)
+      // into Pending — without a real TMDB movie match, subscribing them creates bogus 700000+ entries.
+      if (!tmdbMatched && resolvedMediaType === 'movie' && cand.fileCount >= 3) {
+        this.addLog(
+          'WARN',
+          '发现同系列拦截',
+          `跳过未命中 TMDB 的多文件电影目录「${cand.rawFolderName}」（${cand.fileCount} 个视频，疑似合集容器），防止创建无效订阅`
+        );
+        continue;
+      }
+
+      // Post-TMDB dedup check: merge staging_files when two variants (e.g. 黄金岛大冒险 & 黄金岛冒险) resolve to the same TMDB movie
       const normResolved = normalizeText(resolvedTitle);
       if (matchesExistingSub(normResolved, resolvedTmdbId)) continue;
-      const alreadyPendingPost = this.pending.some(
+      const existingPendingPost = this.pending.find(
         (p) =>
           p.state === 'wait' &&
           ((resolvedTmdbId && p.tmdb_id === resolvedTmdbId) ||
             normalizeText(p.title) === normResolved)
       );
-      if (alreadyPendingPost) continue;
+      if (existingPendingPost) {
+        mergeStagedFilesIntoPending(existingPendingPost, cand.stagingFiles);
+        continue;
+      }
 
       const item: PendingItem = {
         id: ++this.nextPendingId,
