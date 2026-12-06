@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -35,6 +35,7 @@ import type {
   CloudScanExtraRoot,
   CloudScanReport,
   DiagnosticCheckItem,
+  EmbyCoverPosterSort,
   EmbyServerMode,
   JobStatusItem,
   MediaCategory,
@@ -42,6 +43,10 @@ import type {
   StandaloneSessionInfo,
 } from '../types/cloudsub';
 import { CloudQrLoginPanel } from './CloudQrLoginPanel';
+
+const EmbyCoverStudioView = lazy(() =>
+  import('./EmbyCoverStudioView').then((m) => ({ default: m.EmbyCoverStudioView }))
+);
 
 interface SettingsViewProps {
   cfg: SafeConfig;
@@ -51,7 +56,7 @@ interface SettingsViewProps {
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-type SettingsTab = 'cloud' | 'match' | 'replace' | 'emby' | 'jobs' | 'ai' | 'ext';
+export type SettingsTab = 'cloud' | 'match' | 'replace' | 'emby' | 'covers' | 'jobs' | 'ai' | 'ext';
 
 interface SettingsSectionProps {
   title: string;
@@ -807,11 +812,16 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     }
   };
 
+  const isPureStandaloneMode = form.emby_server_mode === 'pure_standalone';
+  const modeChangedUnsaved =
+    (form.emby_server_mode || 'proxy') !== (cfg.emby_server_mode || 'proxy');
+
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'cloud', label: '网盘与分类路径' },
     { id: 'match', label: '匹配与清洗' },
     { id: 'replace', label: '标题纠偏表' },
-    { id: 'emby', label: 'Emby 与 STRM 加速' },
+    { id: 'emby', label: isPureStandaloneMode ? '独立片库服务' : 'Emby 反代与 STRM' },
+    ...(!isPureStandaloneMode ? [{ id: 'covers' as SettingsTab, label: '封面工坊' }] : []),
     { id: 'jobs', label: '定时巡检' },
     { id: 'ai', label: 'AI 与企微' },
     { id: 'ext', label: '对外 API' },
@@ -856,7 +866,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               {allTabSectionsOpen ? '全部收起' : '全部展开'}
             </button>
           )}
-          {tab !== 'replace' && (
+          {tab !== 'replace' && tab !== 'covers' && (
             <button
               type="button"
               disabled={saving}
@@ -1386,43 +1396,69 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                       {
                         mode: 'proxy' as EmbyServerMode,
                         title: '外部 Emby 反代模式',
-                        desc: '对接已有 Emby · 本地 STRM + 302 直连 + 虚拟片库',
+                        desc: '对接已有 Emby · 本地 STRM + 302 直连 + 封面工坊 + 虚拟片库',
+                        scope: '专属项：上游 Emby 连接、STRM 输出与同步、封面工坊定时更新',
                       },
                       {
                         mode: 'pure_standalone' as EmbyServerMode,
                         title: '纯独立模式（免真 Emby / 免 STRM）',
-                        desc: '直扫 115 生成独立 Emby 片库 · 供 Infuse / VidHub 等直连',
+                        desc: '直扫 115 生成独立 Emby 片库 · 供 Infuse / VidHub 等客户端直连',
+                        scope: '专属项：独立服务器账号、115 多根目录扫描、自动补刮与设备会话',
                       },
                     ] as const
                   ).map((opt) => {
                     const active = (form.emby_server_mode || 'proxy') === opt.mode;
+                    const activeClass =
+                      opt.mode === 'pure_standalone'
+                        ? 'border-violet-500 bg-violet-50/60 dark:border-violet-500 dark:bg-violet-950/30'
+                        : 'border-sky-500 bg-sky-50/60 dark:border-sky-500 dark:bg-sky-950/30';
+                    const activeTitleClass =
+                      opt.mode === 'pure_standalone'
+                        ? 'text-violet-900 dark:text-violet-200'
+                        : 'text-sky-900 dark:text-sky-200';
                     return (
                       <button
                         key={opt.mode}
                         type="button"
                         onClick={() => setForm({ ...form, emby_server_mode: opt.mode })}
-                        className={`flex flex-col items-start gap-1 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                        className={`flex flex-col items-start gap-1 rounded-xl border px-3.5 py-3 text-left transition-colors ${
                           active
-                            ? 'border-sky-500 bg-sky-50/60 dark:border-sky-500 dark:bg-sky-950/30'
+                            ? activeClass
                             : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:hover:border-slate-700'
                         }`}
                       >
-                        <span
-                          className={`text-xs font-semibold ${
-                            active
-                              ? 'text-sky-900 dark:text-sky-200'
-                              : 'text-slate-900 dark:text-slate-100'
-                          }`}
-                        >
-                          {opt.title}
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span
+                            className={`text-xs font-semibold ${
+                              active ? activeTitleClass : 'text-slate-900 dark:text-slate-100'
+                            }`}
+                          >
+                            {opt.title}
+                          </span>
+                          {active && (
+                            <span className={`font-mono text-[11px] font-medium ${activeTitleClass}`}>
+                              当前选择
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                          {opt.desc}
                         </span>
                         <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {opt.desc}
+                          {opt.scope}
                         </span>
                       </button>
                     );
                   })}
                 </div>
+
+                {modeChangedUnsaved && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                    <span>
+                      已切换至「{isPureStandalone ? '纯独立模式' : '外部 Emby 反代模式'}」，下方已展示该模式专属设置项；点击右上角「保存全部设置」后生效。
+                    </span>
+                  </div>
+                )}
 
                 <div className="grid gap-4 sm:grid-cols-2">
                   <label className="space-y-1.5">
@@ -1476,6 +1512,24 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 </div>
               </div>
             </SettingsSection>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1 text-xs text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                {isPureStandalone
+                  ? '纯独立模式专属配置（115 直连片库 · 免外部 Emby / 免 STRM）'
+                  : '外部 Emby 反代模式专属配置（上游 Emby · 本地 STRM · 302 加速）'}
+              </span>
+              {!isPureStandalone && (
+                <button
+                  type="button"
+                  onClick={() => setTab('covers')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 hover:text-sky-700 dark:text-sky-400 dark:hover:text-sky-300"
+                >
+                  前往封面工坊
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
 
             {!isPureStandalone ? (
               <SettingsSection
@@ -2152,11 +2206,47 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
         );
       })()}
 
+      {tab === 'covers' &&
+        (isPureStandaloneMode ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-6 text-center space-y-3 dark:border-slate-800 dark:bg-slate-900">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              封面工坊仅适用于「外部 Emby 反代模式」
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              当前处于纯独立模式（免外部 Emby），无需向外部 Emby 推送自定义分区封面。如需使用封面工坊，请先切换为外部 Emby 反代模式。
+            </p>
+            <div className="flex justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setTab('emby')}
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                返回独立片库服务设置
+              </button>
+            </div>
+          </div>
+        ) : (
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center rounded-xl border border-slate-200 bg-white py-14 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                <RefreshCw className="mr-2 h-3.5 w-3.5 animate-spin" />
+                正在加载 Emby 封面拼装工坊…
+              </div>
+            }
+          >
+            <EmbyCoverStudioView cfg={cfg} onRefresh={onRefresh} onToast={onToast} />
+          </Suspense>
+        ))}
+
       {tab === 'jobs' && (
         <div className="space-y-3">
           <SettingsSection
             title="定时调度开关与周期配置"
-            summary={`${form.jobs_enable ? '调度开启' : '已暂停'} · 巡检 ${form.poll_interval_min}m · Emby ${form.job_emby_sync_min}m · 日报 ${form.job_daily_at || '09:00'}`}
+            summary={
+              isPureStandaloneMode
+                ? `${form.jobs_enable ? '调度开启' : '已暂停'} · 巡检 ${form.poll_interval_min}m · 115 扫库 ${form.job_cloud_scan_hours ?? 6}h · 日报 ${form.job_daily_at || '09:00'}`
+                : `${form.jobs_enable ? '调度开启' : '已暂停'} · 巡检 ${form.poll_interval_min}m · Emby ${form.job_emby_sync_min}m · 日报 ${form.job_daily_at || '09:00'}`
+            }
             open={Boolean(openSections.jobs_config)}
             onToggle={() => toggleSection('jobs_config')}
           >
@@ -2182,16 +2272,18 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                 />
               </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 同步（分钟，≥5）</span>
-                <input
-                  type="number"
-                  min={5}
-                  value={form.job_emby_sync_min}
-                  onChange={(e) => setForm({ ...form, job_emby_sync_min: Math.max(5, Number(e.target.value) || 30) })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
+              {!isPureStandaloneMode && (
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Emby 同步（分钟，≥5）</span>
+                  <input
+                    type="number"
+                    min={5}
+                    value={form.job_emby_sync_min}
+                    onChange={(e) => setForm({ ...form, job_emby_sync_min: Math.max(5, Number(e.target.value) || 30) })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+              )}
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">跳过错漏（分钟，≥15）</span>
                 <input
@@ -2214,20 +2306,20 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               </label>
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {form.emby_server_mode === 'pure_standalone' ? '115 片库扫库（小时）' : 'STRM 定时核对（小时）'}
+                  {isPureStandaloneMode ? '115 片库扫库（小时）' : 'STRM 定时核对（小时）'}
                 </span>
                 <input
                   type="number"
                   min={1}
                   max={168}
                   value={
-                    form.emby_server_mode === 'pure_standalone'
+                    isPureStandaloneMode
                       ? (form.job_cloud_scan_hours ?? 6)
                       : (form.job_strm_sync_hours ?? 6)
                   }
                   onChange={(e) => {
                     const v = Math.max(1, Math.min(168, Number(e.target.value) || 6));
-                    if (form.emby_server_mode === 'pure_standalone') {
+                    if (isPureStandaloneMode) {
                       setForm({ ...form, job_cloud_scan_hours: v });
                     } else {
                       setForm({ ...form, job_strm_sync_hours: v });
@@ -2255,6 +2347,51 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                 />
               </label>
+              {!isPureStandaloneMode && (
+                <>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">封面定时自动更新</span>
+                    <select
+                      value={form.cover_auto_enable ? 'true' : 'false'}
+                      onChange={(e) => setForm({ ...form, cover_auto_enable: e.target.value === 'true' })}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="false">关闭</option>
+                      <option value="true">开启自动更新</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">封面更新周期（小时）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={form.cover_auto_hours ?? 24}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          cover_auto_hours: Math.max(1, Math.min(720, Number(e.target.value) || 24)),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">封面自动抽图策略</span>
+                    <select
+                      value={form.cover_auto_sort || 'random'}
+                      onChange={(e) =>
+                        setForm({ ...form, cover_auto_sort: e.target.value as EmbyCoverPosterSort })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="random">随机抽图换新</option>
+                      <option value="latest">最新入库优先</option>
+                      <option value="rating">高分精选优先</option>
+                    </select>
+                  </label>
+                </>
+              )}
             </div>
             <p className="mt-3 text-[11px] text-slate-500 dark:text-slate-400">
               修改周期后点击右上角「保存全部设置」，调度周期与下次计划时间将同步刷新。
@@ -2274,6 +2411,9 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 >
                   {cfg.jobs_enable ? '调度器运行中' : '调度器已暂停'}
                 </span>
+                <span className="text-xs text-slate-400 dark:text-slate-500">
+                  · {isPureStandaloneMode ? '纯独立模式任务视图' : 'Emby 反代模式任务视图'}
+                </span>
               </div>
               <button
                 type="button"
@@ -2287,7 +2427,13 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
             </div>
 
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {jobs.map((job) => {
+              {jobs
+                .filter((job) =>
+                  isPureStandaloneMode
+                    ? job.key !== 'emby_sync' && job.key !== 'strm_sync' && job.key !== 'cover_auto'
+                    : job.key !== 'cloud_scan'
+                )
+                .map((job) => {
                 const activeSchedule = Boolean(cfg.jobs_enable && job.enabled);
                 return (
                   <div

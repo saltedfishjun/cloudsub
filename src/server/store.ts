@@ -14,12 +14,15 @@ import type {
   CloudScanReport,
   DiagnosticCheckItem,
   DiscoveredSeriesCandidate,
+  EmbyCoverPosterSort,
+  EmbyCoverRecipe,
   EmbyServerMode,
   FoundRecord,
   IngestedItem,
   InstantIngestTask,
   JobStatusItem,
   LibraryItem,
+  LibraryItemManageDetail,
   LibraryRectifyApplyResult,
   LibraryRectifyItem,
   LibraryRectifyScanResult,
@@ -47,6 +50,15 @@ import type {
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
+import { runAutoUpdateEmbyCoversReal, type AutoCoverUpdateResult } from './embyCoverAuto.ts';
+import {
+  deleteLibraryResourcesReal,
+  inspectLibraryItemFiles,
+  regenerateLibraryItemStrmReal,
+  type DeleteLibraryResourcesParams,
+  type DeleteLibraryResourcesResult,
+  type LibraryManageStoreCtx,
+} from './libraryManage.ts';
 import {
   computeStandaloneSessionId,
   enrichCloudTitlesMetadataReal,
@@ -245,6 +257,11 @@ export interface InternalConfig {
   daily_report_last_date: string;
   job_ai_review_min: number;
   job_lookback_min: number;
+  cover_auto_enable: boolean;
+  cover_auto_hours: number;
+  cover_auto_sort: EmbyCoverPosterSort;
+  cover_auto_last_at: number;
+  cover_auto_last_msg: string;
   p115_login_app: string;
   p115_uid_masked: string;
   checkin_115_enable: boolean;
@@ -518,6 +535,11 @@ export class CloudSubStore {
       daily_report_last_date: '',
       job_ai_review_min: 180,
       job_lookback_min: 35,
+      cover_auto_enable: false,
+      cover_auto_hours: 24,
+      cover_auto_sort: 'random',
+      cover_auto_last_at: 0,
+      cover_auto_last_msg: '',
       p115_login_app: '',
       p115_uid_masked: '',
       checkin_115_enable: true,
@@ -1405,6 +1427,15 @@ export class CloudSubStore {
         last_status: 'idle',
         last_summary: '配置 LLM 后定时核验待确认队列中的擦边候选',
       },
+      {
+        key: 'cover_auto',
+        name: '封面工坊定时自动更新',
+        interval_label: '每 24 小时',
+        enabled: false,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '开启后按配方定时重新抽图合成并推送 Emby 媒体库封面',
+      },
     ];
 
     this.logs = [
@@ -1896,6 +1927,17 @@ export class CloudSubStore {
           job.next_run_at = nextInterval(job.last_run_at, aiMin * 60, job.enabled);
           break;
         }
+        case 'cover_auto': {
+          const coverHours = Math.max(1, Math.min(720, Number(this.cfg.cover_auto_hours || 24)));
+          job.interval_label = `每 ${coverHours} 小时`;
+          job.enabled = Boolean(
+            this.cfg.cover_auto_enable &&
+              this.cfg.emby_url.trim() &&
+              this.secrets.emby_api_key.trim()
+          );
+          job.next_run_at = nextInterval(job.last_run_at, coverHours * 3600, job.enabled);
+          break;
+        }
         default:
           break;
       }
@@ -1968,6 +2010,101 @@ export class CloudSubStore {
 
   getLibraryFileTotal(): number {
     return this.getVisibleLibraryItems().reduce((acc, item) => acc + item.file_count, 0);
+  }
+
+  private getLibraryManageCtx(): LibraryManageStoreCtx {
+    return {
+      cfg: this.cfg,
+      secrets: {
+        cookie115: this.secrets.cookie115,
+        emby_api_key: this.secrets.emby_api_key,
+        strm_sign_secret: this.secrets.strm_secret,
+      },
+      library: this.library,
+      cloudLibrary: this.getStandaloneCloudTitles(),
+      subs: this.subs,
+      db: this.db,
+      addLog: (level, stage, msg) => this.addLog(level, stage, msg),
+      persist: () => {
+        if (this.standaloneCloudTitlesCache) {
+          this.saveStandaloneCloudTitles(this.standaloneCloudTitlesCache);
+        }
+        this.persist();
+      },
+    };
+  }
+
+  inspectLibraryItemFiles(itemId: string): LibraryItemManageDetail | null {
+    return inspectLibraryItemFiles(this.getLibraryManageCtx(), itemId);
+  }
+
+  async deleteLibraryResourcesReal(params: DeleteLibraryResourcesParams): Promise<DeleteLibraryResourcesResult> {
+    const ctx = this.getLibraryManageCtx();
+    const res = await deleteLibraryResourcesReal(ctx, params);
+    this.library = ctx.library;
+    if (this.standaloneCloudTitlesCache) {
+      this.saveStandaloneCloudTitles(ctx.cloudLibrary);
+    }
+    this.persist();
+    return res;
+  }
+
+  async regenerateLibraryItemStrmReal(
+    itemIds: string[],
+    triggerEmbyRefresh = true
+  ): Promise<{ ok: boolean; written: number; unchanged: number; skipped: number; embyRefreshed: boolean; msg: string }> {
+    return regenerateLibraryItemStrmReal(this.getLibraryManageCtx(), itemIds, triggerEmbyRefresh);
+  }
+
+  deleteIngestedRecords(ids?: number[]): { removed: number; remaining: number } {
+    const before = this.ingested.length;
+    if (!ids || ids.length === 0) {
+      this.ingested = [];
+    } else {
+      const set = new Set(ids.map((n) => Number(n)).filter((n) => Number.isFinite(n)));
+      this.ingested = this.ingested.filter((it) => !set.has(it.id));
+    }
+    const removed = before - this.ingested.length;
+    if (removed > 0) {
+      this.addLog('INFO', '入库记录', `已清理 ${removed} 条入库记录`);
+      this.persist();
+    }
+    return { removed, remaining: this.ingested.length };
+  }
+
+  async runAutoCoverUpdateReal(opts?: {
+    targetLibraryIds?: string[];
+    sortOverride?: EmbyCoverPosterSort;
+  }): Promise<AutoCoverUpdateResult> {
+    const savedRecipes =
+      this.db.getKv<Record<string, EmbyCoverRecipe>>('emby_cover_recipes') || {};
+    const sort: EmbyCoverPosterSort =
+      opts?.sortOverride ||
+      (this.cfg.cover_auto_sort === 'latest' || this.cfg.cover_auto_sort === 'rating'
+        ? this.cfg.cover_auto_sort
+        : 'random');
+
+    const res = await runAutoUpdateEmbyCoversReal({
+      embyUrl: this.cfg.emby_url,
+      apiKey: this.secrets.emby_api_key,
+      savedRecipes,
+      sort,
+      targetLibraryIds: opts?.targetLibraryIds,
+    });
+
+    const doneAt = nowSec();
+    this.cfg.cover_auto_last_at = doneAt;
+    this.cfg.cover_auto_last_msg = res.msg;
+    const job = this.jobs.find((j) => j.key === 'cover_auto');
+    if (job) {
+      job.last_run_at = doneAt;
+      job.last_status = res.ok ? 'ok' : 'warn';
+      job.last_summary = res.msg;
+    }
+    this.syncJobsWithConfig();
+    this.addLog(res.ok ? 'INFO' : 'WARN', '封面工坊', res.msg);
+    this.persist();
+    return res;
   }
 
   addLog(level: LogLevel, stage: string, msg: string): LogEntry {
@@ -8378,6 +8515,7 @@ export class CloudSubStore {
         'job_cloud_scan_hours',
         'job_ai_review_min',
         'job_lookback_min',
+        'cover_auto_hours',
       ] as const;
       for (const k of numKeys) {
         if (incomingCfg[k] !== undefined && Number.isFinite(Number(incomingCfg[k]))) {
@@ -8405,11 +8543,19 @@ export class CloudSubStore {
         'upgrade_delete_old',
         'checkin_115_enable',
         'jobs_enable',
+        'cover_auto_enable',
       ] as const;
       for (const k of boolKeys) {
         if (typeof incomingCfg[k] === 'boolean') {
           (this.cfg as unknown as Record<string, unknown>)[k] = incomingCfg[k];
         }
+      }
+      if (
+        incomingCfg.cover_auto_sort === 'random' ||
+        incomingCfg.cover_auto_sort === 'latest' ||
+        incomingCfg.cover_auto_sort === 'rating'
+      ) {
+        this.cfg.cover_auto_sort = incomingCfg.cover_auto_sort;
       }
       // Safety guardrail: restoring a backup NEVER enables destructive cloud deletion automatically
       this.cfg.strm_delete_cloud_on_missing = false;

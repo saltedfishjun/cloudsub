@@ -13,6 +13,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  ScanSearch,
   ScrollText,
   Search,
   Settings,
@@ -22,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { RankingsView } from './components/RankingsView';
+import type { SettingsTab } from './components/SettingsView';
 import type { WebPlayTarget } from './components/WebPlayerModal';
 import { apiRequest, setAuthToken } from './lib/api';
 
@@ -36,6 +38,9 @@ const MediaDetailModal = lazy(() =>
 );
 const EmbyLibraryView = lazy(() =>
   import('./components/RecordsAndLogsViews').then((m) => ({ default: m.EmbyLibraryView }))
+);
+const IngestAndRectifyView = lazy(() =>
+  import('./components/RecordsAndLogsViews').then((m) => ({ default: m.IngestAndRectifyView }))
 );
 const FoundView = lazy(() =>
   import('./components/RecordsAndLogsViews').then((m) => ({ default: m.FoundView }))
@@ -77,6 +82,7 @@ type TabKey =
   | 'suspect'
   | 'found'
   | 'emby'
+  | 'ingest_rectify'
   | 'sandbox'
   | 'logs'
   | 'settings';
@@ -125,8 +131,13 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
   },
   emby: {
     group: '审核与流转',
-    title: 'Emby 媒体库',
-    subtitle: '读取并浏览 Emby 现有媒体库，追踪归档入库记录，并在封面工坊中自由拼装与一键推送 1080p 媒体库封面。',
+    title: '媒体库',
+    subtitle: '浏览并管理媒体库作品，支持查看明细、精准清理与批量维护。',
+  },
+  ingest_rectify: {
+    group: '审核与流转',
+    title: '入库与矫正',
+    subtitle: '独立汇总归档入库时间线与媒体库矫正核验，快速发现并修复错放目录、重复集与异常项。',
   },
   sandbox: {
     group: '运维与系统',
@@ -141,13 +152,13 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
   settings: {
     group: '运维与系统',
     title: '系统设置',
-    subtitle: '配置 115 媒体库根目录、电影/剧集/动漫/纪录片自动分类映射、Emby 自动刷新与定时巡检。',
+    subtitle: '配置 115 媒体库根目录、Emby 与 STRM 加速、封面工坊（支持定时自动更新）以及后台定时巡检。',
   },
 };
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>('rank');
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'cloud' | 'emby'>('cloud');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('cloud');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [dark, setDark] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -409,6 +420,8 @@ export default function App() {
     }
   };
 
+  const isPureStandalone = state?.cfg?.emby_server_mode === 'pure_standalone';
+
   const navGroups: Array<{
     label: string;
     items: Array<{ key: TabKey; label: string; icon: React.ComponentType<{ className?: string }>; count?: number }>;
@@ -417,7 +430,7 @@ export default function App() {
       label: '发现与追更',
       items: [
         { key: 'rank', label: '热门榜单', icon: Flame },
-        { key: 'instant', label: 'Emby 点播', icon: Search },
+        { key: 'instant', label: isPureStandalone ? '云端虚拟点播' : 'Emby 点播', icon: Search },
         { key: 'subs', label: '追更订阅', icon: Tv, count: activeSubsCount },
         { key: 'done', label: '已完结', icon: Archive, count: doneSubsCount },
       ],
@@ -428,7 +441,8 @@ export default function App() {
         { key: 'pending', label: '待确认队列', icon: ClipboardCheck, count: pendingItems.length },
         { key: 'suspect', label: '疑似误判', icon: AlertTriangle, count: suspectItems.length },
         { key: 'found', label: '转存记录', icon: History, count: state?.found.length },
-        { key: 'emby', label: 'Emby 媒体库', icon: Database, count: ingestedItems.length },
+        { key: 'emby', label: '媒体库', icon: Database },
+        { key: 'ingest_rectify', label: '入库与矫正', icon: ScanSearch, count: ingestedItems.length },
       ],
     },
     {
@@ -441,7 +455,31 @@ export default function App() {
     },
   ];
 
-  const meta = TAB_META[tab];
+  const baseMeta = TAB_META[tab];
+  const meta =
+    tab === 'emby'
+      ? {
+          ...baseMeta,
+          subtitle: isPureStandalone
+            ? '纯独立模式 · 直连 115 云端片库（免外部 Emby / 免 STRM），支持单集与批量管理 115 云端文件及后台海报补刮。'
+            : '外部 Emby 反代模式 · 同步展示 Emby 媒体库，支持查看与清理 115 云端源文件、本地 STRM 及批量重建。',
+        }
+      : tab === 'instant'
+        ? {
+            ...baseMeta,
+            title: isPureStandalone ? '云端虚拟点播' : 'Emby 虚拟点播',
+            subtitle: isPureStandalone
+              ? '在独立 Emby 端口提供豆瓣 / 番剧 / TMDB 虚拟片库与搜索注入，试看达标自动转正订阅。'
+              : baseMeta.subtitle,
+          }
+        : tab === 'settings'
+          ? {
+              ...baseMeta,
+              subtitle: isPureStandalone
+                ? '当前为纯独立模式：配置 115 片库目录、独立 Emby 协议服务、客户端会话与后台定时扫库。'
+                : '当前为外部 Emby 反代模式：配置 115 目录、外部 Emby 与 STRM 302 加速、封面工坊及定时巡检。',
+            }
+          : baseMeta;
 
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col">
@@ -515,8 +553,29 @@ export default function App() {
       </nav>
 
       <div className="border-t border-slate-200 px-5 py-3.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-        <div className="flex items-center justify-between">
-          <span>Emby 库文件</span>
+        <button
+          type="button"
+          onClick={() => {
+            setSettingsInitialTab('emby');
+            setTab('settings');
+            setMobileNavOpen(false);
+          }}
+          className="flex w-full items-center justify-between text-left transition-colors hover:text-slate-900 dark:hover:text-slate-100"
+          title="点击前往切换或配置运行模式"
+        >
+          <span>运行模式</span>
+          <span
+            className={`font-medium ${
+              isPureStandalone
+                ? 'text-violet-600 dark:text-violet-400'
+                : 'text-sky-600 dark:text-sky-400'
+            }`}
+          >
+            {isPureStandalone ? '纯独立模式' : 'Emby 反代'}
+          </span>
+        </button>
+        <div className="mt-1.5 flex items-center justify-between">
+          <span>{isPureStandalone ? '115 片库文件' : 'Emby 库文件'}</span>
           <span className="font-mono font-medium tabular-nums text-slate-900 dark:text-slate-200">
             {(state?.library_count || 0).toLocaleString()}
           </span>
@@ -663,7 +722,13 @@ export default function App() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 sm:px-4 dark:bg-sky-600 dark:hover:bg-sky-500"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              {syncing ? '读取中…' : '读取 Emby 库'}
+              {syncing
+                ? isPureStandalone
+                  ? '扫描中…'
+                  : '读取中…'
+                : isPureStandalone
+                  ? '扫描 115 片库'
+                  : '读取 Emby 库'}
             </button>
           </div>
         </header>
@@ -704,7 +769,9 @@ export default function App() {
                 onClick={() => setTab('emby')}
                 className="px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:px-5 sm:py-3.5 dark:hover:bg-slate-800/50"
               >
-                <div className="text-xs text-slate-500 dark:text-slate-400">Emby 库文件</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  {isPureStandalone ? '115 片库文件' : 'Emby 库文件'}
+                </div>
                 <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
                   {(state?.library_count || 0).toLocaleString()}
                 </div>
@@ -811,11 +878,31 @@ export default function App() {
             {tab === 'emby' && (
               <EmbyLibraryView
                 subs={subs}
-                ingestedItems={ingestedItems}
+                has115Cookie={Boolean(state?.cfg?.has_115cookie)}
+                initialServerMode={state?.cfg?.emby_server_mode || 'proxy'}
                 onOpenDetail={(media) => setDetailTarget(media)}
                 onPlayMedia={(item) => setPlayTarget(item)}
                 onSyncLibrary={handleSyncLibrary}
                 onRefreshEmby={handleRefreshEmby}
+                onOpenModeSettings={() => {
+                  setSettingsInitialTab('emby');
+                  setTab('settings');
+                }}
+                onOpenCoverStudio={() => {
+                  setSettingsInitialTab('covers');
+                  setTab('settings');
+                }}
+                onOpenIngestRectify={() => setTab('ingest_rectify')}
+                onRefresh={refreshAll}
+                onToast={pushToast}
+              />
+            )}
+
+            {tab === 'ingest_rectify' && (
+              <IngestAndRectifyView
+                ingestedItems={ingestedItems}
+                serverMode={state?.cfg?.emby_server_mode || 'proxy'}
+                onRefresh={refreshAll}
                 onToast={pushToast}
               />
             )}

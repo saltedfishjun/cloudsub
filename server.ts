@@ -1561,6 +1561,24 @@ async function startServer() {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
+  app.post('/api/emby/covers/auto-run', async (req, res) => {
+    const body = (req.body || {}) as {
+      targetLibraryIds?: unknown;
+      sort?: unknown;
+    };
+    const targetLibraryIds = Array.isArray(body.targetLibraryIds)
+      ? body.targetLibraryIds
+          .map((x) => String(x || '').trim())
+          .filter((x) => /^[A-Za-z0-9_-]{1,64}$/.test(x))
+      : undefined;
+    const sortOverride =
+      body.sort === 'random' || body.sort === 'latest' || body.sort === 'rating'
+        ? body.sort
+        : undefined;
+    const result = await store.runAutoCoverUpdateReal({ targetLibraryIds, sortOverride });
+    res.status(result.ok || result.updated > 0 ? 200 : 400).json(result);
+  });
+
   app.get('/api/emby/library', (req, res) => {
     const category = String(req.query.category || 'all');
     const quality = String(req.query.quality || 'all');
@@ -1611,12 +1629,91 @@ async function startServer() {
     });
   });
 
+  app.get('/api/emby/library/files', (req, res) => {
+    const id = String(req.query.id || '').trim();
+    if (!id) {
+      res.status(400).json({ ok: false, msg: '缺少影片 id 参数' });
+      return;
+    }
+    const detail = store.inspectLibraryItemFiles(id);
+    if (!detail) {
+      res.status(404).json({ ok: false, msg: '未找到对应的媒体库条目' });
+      return;
+    }
+    res.json(detail);
+  });
+
+  app.post('/api/emby/library/delete', async (req, res) => {
+    const body = (req.body || {}) as {
+      itemIds?: unknown;
+      fids?: unknown;
+      strmRelPaths?: unknown;
+      deleteCloud?: unknown;
+      deleteStrm?: unknown;
+      removeRecord?: unknown;
+      triggerEmbyRefresh?: unknown;
+    };
+    const itemIds = Array.isArray(body.itemIds)
+      ? body.itemIds.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 200)
+      : [];
+    const fids = Array.isArray(body.fids)
+      ? body.fids.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 500)
+      : undefined;
+    const strmRelPaths = Array.isArray(body.strmRelPaths)
+      ? body.strmRelPaths.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 500)
+      : undefined;
+
+    const result = await store.deleteLibraryResourcesReal({
+      itemIds,
+      fids,
+      strmRelPaths,
+      deleteCloud: Boolean(body.deleteCloud),
+      deleteStrm: Boolean(body.deleteStrm),
+      removeRecord: Boolean(body.removeRecord),
+      triggerEmbyRefresh: body.triggerEmbyRefresh !== false,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/emby/library/regenerate-strm', async (req, res) => {
+    const body = (req.body || {}) as {
+      itemIds?: unknown;
+      triggerEmbyRefresh?: unknown;
+    };
+    const itemIds = Array.isArray(body.itemIds)
+      ? body.itemIds.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 100)
+      : [];
+    const result = await store.regenerateLibraryItemStrmReal(
+      itemIds,
+      body.triggerEmbyRefresh !== false
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   app.get('/api/ingested', (req, res) => {
     sendJsonWithEtag(req, res, {
       items: store.ingested,
       library_titles: store.library.length,
       library_count: store.getLibraryFileTotal(),
     });
+  });
+
+  app.post('/api/ingested/delete', (req, res) => {
+    const body = (req.body || {}) as { ids?: unknown; clearAll?: unknown };
+    if (body.clearAll === true) {
+      const out = store.deleteIngestedRecords();
+      res.json({ ok: true, ...out, msg: `已清空 ${out.removed} 条入库记录` });
+      return;
+    }
+    const ids = Array.isArray(body.ids)
+      ? body.ids.map((x) => Number(x)).filter((n) => Number.isFinite(n))
+      : [];
+    if (ids.length === 0) {
+      res.status(400).json({ ok: false, msg: '请选择需要删除的入库记录' });
+      return;
+    }
+    const out = store.deleteIngestedRecords(ids);
+    res.json({ ok: true, ...out, msg: `已删除 ${out.removed} 条入库记录` });
   });
 
   app.post('/api/lib/sync', async (_req, res) => {
@@ -2994,6 +3091,10 @@ async function startServer() {
       const aiRes = await store.runAiPendingReview();
       job.last_status = aiRes.ok ? 'ok' : 'warn';
       job.last_summary = aiRes.msg;
+    } else if (key === 'cover_auto') {
+      const coverRes = await store.runAutoCoverUpdateReal();
+      job.last_status = coverRes.ok ? 'ok' : 'warn';
+      job.last_summary = coverRes.msg;
     } else if (key === 'daily') {
       const rep = await store.runDailyReport();
       job.last_status = rep.ok ? 'ok' : 'warn';
@@ -3458,6 +3559,7 @@ async function startServer() {
       'job_cloud_scan_hours',
       'job_ai_review_min',
       'job_lookback_min',
+      'cover_auto_hours',
     ] as const;
 
     for (const k of numericFields) {
@@ -3493,6 +3595,10 @@ async function startServer() {
       1,
       Math.min(168, Math.round(Number(store.cfg.job_cloud_scan_hours || 6)))
     );
+    store.cfg.cover_auto_hours = Math.max(
+      1,
+      Math.min(720, Math.round(Number(store.cfg.cover_auto_hours || 24)))
+    );
 
     const boolFields = [
       'auto_transfer',
@@ -3515,11 +3621,19 @@ async function startServer() {
       'upgrade_delete_old',
       'checkin_115_enable',
       'jobs_enable',
+      'cover_auto_enable',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {
         (store.cfg as unknown as Record<string, unknown>)[k] = body[k];
       }
+    }
+    if (
+      body.cover_auto_sort === 'random' ||
+      body.cover_auto_sort === 'latest' ||
+      body.cover_auto_sort === 'rating'
+    ) {
+      store.cfg.cover_auto_sort = body.cover_auto_sort;
     }
 
     if (Array.isArray(body.instant_virtual_libs)) {

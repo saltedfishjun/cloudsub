@@ -470,6 +470,40 @@ export interface LibraryItem {
   updated_at: number;
 }
 
+export interface LibraryItemFileEntry {
+  key: string;
+  fileName: string;
+  relPath: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  quality?: string;
+  sizeBytes: number;
+  hasCloud: boolean;
+  cloudFid?: string;
+  cloudCid?: string;
+  pickCode?: string;
+  hasStrm: boolean;
+  strmRelPath?: string;
+  strmExistsOnDisk?: boolean;
+  source: 'cloud_and_strm' | 'cloud_only' | 'strm_only';
+}
+
+export interface LibraryItemManageDetail {
+  ok: boolean;
+  item: LibraryItem;
+  files: LibraryItemFileEntry[];
+  cloudCount: number;
+  strmCount: number;
+  totalSizeBytes: number;
+  folderCid?: string;
+  has115Cookie: boolean;
+  strmEnabled: boolean;
+  strmDir: string;
+  linkedSubId?: number;
+  linkedSubStatus?: string;
+  msg?: string;
+}
+
 export interface IngestedItem {
   id: number;
   tmdb_id?: number;
@@ -655,6 +689,11 @@ export interface SafeConfig {
   job_daily_at: string;
   job_ai_review_min: number;
   job_lookback_min: number;
+  cover_auto_enable: boolean;
+  cover_auto_hours: number;
+  cover_auto_sort: EmbyCoverPosterSort;
+  cover_auto_last_at: number;
+  cover_auto_last_msg: string;
   // Masked credential status flags (secrets never leave server)
   has_115cookie: boolean;
   p115_login_app: string;

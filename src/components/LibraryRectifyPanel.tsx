@@ -27,6 +27,7 @@ import {
 import { apiRequest } from '../lib/api';
 import type {
   CloudDirItem,
+  EmbyServerMode,
   LibraryRectifyItem,
   LibraryRectifyKind,
   LibraryRectifyScanResult,
@@ -35,6 +36,7 @@ import type {
 } from '../types/cloudsub';
 
 interface LibraryRectifyPanelProps {
+  serverMode?: EmbyServerMode;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
   onRefresh?: () => Promise<void>;
 }
@@ -88,9 +90,20 @@ function formatElapsed(startedAtSec: number, nowMs: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelProps) {
+export function LibraryRectifyPanel({
+  serverMode = 'proxy',
+  onToast,
+  onRefresh,
+}: LibraryRectifyPanelProps) {
+  const isStandalone = serverMode === 'pure_standalone';
   const [scanMode, setScanMode] = useState<'full' | 'multi' | 'local_strm'>('full');
   const [selectedRoots, setSelectedRoots] = useState<LibraryRectifyTargetRoot[]>([]);
+
+  useEffect(() => {
+    if (isStandalone && scanMode === 'local_strm') {
+      setScanMode('full');
+    }
+  }, [isStandalone, scanMode]);
 
   // 115 multi-path directory browser state
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -399,7 +412,9 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              支持 115 云端全库/多路径核验与本地 STRM 磁盘核验；扫描完全只读，云端矫正后仅定向同步受影响项的本地 STRM，不再全量重扫。
+              {isStandalone
+                ? '纯独立模式：支持 115 云端全库与手动多路径扫描核验，修复错位目录、混放错剧、重复目录与空目录（免本地 STRM）。'
+                : '外部 Emby 反代模式：支持 115 云端全库/多路径核验与本地 STRM 磁盘核验；云端矫正后仅定向同步受影响项的本地 STRM。'}
             </p>
           </div>
 
@@ -434,19 +449,21 @@ export function LibraryRectifyPanel({ onToast, onRefresh }: LibraryRectifyPanelP
               >
                 115 手动多选 ({selectedRoots.length})
               </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => setScanMode('local_strm')}
-                className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
-                  scanMode === 'local_strm'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <HardDrive className="h-3.5 w-3.5" />
-                本地 STRM 核验
-              </button>
+              {!isStandalone && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => setScanMode('local_strm')}
+                  className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
+                    scanMode === 'local_strm'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <HardDrive className="h-3.5 w-3.5" />
+                  本地 STRM 核验
+                </button>
+              )}
             </div>
 
             <button

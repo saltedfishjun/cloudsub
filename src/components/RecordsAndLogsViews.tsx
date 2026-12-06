@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  CheckSquare,
+  Cloud,
   ExternalLink,
+  FolderCog,
+  HardDrive,
   LayoutGrid,
   List,
   Palette,
@@ -10,7 +15,11 @@ import {
   RefreshCw,
   ScanSearch,
   Search,
+  Settings,
   Sparkles,
+  Trash2,
+  Wrench,
+  X,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -33,7 +42,7 @@ import type {
   MediaType,
   Subscription,
 } from '../types/cloudsub';
-import { EmbyCoverStudioView } from './EmbyCoverStudioView';
+import { LibraryManageModal } from './LibraryManageModal';
 import { LibraryRectifyPanel } from './LibraryRectifyPanel';
 import { PosterArtwork } from './PosterArtwork';
 import type { WebPlayTarget } from './WebPlayerModal';
@@ -231,7 +240,8 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
 
 interface EmbyLibraryViewProps {
   subs: Subscription[];
-  ingestedItems: IngestedItem[];
+  has115Cookie?: boolean;
+  initialServerMode?: EmbyServerMode;
   onOpenDetail: (media: {
     tmdb_id: number;
     media_type: MediaType;
@@ -242,21 +252,32 @@ interface EmbyLibraryViewProps {
   onPlayMedia?: (target: WebPlayTarget) => void;
   onSyncLibrary: () => Promise<void>;
   onRefreshEmby: () => Promise<void>;
+  onOpenModeSettings?: () => void;
+  onOpenCoverStudio?: () => void;
+  onOpenIngestRectify?: () => void;
+  onRefresh?: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
+type LibrarySortMode = 'updated' | 'size' | 'files' | 'title';
+
 export function EmbyLibraryView({
   subs,
-  ingestedItems,
+  has115Cookie = false,
+  initialServerMode = 'proxy',
   onOpenDetail,
   onPlayMedia,
   onSyncLibrary,
   onRefreshEmby,
+  onOpenModeSettings,
+  onOpenCoverStudio,
+  onOpenIngestRectify,
+  onRefresh,
   onToast,
 }: EmbyLibraryViewProps) {
-  const [subTab, setSubTab] = useState<'library' | 'ingested' | 'covers' | 'rectify'>('library');
   const [category, setCategory] = useState<'all' | MediaCategory>('all');
-  const [quality, setQuality] = useState<'all' | '4k' | 'dv' | '1080p'>('all');
+  const [quality, setQuality] = useState<'all' | '4k' | 'dv' | '1080p' | 'missing'>('all');
+  const [sortMode, setSortMode] = useState<LibrarySortMode>('updated');
   const [kw, setKw] = useState('');
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({ all: 0, 电影: 0, 剧集: 0, 动漫: 0, 纪录片: 0 });
@@ -266,21 +287,48 @@ export function EmbyLibraryView({
   const [syncing, setSyncing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [viewMode, setViewMode] = useState<'poster' | 'table'>('poster');
-  const [embyServerMode, setEmbyServerMode] = useState<EmbyServerMode>('proxy');
+  const [embyServerMode, setEmbyServerMode] = useState<EmbyServerMode>(initialServerMode);
   const [enrichJob, setEnrichJob] = useState<CloudEnrichJobState | null>(null);
   const [scanReport, setScanReport] = useState<CloudScanReport | null>(null);
   const [dynamicViews, setDynamicViews] = useState<CloudLibraryViewSummary[]>([]);
   const [enrichBusy, setEnrichBusy] = useState(false);
   const lastReloadProcessedRef = useRef(0);
 
-  const subByTmdb = new Map(subs.map((s) => [s.tmdb_id, s]));
+  const isStandalone = embyServerMode === 'pure_standalone';
+
+  // Direct file manager modal & batch selection state
+  const [manageTarget, setManageTarget] = useState<LibraryItem | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchDelStrm, setBatchDelStrm] = useState(!isStandalone);
+  const [batchDelCloud, setBatchDelCloud] = useState(isStandalone && has115Cookie);
+  const [batchDelRecord, setBatchDelRecord] = useState(true);
+  const [batchRefreshEmby, setBatchRefreshEmby] = useState(!isStandalone);
+  const [batchBusy, setBatchBusy] = useState<null | 'delete' | 'regen'>(null);
+
+  useEffect(() => {
+    setEmbyServerMode(initialServerMode);
+  }, [initialServerMode]);
+
+  useEffect(() => {
+    if (isStandalone) {
+      setBatchDelStrm(false);
+      setBatchRefreshEmby(false);
+    } else {
+      setBatchDelStrm(true);
+      setBatchRefreshEmby(true);
+    }
+  }, [isStandalone]);
+
+  const subByTmdb = useMemo(() => new Map(subs.map((s) => [s.tmdb_id, s])), [subs]);
 
   const loadEmbyLibrary = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
       const qs = new URLSearchParams();
       if (category !== 'all') qs.set('category', category);
-      if (quality !== 'all') qs.set('quality', quality);
+      if (quality !== 'all' && quality !== 'missing') qs.set('quality', quality);
       if (kw.trim()) qs.set('q', kw.trim());
       const res = await apiRequest<{
         items: LibraryItem[];
@@ -306,8 +354,8 @@ export function EmbyLibraryView({
   };
 
   useEffect(() => {
-    loadEmbyLibrary();
-  }, [category, quality, ingestedItems.length]);
+    void loadEmbyLibrary();
+  }, [category, quality]);
 
   useEffect(() => {
     if (embyServerMode !== 'pure_standalone' || !enrichJob?.running) return;
@@ -341,6 +389,47 @@ export function EmbyLibraryView({
     }, 2500);
     return () => window.clearInterval(timer);
   }, [embyServerMode, enrichJob?.running]);
+
+  const displayedItems = useMemo(() => {
+    let list = libraryItems.slice();
+    if (quality === 'missing') {
+      list = list.filter((it) => it.media_type === 'tv' && it.total_eps > it.have_eps);
+    }
+    if (sortMode === 'size') {
+      list.sort((a, b) => (b.size_gb || 0) - (a.size_gb || 0));
+    } else if (sortMode === 'files') {
+      list.sort((a, b) => (b.file_count || 0) - (a.file_count || 0));
+    } else if (sortMode === 'title') {
+      list.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    } else {
+      list.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    }
+    return list;
+  }, [libraryItems, quality, sortMode]);
+
+  const allDisplayedSelected =
+    displayedItems.length > 0 && displayedItems.every((it) => selectedIds.has(it.id));
+
+  const toggleSelectItem = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllDisplayed = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allDisplayedSelected) {
+        for (const it of displayedItems) next.delete(it.id);
+      } else {
+        for (const it of displayedItems) next.add(it.id);
+      }
+      return next;
+    });
+  };
 
   const handleEnrichControl = async (action: 'start' | 'pause' | 'resume', forceAll = false) => {
     setEnrichBusy(true);
@@ -384,132 +473,322 @@ export function EmbyLibraryView({
     }
   };
 
-  const filteredIngested = ingestedItems.filter((item) => {
-    if (category !== 'all' && item.category !== category) return false;
-    if (!kw.trim()) return true;
-    const q = kw.trim().toLowerCase();
-    return (
-      item.title.toLowerCase().includes(q) ||
-      item.archive_path.toLowerCase().includes(q) ||
-      item.sub_category.toLowerCase().includes(q)
-    );
-  });
+  const handleBatchRegenStrm = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setBatchBusy('regen');
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>(
+        '/api/emby/library/regenerate-strm',
+        {
+          method: 'POST',
+          body: JSON.stringify({ itemIds: ids, triggerEmbyRefresh: true }),
+        }
+      );
+      onToast(res.msg, res.ok ? 'info' : 'error');
+      await loadEmbyLibrary(true);
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    const effectiveDelStrm = isStandalone ? false : batchDelStrm;
+    const effectiveRefreshEmby = isStandalone ? false : batchRefreshEmby;
+    if (!batchDelCloud && !effectiveDelStrm && !batchDelRecord) {
+      onToast('请至少勾选一项清理目标', 'error');
+      return;
+    }
+    setBatchBusy('delete');
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/emby/library/delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          itemIds: ids,
+          deleteCloud: batchDelCloud,
+          deleteStrm: effectiveDelStrm,
+          removeRecord: batchDelRecord,
+          triggerEmbyRefresh: effectiveRefreshEmby,
+        }),
+      });
+      onToast(res.msg, res.ok ? 'info' : 'error');
+      setSelectedIds(new Set());
+      setBatchDeleteOpen(false);
+      await loadEmbyLibrary();
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBatchBusy(null);
+    }
+  };
 
   return (
     <div className="min-w-0 space-y-5">
-      {/* Top Sub-Tab Switcher + Emby Connection Actions */}
+      {/* Top Mode-Differentiated Library Header & Actions */}
       <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5 sm:gap-3">
-          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
-            <button
-              type="button"
-              onClick={() => setSubTab('library')}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
-                subTab === 'library'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {isStandalone ? '115 独立片库' : 'Emby 媒体库'}
+            </h2>
+            <span
+              className={`text-xs font-medium ${
+                isStandalone
+                  ? 'text-violet-600 dark:text-violet-400'
+                  : 'text-sky-600 dark:text-sky-400'
               }`}
             >
-              {embyServerMode === 'pure_standalone' ? '115 云端片库' : 'Emby 媒体库'} ({counts.all || 0})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('ingested')}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
-                subTab === 'ingested'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              入库记录 ({ingestedItems.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('covers')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
-                subTab === 'covers'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <Palette className="h-3.5 w-3.5" />
-              封面工坊
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('rectify')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:px-3.5 ${
-                subTab === 'rectify'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <ScanSearch className="h-3.5 w-3.5" />
-              库矫正与核验
-            </button>
+              {isStandalone ? '纯独立模式' : '外部 Emby 反代模式'}
+            </span>
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+            <span className="font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300">
+              {(counts.all || 0).toLocaleString()} 部作品 · {totalFiles.toLocaleString()}{' '}
+              {isStandalone ? '个 115 云端文件' : '个文件'}
+            </span>
           </div>
-          <div className="min-w-0 break-all text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-              {totalFiles.toLocaleString()}
-            </span>{' '}
-            个媒体文件
-            {embyServerMode === 'pure_standalone' ? (
-              <>
-                <span className="mx-1.5" aria-hidden="true">·</span>
-                <span>115 云端直连（已自动排除临时点播）</span>
-              </>
-            ) : embyUrl ? (
-              <>
-                <span className="mx-1.5" aria-hidden="true">·</span>
-                <span className="font-mono break-all">{embyUrl}</span>
-              </>
-            ) : null}
+          <div className="truncate text-xs text-slate-500 dark:text-slate-400">
+            {isStandalone
+              ? '免外部 Emby 与本地 STRM · 直连 115 扫描并供 Infuse / VidHub 播放，支持单集或批量清理云端源文件'
+              : embyUrl
+                ? `${embyUrl} · 支持本地 STRM 重建、115 云端与本地 STRM 协同清理及 Emby 增量刷新`
+                : '对接外部 Emby 服务 · 支持 115 云端与本地 STRM 协同管理、定向重建与封面工坊'}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => {
+              const next = !batchMode;
+              setBatchMode(next);
+              if (!next) {
+                setSelectedIds(new Set());
+                setBatchDeleteOpen(false);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              batchMode
+                ? 'border-slate-900 bg-slate-900 text-white dark:border-sky-500 dark:bg-sky-600'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+            {batchMode ? '退出批量' : '批量管理'}
+          </button>
+          <button
+            type="button"
             disabled={syncing}
             onClick={handleSync}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            {syncing
-              ? '同步中…'
-              : embyServerMode === 'pure_standalone'
-                ? '扫描 115 片库'
-                : '读取 Emby 库'}
+            {syncing ? '同步中…' : isStandalone ? '扫描 115 片库' : '读取 Emby 库'}
           </button>
-          {embyServerMode === 'pure_standalone' ? (
+          {isStandalone ? (
             <button
               type="button"
               disabled={enrichBusy || enrichJob?.running}
               onClick={() => void handleEnrichControl('start', false)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-violet-600 dark:hover:bg-violet-500"
             >
               <Sparkles className={`h-3.5 w-3.5 ${enrichJob?.running ? 'animate-pulse' : ''}`} />
-              {enrichJob?.running ? '后台补刮中…' : '后台补刮海报'}
+              {enrichJob?.running ? '后台补刮中…' : '补刮缺项海报'}
             </button>
           ) : (
             <button
               type="button"
               disabled={refreshing}
               onClick={handleEmbyRefresh}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              {refreshing ? '通知扫库中…' : '触发 Emby 刷新'}
+              {refreshing ? '刷新中…' : '触发 Emby 刷新'}
+            </button>
+          )}
+          {onOpenIngestRectify && (
+            <button
+              type="button"
+              onClick={onOpenIngestRectify}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+            >
+              <ScanSearch className="h-3.5 w-3.5" />
+              入库与矫正
+            </button>
+          )}
+          {!isStandalone && onOpenCoverStudio && (
+            <button
+              type="button"
+              onClick={onOpenCoverStudio}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+            >
+              <Palette className="h-3.5 w-3.5" />
+              封面工坊
+            </button>
+          )}
+          {onOpenModeSettings && (
+            <button
+              type="button"
+              onClick={onOpenModeSettings}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              {isStandalone ? '独立服务设置' : '反代/STRM 设置'}
             </button>
           )}
         </div>
       </div>
 
-      {/* Pure Standalone Live Background Enrichment Progress + Scan Diagnostics Strip */}
-      {embyServerMode === 'pure_standalone' &&
-        subTab === 'library' &&
+      {/* Batch Action Bar (Mode-differentiated) */}
+      {batchMode && (
+        <div
+          className={`space-y-3 rounded-xl border px-4 py-3 ${
+            isStandalone
+              ? 'border-violet-200 bg-violet-50/70 dark:border-violet-900/60 dark:bg-violet-950/30'
+              : 'border-sky-200 bg-sky-50/70 dark:border-sky-900/60 dark:bg-sky-950/30'
+          }`}
+        >
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={toggleSelectAllDisplayed}
+                className="inline-flex items-center gap-1.5 font-medium text-slate-800 hover:text-sky-700 whitespace-nowrap dark:text-slate-100 dark:hover:text-sky-300"
+              >
+                <span
+                  className={`flex h-4 w-4 items-center justify-center rounded border ${
+                    allDisplayedSelected
+                      ? 'border-slate-900 bg-slate-900 text-white dark:border-sky-500 dark:bg-sky-600'
+                      : 'border-slate-400 bg-white dark:border-slate-600 dark:bg-slate-900'
+                  }`}
+                >
+                  {allDisplayedSelected && <Check className="h-3 w-3" />}
+                </span>
+                {allDisplayedSelected ? '取消全选' : `全选当前 (${displayedItems.length})`}
+              </button>
+              <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                已选择 <strong>{selectedIds.size}</strong> 部影片
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!isStandalone && (
+                <button
+                  type="button"
+                  disabled={selectedIds.size === 0 || batchBusy !== null}
+                  onClick={() => void handleBatchRegenStrm()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-45 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <Wrench className={`h-3.5 w-3.5 ${batchBusy === 'regen' ? 'animate-spin' : ''}`} />
+                  批量重建 STRM
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={selectedIds.size === 0 || batchBusy !== null}
+                onClick={() => setBatchDeleteOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-45 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isStandalone ? '批量清理（115 云端 / 索引）' : '批量删除（云端 / STRM）'}
+              </button>
+            </div>
+          </div>
+
+          {batchDeleteOpen && selectedIds.size > 0 && (
+            <div className="space-y-3 rounded-lg border border-rose-200 bg-white p-3.5 dark:border-rose-900/60 dark:bg-slate-900">
+              <div className="flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                <span>
+                  将对已勾选的 <strong className="font-mono tabular-nums">{selectedIds.size}</strong> 部影片执行以下清理操作（115 根目录与分类文件夹已受安全锁保护）：
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-700 dark:text-slate-200">
+                {!isStandalone && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchDelStrm}
+                      onChange={(e) => setBatchDelStrm(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    <HardDrive className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                    <span>删除本地 .strm 文件</span>
+                  </label>
+                )}
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={batchDelCloud}
+                    disabled={!has115Cookie}
+                    onChange={(e) => setBatchDelCloud(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  <Cloud className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                  <span>删除 115 云端源文件{!has115Cookie ? '（未登录 115）' : ''}</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={batchDelRecord}
+                    onChange={(e) => setBatchDelRecord(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  <span>{isStandalone ? '移除独立片库索引记录' : '移除媒体库列表记录'}</span>
+                </label>
+                {!isStandalone && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchRefreshEmby}
+                      onChange={(e) => setBatchRefreshEmby(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    <span>完成后刷新 Emby</span>
+                  </label>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={batchBusy === 'delete'}
+                  onClick={() => setBatchDeleteOpen(false)}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    batchBusy === 'delete' ||
+                    (!batchDelCloud && (isStandalone || !batchDelStrm) && !batchDelRecord)
+                  }
+                  onClick={() => void handleBatchDelete()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {batchBusy === 'delete' ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3.5 w-3.5" />
+                  )}
+                  {batchBusy === 'delete' ? '正在执行…' : `确认清理 ${selectedIds.size} 部影片`}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Pure Standalone Live Background Enrichment Progress + Mapped Client Sub-Libraries Strip */}
+      {isStandalone &&
         (enrichJob?.running ||
           enrichJob?.paused ||
+          dynamicViews.length > 0 ||
           (scanReport && scanReport.failedDirs.length > 0)) && (
           <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
             {(enrichJob?.running || enrichJob?.paused) && (
@@ -606,8 +885,7 @@ export function EmbyLibraryView({
           </div>
         )}
 
-      {/* Category Filter + Search Bar (hidden in Cover Studio / Rectify mode) */}
-      {subTab !== 'covers' && subTab !== 'rectify' && (
+      {/* Category Filter + Quality + Sort + Search Bar */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
@@ -630,91 +908,93 @@ export function EmbyLibraryView({
             ))}
           </div>
 
-          {subTab === 'library' && (
-            <select
-              value={quality}
-              onChange={(e) => setQuality(e.target.value as typeof quality)}
-              aria-label="按清晰度筛选"
-              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
-            >
-              <option value="all">全部规格</option>
-              <option value="4k">仅看 4K / 2160p</option>
-              <option value="dv">仅看杜比视界 / HDR</option>
-              <option value="1080p">仅看 1080p（可洗版）</option>
-            </select>
-          )}
+          <select
+            value={quality}
+            onChange={(e) => setQuality(e.target.value as typeof quality)}
+            aria-label="按清晰度或状态筛选"
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+          >
+            <option value="all">全部规格</option>
+            <option value="4k">仅看 4K / 2160p</option>
+            <option value="dv">仅看杜比视界 / HDR</option>
+            <option value="1080p">仅看 1080p（可洗版）</option>
+            <option value="missing">仅看缺集剧集</option>
+          </select>
+
+          <select
+            value={sortMode}
+            onChange={(e) => setSortMode(e.target.value as LibrarySortMode)}
+            aria-label="排序方式"
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+          >
+            <option value="updated">按最近更新</option>
+            <option value="size">按体积降序</option>
+            <option value="files">按文件数降序</option>
+            <option value="title">按片名排序</option>
+          </select>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (subTab === 'library') loadEmbyLibrary();
+              void loadEmbyLibrary();
             }}
             className="flex flex-1 items-center gap-2 sm:flex-initial"
           >
-            <div className="relative flex-1 sm:w-60">
+            <div className="relative flex-1 sm:w-56">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 value={kw}
                 onChange={(e) => setKw(e.target.value)}
-                placeholder={subTab === 'library' ? '搜片名、TMDB ID 或归档路径…' : '搜入库片名或归档目录…'}
-                className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+                placeholder="搜片名、TMDB ID 或路径…"
+                className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
               />
             </div>
-            {subTab === 'library' && (
-              <button
-                type="submit"
-                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                查询
-              </button>
-            )}
+            <button
+              type="submit"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              查询
+            </button>
           </form>
 
-          {subTab === 'library' && (
-            <div
-              className="inline-flex items-center rounded-lg bg-slate-100 p-1 shrink-0 dark:bg-slate-800/80"
-              role="group"
-              aria-label="视图切换"
+          <div
+            className="inline-flex items-center rounded-lg bg-slate-100 p-1 shrink-0 dark:bg-slate-800/80"
+            role="group"
+            aria-label="视图切换"
+          >
+            <button
+              type="button"
+              onClick={() => setViewMode('poster')}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'poster'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
             >
-              <button
-                type="button"
-                onClick={() => setViewMode('poster')}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  viewMode === 'poster'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                海报墙
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('table')}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  viewMode === 'table'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-                列表
-              </button>
-            </div>
-          )}
+              <LayoutGrid className="h-3.5 w-3.5" />
+              海报墙
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'table'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" />
+              列表
+            </button>
+          </div>
         </div>
       </div>
-      )}
 
-      {/* Tab 3: Modular Emby Cover Studio / Tab 4: 115 Library Rectify */}
-      {subTab === 'covers' ? (
-        <EmbyCoverStudioView onToast={onToast} />
-      ) : subTab === 'rectify' ? (
-        <LibraryRectifyPanel onToast={onToast} onRefresh={loadEmbyLibrary} />
-      ) : subTab === 'library' && viewMode === 'poster' ? (
-        loading && libraryItems.length === 0 ? (
+      {/* Poster Wall or Table View */}
+      {viewMode === 'poster' ? (
+        loading && displayedItems.length === 0 ? (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {Array.from({ length: 12 }).map((_, idx) => (
               <div key={idx} className="space-y-2">
@@ -724,7 +1004,7 @@ export function EmbyLibraryView({
               </div>
             ))}
           </div>
-        ) : libraryItems.length === 0 ? (
+        ) : displayedItems.length === 0 ? (
           <div className="rounded-xl border border-slate-200 bg-white px-6 py-14 text-center dark:border-slate-800 dark:bg-slate-900">
             <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
               当前筛选条件下未找到正式媒体库作品
@@ -735,9 +1015,10 @@ export function EmbyLibraryView({
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-            {libraryItems.map((item) => {
+            {displayedItems.map((item) => {
               const linkedSub = item.tmdb_id ? subByTmdb.get(item.tmdb_id) : undefined;
               const missing = Math.max(0, item.total_eps - item.have_eps);
+              const isSelected = selectedIds.has(item.id);
               const compactQuality = /4K|2160/i.test(item.quality)
                 ? /Dolby|DV/i.test(item.quality)
                   ? '4K DV'
@@ -750,18 +1031,28 @@ export function EmbyLibraryView({
               return (
                 <article
                   key={item.id}
-                  onClick={() =>
-                    onOpenDetail({
-                      tmdb_id: item.tmdb_id,
-                      media_type: item.media_type,
-                      title: item.title,
-                      year: item.year,
-                      poster: item.poster,
-                    })
-                  }
+                  onClick={() => {
+                    if (batchMode) {
+                      toggleSelectItem(item.id);
+                    } else {
+                      onOpenDetail({
+                        tmdb_id: item.tmdb_id,
+                        media_type: item.media_type,
+                        title: item.title,
+                        year: item.year,
+                        poster: item.poster,
+                      });
+                    }
+                  }}
                   className="group flex min-w-0 cursor-pointer flex-col"
                 >
-                  <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100 transition-colors group-hover:border-sky-400/80 dark:border-slate-800 dark:bg-slate-900 dark:group-hover:border-sky-500/70">
+                  <div
+                    className={`relative aspect-[2/3] w-full overflow-hidden rounded-lg border bg-slate-100 transition-colors dark:bg-slate-900 ${
+                      isSelected
+                        ? 'border-sky-500 ring-2 ring-sky-500/40'
+                        : 'border-slate-200 group-hover:border-sky-400/80 dark:border-slate-800 dark:group-hover:border-sky-500/70'
+                    }`}
+                  >
                     <PosterArtwork
                       src={item.poster}
                       title={item.title}
@@ -770,11 +1061,43 @@ export function EmbyLibraryView({
                       className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
                     />
 
+                    {/* Selection Checkbox in Batch Mode */}
+                    {batchMode && (
+                      <div className="absolute left-2 top-2 z-10">
+                        <span
+                          className={`flex h-5 w-5 items-center justify-center rounded-md border shadow-xs transition-colors ${
+                            isSelected
+                              ? 'border-sky-600 bg-sky-600 text-white'
+                              : 'border-white/80 bg-slate-950/60 text-transparent'
+                          }`}
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Quick Manage Files Action (top-right on hover) */}
+                    {!batchMode && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setManageTarget(item);
+                        }}
+                        aria-label={isStandalone ? `管理 ${item.title} 的 115 云端文件` : `管理 ${item.title} 的云端与 STRM 文件`}
+                        title={isStandalone ? '管理 115 云端源文件' : '管理云端与本地 STRM 文件'}
+                        className="absolute right-2 top-2 z-10 inline-flex items-center gap-1 rounded-md bg-slate-950/75 px-2 py-1 text-[11px] font-medium text-white opacity-0 ring-1 ring-white/20 backdrop-blur-xs transition-opacity duration-150 hover:bg-sky-600 focus-visible:opacity-100 group-hover:opacity-100"
+                      >
+                        <FolderCog className="h-3 w-3" />
+                        管理
+                      </button>
+                    )}
+
                     {/* Measured bottom scrim for crisp white typography */}
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
 
                     {/* Center hover direct-play action */}
-                    {onPlayMedia && (
+                    {!batchMode && onPlayMedia && (
                       <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
                         <button
                           type="button"
@@ -828,27 +1151,43 @@ export function EmbyLibraryView({
                       >
                         {item.title}
                       </h3>
-                      {onPlayMedia && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onPlayMedia({
-                              cloudId: item.id.startsWith('cs_cloud_') ? item.id : undefined,
-                              embyItemId: item.emby_item_id || undefined,
-                              tmdbId: item.tmdb_id || undefined,
-                              mediaType: item.media_type,
-                              title: item.title,
-                              year: item.year,
-                              poster: item.poster,
-                            });
-                          }}
-                          aria-label={`直接播放 ${item.title}`}
-                          title="直接播放"
-                          className="shrink-0 rounded p-1 text-slate-400 transition-colors hover:bg-sky-50 hover:text-sky-600 dark:hover:bg-sky-950/60 dark:hover:text-sky-400"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                        </button>
+                      {!batchMode && (
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setManageTarget(item);
+                            }}
+                            aria-label={`管理 ${item.title} 文件`}
+                            title={isStandalone ? '管理 115 云端源文件' : '管理云端 / 本地 STRM 文件'}
+                            className="rounded p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          >
+                            <FolderCog className="h-3.5 w-3.5" />
+                          </button>
+                          {onPlayMedia && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPlayMedia({
+                                  cloudId: item.id.startsWith('cs_cloud_') ? item.id : undefined,
+                                  embyItemId: item.emby_item_id || undefined,
+                                  tmdbId: item.tmdb_id || undefined,
+                                  mediaType: item.media_type,
+                                  title: item.title,
+                                  year: item.year,
+                                  poster: item.poster,
+                                });
+                              }}
+                              aria-label={`直接播放 ${item.title}`}
+                              title="直接播放"
+                              className="rounded p-1 text-slate-400 transition-colors hover:bg-sky-50 hover:text-sky-600 dark:hover:bg-sky-950/60 dark:hover:text-sky-400"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                     <div className="flex items-center gap-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
@@ -892,51 +1231,89 @@ export function EmbyLibraryView({
             })}
           </div>
         )
-      ) : subTab === 'library' ? (
+      ) : (
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+          <table className="w-full min-w-[880px] border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                {batchMode && (
+                  <th className="w-10 px-4 py-3">
+                    <button
+                      type="button"
+                      onClick={toggleSelectAllDisplayed}
+                      aria-label="全选列表"
+                      className={`flex h-4 w-4 items-center justify-center rounded border ${
+                        allDisplayedSelected
+                          ? 'border-slate-900 bg-slate-900 text-white dark:border-sky-500 dark:bg-sky-600'
+                          : 'border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-900'
+                      }`}
+                    >
+                      {allDisplayedSelected && <Check className="h-3 w-3" />}
+                    </button>
+                  </th>
+                )}
                 <th className="px-4 py-3">作品</th>
                 <th className="px-4 py-3">分类分区</th>
                 <th className="px-4 py-3">归档目录路径</th>
                 <th className="px-4 py-3">库存集数</th>
-                <th className="px-4 py-3">最高规格 / 体积</th>
+                <th className="px-4 py-3">规格 / 体积</th>
                 <th className="px-4 py-3">订阅联动</th>
-                <th className="px-4 py-3 text-right">最近扫描</th>
+                <th className="px-4 py-3 text-right">管理操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
-                    正在读取 Emby 媒体库索引…
+                  <td colSpan={batchMode ? 8 : 7} className="px-4 py-10 text-center text-xs text-slate-500">
+                    正在读取媒体库索引…
                   </td>
                 </tr>
-              ) : libraryItems.length === 0 ? (
+              ) : displayedItems.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
-                    当前筛选条件下未找到 Emby 媒体库条目
+                  <td colSpan={batchMode ? 8 : 7} className="px-4 py-10 text-center text-xs text-slate-500">
+                    当前筛选条件下未找到媒体库条目
                   </td>
                 </tr>
               ) : (
-                libraryItems.map((item) => {
+                displayedItems.map((item) => {
                   const linkedSub = subByTmdb.get(item.tmdb_id);
                   const missing = Math.max(0, item.total_eps - item.have_eps);
+                  const isSelected = selectedIds.has(item.id);
                   return (
                     <tr
                       key={item.id}
-                      onClick={() =>
-                        onOpenDetail({
-                          tmdb_id: item.tmdb_id,
-                          media_type: item.media_type,
-                          title: item.title,
-                          year: item.year,
-                          poster: item.poster,
-                        })
-                      }
-                      className="cursor-pointer transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                      onClick={() => {
+                        if (batchMode) {
+                          toggleSelectItem(item.id);
+                        } else {
+                          onOpenDetail({
+                            tmdb_id: item.tmdb_id,
+                            media_type: item.media_type,
+                            title: item.title,
+                            year: item.year,
+                            poster: item.poster,
+                          });
+                        }
+                      }}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-sky-50/70 dark:bg-sky-950/30'
+                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                      }`}
                     >
+                      {batchMode && (
+                        <td className="px-4 py-3">
+                          <span
+                            className={`flex h-4 w-4 items-center justify-center rounded border ${
+                              isSelected
+                                ? 'border-slate-900 bg-slate-900 text-white dark:border-sky-500 dark:bg-sky-600'
+                                : 'border-slate-300 bg-white dark:border-slate-600 dark:bg-slate-900'
+                            }`}
+                          >
+                            {isSelected && <Check className="h-3 w-3" />}
+                          </span>
+                        </td>
+                      )}
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-3">
                           <PosterArtwork
@@ -952,7 +1329,7 @@ export function EmbyLibraryView({
                               {item.title}
                             </div>
                             <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-                              {item.year} · TMDB #{item.tmdb_id}
+                              {item.year || '—'} · TMDB #{item.tmdb_id || '—'}
                             </div>
                           </div>
                         </div>
@@ -989,9 +1366,9 @@ export function EmbyLibraryView({
                         ) : null}
                       </td>
                       <td className="px-4 py-3 text-xs whitespace-nowrap">
-                        <div className="text-slate-800 dark:text-slate-200">{item.quality}</div>
+                        <div className="text-slate-800 dark:text-slate-200">{item.quality || '常规'}</div>
                         <div className="font-mono text-[11px] tabular-nums text-slate-400">
-                          {item.size_gb} GB
+                          {item.size_gb} GB · {item.file_count} 文件
                         </div>
                       </td>
                       <td className="px-4 py-3 text-xs whitespace-nowrap">
@@ -1006,11 +1383,22 @@ export function EmbyLibraryView({
                             {linkedSub.status === 'done' ? '已完结洗版监控' : '追更中'}
                           </span>
                         ) : (
-                          <span className="text-slate-400">未订阅（点击管理）</span>
+                          <span className="text-slate-400">未订阅</span>
                         )}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center justify-end gap-2">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setManageTarget(item);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                          >
+                            <FolderCog className="h-3 w-3" />
+                            管理文件
+                          </button>
                           {onPlayMedia && (
                             <button
                               type="button"
@@ -1032,9 +1420,6 @@ export function EmbyLibraryView({
                               播放
                             </button>
                           )}
-                          <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                            {formatRelative(item.updated_at)}
-                          </span>
                         </div>
                       </td>
                     </tr>
@@ -1044,72 +1429,290 @@ export function EmbyLibraryView({
             </tbody>
           </table>
         </div>
+      )}
+
+      {/* Direct Item File Manager Modal (Mode-aware) */}
+      {manageTarget && (
+        <LibraryManageModal
+          item={manageTarget}
+          serverMode={embyServerMode}
+          onClose={() => setManageTarget(null)}
+          onChanged={async () => {
+            await loadEmbyLibrary(true);
+            if (onRefresh) await onRefresh();
+          }}
+          onOpenDetail={onOpenDetail}
+          onPlayMedia={
+            onPlayMedia
+              ? (t) =>
+                  onPlayMedia({
+                    tmdbId: t.tmdbId,
+                    mediaType: t.mediaType,
+                    title: t.title,
+                    year: t.year,
+                    poster: t.poster,
+                  })
+              : undefined
+          }
+          onToast={onToast}
+        />
+      )}
+    </div>
+  );
+}
+
+interface IngestAndRectifyViewProps {
+  ingestedItems: IngestedItem[];
+  serverMode?: EmbyServerMode;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+export function IngestAndRectifyView({
+  ingestedItems,
+  serverMode = 'proxy',
+  onRefresh,
+  onToast,
+}: IngestAndRectifyViewProps) {
+  const isStandalone = serverMode === 'pure_standalone';
+  const [subTab, setSubTab] = useState<'ingested' | 'rectify'>('ingested');
+  const [category, setCategory] = useState<'all' | MediaCategory>('all');
+  const [kw, setKw] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [busyId, setBusyId] = useState<number | 'all' | null>(null);
+
+  const filteredIngested = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    return ingestedItems.filter((item) => {
+      if (category !== 'all' && item.category !== category) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.archive_path.toLowerCase().includes(q) ||
+        item.sub_category.toLowerCase().includes(q)
+      );
+    });
+  }, [ingestedItems, category, kw]);
+
+  const handleDeleteRecord = async (id: number) => {
+    setBusyId(id);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/ingested/delete', {
+        method: 'POST',
+        body: JSON.stringify({ ids: [id] }),
+      });
+      onToast(res.msg);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearAll = async () => {
+    setBusyId('all');
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/ingested/delete', {
+        method: 'POST',
+        body: JSON.stringify({ clearAll: true }),
+      });
+      onToast(res.msg);
+      setConfirmClearAll(false);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="min-w-0 space-y-5">
+      {/* Dedicated 2-Tab Header for Ingest Records + Library Rectification */}
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between sm:p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setSubTab('ingested')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                subTab === 'ingested'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              入库记录 ({ingestedItems.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('rectify')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                subTab === 'rectify'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <ScanSearch className="h-3.5 w-3.5" />
+              库矫正与核验
+            </button>
+          </div>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            {subTab === 'ingested'
+              ? isStandalone
+                ? '追踪每一次 115 自动分类归档与独立片库同步结果'
+                : '追踪每一次自动归档入库与 Emby 刷新结果'
+              : isStandalone
+                ? '纯独立模式 · 扫描并修复 115 云端错位目录、混放错集、重复集与空目录'
+                : '外部 Emby 反代模式 · 扫描并修复 115 媒体库错位目录、混放错集、重复集与失效 STRM'}
+          </span>
+        </div>
+
+        {subTab === 'ingested' && ingestedItems.length > 0 && (
+          <div className="flex items-center gap-2 shrink-0">
+            {confirmClearAll ? (
+              <>
+                <span className="text-xs text-rose-600 dark:text-rose-400">确认清空全部入库记录？</span>
+                <button
+                  type="button"
+                  disabled={busyId === 'all'}
+                  onClick={() => void handleClearAll()}
+                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  确认清空
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAll(false)}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:border-rose-300 hover:text-rose-600 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-rose-800 dark:hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                清空记录
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {subTab === 'rectify' ? (
+        <LibraryRectifyPanel serverMode={serverMode} onToast={onToast} onRefresh={onRefresh} />
       ) : (
-        /* Tab 2: Ingest Records Timeline */
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <table className="w-full min-w-[760px] border-collapse text-left text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                <th className="px-4 py-3">入库时间</th>
-                <th className="px-4 py-3">片名与分集</th>
-                <th className="px-4 py-3">归档分区</th>
-                <th className="px-4 py-3">115 最终归档路径</th>
-                <th className="px-4 py-3">规格</th>
-                <th className="px-4 py-3">Emby 刷新状态</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {filteredIngested.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
-                    暂无匹配的入库记录
-                  </td>
+        <div className="space-y-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+              {(['all', '电影', '剧集', '动漫', '纪录片'] as const).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategory(cat)}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    category === cat
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {cat === 'all' ? '全部分区' : cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                value={kw}
+                onChange={(e) => setKw(e.target.value)}
+                placeholder="搜入库片名或归档目录…"
+                className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <table className="w-full min-w-[780px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                  <th className="px-4 py-3">入库时间</th>
+                  <th className="px-4 py-3">片名与分集</th>
+                  <th className="px-4 py-3">归档分区</th>
+                  <th className="px-4 py-3">115 最终归档路径</th>
+                  <th className="px-4 py-3">规格</th>
+                  <th className="px-4 py-3">Emby 刷新状态</th>
+                  <th className="px-4 py-3 text-right">操作</th>
                 </tr>
-              ) : (
-                filteredIngested.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap dark:text-slate-400">
-                      {formatDateTime(item.ts)}
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap">
-                      <span className="font-medium text-slate-900 dark:text-slate-100">
-                        {item.title}
-                      </span>
-                      <span className="mx-1.5 text-slate-300 dark:text-slate-700">·</span>
-                      <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                        {item.episode_label || '正片'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap text-slate-600 dark:text-slate-300">
-                      {item.category} / {item.sub_category}
-                    </td>
-                    <td
-                      className="max-w-xs truncate px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400"
-                      title={item.archive_path}
-                    >
-                      {item.archive_path}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap dark:text-slate-400">
-                      {item.quality}
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap">
-                      <span
-                        className={
-                          item.emby_refresh_status === '自动刷新成功'
-                            ? 'font-medium text-emerald-600 dark:text-emerald-400'
-                            : item.emby_refresh_status === '库读取同步'
-                              ? 'text-sky-600 dark:text-sky-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                        }
-                      >
-                        {item.emby_refresh_status}
-                      </span>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {filteredIngested.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-12 text-center text-xs text-slate-500">
+                      暂无匹配的入库记录
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  filteredIngested.map((item) => (
+                    <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap dark:text-slate-400">
+                        {formatDateTime(item.ts)}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <span className="font-medium text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </span>
+                        <span className="mx-1.5 text-slate-300 dark:text-slate-700">·</span>
+                        <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {item.episode_label || '正片'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap text-slate-600 dark:text-slate-300">
+                        {item.category} / {item.sub_category}
+                      </td>
+                      <td
+                        className="max-w-xs truncate px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400"
+                        title={item.archive_path}
+                      >
+                        {item.archive_path}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap dark:text-slate-400">
+                        {item.quality}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <span
+                          className={
+                            item.emby_refresh_status === '自动刷新成功'
+                              ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                              : item.emby_refresh_status === '库读取同步'
+                                ? 'text-sky-600 dark:text-sky-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                          }
+                        >
+                          {item.emby_refresh_status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={busyId === item.id}
+                          onClick={() => void handleDeleteRecord(item.id)}
+                          aria-label={`删除 ${item.title} 入库记录`}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>

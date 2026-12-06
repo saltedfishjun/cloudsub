@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Clock,
   Download,
   ImagePlus,
   Layers,
   Palette,
   Pin,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
@@ -16,7 +18,7 @@ import {
   Type,
   Upload,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, formatDateTime } from '../lib/api';
 import {
   COVER_BACKGROUND_OPTIONS,
   COVER_COLOR_PALETTES,
@@ -36,15 +38,18 @@ import type {
   EmbyCoverPosterSort,
   EmbyCoverRecipe,
   EmbyLibraryViewInfo,
+  SafeConfig,
 } from '../types/cloudsub';
 
 interface EmbyCoverStudioViewProps {
+  cfg?: SafeConfig;
+  onRefresh?: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
 type InspectorTab = 'presets' | 'modules' | 'typography' | 'tuning';
 
-export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
+export function EmbyCoverStudioView({ cfg, onRefresh, onToast }: EmbyCoverStudioViewProps) {
   const [views, setViews] = useState<EmbyLibraryViewInfo[]>([]);
   const [connected, setConnected] = useState(false);
   const [statusHint, setStatusHint] = useState('');
@@ -61,6 +66,74 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
   const [uploading, setUploading] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(null);
   const [coverBustMap, setCoverBustMap] = useState<Record<string, number>>({});
+
+  // Scheduled automatic cover update settings
+  const [autoEnable, setAutoEnable] = useState(Boolean(cfg?.cover_auto_enable));
+  const [autoHours, setAutoHours] = useState<number>(Math.max(1, Number(cfg?.cover_auto_hours || 24)));
+  const [autoSort, setAutoSort] = useState<EmbyCoverPosterSort>(cfg?.cover_auto_sort || 'random');
+  const [savingAuto, setSavingAuto] = useState(false);
+  const [runningAuto, setRunningAuto] = useState(false);
+
+  useEffect(() => {
+    if (!cfg) return;
+    setAutoEnable(Boolean(cfg.cover_auto_enable));
+    setAutoHours(Math.max(1, Number(cfg.cover_auto_hours || 24)));
+    setAutoSort(cfg.cover_auto_sort || 'random');
+  }, [cfg?.cover_auto_enable, cfg?.cover_auto_hours, cfg?.cover_auto_sort]);
+
+  const handleSaveAutoSchedule = async () => {
+    setSavingAuto(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          cover_auto_enable: autoEnable,
+          cover_auto_hours: Math.max(1, Math.min(720, Math.round(Number(autoHours) || 24))),
+          cover_auto_sort: autoSort,
+        }),
+      });
+      onToast(
+        autoEnable
+          ? `已开启封面定时自动更新（每 ${Math.max(1, Math.round(Number(autoHours) || 24))} 小时刷新一次）`
+          : res.msg || '已关闭封面定时自动更新'
+      );
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      onToast(`保存定时更新配置失败：${(err as Error).message}`, 'error');
+    } finally {
+      setSavingAuto(false);
+    }
+  };
+
+  const handleRunAutoCoverNow = async () => {
+    setRunningAuto(true);
+    try {
+      // Save current recipes first so the server-side auto renderer uses latest layout & styles
+      if (Object.keys(recipes).length > 0) {
+        await apiRequest('/api/emby/covers/recipes', {
+          method: 'POST',
+          body: JSON.stringify({ recipes }),
+        }).catch(() => null);
+      }
+      const res = await apiRequest<{ ok: boolean; updated: number; totalViews: number; msg: string }>(
+        '/api/emby/covers/auto-run',
+        {
+          method: 'POST',
+          body: JSON.stringify({ sort: autoSort }),
+        }
+      );
+      onToast(res.msg, res.ok ? 'info' : 'error');
+      const nowTs = Date.now();
+      const nextBust: Record<string, number> = {};
+      for (const v of views) nextBust[v.id] = nowTs;
+      setCoverBustMap((prev) => ({ ...prev, ...nextBust }));
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      onToast(`后台更新封面失败：${(err as Error).message}`, 'error');
+    } finally {
+      setRunningAuto(false);
+    }
+  };
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -425,6 +498,91 @@ export function EmbyCoverStudioView({ onToast }: EmbyCoverStudioViewProps) {
               {batchProgress
                 ? `批量推送 ${batchProgress.current}/${batchProgress.total}…`
                 : '一键全部推送到 Emby'}
+            </button>
+          </div>
+        </div>
+
+        {/* Scheduled Automatic Cover Update Strip */}
+        <div className="flex flex-col gap-3 border-b border-slate-200 bg-slate-50/70 px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-950/50">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+              <Clock className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+              <span className="font-semibold text-slate-900 dark:text-slate-100">定时自动更新封面</span>
+              <span className="text-slate-400">·</span>
+              <span
+                className={`font-medium ${
+                  autoEnable
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {autoEnable ? `已启用（每 ${autoHours} 小时后台合成并推送）` : '未启用'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span>服务端按已保存的配方自动拉取最新/随机海报并重新合成 1920×1080 封面，无需保持浏览器打开。</span>
+              {cfg?.cover_auto_last_at ? (
+                <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                  上次更新：{formatDateTime(cfg.cover_auto_last_at)}
+                  {cfg.cover_auto_last_msg ? ` · ${cfg.cover_auto_last_msg}` : ''}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              aria-label="定时自动更新开关"
+              value={autoEnable ? 'on' : 'off'}
+              onChange={(e) => setAutoEnable(e.target.value === 'on')}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <option value="off">关闭自动更新</option>
+              <option value="on">开启自动更新</option>
+            </select>
+            <select
+              aria-label="更新周期"
+              value={String(autoHours)}
+              onChange={(e) => setAutoHours(Math.max(1, Number(e.target.value) || 24))}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <option value="6">每 6 小时</option>
+              <option value="12">每 12 小时</option>
+              <option value="24">每 24 小时（每日）</option>
+              <option value="72">每 72 小时（3 天）</option>
+              <option value="168">每 168 小时（每周）</option>
+            </select>
+            <select
+              aria-label="自动抽图策略"
+              value={autoSort}
+              onChange={(e) => setAutoSort(e.target.value as EmbyCoverPosterSort)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <option value="random">随机抽图换新</option>
+              <option value="latest">最新入库优先</option>
+              <option value="rating">高分精选优先</option>
+            </select>
+            <button
+              type="button"
+              disabled={savingAuto}
+              onClick={() => void handleSaveAutoSchedule()}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {savingAuto ? '保存中…' : '保存计划'}
+            </button>
+            <button
+              type="button"
+              disabled={runningAuto || !connected}
+              onClick={() => void handleRunAutoCoverNow()}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-900/50"
+            >
+              {runningAuto ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              {runningAuto ? '后台更新中…' : '立即后台刷新'}
             </button>
           </div>
         </div>

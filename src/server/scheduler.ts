@@ -330,6 +330,21 @@ export async function runScheduledTick(): Promise<void> {
         store.persist();
       });
     }
+
+    // 9. Periodic Automatic Emby Library Cover Refresh (when enabled & Emby configured)
+    const coverInterval = Math.max(1, Math.min(720, Number(store.cfg.cover_auto_hours || 24))) * 3600;
+    if (
+      store.cfg.cover_auto_enable &&
+      store.cfg.emby_url.trim() &&
+      store.secrets.emby_api_key.trim() &&
+      nowSecNow() - getEffectiveLastRun('cover_auto') >= coverInterval
+    ) {
+      memLastAttempt.cover_auto = nowSecNow();
+      await runStep('封面工坊定时自动更新', async () => {
+        await store.runAutoCoverUpdateReal();
+        memLastAttempt.cover_auto = nowSecNow();
+      });
+    }
   } finally {
     runningTick = false;
   }
