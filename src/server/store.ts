@@ -59,8 +59,10 @@ import type {
 import { CloudSubDatabase } from './db.ts';
 import { runAutoUpdateEmbyCoversReal, type AutoCoverUpdateResult } from './embyCoverAuto.ts';
 import {
+  buildReadOnlySelfCheckReport,
   FunctionalAuditManager,
   performWebSearchForAi,
+  type ReadOnlySelfCheckReportResult,
 } from './functionalAudit.ts';
 import {
   collectProtected115Cids,
@@ -9780,6 +9782,34 @@ export class CloudSubStore {
     this.addLog(res.ok ? 'INFO' : 'WARN', 'AI 联网自检', `[${res.provider}] ${res.msg}`);
     this.persist();
     return res;
+  }
+
+  async buildReadOnlySelfCheckReportReal(opts: {
+    focusKeyword?: string;
+    includeDiagnostics?: boolean;
+  }): Promise<ReadOnlySelfCheckReportResult> {
+    const diagnostics = opts.includeDiagnostics
+      ? (await this.runSystemDiagnosticsReal().catch(() => ({ ok: false, checked_at: 0, items: [] }))).items
+      : undefined;
+    const ruleLines = (this.wordsReplaceText || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#') && (l.includes('=>') || l.includes('='))).length;
+
+    return buildReadOnlySelfCheckReport({
+      cfg: this.getSafeConfig(),
+      auditState: this.getFunctionalAuditState(),
+      diagnostics,
+      subs: this.subs,
+      library: this.library,
+      pending: this.pending,
+      suspects: this.suspects,
+      jobs: this.jobs,
+      logs: this.logs,
+      cloud115Folders: this.db.listCloud115FoldersForAudit(),
+      wordsReplaceRuleCount: ruleLines,
+      focusKeyword: opts.focusKeyword,
+    });
   }
 }
 

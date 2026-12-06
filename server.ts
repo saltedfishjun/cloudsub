@@ -4211,6 +4211,37 @@ async function startServer() {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
+  app.get('/api/audit/report', async (req, res) => {
+    const focusKeyword = typeof req.query.focus === 'string' ? req.query.focus.trim().slice(0, 80) : '';
+    const includeDiagnostics = req.query.includeDiagnostics !== '0' && req.query.includeDiagnostics !== 'false';
+    const download = req.query.download === '1' || req.query.download === 'true';
+    const format = req.query.format === 'json' ? 'json' : 'md';
+    try {
+      const report = await store.buildReadOnlySelfCheckReportReal({
+        focusKeyword,
+        includeDiagnostics,
+      });
+      if (download) {
+        const ext = format === 'json' ? 'json' : 'md';
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename*=UTF-8''${encodeURIComponent(`${report.fileNameBase}.${ext}`)}`
+        );
+        if (format === 'json') {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.send(JSON.stringify(report.json, null, 2));
+        } else {
+          res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+          res.send(report.markdown);
+        }
+        return;
+      }
+      res.json({ ok: true, ...report });
+    } catch (err) {
+      res.status(500).json({ ok: false, msg: `生成只读报告失败：${(err as Error).message}` });
+    }
+  });
+
   app.post('/api/settings/ext_tokens/generate', (req, res) => {
     const readonly = Boolean(req.body?.readonly);
     const created = store.generateExtToken(readonly);

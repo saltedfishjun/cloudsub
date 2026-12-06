@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  DiagnosticCheckItem,
   EmbyServerMode,
   FunctionalAuditAiScope,
   FunctionalAuditFinding,
@@ -8,13 +9,18 @@ import type {
   FunctionalAuditProgress,
   FunctionalAuditRecommendation,
   FunctionalAuditState,
+  JobStatusItem,
   LibraryItem,
   LlmEffectiveProfile,
   LlmProfileMode,
   LlmSearchProvider,
+  LogEntry,
   MediaCategory,
   MediaType,
+  PendingItem,
+  SafeConfig,
   Subscription,
+  SuspectItem,
 } from '../types/cloudsub';
 import type { CloudSubDatabase } from './db';
 import {
@@ -1707,4 +1713,452 @@ export class FunctionalAuditManager {
     }`;
     this.deps.addLog('INFO', '功能自检', this.progress.lastMessage);
   }
+}
+
+export function redactSensitiveText(raw: string): string {
+  if (!raw) return '';
+  let out = String(raw);
+  // Mask user:pass@ in URLs (proxies, emby, etc.)
+  out = out.replace(/(https?:\/\/|socks5h?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1***:***@');
+  // Mask Bearer / Basic auth headers
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._\-~+/]+=*/gi, '$1 [REDACTED]');
+  // Mask 115 cookie tokens (UID=..., CID=..., SEID=..., KID=...)
+  out = out.replace(/\b(UID|CID|SEID|KID|acw_tc)=[^;\s"'&]+/gi, '$1=[REDACTED]');
+  // Mask common query/body secret parameters
+  out = out.replace(
+    /((?:api_?key|token|access_token|refresh_token|secret|password|passwd|cookie|sign|X-Emby-Token|X-API-KEY)\s*[:=]\s*["']?)([^&\s;"',}]+)/gi,
+    '$1[REDACTED]'
+  );
+  // Mask sk-... / ro_... / cs_... API keys
+  out = out.replace(/\b(?:sk|ro|cs|tvly)-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]');
+  return out;
+}
+
+function fmtIso(tsSec?: number): string {
+  if (!tsSec || !Number.isFinite(tsSec)) return '未记录';
+  try {
+    return new Date(tsSec * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  } catch {
+    return String(tsSec);
+  }
+}
+
+export interface ReadOnlyReportInput {
+  cfg: SafeConfig;
+  auditState: FunctionalAuditState;
+  diagnostics?: DiagnosticCheckItem[];
+  subs: Subscription[];
+  library: LibraryItem[];
+  pending: PendingItem[];
+  suspects: SuspectItem[];
+  jobs: JobStatusItem[];
+  logs: LogEntry[];
+  cloud115Folders: Array<{
+    cid: string;
+    relPath: string;
+    syncedAt: number;
+    itemCount: number;
+    files: Array<{ fid: string; name: string; size: number; updatedAt: number }>;
+  }>;
+  wordsReplaceRuleCount: number;
+  focusKeyword?: string;
+}
+
+export interface ReadOnlySelfCheckReportResult {
+  generatedAt: number;
+  focusKeyword: string;
+  fileNameBase: string;
+  markdown: string;
+  json: Record<string, unknown>;
+}
+
+const AUDIT_CATEGORY_TEXT: Record<FunctionalAuditFindingCategory, string> = {
+  title_mismatch: '片名/年份错位',
+  ai_semantic_mismatch: 'AI 语义错片',
+  mixed_files: '同目录混片',
+  category_mismatch: '分类分区错位',
+  missing_tmdb_tag: '缺少 TMDB 标识',
+  duplicate_tmdb: '重复 TMDB 条目',
+  dual_lib_gap: '双库对齐缺失',
+  empty_dir: '空目录',
+};
+
+export function buildReadOnlySelfCheckReport(input: ReadOnlyReportInput): ReadOnlySelfCheckReportResult {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const focus = String(input.focusKeyword || '').trim();
+  const focusLower = focus.toLowerCase();
+  const cfg = input.cfg;
+  const st = input.auditState;
+  const dateStamp = new Date(nowSec * 1000).toISOString().slice(0, 16).replace(/[-:T]/g, '');
+
+  const safeConfigSnapshot = {
+    server_mode: cfg.emby_server_mode === 'pure_standalone' ? 'pure_standalone (独立片库模式)' : 'proxy (Emby 反代模式)',
+    library_root_path: cfg.library_root_path,
+    cdir_path: cfg.cdir_path,
+    category_dirs: cfg.category_dirs,
+    min_score: cfg.min_score,
+    poll_interval_min: cfg.poll_interval_min,
+    auto_transfer: cfg.auto_transfer,
+    done_action: cfg.done_action,
+    strm_enable: cfg.strm_enable,
+    strm_redirect_mode: cfg.strm_redirect_mode,
+    strm_count: cfg.strm_count ?? 0,
+    emby_proxy_enable: cfg.emby_proxy_enable,
+    emby_proxy_port: cfg.emby_proxy_port,
+    tmdb_base: redactSensitiveText(cfg.tmdb_base),
+    tmdb_proxy_configured: Boolean(cfg.tmdb_proxy),
+    pansou_configured: Boolean(cfg.pansou_url),
+    llm_model: cfg.llm_model || '(未配置)',
+    llm_profile_mode: cfg.llm_profile_mode || 'auto',
+    llm_effective_profile: st.effectiveProfileReason,
+    llm_web_search_enable: cfg.llm_web_search_enable !== false,
+    llm_search_provider: cfg.llm_search_provider || 'builtin',
+    words_replace_rules: input.wordsReplaceRuleCount,
+    credentials_status: {
+      cookie115: cfg.has_115cookie ? `已配置 (UID ${cfg.p115_uid_masked || '已脱敏'})` : '未配置',
+      aliyun: cfg.has_ali ? (cfg.ali_auth_circuit_open ? '已配置(认证熔断)' : '已配置') : '未配置',
+      tmdb_api_key: cfg.has_tmdb_key ? '已配置' : '未配置',
+      emby_api_key: cfg.has_emby_key ? '已配置' : '未配置',
+      llm_api_key: cfg.has_llm_key ? '已配置' : '未配置',
+      llm_search_api_key: cfg.has_llm_search_key ? '已配置' : '未配置',
+      wecom_secret: cfg.has_wecom_secret ? '已配置' : '未配置',
+    },
+  };
+
+  const openFindings = st.findings.filter((f) => f.status === 'open').slice(0, 80);
+  const queuedFindings = st.findings.filter((f) => f.status === 'queued_rectify').slice(0, 20);
+  const warnErrLogs = input.logs
+    .filter((l) => l.level === 'ERROR' || l.level === 'WARN')
+    .slice(0, 40)
+    .map((l) => ({
+      ts: fmtIso(l.ts),
+      level: l.level,
+      stage: l.stage,
+      msg: redactSensitiveText(l.msg).slice(0, 280),
+    }));
+
+  const pendingSummary = input.pending.slice(0, 15).map((p) => ({
+    id: p.id,
+    title: p.title,
+    year: p.year,
+    media_type: p.media_type,
+    cloud: p.cloud,
+    score: p.score,
+    reason: redactSensitiveText(p.reason).slice(0, 180),
+    ai_verdict: redactSensitiveText(p.ai_verdict || '').slice(0, 160),
+    note: redactSensitiveText(p.note || '').slice(0, 140),
+  }));
+
+  const suspectsSummary = input.suspects.slice(0, 15).map((s) => ({
+    id: s.id,
+    title: s.title,
+    kind: s.kind,
+    rounds: s.rounds,
+    reason: redactSensitiveText(s.reason).slice(0, 180),
+    last_note: redactSensitiveText(s.last_note || '').slice(0, 140),
+  }));
+
+  const jobsSummary = input.jobs.map((j) => ({
+    key: j.key,
+    name: j.name,
+    enabled: j.enabled,
+    interval: j.interval_label,
+    last_status: j.last_status,
+    last_run_at: fmtIso(j.last_run_at),
+    last_summary: redactSensitiveText(j.last_summary || '').slice(0, 180),
+  }));
+
+  // Optional focused entity trace (e.g. focus="海贼王")
+  let focusTrace: Record<string, unknown> | null = null;
+  if (focusLower) {
+    const matchText = (t?: string) => String(t || '').toLowerCase().includes(focusLower);
+    const matchedSubs = input.subs
+      .filter((s) => matchText(s.title) || matchText(s.official) || matchText(s.alias) || String(s.tmdb_id) === focus)
+      .slice(0, 12)
+      .map((s) => ({
+        id: s.id,
+        tmdb_id: s.tmdb_id,
+        media_type: s.media_type,
+        title: s.title,
+        official: s.official,
+        alias: s.alias,
+        year: s.year,
+        status: s.status,
+        state: s.state,
+        eps: `${s.have_eps}/${s.total_eps}`,
+      }));
+
+    const matchedLib = input.library
+      .filter((li) => matchText(li.title) || matchText(li.library_path) || String(li.tmdb_id) === focus)
+      .slice(0, 12)
+      .map((li) => ({
+        id: li.id,
+        tmdb_id: li.tmdb_id,
+        media_type: li.media_type,
+        title: li.title,
+        year: li.year,
+        category: `${li.category}/${li.sub_category}`,
+        library_path: li.library_path,
+        have_eps: li.have_eps,
+        file_count: li.file_count,
+      }));
+
+    const matched115 = input.cloud115Folders
+      .filter(
+        (d) =>
+          matchText(d.relPath) ||
+          d.files.some((f) => matchText(f.name))
+      )
+      .slice(0, 15)
+      .map((d) => ({
+        cid: d.cid,
+        rel_path: d.relPath,
+        file_count: d.files.length,
+        sample_files: d.files.slice(0, 6).map((f) => f.name),
+      }));
+
+    const matchedFindings = st.findings
+      .filter(
+        (f) =>
+          matchText(f.title) ||
+          matchText(f.currentPath) ||
+          matchText(f.detail) ||
+          matchText(f.recommendation?.title)
+      )
+      .slice(0, 15);
+
+    const matchedPending = input.pending
+      .filter((p) => matchText(p.title) || matchText(p.note) || matchText(p.reason))
+      .slice(0, 10)
+      .map((p) => ({
+        id: p.id,
+        title: p.title,
+        year: p.year,
+        score: p.score,
+        reason: redactSensitiveText(p.reason).slice(0, 180),
+        note: redactSensitiveText(p.note).slice(0, 140),
+      }));
+
+    const matchedLogs = input.logs
+      .filter((l) => matchText(l.msg) || matchText(l.stage))
+      .slice(0, 25)
+      .map((l) => ({
+        ts: fmtIso(l.ts),
+        level: l.level,
+        stage: l.stage,
+        msg: redactSensitiveText(l.msg).slice(0, 260),
+      }));
+
+    focusTrace = {
+      keyword: focus,
+      subs: matchedSubs,
+      library: matchedLib,
+      cloud115_folders: matched115,
+      audit_findings: matchedFindings,
+      pending: matchedPending,
+      logs: matchedLogs,
+    };
+  }
+
+  // Build crisp, structured Markdown report optimized for human + AI debugging
+  const md: string[] = [];
+  md.push(`# CloudSub 只读功能自检报告`);
+  md.push('');
+  md.push(`- 生成时间：${fmtIso(nowSec)}`);
+  md.push(`- 运行模式：${safeConfigSnapshot.server_mode}`);
+  md.push(`- 脱敏声明：本报告为纯只读快照，已自动脱敏 Cookie、API Key、Token 及代理密码`);
+  if (focus) {
+    md.push(`- 定向排查关键词：**${focus}**`);
+  }
+  md.push('');
+
+  md.push(`## 1. 系统与数据规模概览`);
+  md.push('');
+  md.push(`| 指标 | 当前值 |`);
+  md.push(`| --- | --- |`);
+  md.push(`| 115 信息库索引 | ${st.stats.cloud115Folders} 个目录 / ${st.stats.cloud115Files} 个文件 |`);
+  md.push(`| 本地媒体库条目 | ${st.stats.libraryItems} 条 |`);
+  md.push(`| 订阅总数 | ${input.subs.length} 条（活跃 ${input.subs.filter((s) => s.status === 'active').length} / 已完结 ${input.subs.filter((s) => s.status === 'done').length}） |`);
+  md.push(`| 待确认 / 疑似队列 | 待确认 ${input.pending.length} 条 / 疑似 ${input.suspects.length} 条 |`);
+  md.push(`| 本地 STRM 数量 | ${cfg.strm_count ?? 0} 个（${cfg.strm_enable ? `已开启 · ${cfg.strm_redirect_mode}` : '已关闭'}） |`);
+  md.push(`| 自检水印与异常 | 已检水印 ${st.stats.watermarkTotal}（忽略 ${st.stats.watermarkIgnored}） · 待处理异常 **${st.stats.openFindings}**（高危 ${st.stats.highFindings} / 中危 ${st.stats.mediumFindings} / 低危 ${st.stats.lowFindings}） |`);
+  md.push(`| AI 自检档位 | ${safeConfigSnapshot.llm_effective_profile} · 联网源 \`${safeConfigSnapshot.llm_search_provider}\`（${safeConfigSnapshot.llm_web_search_enable ? '已启用' : '已关闭'}） |`);
+  md.push('');
+
+  md.push(`### 脱敏配置与凭据状态`);
+  md.push(`- 媒体库根路径：\`${safeConfigSnapshot.library_root_path}\` · 暂存目录：\`${safeConfigSnapshot.cdir_path}\``);
+  md.push(`- 分类目录：电影=\`${cfg.category_dirs.movie}\` / 剧集=\`${cfg.category_dirs.tv}\` / 动漫=\`${cfg.category_dirs.anime}\` / 纪录片=\`${cfg.category_dirs.documentary}\``);
+  md.push(`- 匹配阈值：\`${cfg.min_score}\` · 标题纠偏规则：${input.wordsReplaceRuleCount} 条 · 轮询间隔：${cfg.poll_interval_min} 分钟`);
+  md.push(
+    `- 凭据配置：115=${safeConfigSnapshot.credentials_status.cookie115} | 阿里=${safeConfigSnapshot.credentials_status.aliyun} | TMDB=${safeConfigSnapshot.credentials_status.tmdb_api_key} | Emby=${safeConfigSnapshot.credentials_status.emby_api_key} | LLM=${safeConfigSnapshot.credentials_status.llm_api_key} | 搜索=${safeConfigSnapshot.credentials_status.llm_search_api_key}`
+  );
+  md.push('');
+
+  if (input.diagnostics && input.diagnostics.length > 0) {
+    md.push(`## 2. 环境与外部服务连通性`);
+    md.push('');
+    md.push(`| 检查项 | 状态 | 耗时 | 详情 |`);
+    md.push(`| --- | --- | --- | --- |`);
+    for (const d of input.diagnostics) {
+      const stLabel = d.status === 'ok' ? '正常' : d.status === 'error' ? '异常' : d.status === 'warn' ? '提示' : '未配置';
+      md.push(`| ${d.label} | ${stLabel} | ${d.latencyMs ?? 0}ms | ${redactSensitiveText(d.detail).replace(/\|/g, '/')} |`);
+    }
+    md.push('');
+  }
+
+  if (focusTrace) {
+    md.push(`## ${input.diagnostics?.length ? '3' : '2'}. 定向排查追踪：「${focus}」`);
+    md.push('');
+    const fSubs = focusTrace.subs as Array<Record<string, unknown>>;
+    const fLib = focusTrace.library as Array<Record<string, unknown>>;
+    const f115 = focusTrace.cloud115_folders as Array<Record<string, unknown>>;
+    const fAud = focusTrace.audit_findings as FunctionalAuditFinding[];
+    const fPend = focusTrace.pending as Array<Record<string, unknown>>;
+    const fLogs = focusTrace.logs as Array<Record<string, unknown>>;
+
+    md.push(`- 命中订阅：${fSubs.length} 条 | 命中媒体库：${fLib.length} 条 | 命中 115 目录：${f115.length} 个 | 命中自检异常：${fAud.length} 条 | 命中待确认：${fPend.length} 条 | 命中日志：${fLogs.length} 条`);
+    md.push('');
+    if (fSubs.length > 0) {
+      md.push(`**订阅记录**`);
+      for (const s of fSubs) {
+        md.push(`- #${s.id} 《${s.title}》(${s.year || '?'}) [${s.media_type} · tmdb-${s.tmdb_id}] 状态=${s.status}/${s.state} 集数=${s.eps}${s.alias ? ` 别名=${s.alias}` : ''}`);
+      }
+      md.push('');
+    }
+    if (fLib.length > 0) {
+      md.push(`**本地媒体库记录**`);
+      for (const li of fLib) {
+        md.push(`- 《${li.title}》(${li.year || '?'}) [${li.media_type} · tmdb-${li.tmdb_id}] 分类=${li.category} 路径=\`${li.library_path}\` 集数=${li.have_eps}`);
+      }
+      md.push('');
+    }
+    if (f115.length > 0) {
+      md.push(`**115 信息库目录与样本文件**`);
+      for (const d of f115) {
+        const samples = Array.isArray(d.sample_files) ? (d.sample_files as string[]).join('、') : '';
+        md.push(`- \`${d.rel_path}\` (cid=${d.cid}, ${d.file_count} 文件)${samples ? ` · 样本：${samples}` : ''}`);
+      }
+      md.push('');
+    }
+    if (fAud.length > 0) {
+      md.push(`**自检异常命中**`);
+      for (const f of fAud) {
+        md.push(`- [${f.severity}/${AUDIT_CATEGORY_TEXT[f.category] || f.category}] \`${f.currentPath}\` — ${f.detail}${f.recommendation ? ` → 推荐：${f.recommendation.title} (${f.recommendation.year || ''}) {tmdb-${f.recommendation.tmdbId}}` : ''}`);
+      }
+      md.push('');
+    }
+    if (fPend.length > 0) {
+      md.push(`**待确认命中**`);
+      for (const p of fPend) {
+        md.push(`- #${p.id} 《${p.title}》(${p.year || '?'}) score=${p.score} 原因=${p.reason}`);
+      }
+      md.push('');
+    }
+    if (fLogs.length > 0) {
+      md.push(`**相关运行日志（最近 ${fLogs.length} 条）**`);
+      for (const l of fLogs) {
+        md.push(`- \`${l.ts}\` [${l.level}][${l.stage}] ${l.msg}`);
+      }
+      md.push('');
+    }
+  }
+
+  md.push(`## 功能性自检异常清单（待处理 ${openFindings.length} 条）`);
+  md.push('');
+  md.push(`- 最近一次自检状态：\`${st.progress.status}\` · ${st.progress.lastMessage}`);
+  if (openFindings.length === 0) {
+    md.push(`- 当前无待处理异常。`);
+  } else {
+    for (let i = 0; i < openFindings.length; i++) {
+      const f = openFindings[i];
+      const sev = f.severity === 'high' ? '高危' : f.severity === 'medium' ? '中危' : '提示';
+      md.push(
+        `${i + 1}. **[${sev}] ${AUDIT_CATEGORY_TEXT[f.category] || f.category}** · ${f.title} (${f.detectedBy})`
+      );
+      md.push(`   - 路径：\`${f.currentPath}\`${f.boundTmdbId ? ` · 绑定 tmdb-${f.boundTmdbId}` : ''}${typeof f.videoCount === 'number' ? ` · ${f.videoCount} 视频` : ''}`);
+      md.push(`   - 问题：${redactSensitiveText(f.detail)}`);
+      if (f.sampleFiles && f.sampleFiles.length > 0) {
+        md.push(`   - 样本文件：${f.sampleFiles.slice(0, 3).map((x) => `\`${x}\``).join('、')}`);
+      }
+      if (f.aiReason && f.aiReason !== f.detail) {
+        md.push(`   - AI 判词：${redactSensitiveText(f.aiReason)}${typeof f.aiConfidence === 'number' ? `（置信度 ${Math.round(f.aiConfidence * 100)}%）` : ''}`);
+      }
+      if (f.aiToolsUsed && f.aiToolsUsed.length > 0) {
+        md.push(`   - AI 按需查证：${f.aiToolsUsed.join(' · ')}`);
+      }
+      if (f.recommendation) {
+        md.push(
+          `   - 推荐修正：《${f.recommendation.title}${f.recommendation.year ? ` (${f.recommendation.year})` : ''}》${f.recommendation.tmdbId > 0 ? ` {tmdb-${f.recommendation.tmdbId}}` : ''}（${f.recommendation.verifiedByTmdb ? 'TMDB 已二次核验' : '中文库核验'}）${f.recommendation.targetPath ? ` → \`${f.recommendation.targetPath}\`` : ''}`
+        );
+      }
+    }
+  }
+  md.push('');
+
+  if (pendingSummary.length > 0 || suspectsSummary.length > 0) {
+    md.push(`## 待确认与疑似队列摘要`);
+    md.push('');
+    if (pendingSummary.length > 0) {
+      md.push(`### 待确认（展示前 ${pendingSummary.length} / 共 ${input.pending.length} 条）`);
+      for (const p of pendingSummary) {
+        md.push(`- #${p.id} 《${p.title}》(${p.year || '?'}) [${p.cloud} · score=${p.score}]：${p.reason}${p.ai_verdict ? ` | AI=${p.ai_verdict}` : ''}`);
+      }
+      md.push('');
+    }
+    if (suspectsSummary.length > 0) {
+      md.push(`### 疑似异常（展示前 ${suspectsSummary.length} / 共 ${input.suspects.length} 条）`);
+      for (const s of suspectsSummary) {
+        md.push(`- #${s.id} 《${s.title}》[${s.kind} · 第 ${s.rounds} 轮]：${s.reason}`);
+      }
+      md.push('');
+    }
+  }
+
+  md.push(`## 定时任务状态`);
+  md.push('');
+  md.push(`| 任务 | 启用 | 周期 | 上次状态 | 上次运行 | 摘要 |`);
+  md.push(`| --- | --- | --- | --- | --- | --- |`);
+  for (const j of jobsSummary) {
+    md.push(`| ${j.name} | ${j.enabled ? '开' : '关'} | ${j.interval} | ${j.last_status} | ${j.last_run_at} | ${j.last_summary.replace(/\|/g, '/')} |`);
+  }
+  md.push('');
+
+  md.push(`## 最近 WARN / ERROR 运行日志（最近 ${warnErrLogs.length} 条）`);
+  md.push('');
+  if (warnErrLogs.length === 0) {
+    md.push(`- 近期无 WARN / ERROR 日志。`);
+  } else {
+    for (const l of warnErrLogs) {
+      md.push(`- \`${l.ts}\` [${l.level}][${l.stage}] ${l.msg}`);
+    }
+  }
+  md.push('');
+
+  const markdown = md.join('\n');
+  const json: Record<string, unknown> = {
+    generated_at: nowSec,
+    generated_at_iso: fmtIso(nowSec),
+    read_only: true,
+    sanitized: true,
+    focus_keyword: focus || null,
+    config_snapshot: safeConfigSnapshot,
+    diagnostics: input.diagnostics || null,
+    focus_trace: focusTrace,
+    audit_progress: st.progress,
+    audit_stats: st.stats,
+    open_findings: openFindings,
+    queued_findings: queuedFindings,
+    pending_summary: pendingSummary,
+    suspects_summary: suspectsSummary,
+    jobs: jobsSummary,
+    recent_warn_error_logs: warnErrLogs,
+  };
+
+  return {
+    generatedAt: nowSec,
+    focusKeyword: focus,
+    fileNameBase: `cloudsub-selfcheck-${focus ? `${focus.replace(/[^\w\u4e00-\u9fff-]+/g, '').slice(0, 16)}-` : ''}${dateStamp}`,
+    markdown,
+    json,
+  };
 }

@@ -3,7 +3,10 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  Copy,
+  Download,
   EyeOff,
+  FileText,
   Loader2,
   Pause,
   Play,
@@ -83,6 +86,20 @@ export function FunctionalAuditPanel({
   const [pickSearching, setPickSearching] = useState(false);
   const [pickCandidates, setPickCandidates] = useState<RectifyMediaCandidate[]>([]);
   const [pickSubmitting, setPickSubmitting] = useState(false);
+
+  // Read-only self-check report modal
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportFocus, setReportFocus] = useState('');
+  const [reportIncludeDiag, setReportIncludeDiag] = useState(true);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportCopied, setReportCopied] = useState(false);
+  const [reportData, setReportData] = useState<{
+    generatedAt: number;
+    focusKeyword: string;
+    fileNameBase: string;
+    markdown: string;
+    json: Record<string, unknown>;
+  } | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
 
@@ -278,6 +295,67 @@ export function FunctionalAuditPanel({
     }
   };
 
+  const generateReadOnlyReport = useCallback(
+    async (focusVal: string, includeDiagVal: boolean) => {
+      setReportLoading(true);
+      setReportCopied(false);
+      try {
+        const qs = new URLSearchParams();
+        if (focusVal.trim()) qs.set('focus', focusVal.trim());
+        qs.set('includeDiagnostics', includeDiagVal ? '1' : '0');
+        const res = await apiRequest<{
+          ok: boolean;
+          generatedAt: number;
+          focusKeyword: string;
+          fileNameBase: string;
+          markdown: string;
+          json: Record<string, unknown>;
+        }>(`/api/audit/report?${qs.toString()}`);
+        setReportData(res);
+      } catch (err) {
+        onToast(`生成只读报告失败：${(err as Error).message}`, 'error');
+      } finally {
+        setReportLoading(false);
+      }
+    },
+    [onToast]
+  );
+
+  const openReadOnlyReport = () => {
+    setReportOpen(true);
+    void generateReadOnlyReport(reportFocus, reportIncludeDiag);
+  };
+
+  const handleCopyReportMarkdown = async () => {
+    if (!reportData?.markdown) return;
+    try {
+      await navigator.clipboard.writeText(reportData.markdown);
+      setReportCopied(true);
+      onToast('已复制脱敏 Markdown 自检报告，可直接粘贴用于排障');
+      window.setTimeout(() => setReportCopied(false), 2000);
+    } catch {
+      onToast('复制失败，请手动选中文本框复制或直接下载 .md 文档', 'error');
+    }
+  };
+
+  const handleDownloadReportFile = (fmt: 'md' | 'json') => {
+    if (!reportData) return;
+    const content =
+      fmt === 'json' ? JSON.stringify(reportData.json, null, 2) : reportData.markdown;
+    const mime =
+      fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${reportData.fileNameBase}.${fmt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onToast(`已下载 ${reportData.fileNameBase}.${fmt}`);
+  };
+
   const filteredFindings = useMemo(() => {
     const list = state?.findings || [];
     const kw = keyword.trim().toLowerCase();
@@ -351,6 +429,15 @@ export function FunctionalAuditPanel({
                 {mode === 'full' ? '开始全量分批自检' : '开始增量自检'}
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={openReadOnlyReport}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              导出只读报告
+            </button>
 
             <button
               type="button"
@@ -926,6 +1013,123 @@ export function FunctionalAuditPanel({
               >
                 关闭
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Read-Only Self-Check Report preview / copy / export modal */}
+      {reportOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setReportOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="min-w-0">
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  只读功能自检与排障报告（已自动脱敏）
+                </h4>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  汇总系统模式、双库索引、异常清单、待确认/定时任务状态与近期告警日志，可直接复制或导出文档发给开发者/AI 排障
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReportOpen(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="border-b border-slate-100 px-5 py-3 dark:border-slate-800/80">
+              <form
+                className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void generateReadOnlyReport(reportFocus, reportIncludeDiag);
+                }}
+              >
+                <input
+                  value={reportFocus}
+                  onChange={(e) => setReportFocus(e.target.value)}
+                  placeholder="定向追踪关键词（可选，如输入「海贼王」可追加该片全链路明细）"
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 whitespace-nowrap dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={reportIncludeDiag}
+                    onChange={(e) => setReportIncludeDiag(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600"
+                  />
+                  附带环境连通探测
+                </label>
+                <button
+                  type="submit"
+                  disabled={reportLoading}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                >
+                  {reportLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                  {reportLoading ? '生成中…' : '重新生成'}
+                </button>
+              </form>
+            </div>
+
+            <div className="flex-1 overflow-y-auto bg-slate-50/70 p-4 dark:bg-slate-950/60">
+              {reportLoading && !reportData ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  正在汇总双库索引、异常清单与运行日志…
+                </div>
+              ) : reportData ? (
+                <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-800 dark:text-slate-200">
+                  {reportData.markdown}
+                </pre>
+              ) : (
+                <div className="py-12 text-center text-xs text-slate-500">点击上方「重新生成」获取最新报告</div>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2 border-t border-slate-200 px-5 py-3 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+              <div className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                {reportData
+                  ? `纯只读 · 已脱敏凭据 · ${reportData.markdown.length} 字符`
+                  : '纯只读快照，不改动任何云端或本地文件'}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!reportData || reportLoading}
+                  onClick={() => void handleCopyReportMarkdown()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                >
+                  {reportCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {reportCopied ? '已复制 Markdown' : '一键复制 Markdown'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!reportData || reportLoading}
+                  onClick={() => handleDownloadReportFile('md')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  下载 .md
+                </button>
+                <button
+                  type="button"
+                  disabled={!reportData || reportLoading}
+                  onClick={() => handleDownloadReportFile('json')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  下载 .json
+                </button>
+              </div>
             </div>
           </div>
         </div>
