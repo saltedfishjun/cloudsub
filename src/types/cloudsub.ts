@@ -668,6 +668,10 @@ export interface SafeConfig {
   noise_words: string;
   llm_base: string;
   llm_model: string;
+  llm_profile_mode: LlmProfileMode;
+  llm_web_search_enable: boolean;
+  llm_search_provider: LlmSearchProvider;
+  llm_search_url: string;
   wecom_corpid: string;
   wecom_agentid: string;
   wecom_touser: string;
@@ -706,6 +710,7 @@ export interface SafeConfig {
   has_tmdb_key: boolean;
   has_emby_key: boolean;
   has_llm_key: boolean;
+  has_llm_search_key: boolean;
   has_wecom_secret: boolean;
   ext_token_count: number;
   ali_auth_circuit_open: boolean;
@@ -808,6 +813,109 @@ export interface DiagnosticCheckItem {
   status: 'ok' | 'warn' | 'error' | 'unconfigured';
   detail: string;
   latencyMs?: number;
+}
+
+export type LlmProfileMode = 'auto' | 'small' | 'large';
+export type LlmEffectiveProfile = 'small' | 'large';
+export type LlmSearchProvider = 'builtin' | 'tavily' | 'serper' | 'searxng' | 'bocha';
+
+export type FunctionalAuditMode = 'incremental' | 'full';
+export type FunctionalAuditAiScope = 'suspects_only' | 'all_batches';
+export type FunctionalAuditFindingCategory =
+  | 'title_mismatch'
+  | 'missing_tmdb_tag'
+  | 'mixed_files'
+  | 'duplicate_tmdb'
+  | 'dual_lib_gap'
+  | 'category_mismatch'
+  | 'empty_dir'
+  | 'ai_semantic_mismatch';
+
+export interface FunctionalAuditRecommendation {
+  source: 'tmdb' | 'domestic' | 'manual';
+  tmdbId: number;
+  mediaType: MediaType;
+  title: string;
+  originalTitle?: string;
+  year?: string;
+  poster?: string;
+  targetPath?: string;
+  predictedCategory?: MediaCategory;
+  predictedSubCategory?: string;
+  verifiedByTmdb: boolean;
+}
+
+export interface FunctionalAuditFinding {
+  id: string;
+  entityKey: string;
+  entityType: 'cloud115_dir' | 'library_item';
+  scope: 'cloud_115' | 'local_strm' | 'dual_library';
+  severity: 'high' | 'medium' | 'low';
+  category: FunctionalAuditFindingCategory;
+  title: string;
+  currentPath: string;
+  folderCid?: string;
+  libraryItemId?: string;
+  boundTmdbId?: number;
+  boundTitle?: string;
+  boundYear?: string;
+  videoCount?: number;
+  sampleFiles?: string[];
+  detail: string;
+  aiReason?: string;
+  aiConfidence?: number;
+  aiToolsUsed?: string[];
+  recommendation?: FunctionalAuditRecommendation;
+  fingerprint: string;
+  status: 'open' | 'ignored' | 'queued_rectify';
+  detectedBy: 'rule' | 'ai' | 'rule+ai';
+  updatedAt: number;
+}
+
+export interface FunctionalAuditProgress {
+  status: 'idle' | 'running' | 'paused' | 'completed' | 'error';
+  mode: FunctionalAuditMode;
+  aiEnabled: boolean;
+  aiScope: FunctionalAuditAiScope;
+  effectiveProfile: LlmEffectiveProfile;
+  effectiveProfileReason: string;
+  allowTools: boolean;
+  batchSize: number;
+  totalEntities: number;
+  skippedByWatermark: number;
+  targetEntities: number;
+  processedEntities: number;
+  currentBatch: number;
+  totalBatches: number;
+  ruleFlaggedCount: number;
+  aiReviewedCount: number;
+  aiToolCallsCount: number;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  lastMessage: string;
+  errorMessage?: string;
+}
+
+export interface FunctionalAuditState {
+  progress: FunctionalAuditProgress;
+  serverMode: EmbyServerMode;
+  effectiveProfile: LlmEffectiveProfile;
+  effectiveProfileReason: string;
+  stats: {
+    cloud115Folders: number;
+    cloud115Files: number;
+    libraryItems: number;
+    watermarkTotal: number;
+    watermarkIgnored: number;
+    openFindings: number;
+    highFindings: number;
+    mediumFindings: number;
+    lowFindings: number;
+    ignoredFindings: number;
+    queuedFindings: number;
+  };
+  findings: FunctionalAuditFinding[];
 }
 
 export type EmbyCoverLayout =

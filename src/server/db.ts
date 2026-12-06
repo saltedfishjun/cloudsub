@@ -175,6 +175,28 @@ export class CloudSubDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_cloud115_files_cid ON cloud115_files(cid);
       CREATE INDEX IF NOT EXISTS idx_cloud115_files_sha1 ON cloud115_files(sha1);
+
+      CREATE TABLE IF NOT EXISTS audit_watermarks (
+        entity_key TEXT PRIMARY KEY,
+        entity_type TEXT NOT NULL DEFAULT 'cloud115_dir',
+        fingerprint TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ok',
+        ignored INTEGER NOT NULL DEFAULT 0,
+        ignored_fp TEXT NOT NULL DEFAULT '',
+        checked_at INTEGER NOT NULL DEFAULT 0,
+        ai_checked_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_findings (
+        id TEXT PRIMARY KEY,
+        entity_key TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        severity TEXT NOT NULL DEFAULT 'medium',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_findings_entity ON audit_findings(entity_key);
     `);
 
     // Graceful migration if user mounts an older Python cloudsub.db
@@ -899,6 +921,288 @@ export class CloudSubDatabase {
       };
     } catch {
       return { folderCount: 0, pathFolderCount: 0, fileCount: 0, sha1Count: 0 };
+    }
+  }
+
+  listCloud115FoldersForAudit(): Array<{
+    cid: string;
+    relPath: string;
+    syncedAt: number;
+    itemCount: number;
+    files: Array<{ fid: string; name: string; size: number; updatedAt: number }>;
+  }> {
+    try {
+      const folderRows = this.db
+        .prepare("SELECT cid, synced_at, item_count, rel_path FROM cloud115_folders WHERE rel_path != '' ORDER BY rel_path ASC")
+        .all() as Array<{ cid: string; synced_at: number; item_count: number; rel_path: string }>;
+      if (folderRows.length === 0) return [];
+      const fileRows = this.db
+        .prepare('SELECT fid, cid, name, size, updated_at FROM cloud115_files ORDER BY cid, name ASC')
+        .all() as Array<{ fid: string; cid: string; name: string; size: number; updated_at: number }>;
+      const filesByCid = new Map<string, Array<{ fid: string; name: string; size: number; updatedAt: number }>>();
+      for (const fr of fileRows) {
+        const cid = String(fr.cid || '');
+        if (!cid) continue;
+        let arr = filesByCid.get(cid);
+        if (!arr) {
+          arr = [];
+          filesByCid.set(cid, arr);
+        }
+        arr.push({
+          fid: String(fr.fid || ''),
+          name: String(fr.name || ''),
+          size: Number(fr.size || 0),
+          updatedAt: Number(fr.updated_at || 0),
+        });
+      }
+      return folderRows.map((d) => ({
+        cid: String(d.cid || ''),
+        relPath: String(d.rel_path || ''),
+        syncedAt: Number(d.synced_at || 0),
+        itemCount: Number(d.item_count || 0),
+        files: filesByCid.get(String(d.cid || '')) || [],
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getAuditWatermarks(): Map<
+    string,
+    {
+      entityKey: string;
+      entityType: string;
+      fingerprint: string;
+      status: string;
+      ignored: boolean;
+      ignoredFp: string;
+      checkedAt: number;
+      aiCheckedAt: number;
+    }
+  > {
+    const out = new Map<
+      string,
+      {
+        entityKey: string;
+        entityType: string;
+        fingerprint: string;
+        status: string;
+        ignored: boolean;
+        ignoredFp: string;
+        checkedAt: number;
+        aiCheckedAt: number;
+      }
+    >();
+    try {
+      const rows = this.db
+        .prepare(
+          'SELECT entity_key, entity_type, fingerprint, status, ignored, ignored_fp, checked_at, ai_checked_at FROM audit_watermarks'
+        )
+        .all() as Array<{
+        entity_key: string;
+        entity_type: string;
+        fingerprint: string;
+        status: string;
+        ignored: number;
+        ignored_fp: string;
+        checked_at: number;
+        ai_checked_at: number;
+      }>;
+      for (const r of rows) {
+        out.set(String(r.entity_key), {
+          entityKey: String(r.entity_key),
+          entityType: String(r.entity_type || 'cloud115_dir'),
+          fingerprint: String(r.fingerprint || ''),
+          status: String(r.status || 'ok'),
+          ignored: Boolean(r.ignored),
+          ignoredFp: String(r.ignored_fp || ''),
+          checkedAt: Number(r.checked_at || 0),
+          aiCheckedAt: Number(r.ai_checked_at || 0),
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+    return out;
+  }
+
+  upsertAuditWatermarks(
+    rows: Array<{
+      entityKey: string;
+      entityType: string;
+      fingerprint: string;
+      status: string;
+      checkedAt: number;
+      aiCheckedAt?: number;
+    }>
+  ): void {
+    if (rows.length === 0) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const stmt = this.db.prepare(`
+          INSERT INTO audit_watermarks (entity_key, entity_type, fingerprint, status, checked_at, ai_checked_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(entity_key) DO UPDATE SET
+            entity_type = excluded.entity_type,
+            fingerprint = excluded.fingerprint,
+            status = excluded.status,
+            checked_at = excluded.checked_at,
+            ai_checked_at = CASE WHEN excluded.ai_checked_at > 0 THEN excluded.ai_checked_at ELSE audit_watermarks.ai_checked_at END,
+            ignored = CASE WHEN audit_watermarks.ignored = 1 AND audit_watermarks.ignored_fp = excluded.fingerprint THEN 1 ELSE 0 END
+        `);
+        for (const r of rows) {
+          stmt.run(
+            r.entityKey,
+            r.entityType,
+            r.fingerprint,
+            r.status,
+            r.checkedAt,
+            r.aiCheckedAt || 0
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  setAuditWatermarkIgnored(entityKey: string, ignored: boolean, fingerprint: string): void {
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO audit_watermarks (entity_key, entity_type, fingerprint, status, ignored, ignored_fp, checked_at, ai_checked_at)
+          VALUES (?, 'cloud115_dir', ?, ?, ?, ?, ?, 0)
+          ON CONFLICT(entity_key) DO UPDATE SET
+            ignored = excluded.ignored,
+            ignored_fp = excluded.ignored_fp
+        `)
+        .run(
+          entityKey,
+          fingerprint,
+          ignored ? 'ignored' : 'open',
+          ignored ? 1 : 0,
+          ignored ? fingerprint : '',
+          Math.floor(Date.now() / 1000)
+        );
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  clearAuditWatermarks(): void {
+    try {
+      this.db.exec('DELETE FROM audit_watermarks; DELETE FROM audit_findings;');
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  getAuditWatermarkStats(): { total: number; ignored: number } {
+    try {
+      const t = this.db.prepare('SELECT COUNT(*) AS cnt FROM audit_watermarks').get() as { cnt: number } | undefined;
+      const i = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM audit_watermarks WHERE ignored = 1')
+        .get() as { cnt: number } | undefined;
+      return { total: Number(t?.cnt || 0), ignored: Number(i?.cnt || 0) };
+    } catch {
+      return { total: 0, ignored: 0 };
+    }
+  }
+
+  listAuditFindings<T>(): T[] {
+    try {
+      const rows = this.db
+        .prepare('SELECT payload_json FROM audit_findings ORDER BY updated_at DESC')
+        .all() as Array<{ payload_json: string }>;
+      const out: T[] = [];
+      for (const r of rows) {
+        try {
+          out.push(JSON.parse(r.payload_json) as T);
+        } catch {
+          // skip corrupt row
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  replaceAuditFindingsForEntities<T extends { id: string; entityKey: string; status: string; severity: string; updatedAt: number }>(
+    entityKeys: string[],
+    findings: T[]
+  ): void {
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const delStmt = this.db.prepare(
+          "DELETE FROM audit_findings WHERE entity_key = ? AND status != 'ignored'"
+        );
+        for (const k of entityKeys) {
+          delStmt.run(k);
+        }
+        const insStmt = this.db.prepare(`
+          INSERT OR REPLACE INTO audit_findings (id, entity_key, status, severity, updated_at, payload_json)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `);
+        for (const f of findings) {
+          insStmt.run(f.id, f.entityKey, f.status, f.severity, f.updatedAt, JSON.stringify(f));
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  upsertAuditFinding<T extends { id: string; entityKey: string; status: string; severity: string; updatedAt: number }>(
+    finding: T
+  ): void {
+    try {
+      this.db
+        .prepare(`
+          INSERT OR REPLACE INTO audit_findings (id, entity_key, status, severity, updated_at, payload_json)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          finding.id,
+          finding.entityKey,
+          finding.status,
+          finding.severity,
+          finding.updatedAt,
+          JSON.stringify(finding)
+        );
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  deleteAuditFindingsNotInKeys(validEntityKeys: Set<string>): void {
+    try {
+      const rows = this.db
+        .prepare('SELECT id, entity_key FROM audit_findings')
+        .all() as Array<{ id: string; entity_key: string }>;
+      const toDel = rows.filter((r) => !validEntityKeys.has(String(r.entity_key)));
+      if (toDel.length === 0) return;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const del = this.db.prepare('DELETE FROM audit_findings WHERE id = ?');
+        for (const r of toDel) del.run(r.id);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch {
+      // Non-fatal
     }
   }
 }

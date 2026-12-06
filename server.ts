@@ -3548,6 +3548,7 @@ async function startServer() {
       'tmdb_base',
       'pansou_url',
       'llm_base',
+      'llm_search_url',
       'wecom_proxy',
       'strm_base_url',
     ] as const) {
@@ -3829,6 +3830,22 @@ async function startServer() {
       store.cfg.wecom_style = body.wecom_style;
     }
 
+    if (body.llm_profile_mode === 'auto' || body.llm_profile_mode === 'small' || body.llm_profile_mode === 'large') {
+      store.cfg.llm_profile_mode = body.llm_profile_mode;
+    }
+    if (typeof body.llm_web_search_enable === 'boolean') {
+      store.cfg.llm_web_search_enable = body.llm_web_search_enable;
+    }
+    if (
+      body.llm_search_provider === 'builtin' ||
+      body.llm_search_provider === 'tavily' ||
+      body.llm_search_provider === 'serper' ||
+      body.llm_search_provider === 'searxng' ||
+      body.llm_search_provider === 'bocha'
+    ) {
+      store.cfg.llm_search_provider = body.llm_search_provider;
+    }
+
     // Optional fields that users can explicitly clear
     const optionalStringFields = [
       'emby_url',
@@ -3836,6 +3853,7 @@ async function startServer() {
       'exclude_words',
       'noise_words',
       'cloud_scan_exclude_dirs',
+      'llm_search_url',
       'wecom_corpid',
       'wecom_agentid',
       'public_url',
@@ -3875,6 +3893,9 @@ async function startServer() {
     }
     if (typeof body.llm_api_key === 'string' && body.llm_api_key.trim()) {
       store.secrets.llm_api_key = body.llm_api_key.trim();
+    }
+    if (typeof body.llm_search_api_key === 'string' && body.llm_search_api_key.trim()) {
+      store.secrets.llm_search_api_key = body.llm_search_api_key.trim();
     }
     if (typeof body.wecom_secret === 'string' && body.wecom_secret.trim()) {
       store.secrets.wecom_secret = body.wecom_secret.trim();
@@ -4126,6 +4147,68 @@ async function startServer() {
   app.get('/api/system/diagnostics', async (_req, res) => {
     const result = await store.runSystemDiagnosticsReal();
     res.json(result);
+  });
+
+  app.get('/api/audit/state', (_req, res) => {
+    res.json({ ok: true, ...store.getFunctionalAuditState() });
+  });
+
+  app.post('/api/audit/start', (req, res) => {
+    const body = req.body || {};
+    const result = store.startFunctionalAudit({
+      mode: body.mode === 'full' ? 'full' : 'incremental',
+      aiEnabled: typeof body.aiEnabled === 'boolean' ? body.aiEnabled : undefined,
+      aiScope: body.aiScope === 'all_batches' ? 'all_batches' : 'suspects_only',
+      profileOverride:
+        body.profileOverride === 'auto' || body.profileOverride === 'small' || body.profileOverride === 'large'
+          ? body.profileOverride
+          : undefined,
+      allowTools: typeof body.allowTools === 'boolean' ? body.allowTools : undefined,
+    });
+    res.status(result.ok ? 200 : 409).json(result);
+  });
+
+  app.post('/api/audit/stop', (_req, res) => {
+    res.json(store.stopFunctionalAudit());
+  });
+
+  app.post('/api/audit/finding/ignore', (req, res) => {
+    const findingId = String(req.body?.findingId || '').trim();
+    const ignored = req.body?.ignored !== false;
+    if (!findingId) {
+      res.status(400).json({ ok: false, msg: '缺少 findingId' });
+      return;
+    }
+    const result = store.ignoreFunctionalAuditFinding(findingId, ignored);
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.post('/api/audit/finding/queue-rectify', async (req, res) => {
+    const body = req.body || {};
+    const findingId = String(body.findingId || '').trim();
+    if (!findingId) {
+      res.status(400).json({ ok: false, msg: '缺少 findingId' });
+      return;
+    }
+    const result = await store.queueFunctionalAuditFindingToRectify({
+      findingId,
+      tmdbId: body.tmdbId !== undefined ? Number(body.tmdbId) : undefined,
+      mediaType: body.mediaType === 'movie' || body.mediaType === 'tv' ? body.mediaType : undefined,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      year: typeof body.year === 'string' ? body.year : undefined,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/audit/watermarks/reset', (_req, res) => {
+    const result = store.resetFunctionalAuditWatermarks();
+    res.status(result.ok ? 200 : 409).json(result);
+  });
+
+  app.post('/api/audit/test-search', async (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query : undefined;
+    const result = await store.testLlmWebSearchReal(query);
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/settings/ext_tokens/generate', (req, res) => {

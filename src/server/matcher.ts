@@ -1558,7 +1558,7 @@ const ENGLISH_STOP_WORDS = new Set([
   'cut',
 ]);
 
-function stripTitleNoiseForSimilarity(
+export function stripTitleNoiseForSimilarity(
   rawText: string,
   customReplaceRules: Array<[string, string]> = []
 ): string {

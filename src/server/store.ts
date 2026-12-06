@@ -18,10 +18,16 @@ import type {
   EmbyCoverRecipe,
   EmbyServerMode,
   FoundRecord,
+  FunctionalAuditAiScope,
+  FunctionalAuditFinding,
+  FunctionalAuditMode,
+  FunctionalAuditState,
   IngestedItem,
   InstantIngestTask,
   JobStatusItem,
   LibraryItem,
+  LlmProfileMode,
+  LlmSearchProvider,
   LibraryItemManageDetail,
   LibraryRectifyApplyResult,
   LibraryRectifyItem,
@@ -52,6 +58,10 @@ import type {
 } from '../types/cloudsub.ts';
 import { CloudSubDatabase } from './db.ts';
 import { runAutoUpdateEmbyCoversReal, type AutoCoverUpdateResult } from './embyCoverAuto.ts';
+import {
+  FunctionalAuditManager,
+  performWebSearchForAi,
+} from './functionalAudit.ts';
 import {
   collectProtected115Cids,
   deleteLibraryResourcesReal,
@@ -174,6 +184,7 @@ interface InternalSecrets {
   tmdb_api_key: string;
   emby_api_key: string;
   llm_api_key: string;
+  llm_search_api_key: string;
   wecom_secret: string;
   cookie115: string;
   ali_refresh_token: string;
@@ -241,6 +252,10 @@ export interface InternalConfig {
   noise_words: string;
   llm_base: string;
   llm_model: string;
+  llm_profile_mode: LlmProfileMode;
+  llm_web_search_enable: boolean;
+  llm_search_provider: LlmSearchProvider;
+  llm_search_url: string;
   wecom_corpid: string;
   wecom_agentid: string;
   wecom_touser: string;
@@ -424,6 +439,7 @@ export class CloudSubStore {
   private cloudEnrichQueueIds: string[] = [];
   private cloudEnrichPauseRequested = false;
   private cloudEnrichLoopPromise: Promise<void> | null = null;
+  private functionalAuditMgr: FunctionalAuditManager | null = null;
 
   constructor() {
     const t = nowSec();
@@ -439,6 +455,7 @@ export class CloudSubStore {
       tmdb_api_key: process.env.TMDB_API_KEY || '',
       emby_api_key: process.env.EMBY_API_KEY || '',
       llm_api_key: process.env.LLM_API_KEY || '',
+      llm_search_api_key: process.env.LLM_SEARCH_API_KEY || '',
       wecom_secret: process.env.WECOM_SECRET || '',
       cookie115: '',
       ali_refresh_token: '',
@@ -514,6 +531,10 @@ export class CloudSubStore {
       noise_words: '预告,花絮,解说,枪版,TC,TS,CAM,宣传片',
       llm_base: process.env.LLM_BASE || 'https://api.deepseek.com/v1',
       llm_model: process.env.LLM_MODEL || 'qwen3.5-9b',
+      llm_profile_mode: 'auto',
+      llm_web_search_enable: true,
+      llm_search_provider: 'builtin',
+      llm_search_url: '',
       wecom_corpid: process.env.WECOM_CORPID || '',
       wecom_agentid: process.env.WECOM_AGENTID || '',
       wecom_touser: process.env.WECOM_TOUSER || '@all',
@@ -2169,6 +2190,7 @@ export class CloudSubStore {
         this.secrets.emby_standalone_password_hash || (process.env.CLOUDSUB_EMBY_PASSWORD || '').trim()
       ),
       has_llm_key: Boolean(this.secrets.llm_api_key),
+      has_llm_search_key: Boolean(this.secrets.llm_search_api_key),
       has_wecom_secret: Boolean(this.secrets.wecom_secret),
       ext_token_count: this.secrets.ext_tokens.length,
       db_path: this.db.dbPath,
@@ -9398,6 +9420,7 @@ export class CloudSubStore {
         'checkin_115_enable',
         'jobs_enable',
         'cover_auto_enable',
+        'llm_web_search_enable',
       ] as const;
       for (const k of boolKeys) {
         if (typeof incomingCfg[k] === 'boolean') {
@@ -9471,6 +9494,7 @@ export class CloudSubStore {
         'cloud_scan_exclude_dirs',
         'llm_base',
         'llm_model',
+        'llm_search_url',
         'wecom_corpid',
         'wecom_agentid',
         'wecom_touser',
@@ -9601,6 +9625,161 @@ export class CloudSubStore {
     this.addLog('INFO', '恢复备份', msg);
     this.persist();
     return { ok: true, restoredSubs, msg };
+  }
+
+  private getFunctionalAuditManager(): FunctionalAuditManager {
+    if (!this.functionalAuditMgr) {
+      this.functionalAuditMgr = new FunctionalAuditManager({
+        db: this.db,
+        getServerMode: () => (this.cfg.emby_server_mode === 'pure_standalone' ? 'pure_standalone' : 'proxy'),
+        getLibraryItems: () => this.library,
+        getSubs: () => this.subs,
+        getLlmConfig: () => ({
+          base: this.cfg.llm_base || '',
+          model: this.cfg.llm_model || '',
+          apiKey: this.secrets.llm_api_key || '',
+          profileMode: this.cfg.llm_profile_mode || 'auto',
+          webSearchEnable: this.cfg.llm_web_search_enable !== false,
+          searchProvider: this.cfg.llm_search_provider || 'builtin',
+          searchUrl: this.cfg.llm_search_url || '',
+          searchApiKey: this.secrets.llm_search_api_key || '',
+        }),
+        getTmdbConfig: () => ({
+          base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
+          apiKey: this.secrets.tmdb_api_key || '',
+          proxy: this.cfg.tmdb_proxy || '',
+        }),
+        predictRectifyTarget: (meta) => {
+          const pred = this.buildRectifyCandidatePrediction({
+            tmdbId: meta.tmdbId,
+            mediaType: meta.mediaType,
+            title: meta.title,
+            year: meta.year || '',
+            genres: meta.genres,
+            region: (meta.region as MediaRegion | undefined) || '其他',
+          });
+          const libRootSegs = (this.cfg.library_root_path || '/媒体库')
+            .split('/')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          return {
+            predictedCategory: pred.predictedCategory,
+            predictedCategoryFolder: pred.predictedCategoryFolder,
+            predictedSubCategory: pred.predictedSubCategory,
+            canonicalShowDir: pred.canonicalShowDir,
+            targetPath: `/${[
+              ...libRootSegs,
+              pred.predictedCategoryFolder,
+              pred.predictedSubCategory,
+              pred.canonicalShowDir,
+            ].join('/')}`,
+          };
+        },
+        addLog: (level, stage, msg) => {
+          this.addLog(level, stage, msg);
+          this.persist();
+        },
+      });
+    }
+    return this.functionalAuditMgr;
+  }
+
+  getFunctionalAuditState(): FunctionalAuditState {
+    return this.getFunctionalAuditManager().getState();
+  }
+
+  startFunctionalAudit(opts: {
+    mode?: FunctionalAuditMode;
+    aiEnabled?: boolean;
+    aiScope?: FunctionalAuditAiScope;
+    profileOverride?: LlmProfileMode;
+    allowTools?: boolean;
+  }): { ok: boolean; msg: string; state: FunctionalAuditState } {
+    return this.getFunctionalAuditManager().start(opts);
+  }
+
+  stopFunctionalAudit(): { ok: boolean; msg: string } {
+    return this.getFunctionalAuditManager().stop();
+  }
+
+  ignoreFunctionalAuditFinding(
+    findingId: string,
+    ignored: boolean
+  ): { ok: boolean; msg: string; finding?: FunctionalAuditFinding } {
+    return this.getFunctionalAuditManager().ignoreFinding(findingId, ignored);
+  }
+
+  resetFunctionalAuditWatermarks(): { ok: boolean; msg: string } {
+    return this.getFunctionalAuditManager().resetWatermarks();
+  }
+
+  async queueFunctionalAuditFindingToRectify(params: {
+    findingId: string;
+    tmdbId?: number;
+    mediaType?: MediaType;
+    title?: string;
+    year?: string;
+  }): Promise<{ ok: boolean; msg: string; scanId?: string; item?: LibraryRectifyItem }> {
+    const mgr = this.getFunctionalAuditManager();
+    const state = mgr.getState();
+    const hit = state.findings.find((f) => f.id === params.findingId);
+    if (!hit) return { ok: false, msg: '未找到对应自检异常记录' };
+
+    const tmdbId = Number(params.tmdbId || hit.recommendation?.tmdbId || 0);
+    const mediaType: MediaType =
+      params.mediaType === 'movie' || params.mediaType === 'tv'
+        ? params.mediaType
+        : hit.recommendation?.mediaType || 'tv';
+    const title = String(params.title || hit.recommendation?.title || '').trim();
+    const year = String(params.year || hit.recommendation?.year || '').trim();
+
+    if (!tmdbId && !title) {
+      return { ok: false, msg: '该条异常暂无已核验的推荐片名，请点击「手动选片」指定目标影视' };
+    }
+
+    const scope: 'cloud_115' | 'local_strm' = hit.folderCid ? 'cloud_115' : 'local_strm';
+    const folderPath =
+      scope === 'cloud_115'
+        ? hit.currentPath
+        : hit.currentPath.replace(/^\/+/, '');
+
+    const res = await this.addManualLibraryRectifyItem({
+      scope,
+      folderCid: hit.folderCid,
+      folderPath,
+      tmdbId,
+      mediaType,
+      title,
+      year,
+    });
+    if (!res.ok) {
+      return { ok: false, msg: res.msg };
+    }
+    mgr.markFindingQueued(hit.id);
+    return {
+      ok: true,
+      msg: `已将「${hit.title}」推入${scope === 'cloud_115' ? ' 115 云端' : '本地 STRM '}矫正清单，请前往「入库与矫正」核对后执行`,
+      scanId: res.scanId,
+      item: res.item,
+    };
+  }
+
+  async testLlmWebSearchReal(query?: string): Promise<{
+    ok: boolean;
+    provider: LlmSearchProvider;
+    msg: string;
+    results: Array<{ title: string; snippet: string; url?: string }>;
+  }> {
+    const q = String(query || '海贼王 航海王 1999').trim();
+    const res = await performWebSearchForAi({
+      query: q,
+      provider: this.cfg.llm_search_provider || 'builtin',
+      searchUrl: this.cfg.llm_search_url || '',
+      apiKey: this.secrets.llm_search_api_key || '',
+    });
+    this.addLog(res.ok ? 'INFO' : 'WARN', 'AI 联网自检', `[${res.provider}] ${res.msg}`);
+    this.persist();
+    return res;
   }
 }
 

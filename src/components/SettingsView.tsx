@@ -43,6 +43,7 @@ import type {
   StandaloneSessionInfo,
 } from '../types/cloudsub';
 import { CloudQrLoginPanel } from './CloudQrLoginPanel';
+import { FunctionalAuditPanel } from './FunctionalAuditPanel';
 
 const EmbyCoverStudioView = lazy(() =>
   import('./EmbyCoverStudioView').then((m) => ({ default: m.EmbyCoverStudioView }))
@@ -56,7 +57,7 @@ interface SettingsViewProps {
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-export type SettingsTab = 'cloud' | 'match' | 'replace' | 'emby' | 'covers' | 'jobs' | 'ai' | 'ext';
+export type SettingsTab = 'cloud' | 'match' | 'replace' | 'emby' | 'covers' | 'jobs' | 'ai' | 'diag' | 'ext';
 
 interface SettingsSectionProps {
   title: string;
@@ -131,6 +132,8 @@ const DEFAULT_OPEN_SECTIONS: Record<string, boolean> = {
   jobs_config: false,
   ai_llm: true,
   ai_wecom: false,
+  diag_functional: true,
+  diag_env: true,
   ext_tokens: true,
   ext_examples: false,
 };
@@ -147,6 +150,8 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const [embyKey, setEmbyKey] = useState('');
   const [embyStandalonePassword, setEmbyStandalonePassword] = useState('');
   const [llmKey, setLlmKey] = useState('');
+  const [llmSearchKey, setLlmSearchKey] = useState('');
+  const [testingSearch, setTestingSearch] = useState(false);
   const [wecomSecret, setWecomSecret] = useState('');
   const [extTokens, setExtTokens] = useState('');
   const [confirmClearDemo, setConfirmClearDemo] = useState(false);
@@ -233,6 +238,8 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
         return ['jobs_config'];
       case 'ai':
         return ['ai_llm', 'ai_wecom'];
+      case 'diag':
+        return ['diag_functional', 'diag_env'];
       case 'ext':
         return ['ext_tokens', 'ext_examples'];
       default:
@@ -349,6 +356,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           emby_api_key: embyKey || undefined,
           emby_standalone_password: embyStandalonePassword || undefined,
           llm_api_key: llmKey || undefined,
+          llm_search_api_key: llmSearchKey || undefined,
           wecom_secret: wecomSecret || undefined,
           ext_tokens: extTokens || undefined,
         }),
@@ -357,6 +365,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
       setEmbyKey('');
       setEmbyStandalonePassword('');
       setLlmKey('');
+      setLlmSearchKey('');
       setWecomSecret('');
       setExtTokens('');
       onToast('系统设置已保存并立即生效');
@@ -739,6 +748,22 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     }
   };
 
+  const handleTestLlmSearch = async () => {
+    setTestingSearch(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string; results: Array<{ title: string }> }>(
+        '/api/audit/test-search',
+        { method: 'POST', body: JSON.stringify({ query: '海贼王 航海王 1999' }) }
+      );
+      const first = res.results?.[0]?.title ? `（首条：${res.results[0].title}）` : '';
+      onToast(`${res.msg}${first}`);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setTestingSearch(false);
+    }
+  };
+
   const handleTestWecom = async (mode: 'single' | 'all_styles' = 'single') => {
     try {
       const res = await apiRequest<{ msg: string }>('/api/wecom/notify', {
@@ -824,6 +849,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     ...(!isPureStandaloneMode ? [{ id: 'covers' as SettingsTab, label: '封面工坊' }] : []),
     { id: 'jobs', label: '定时巡检' },
     { id: 'ai', label: 'AI 与企微' },
+    { id: 'diag', label: '诊断与自检' },
     { id: 'ext', label: '对外 API' },
   ];
 
@@ -866,7 +892,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               {allTabSectionsOpen ? '全部收起' : '全部展开'}
             </button>
           )}
-          {tab !== 'replace' && tab !== 'covers' && (
+          {tab !== 'replace' && tab !== 'covers' && tab !== 'diag' && (
             <button
               type="button"
               disabled={saving}
@@ -2512,35 +2538,152 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               </button>
             }
           >
-            <div className="grid gap-4 sm:grid-cols-3">
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">接口基址</span>
-                <input
-                  value={form.llm_base}
-                  onChange={(e) => setForm({ ...form, llm_base: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">模型名</span>
-                <input
-                  value={form.llm_model}
-                  onChange={(e) => setForm({ ...form, llm_model: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  LLM API Key（{cfg.has_llm_key ? '已配置' : '留空免鉴权'}）
-                </span>
-                <input
-                  type="password"
-                  value={llmKey}
-                  onChange={(e) => setLlmKey(e.target.value)}
-                  placeholder="只写不回显"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
+            <div className="space-y-5">
+              <div className="grid gap-4 sm:grid-cols-3">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">接口基址</span>
+                  <input
+                    value={form.llm_base}
+                    onChange={(e) => setForm({ ...form, llm_base: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">模型名</span>
+                  <input
+                    value={form.llm_model}
+                    onChange={(e) => setForm({ ...form, llm_model: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    LLM API Key（{cfg.has_llm_key ? '已配置' : '留空免鉴权'}）
+                  </span>
+                  <input
+                    type="password"
+                    value={llmKey}
+                    onChange={(e) => setLlmKey(e.target.value)}
+                    placeholder="只写不回显"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+              </div>
+
+              <div className="border-t border-slate-100 pt-4 space-y-4 dark:border-slate-800/80">
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      自检与纠错模型档位（小模型 / 大模型切换）
+                    </span>
+                    <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+                      {(
+                        [
+                          { id: 'auto', label: '自动识别' },
+                          { id: 'small', label: '小模型精简' },
+                          { id: 'large', label: '大模型深度' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setForm({ ...form, llm_profile_mode: opt.id })}
+                          className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                            (form.llm_profile_mode || 'auto') === opt.id
+                              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      自动模式按模型名与接口判断：本地 7B/9B/14B 走精简档（每批 15 条省上下文），DeepSeek/GPT/Claude/Gemini/Qwen-Max 等云端 API 走深度档（每批 30 条 + 多轮按需工具查证）。
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        AI 按需联网与外部查询接口
+                      </span>
+                      <button
+                        type="button"
+                        disabled={testingSearch}
+                        onClick={handleTestLlmSearch}
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        {testingSearch ? '检索测试中…' : '测试联网检索'}
+                      </button>
+                    </div>
+                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40">
+                      <span className="text-slate-700 dark:text-slate-300">
+                        允许 AI 在存疑时按需调用 TMDB、豆瓣/Bangumi 与联网搜索
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={form.llm_web_search_enable !== false}
+                        onChange={(e) => setForm({ ...form, llm_web_search_enable: e.target.checked })}
+                        className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {form.llm_web_search_enable !== false && (
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">联网搜索引擎</span>
+                      <select
+                        value={form.llm_search_provider || 'builtin'}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            llm_search_provider: e.target.value as SafeConfig['llm_search_provider'],
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      >
+                        <option value="builtin">内置免 Key（豆瓣/Bangumi + 中文维基）</option>
+                        <option value="tavily">Tavily Search API</option>
+                        <option value="bocha">博查 Bocha Web Search（中文优化）</option>
+                        <option value="serper">Serper (Google Search API)</option>
+                        <option value="searxng">自建 SearXNG 实例</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        自定义搜索接口地址（SearXNG 必填，其余可留空）
+                      </span>
+                      <input
+                        value={form.llm_search_url || ''}
+                        onChange={(e) => setForm({ ...form, llm_search_url: e.target.value })}
+                        placeholder={
+                          form.llm_search_provider === 'searxng'
+                            ? 'http://192.168.1.10:8080'
+                            : '留空使用官方默认地址'
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        搜索 API Key（{cfg.has_llm_search_key ? '已配置' : '内置/SearXNG 可留空'}）
+                      </span>
+                      <input
+                        type="password"
+                        value={llmSearchKey}
+                        onChange={(e) => setLlmSearchKey(e.target.value)}
+                        placeholder="只写不回显"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
             </div>
           </SettingsSection>
 
@@ -2653,6 +2796,101 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 />
               </label>
             </div>
+          </SettingsSection>
+        </div>
+      )}
+
+      {tab === 'diag' && (
+        <div className="space-y-3">
+          <SettingsSection
+            title="功能性媒体库自检（115 信息库 ↔ 本地媒体库 + AI 辅助纠错）"
+            icon={<Sparkles className="h-4 w-4 text-sky-600 dark:text-sky-400" />}
+            summary={`全量分批 + 增量指纹 · 模型档位 ${
+              cfg.llm_profile_mode === 'small'
+                ? '小模型'
+                : cfg.llm_profile_mode === 'large'
+                  ? '大模型'
+                  : '自动'
+            } · 按需联网${cfg.llm_web_search_enable !== false ? '开' : '关'}`}
+            open={Boolean(openSections.diag_functional)}
+            onToggle={() => toggleSection('diag_functional')}
+          >
+            <FunctionalAuditPanel
+              cfg={cfg}
+              onToast={onToast}
+              onNavigateAiSettings={() => setTab('ai')}
+            />
+          </SettingsSection>
+
+          <SettingsSection
+            title="环境与外部服务连通性诊断"
+            icon={<Activity className="h-4 w-4 text-slate-500" />}
+            summary={
+              diagItems
+                ? `最近探测 ${diagItems.length} 项 · 异常 ${
+                    diagItems.filter((x) => x.status === 'error').length
+                  } 项`
+                : '探测 115、阿里云盘、TMDB、PanSou、Emby、STRM 与企微连通性'
+            }
+            open={Boolean(openSections.diag_env)}
+            onToggle={() => toggleSection('diag_env')}
+            headerRight={
+              <button
+                type="button"
+                disabled={runningDiag}
+                onClick={handleRunDiagnostics}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${runningDiag ? 'animate-spin' : ''}`} />
+                {runningDiag ? '探测中…' : '立即体检'}
+              </button>
+            }
+          >
+            {diagItems ? (
+              <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/40">
+                {diagItems.map((it) => {
+                  const badge =
+                    it.status === 'ok'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : it.status === 'error'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : it.status === 'warn'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-slate-400 dark:text-slate-500';
+                  const label =
+                    it.status === 'ok'
+                      ? '正常'
+                      : it.status === 'error'
+                        ? '异常'
+                        : it.status === 'warn'
+                          ? '提示'
+                          : '未配置';
+                  return (
+                    <div
+                      key={it.key}
+                      className="flex flex-col gap-1 px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className={`font-semibold ${badge}`}>[{label}]</span>
+                        <span className="font-medium text-slate-800 dark:text-slate-200">{it.label}</span>
+                      </div>
+                      <div className="flex min-w-0 items-center gap-2 text-slate-600 dark:text-slate-400">
+                        <span className="min-w-0 break-all sm:truncate sm:max-w-md">{it.detail}</span>
+                        {it.latencyMs !== undefined && (
+                          <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                            {it.latencyMs}ms
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                点击右上角「立即体检」一键验证 115 网盘会话、阿里云盘秒传、TMDB 代理、PanSou、Emby、本地 STRM 目录与企业微信状态。
+              </p>
+            )}
           </SettingsSection>
         </div>
       )}
