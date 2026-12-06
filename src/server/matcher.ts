@@ -193,7 +193,7 @@ const RELEASE_TAG_PATTERNS: Record<string, RegExp> = {
 };
 
 const QUAL_STRIP_RE =
-  /(8k|4320p?|4k|2160p?|1440p?|2k|(?:hd)?1080p?|(?:hd)?720p?|480p|uhd|remux|blu-?ray|bluray|bdmv|bd(?:25|50|66|100)|bdrip|web-?dl|web-?rip|webrip|hdtv|hevc|h\.?265|x265|avc|h\.?264|x264|av1|10bit|12bit|dolby\s?vision|dovi|杜比视界|杜比全景声|hdr10\+|hdr10|hdrvivid|hdr|imax|60fps|60帧|dts[\s._-]?hd(?:[\s._-]?ma)?|dts[.:]?x|truehd|atmos|ddp|dd\+|flac|aac|特效字幕|简[\s/、·]*繁(?:[\s/、·]*(?:中字幕|中字|字幕|中))?|简中(?:字幕|字)?|繁中(?:字幕|字)?|简繁|简中|繁中|中英|双语(?:字幕)?|中文(?:字幕)?|中字|国语|粤语|(?:内嵌|内封|外挂)(?:字幕)?|官种|高码率|蓝光原盘|蓝光|原盘|高清|更新至?\d+集?|全\d+集|完结|合集版?|已刮削|年番\d*)/gi;
+  /(8k|4320p?|4k|2160p?|1440p?|2k|(?:hd)?1080p?|(?:hd)?720p?|480p|uhd|remux|blu-?ray|bluray|bdmv|bd(?:25|50|66|100)|bdrip|web-?dl|web-?rip|webrip|hdtv|hevc|h\.?265|x265|avc|h\.?264|x264|av1|10bit|12bit|dolby\s?vision|dovi|杜比视界|杜比全景声|hdr10\+|hdr10|hdrvivid|hdr|imax|60fps|60帧|dts[\s._-]?hd(?:[\s._-]?ma)?|dts[.:]?x|truehd|atmos|ddp|dd\+|flac|aac|特效字幕|简[\s/、·]*繁(?:[\s/、·]*(?:中字幕|中字|字幕|中))?|简中(?:字幕|字)?|繁中(?:字幕|字)?|简繁|简中|繁中|中英|国日双语|日国双语|双语(?:字幕)?|中文(?:字幕)?|中字|国语|粤语|日语|中配|台配|港配|(?:内嵌|内封|外挂)(?:字幕)?|官种|高码率|高码|无修版?|未删减版?|纯净版|蓝光原盘|蓝光|原盘|高清|更新至?\d+集?|全\d+集|全集|完结|合集版?|已刮削|年番\d*)/gi;
 
 // Strict special markers (TV/Anime ONLY; ASCII tokens MUST be boundary-delimited so words like
 // Spider/Space/Speed/Despicable/Download/Road/Nova NEVER falsely trigger Season 00!)
@@ -1583,7 +1583,9 @@ function stripTitleNoiseForSimilarity(
   return s
     .replace(QUAL_STRIP_RE, ' ')
     .replace(/(?<![A-Za-z0-9])(?:7\.1|5\.1|2\.0)(?![A-Za-z0-9])/g, ' ')
-    .replace(/S\d{1,2}E\d{1,4}(?:\.5)?/gi, ' ')
+    .replace(/S\d{1,2}\s*E\d{1,4}(?:\.5)?/gi, ' ')
+    .replace(/第\s*\d{1,4}(?:\.5)?\s*[集话話期回]/g, ' ')
+    .replace(/(?<![A-Za-z0-9])EP?\s*\d{1,4}(?:\.5)?(?![A-Za-z0-9])/gi, ' ')
     .replace(/\b(19|20)\d{2}\b/g, ' ')
     .replace(/[._\-]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -1632,6 +1634,141 @@ function extractSignificantLatinWords(text: string): string[] {
   return words;
 }
 
+/**
+ * Bidirectional canonical synonym groups for major TMDB zh-CN vs Mainland/HK/TW popular titles.
+ * Only matched on EXACT normalized title equality so compound spin-offs (e.g. "海贼王女") NEVER expand.
+ */
+export const BUILTIN_CJK_TITLE_SYNONYM_GROUPS: string[][] = [
+  ['海贼王', '航海王', '海賊王', 'ONE PIECE'],
+  ['死神', '境·界', '境界', 'BLEACH'],
+  ['电锯人', '链锯人', '鏈鋸人', 'Chainsaw Man'],
+  ['七龙珠', '龙珠', '七龍珠', 'Dragon Ball'],
+  ['进击的巨人', '進撃の巨人', '進擊的巨人', 'Attack on Titan'],
+  ['火影忍者', 'NARUTO'],
+  ['名侦探柯南', '名偵探柯南', 'Detective Conan'],
+  ['全职猎人', '猎人', 'HUNTER×HUNTER'],
+  ['我推的孩子', '【我推的孩子】', '推子', 'Oshi no Ko'],
+  ['葬送的芙莉莲', '葬送的芙莉蓮', '芙莉莲', 'Frieren'],
+  ['间谍过家家', '間諜家家酒', 'SPY×FAMILY'],
+  ['鬼灭之刃', '鬼滅之刃', 'Demon Slayer'],
+  ['咒术回战', '咒術迴戰', 'Jujutsu Kaisen'],
+  ['钢之炼金术师', '鋼之鍊金術師', 'Fullmetal Alchemist'],
+  ['银魂', '銀魂', 'Gintama'],
+  ['妖精的尾巴', '魔导少年', 'Fairy Tail'],
+  ['东京食尸鬼', '东京喰种', '東京喰種', 'Tokyo Ghoul'],
+  ['排球少年', '排球少年!!', 'Haikyu'],
+  ['一拳超人', 'One-Punch Man'],
+  ['刀剑神域', 'Sword Art Online'],
+  ['我的英雄学院', 'My Hero Academia'],
+  ['瑞克和莫蒂', 'Rick and Morty'],
+  ['绝命毒师', 'Breaking Bad'],
+  ['权力的游戏', 'Game of Thrones'],
+  ['怪奇物语', 'Stranger Things'],
+  ['黑袍纠察队', 'The Boys'],
+  ['千与千寻', '神隐少女', 'Spirited Away'],
+  ['肖申克的救赎', '刺激1995', '月黑高飞', 'The Shawshank Redemption'],
+];
+
+const SYNONYM_GROUP_BY_NORM = new Map<string, string[]>();
+for (const group of BUILTIN_CJK_TITLE_SYNONYM_GROUPS) {
+  for (const name of group) {
+    const k = normalizeText(name);
+    if (k && !SYNONYM_GROUP_BY_NORM.has(k)) {
+      SYNONYM_GROUP_BY_NORM.set(k, group);
+    }
+  }
+}
+
+export function getBuiltinTitleSynonyms(rawTitle: string): string[] {
+  const k = normalizeText(rawTitle);
+  if (!k) return [];
+  return SYNONYM_GROUP_BY_NORM.get(k) || [];
+}
+
+/**
+ * Pure format/edition words that PanSou uploaders sometimes glue directly after a CJK title
+ * without a space (e.g. "海贼王动画", "凡人修仙传国漫"). These are NOT distinct work-title nouns.
+ * Distinct nouns/suffixes like "女" (海贼王女), "来了" (死神来了), "记" (遮天记), "超" (龙珠超),
+ * "外传"/"前传"/"博人传"/"剧场版" are intentionally excluded so they trigger a collision guard.
+ */
+const BENIGN_ATTACHED_CJK_SUFFIX_RE =
+  /^(?:动漫版?|动画版?|真人版?|电视剧版?|剧版|国漫|日漫|番剧|重制版?|修复版?|加长版?|典藏版?|纪念版?|完结版?|更新中?)$/;
+
+function extractCjkRuns(spacedText: string): string[] {
+  return spacedText.match(/[\u4e00-\u9fff]{2,}/g) || [];
+}
+
+/**
+ * Detects CJK compound-title false inclusions such as:
+ * - "海贼王" vs "海贼王女" (extra directly-attached CJK char "女" changes the work!)
+ * - "死神" vs "死神来了" (extra directly-attached CJK chars "来了")
+ * - "遮天" vs "遮天记" (extra directly-attached CJK char "记")
+ * - "龙珠" vs "龙珠超" (extra directly-attached CJK char "超")
+ * - "火影忍者" vs "火影忍者博人传"
+ *
+ * Preserves legitimate PanSou share notes where metadata follows a space/bracket/punctuation
+ * separator (e.g. "海贼王 1080P 全集", "海贼王 [更新至1120集]", "海贼王 - 动画").
+ */
+export function hasAttachedCjkTitleCollision(
+  strippedCand: string,
+  rawVariant: string,
+  normCand: string,
+  nc: string
+): boolean {
+  if (!normCand || !nc || normCand === nc) return false;
+  const candCjkCount = (normCand.match(/[\u4e00-\u9fff]/g) || []).length;
+  const varCjkCount = (nc.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (candCjkCount < 2 || varCjkCount < 2) return false;
+
+  const candRuns = extractCjkRuns(strippedCand);
+  const varStripped = stripTitleNoiseForSimilarity(rawVariant);
+  const varRuns = extractCjkRuns(varStripped);
+  if (candRuns.length === 0 || varRuns.length === 0) return false;
+
+  const isSingleCjkTitle = (runs: string[], normAll: string): string | null => {
+    if (runs.length === 1 && runs[0] === normAll) return runs[0];
+    return null;
+  };
+
+  // Direction 1: Variant is a pure CJK title (e.g. "海贼王") and candidate has a longer attached CJK run
+  // (e.g. "海贼王女", "死神来了", "遮天记") without also containing the standalone token "海贼王"
+  const varCore = isSingleCjkTitle(varRuns, nc);
+  if (varCore) {
+    const hasStandaloneMatch = candRuns.some((r) => r === varCore);
+    if (!hasStandaloneMatch) {
+      for (const run of candRuns) {
+        if (run.length > varCore.length && run.includes(varCore)) {
+          const idx = run.indexOf(varCore);
+          const before = run.slice(0, idx);
+          const after = run.slice(idx + varCore.length);
+          const benignOnly = !before && BENIGN_ATTACHED_CJK_SUFFIX_RE.test(after);
+          if (!benignOnly) return true;
+        }
+      }
+    }
+  }
+
+  // Direction 2: Candidate is a pure CJK title (e.g. "海贼王") and variant has a longer attached CJK run
+  // (e.g. "海贼王女", "死神来了", "遮天记")
+  const candCore = isSingleCjkTitle(candRuns, normCand);
+  if (candCore) {
+    const hasStandaloneMatch = varRuns.some((r) => r === candCore);
+    if (!hasStandaloneMatch) {
+      for (const run of varRuns) {
+        if (run.length > candCore.length && run.includes(candCore)) {
+          const idx = run.indexOf(candCore);
+          const before = run.slice(0, idx);
+          const after = run.slice(idx + candCore.length);
+          const benignOnly = !before && BENIGN_ATTACHED_CJK_SUFFIX_RE.test(after);
+          if (!benignOnly) return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 function expandSubTitleVariants(
   subTitle: string,
   alias = ''
@@ -1656,6 +1793,11 @@ function expandSubTitleVariants(
   for (const rawName of rawNames) {
     if (!rawName.trim()) continue;
     pushVariant(rawName, rawName, 1.0);
+    // Exact-match bidirectional canonical synonym expansion (e.g. 航海王 <-> 海贼王 <-> ONE PIECE)
+    const syns = getBuiltinTitleSynonyms(rawName);
+    for (const syn of syns) {
+      pushVariant(syn, rawName, 0.99);
+    }
     // Split colon-subtitle forms like "复仇者联盟4：终局之战" or "Avengers: Endgame"
     const colonIdx = rawName.search(/[:：]/);
     if (colonIdx > 0) {
@@ -1704,16 +1846,17 @@ function scoreCandidateTitleMatch(
       ncSeq.num !== candSeq.num &&
       ncSeq.stem === candSeq.stem;
     const inclusionSequelConflict = hasTrailingSequelCollisionInInclusion(normCand, nc, subMetaAll);
+    const attachedCjkCollision = hasAttachedCjkTitleCollision(stripped, variant.text, normCand, nc);
 
     let sim = diceSimilarity(nc, normCand);
-    if (normCand.includes(nc) && !inclusionSequelConflict) {
+    if (normCand.includes(nc) && !inclusionSequelConflict && !attachedCjkCollision) {
       const coverage = nc.length / Math.max(nc.length, normCand.length);
       sim = Math.max(sim, 0.78 + 0.22 * coverage);
     }
 
     // Homophone-aware fallback for anti-censorship substitutions (e.g. 🩸落大🦌 -> 血落大鹿 ~= 血洛大陆)
     const fc = fuzzyHomophoneFold(nc);
-    if (fc && foldedCand) {
+    if (fc && foldedCand && !attachedCjkCollision) {
       const foldedCollision = hasTrailingSequelCollisionInInclusion(foldedCand, fc, subMetaAll);
       let fSim = diceSimilarity(fc, foldedCand) * 0.94;
       if (foldedCand.includes(fc) && !foldedCollision) {
@@ -1725,7 +1868,13 @@ function scoreCandidateTitleMatch(
 
     // English word-token overlap (e.g. "Avengers: Endgame" <-> "Avengers.Endgame4.2019.2160p...")
     const varLatinWords = extractSignificantLatinWords(variant.text);
-    if (!sequelDiffOnSameStem && !inclusionSequelConflict && varLatinWords.length > 0 && candLatinSet.size > 0) {
+    if (
+      !sequelDiffOnSameStem &&
+      !inclusionSequelConflict &&
+      !attachedCjkCollision &&
+      varLatinWords.length > 0 &&
+      candLatinSet.size > 0
+    ) {
       const hitCount = varLatinWords.filter((w) => candLatinSet.has(w)).length;
       if (varLatinWords.length >= 2 && hitCount === varLatinWords.length) {
         const tokenCov = hitCount / Math.max(hitCount, candLatinSet.size);
@@ -1736,7 +1885,11 @@ function scoreCandidateTitleMatch(
     }
 
     sim *= variant.weight;
-    if (sequelDiffOnSameStem) {
+    if (attachedCjkCollision) {
+      // Strictly cap compound CJK title collisions (e.g. 海贼王 vs 海贼王女, 死神 vs 死神来了, 遮天 vs 遮天记)
+      // well below every acceptance threshold (0.58 / 0.65 / 0.72)
+      sim = Math.min(sim, 0.36);
+    } else if (sequelDiffOnSameStem) {
       sim = Math.min(sim, 0.5);
     } else if (inclusionSequelConflict) {
       sim = Math.min(sim, 0.56);

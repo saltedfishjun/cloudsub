@@ -3320,6 +3320,60 @@ async function startServer() {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
+  app.get('/api/library/rectify/search-media', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const kindRaw = String(req.query.kind || 'multi');
+    const kind = kindRaw === 'tv' || kindRaw === 'movie' ? kindRaw : 'multi';
+    const result = await store.searchRectifyMediaCandidates(q, kind);
+    res.json(result);
+  });
+
+  app.post('/api/library/rectify/override', async (req, res) => {
+    const body = req.body || {};
+    const seasonRaw = body.seasonNumber;
+    const seasonNumber =
+      seasonRaw !== undefined && seasonRaw !== null && String(seasonRaw).trim() !== ''
+        ? Number(seasonRaw)
+        : undefined;
+    const result = await store.overrideLibraryRectifyItem({
+      scanId: String(body.scanId || '').trim(),
+      itemId: String(body.itemId || '').trim(),
+      tmdbId: Number(body.tmdbId || 0),
+      mediaType: body.mediaType === 'movie' ? 'movie' : 'tv',
+      title: typeof body.title === 'string' ? body.title.trim().slice(0, 120) : undefined,
+      originalTitle: typeof body.originalTitle === 'string' ? body.originalTitle.trim().slice(0, 160) : undefined,
+      year: typeof body.year === 'string' ? body.year.trim().slice(0, 10) : undefined,
+      genres: Array.isArray(body.genres) ? body.genres.map((g: unknown) => String(g || '').trim()).filter(Boolean).slice(0, 8) : undefined,
+      region: typeof body.region === 'string' ? (body.region as MediaRegion) : undefined,
+      poster: typeof body.poster === 'string' ? body.poster.trim().slice(0, 400) : undefined,
+      overview: typeof body.overview === 'string' ? body.overview.trim().slice(0, 800) : undefined,
+      seasonNumber: typeof seasonNumber === 'number' && Number.isFinite(seasonNumber) ? seasonNumber : undefined,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/library/rectify/manual-add', async (req, res) => {
+    const body = req.body || {};
+    const scope = body.scope === 'local_strm' ? 'local_strm' : 'cloud_115';
+    const result = await store.addManualLibraryRectifyItem({
+      scope,
+      scanId: typeof body.scanId === 'string' ? body.scanId.trim() : undefined,
+      folderCid: typeof body.folderCid === 'string' ? body.folderCid.trim() : undefined,
+      parentCid: typeof body.parentCid === 'string' ? body.parentCid.trim() : undefined,
+      folderPath: String(body.folderPath || '').trim().slice(0, 300),
+      tmdbId: Number(body.tmdbId || 0),
+      mediaType: body.mediaType === 'movie' ? 'movie' : 'tv',
+      title: typeof body.title === 'string' ? body.title.trim().slice(0, 120) : undefined,
+      originalTitle: typeof body.originalTitle === 'string' ? body.originalTitle.trim().slice(0, 160) : undefined,
+      year: typeof body.year === 'string' ? body.year.trim().slice(0, 10) : undefined,
+      genres: Array.isArray(body.genres) ? body.genres.map((g: unknown) => String(g || '').trim()).filter(Boolean).slice(0, 8) : undefined,
+      region: typeof body.region === 'string' ? (body.region as MediaRegion) : undefined,
+      poster: typeof body.poster === 'string' ? body.poster.trim().slice(0, 400) : undefined,
+      overview: typeof body.overview === 'string' ? body.overview.trim().slice(0, 800) : undefined,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   app.get('/api/115/dirs', async (req, res) => {
     const cid = String(req.query.cid || '0');
     if (store.secrets.cookie115.trim()) {

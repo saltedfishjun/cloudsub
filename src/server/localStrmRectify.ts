@@ -11,10 +11,11 @@ import type {
   Subscription,
 } from '../types/cloudsub.ts';
 import {
+  fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
   isScrapedJunkDir,
   isScrapedJunkFile,
-  searchTmdb,
+  smartResolveTmdbCandidate,
   stripDuplicateSuffix,
   stripFileDuplicateSuffix,
   type LibraryRectifySubCorrection,
@@ -328,7 +329,7 @@ export async function scanLocalStrmAuditReal(params: {
     rawTitle: string,
     hintYear: string,
     preferTv: boolean
-  ): Promise<RankingItem | null> => {
+  ): Promise<{ item: RankingItem; matchedAliases: string[] } | null> => {
     if (!params.tmdbApiKey?.trim()) return null;
     const cleaned = rawTitle
       .replace(/\{tmdb-\d+\}/gi, '')
@@ -336,42 +337,21 @@ export async function scanLocalStrmAuditReal(params: {
       .trim();
     if (!cleaned || cleaned.length < 2) return null;
     const key = `${preferTv ? 'tv' : 'mv'}:${cleaned.toLowerCase()}:${hintYear}`;
-    if (tmdbSearchCache.has(key)) return tmdbSearchCache.get(key) || null;
-    const res = await searchTmdb({
+    if (tmdbSearchCache.has(key)) {
+      const cached = tmdbSearchCache.get(key);
+      return cached ? { item: cached, matchedAliases: [] } : null;
+    }
+    const resolved = await smartResolveTmdbCandidate({
       base: params.tmdbBase || 'https://api.themoviedb.org/3',
       apiKey: params.tmdbApiKey,
-      kw: cleaned,
-      kind: 'multi',
+      query: cleaned,
+      hintYear,
+      preferMediaType: preferTv ? 'tv' : 'movie',
+      customReplaceRules: params.customReplaceRules,
+      minSim: 0.72,
     });
-    if (!res.ok || res.items.length === 0) {
-      tmdbSearchCache.set(key, null);
-      return null;
-    }
-    const normQ = normalizeText(cleaned);
-    let best: RankingItem | null = null;
-    let bestScore = 0;
-    for (const cand of res.items.slice(0, 8)) {
-      const sim = computeTitleSimilarityFast(
-        cleaned,
-        cand.title,
-        cand.original_title || '',
-        params.customReplaceRules || []
-      );
-      let score = sim * 4;
-      const nt = normalizeText(cand.title);
-      const no = normalizeText(cand.original_title || '');
-      if (normQ && (nt === normQ || no === normQ)) score += 2;
-      if (hintYear && cand.year === hintYear) score += 2;
-      else if (hintYear && cand.year && Math.abs(Number(cand.year) - Number(hintYear)) <= 1) score += 0.6;
-      if (preferTv && cand.media_type === 'tv') score += 1.2;
-      if (!preferTv && cand.media_type === 'movie') score += 1.0;
-      if (sim >= 0.72 && score > bestScore) {
-        bestScore = score;
-        best = cand;
-      }
-    }
-    tmdbSearchCache.set(key, best);
-    return best;
+    tmdbSearchCache.set(key, resolved.item);
+    return resolved.item ? { item: resolved.item, matchedAliases: resolved.matchedAliases } : null;
   };
 
   const resolveShowMeta = async (
@@ -453,10 +433,10 @@ export async function scanLocalStrmAuditReal(params: {
             }
           }
         } else {
-          const hit = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
-          if (hit) {
-            tmdbItem = hit;
-            if (hit.tmdb_id > 0 && hit.tmdb_id < 9000000) effectiveTmdbId = hit.tmdb_id;
+          const hitRes = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
+          if (hitRes?.item) {
+            tmdbItem = hitRes.item;
+            if (hitRes.item.tmdb_id > 0 && hitRes.item.tmdb_id < 9000000) effectiveTmdbId = hitRes.item.tmdb_id;
           }
         }
 
@@ -540,57 +520,87 @@ export async function scanLocalStrmAuditReal(params: {
       const order: MediaType[] = hasEpisodicContent ? ['tv', 'movie'] : ['movie', 'tv'];
       for (const mt of order) {
         const cacheKey = `${mt}:${parsedTmdbId}`;
+        let resolved: ResolvedLocalShowMeta | null = null;
         if (tmdbDetailCache.has(cacheKey)) {
-          const cached = tmdbDetailCache.get(cacheKey);
-          if (cached) {
-            const sim = computeTitleSimilarityFast(
+          resolved = tmdbDetailCache.get(cacheKey) || null;
+        } else {
+          const dRes = await fetchTmdbDetail({
+            base: params.tmdbBase || 'https://api.themoviedb.org/3',
+            apiKey: params.tmdbApiKey,
+            tmdbId: parsedTmdbId,
+            mediaType: mt,
+          });
+          if (dRes.ok && dRes.item) {
+            resolved = {
+              title: dRes.item.title,
+              alias: dRes.item.original_title || '',
+              year: dRes.item.year || parsedYear,
+              tmdbId: dRes.item.tmdb_id,
+              mediaType: mt,
+              genres: dRes.item.genres || [],
+              region: dRes.item.region || '其他',
+              overview: dRes.item.overview || '',
+              source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${dRes.item.tmdb_id}`,
+            };
+            tmdbDetailCache.set(cacheKey, resolved);
+          } else {
+            tmdbDetailCache.set(cacheKey, null);
+          }
+        }
+        if (!resolved) continue;
+
+        let sim = computeTitleSimilarityFast(
+          strippedName,
+          resolved.title,
+          resolved.alias,
+          params.customReplaceRules || []
+        );
+        if (sim < 0.65 && strippedName) {
+          const alts = await fetchTmdbAlternativeTitles({
+            base: params.tmdbBase || 'https://api.themoviedb.org/3',
+            apiKey: params.tmdbApiKey,
+            mediaType: mt,
+            tmdbId: parsedTmdbId,
+          });
+          if (alts.length > 0) {
+            const mergedAlias = Array.from(new Set([resolved.alias, ...alts].filter(Boolean))).join(', ');
+            sim = computeTitleSimilarityFast(
               strippedName,
-              cached.title,
-              cached.alias,
+              resolved.title,
+              mergedAlias,
               params.customReplaceRules || []
             );
-            if (sim >= 0.65 || !strippedName) return cached;
+            if (sim >= 0.65) {
+              resolved = { ...resolved, alias: mergedAlias };
+              tmdbDetailCache.set(cacheKey, resolved);
+            }
           }
-          continue;
         }
-        const dRes = await fetchTmdbDetail({
-          base: params.tmdbBase || 'https://api.themoviedb.org/3',
-          apiKey: params.tmdbApiKey,
-          tmdbId: parsedTmdbId,
-          mediaType: mt,
-        });
-        if (dRes.ok && dRes.item) {
-          const resolved: ResolvedLocalShowMeta = {
-            title: dRes.item.title,
-            alias: dRes.item.original_title || '',
-            year: dRes.item.year || parsedYear,
-            tmdbId: dRes.item.tmdb_id,
-            mediaType: mt,
-            genres: dRes.item.genres || [],
-            region: dRes.item.region || '其他',
-            overview: dRes.item.overview || '',
-            source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${dRes.item.tmdb_id}`,
-          };
-          tmdbDetailCache.set(cacheKey, resolved);
-          const sim = computeTitleSimilarityFast(
-            strippedName,
-            resolved.title,
-            resolved.alias,
-            params.customReplaceRules || []
-          );
-          if (sim >= 0.65 || !strippedName) return resolved;
-        } else {
-          tmdbDetailCache.set(cacheKey, null);
+        const explicitYearMatch = Boolean(
+          parsedYear && resolved.year && Math.abs(Number(parsedYear) - Number(resolved.year)) <= 1
+        );
+        if (sim >= 0.65 || !strippedName || explicitYearMatch) {
+          if (strippedName && !resolved.alias.includes(strippedName)) {
+            resolved = {
+              ...resolved,
+              alias: [resolved.alias, strippedName].filter(Boolean).join(', '),
+            };
+          }
+          return resolved;
         }
       }
     }
 
     if (strippedName.length >= 2) {
-      const hit = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
-      if (hit) {
+      const hitRes = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
+      if (hitRes?.item) {
+        const hit = hitRes.item;
+        const mergedAlias = Array.from(
+          new Set([hit.original_title || '', ...hitRes.matchedAliases, strippedName].filter(Boolean))
+        ).join(', ');
         return {
           title: hit.title,
-          alias: hit.original_title || '',
+          alias: mergedAlias,
           year: hit.year || parsedYear,
           tmdbId: hit.tmdb_id,
           mediaType: hit.media_type,
@@ -816,6 +826,7 @@ export async function scanLocalStrmAuditReal(params: {
           reason: `本地 STRM 目录位于「${fromLabel}」，依据 ${meta.source} 应归入「${cls.categoryFolder}/${cls.subCategory}」（含遗留错分区目录修复）`,
           selectedByDefault: true,
           fileCount: totalStrmCount,
+          canManualPick: true,
         },
         { op: 'local_move_dir', srcRelDir: currentRelDir, dstRelDir: targetRelDir }
       );
@@ -831,6 +842,7 @@ export async function scanLocalStrmAuditReal(params: {
           reason: `本地 STRM 目录名「${showName}」与标准命名「${canonicalShowDir}」不一致（${meta.source}）`,
           selectedByDefault: false,
           fileCount: totalStrmCount,
+          canManualPick: true,
         },
         { op: 'local_move_dir', srcRelDir: currentRelDir, dstRelDir: targetRelDir }
       );
@@ -952,6 +964,7 @@ export async function scanLocalStrmAuditReal(params: {
                 reason: `${wrongReason}；已匹配订阅《${oTitle}》`,
                 selectedByDefault: true,
                 fileCount: 1,
+                canManualPick: true,
               },
               { op: 'local_move_file', srcRelFile: relFile, dstRelFile }
             );
@@ -967,6 +980,7 @@ export async function scanLocalStrmAuditReal(params: {
                 reason: `${wrongReason}（本地核验检出，请人工确认后勾选清理）`,
                 selectedByDefault: false,
                 fileCount: 1,
+                canManualPick: true,
               },
               { op: 'local_delete_files', relFiles: [relFile] }
             );
@@ -1206,6 +1220,7 @@ export async function scanLocalStrmAuditReal(params: {
             ? `本地存在重名副本目录「${d.name}」，将合并其 .strm 至「${canonical.name}」并清理副本`
             : `本地目录名携带重复序号后缀「${d.name}」，重命名为规范名称「${base}」`,
           selectedByDefault: true,
+          canManualPick: true,
         },
         { op: 'local_merge_dir', srcRelDir, dstRelDir }
       );

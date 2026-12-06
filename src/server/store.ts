@@ -38,6 +38,7 @@ import type {
   PendingStagedFileRef,
   PosterDeliveryMode,
   RankingItem,
+  RectifyMediaCandidate,
   SafeConfig,
   StandaloneSessionInfo,
   StandaloneWatchState,
@@ -52,6 +53,7 @@ import type {
 import { CloudSubDatabase } from './db.ts';
 import { runAutoUpdateEmbyCoversReal, type AutoCoverUpdateResult } from './embyCoverAuto.ts';
 import {
+  collectProtected115Cids,
   deleteLibraryResourcesReal,
   inspectLibraryItemFiles,
   regenerateLibraryItemStrmReal,
@@ -100,6 +102,8 @@ import {
   searchTmdb,
   set115AlertHook,
   setAliAlertHook,
+  smartResolveTmdbCandidate,
+  splitCloudPathSegments,
   triggerEmbyRefreshReal,
   validateServiceUrl,
   validateServiceUrlAsync,
@@ -131,6 +135,7 @@ import {
 import {
   isSyntheticExternalId,
   resolveExternalToTmdb,
+  searchDomesticExternal,
   wrapPosterForWebProxy,
 } from './externalRankings.ts';
 import { prunePosterHotMemCache } from './posterCache.ts';
@@ -145,6 +150,7 @@ import {
   pruneExpiredStreamCaches,
   reconcileStrmFromCloud115DbReal,
   resolvePickCodeFromEmbyMediaPath,
+  resolveSafeStrmPath,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
   syncLocalStrmForRectifiedPlansReal,
@@ -5249,23 +5255,16 @@ export class CloudSubStore {
             tmdbStatus = detail.tmdb_status || '';
           }
         } else {
-          const tmdbRes = await searchTmdb({
-            kw: searchTitle,
-            kind: 'multi',
+          const resolvedTmdb = await smartResolveTmdbCandidate({
+            query: searchTitle,
+            hintYear,
+            preferMediaType: mediaType === 'tv' || mediaType === 'movie' ? mediaType : 'any',
             apiKey: this.secrets.tmdb_api_key,
             base: this.cfg.tmdb_base,
+            minSim: 0.72,
           });
-          const tmdbHits = tmdbRes.ok ? tmdbRes.items : [];
-          if (tmdbHits.length > 0) {
-            const normTarget = normalizeText(searchTitle);
-            const ranked = [...tmdbHits].sort((a, b) => {
-              const aExact = normalizeText(a.title) === normTarget ? 10 : 0;
-              const bExact = normalizeText(b.title) === normTarget ? 10 : 0;
-              const aYr = hintYear && a.year === hintYear ? 8 : 0;
-              const bYr = hintYear && b.year === hintYear ? 8 : 0;
-              return bExact + bYr - (aExact + aYr);
-            });
-            const best = ranked[0];
+          const best = resolvedTmdb.item;
+          if (best) {
             tmdbId = best.tmdb_id;
             mediaType = best.media_type;
             title = best.title || searchTitle;
@@ -7755,6 +7754,861 @@ export class CloudSubStore {
       queueWaitHigh: q.highQueued,
       queueWaitNormal: q.normalQueued,
       backoffSec: q.backoffRemainingSec,
+    };
+  }
+
+  private buildRectifyCandidatePrediction(params: {
+    tmdbId: number;
+    mediaType: MediaType;
+    title: string;
+    originalTitle?: string;
+    year: string;
+    genres?: string[];
+    region?: MediaRegion;
+    overview?: string;
+    categoryOverride?: MediaCategory | '';
+  }): {
+    predictedCategory: MediaCategory;
+    predictedCategoryFolder: string;
+    predictedSubCategory: string;
+    canonicalShowDir: string;
+    resolvedRegion: MediaRegion;
+  } {
+    const resolvedRegion = inferSmartRegion({
+      region: params.region || '其他',
+      title: params.title,
+      alias: params.originalTitle || '',
+      overview: params.overview || '',
+    });
+    const cls = classifyMediaCategory({
+      mediaType: params.mediaType,
+      genres: params.genres || [],
+      region: resolvedRegion,
+      categoryDirs: this.cfg.category_dirs,
+      categoryOverride: params.categoryOverride,
+      title: params.title,
+      alias: params.originalTitle || '',
+      overview: params.overview || '',
+    });
+    const hasRealId = params.tmdbId > 0 && params.tmdbId < 9000000;
+    const canonicalShowDir = sanitizeFsSegment(
+      `${params.title}${params.year ? ` (${params.year})` : ''}${hasRealId ? ` {tmdb-${params.tmdbId}}` : ''}`.trim()
+    );
+    return {
+      predictedCategory: cls.category,
+      predictedCategoryFolder: cls.categoryFolder,
+      predictedSubCategory: cls.subCategory,
+      canonicalShowDir,
+      resolvedRegion,
+    };
+  }
+
+  async searchRectifyMediaCandidates(
+    rawQuery: string,
+    kind: 'multi' | 'tv' | 'movie' = 'multi'
+  ): Promise<{ ok: boolean; items: RectifyMediaCandidate[]; msg?: string }> {
+    const q = String(rawQuery || '').trim();
+    const out: RectifyMediaCandidate[] = [];
+    const seen = new Set<string>();
+
+    const pushCandidate = (c: RectifyMediaCandidate) => {
+      const key = `${c.media_type}:${c.tmdb_id}:${normalizeText(c.title)}:${c.year}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(c);
+    };
+
+    // 1. Local Subscriptions first (instant, zero API cost; if empty query, return top subscriptions)
+    const normQ = normalizeText(q);
+    const idMatch = q.match(/^(?:#|tmdb[-:=]?)?(?:(tv|movie)[:/])?(\d{1,8})$/i);
+    const directId = idMatch ? Number(idMatch[2]) : 0;
+    const directTypeHint = idMatch?.[1]?.toLowerCase() as MediaType | undefined;
+
+    for (const sub of this.subs) {
+      if (kind !== 'multi' && sub.media_type !== kind) continue;
+      const displayTitle = sub.official || sub.title;
+      const hay = `${displayTitle} ${sub.title} ${sub.alias || ''} ${sub.year || ''} ${sub.tmdb_id}`.toLowerCase();
+      const matched =
+        !q ||
+        (directId > 0 && sub.tmdb_id === directId) ||
+        hay.includes(q.toLowerCase()) ||
+        (normQ.length >= 2 && normalizeText(hay).includes(normQ));
+      if (!matched) continue;
+      const pred = this.buildRectifyCandidatePrediction({
+        tmdbId: sub.tmdb_id,
+        mediaType: sub.media_type,
+        title: displayTitle,
+        originalTitle: sub.alias,
+        year: sub.year || '',
+        genres: sub.genres,
+        region: sub.region,
+        overview: sub.overview,
+        categoryOverride: sub.category_override,
+      });
+      pushCandidate({
+        tmdb_id: sub.tmdb_id,
+        media_type: sub.media_type,
+        title: displayTitle,
+        original_title: sub.alias || undefined,
+        year: sub.year || '',
+        poster: sub.poster ? wrapPosterForWebProxy(sub.poster) : '',
+        overview: sub.overview || '',
+        genres: sub.genres || [],
+        region: pred.resolvedRegion,
+        source: 'sub',
+        subId: sub.id,
+        predictedCategory: pred.predictedCategory,
+        predictedCategoryFolder: pred.predictedCategoryFolder,
+        predictedSubCategory: pred.predictedSubCategory,
+        canonicalShowDir: pred.canonicalShowDir,
+      });
+      if (!q && out.length >= 16) break;
+    }
+
+    if (!q) {
+      return { ok: true, items: out };
+    }
+
+    const hasTmdb = Boolean(this.secrets.tmdb_api_key.trim());
+
+    // 2. Direct TMDB ID lookup (e.g. user types "37854" or "#37854" or "tv:37854")
+    if (directId > 0 && hasTmdb) {
+      const typesToCheck: MediaType[] =
+        directTypeHint
+          ? [directTypeHint]
+          : kind === 'multi'
+            ? ['tv', 'movie']
+            : [kind];
+      const details = await Promise.all(
+        typesToCheck.map((mt) =>
+          fetchTmdbDetail({
+            base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
+            apiKey: this.secrets.tmdb_api_key,
+            mediaType: mt,
+            tmdbId: directId,
+          })
+        )
+      );
+      for (const dRes of details) {
+        if (!dRes.ok || !dRes.item) continue;
+        const d = dRes.item;
+        const pred = this.buildRectifyCandidatePrediction({
+          tmdbId: d.tmdb_id,
+          mediaType: d.media_type,
+          title: d.title,
+          originalTitle: d.original_title,
+          year: d.year,
+          genres: d.genres,
+          region: d.region,
+          overview: d.overview,
+        });
+        pushCandidate({
+          tmdb_id: d.tmdb_id,
+          media_type: d.media_type,
+          title: d.title,
+          original_title: d.original_title,
+          year: d.year,
+          poster: d.poster ? wrapPosterForWebProxy(d.poster) : '',
+          overview: d.overview,
+          genres: d.genres || [],
+          region: pred.resolvedRegion,
+          vote: d.vote,
+          source: 'tmdb',
+          predictedCategory: pred.predictedCategory,
+          predictedCategoryFolder: pred.predictedCategoryFolder,
+          predictedSubCategory: pred.predictedSubCategory,
+          canonicalShowDir: pred.canonicalShowDir,
+        });
+      }
+    }
+
+    // 3. Live TMDB search (authoritative IDs, genres & regions)
+    if (hasTmdb && !directId) {
+      const tmdbRes = await searchTmdb({
+        base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
+        apiKey: this.secrets.tmdb_api_key,
+        kw: q,
+        kind,
+      });
+      if (tmdbRes.ok) {
+        for (const it of tmdbRes.items.slice(0, 15)) {
+          const pred = this.buildRectifyCandidatePrediction({
+            tmdbId: it.tmdb_id,
+            mediaType: it.media_type,
+            title: it.title,
+            originalTitle: it.original_title,
+            year: it.year,
+            genres: it.genres,
+            region: it.region,
+            overview: it.overview,
+          });
+          pushCandidate({
+            tmdb_id: it.tmdb_id,
+            media_type: it.media_type,
+            title: it.title,
+            original_title: it.original_title,
+            year: it.year,
+            poster: it.poster ? wrapPosterForWebProxy(it.poster) : '',
+            overview: it.overview,
+            genres: it.genres || [],
+            region: pred.resolvedRegion,
+            vote: it.vote,
+            source: 'tmdb',
+            predictedCategory: pred.predictedCategory,
+            predictedCategoryFolder: pred.predictedCategoryFolder,
+            predictedSubCategory: pred.predictedSubCategory,
+            canonicalShowDir: pred.canonicalShowDir,
+          });
+        }
+      }
+    }
+
+    // 4. Zero-key Domestic fallback (Douban / Bangumi) when TMDB key isn't configured or returned nothing
+    if (!directId && (!hasTmdb || out.length < 3)) {
+      const dom = await searchDomesticExternal({ kw: q, kind });
+      if (dom.ok) {
+        for (const it of dom.items.slice(0, 10)) {
+          const pred = this.buildRectifyCandidatePrediction({
+            tmdbId: it.tmdb_id,
+            mediaType: it.media_type,
+            title: it.title,
+            originalTitle: it.original_title,
+            year: it.year,
+            genres: it.genres,
+            region: it.region,
+            overview: it.overview,
+          });
+          pushCandidate({
+            tmdb_id: it.tmdb_id,
+            media_type: it.media_type,
+            title: it.title,
+            original_title: it.original_title,
+            year: it.year,
+            poster: it.poster ? wrapPosterForWebProxy(it.poster) : '',
+            overview: it.overview,
+            genres: it.genres || [],
+            region: pred.resolvedRegion,
+            vote: it.vote,
+            source: 'domestic',
+            predictedCategory: pred.predictedCategory,
+            predictedCategoryFolder: pred.predictedCategoryFolder,
+            predictedSubCategory: pred.predictedSubCategory,
+            canonicalShowDir: pred.canonicalShowDir,
+          });
+        }
+      }
+    }
+
+    return { ok: true, items: out.slice(0, 24) };
+  }
+
+  private async resolveAuthoritativeManualMedia(params: {
+    tmdbId: number;
+    mediaType: MediaType;
+    title?: string;
+    originalTitle?: string;
+    year?: string;
+    genres?: string[];
+    region?: MediaRegion;
+    poster?: string;
+    overview?: string;
+  }): Promise<{
+    tmdbId: number;
+    mediaType: MediaType;
+    title: string;
+    originalTitle: string;
+    year: string;
+    genres: string[];
+    region: MediaRegion;
+    poster: string;
+    overview: string;
+    categoryOverride?: MediaCategory | '';
+    seasonMap?: Subscription['season_map'];
+    sourceLabel: string;
+  }> {
+    const mediaType: MediaType = params.mediaType === 'movie' ? 'movie' : 'tv';
+    const tmdbId = Number(params.tmdbId || 0);
+    const matchingSub =
+      tmdbId > 0
+        ? this.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType)
+        : undefined;
+
+    let title = String(params.title || matchingSub?.official || matchingSub?.title || '').trim();
+    let originalTitle = String(params.originalTitle || matchingSub?.alias || '').trim();
+    let year = String(params.year || matchingSub?.year || '').trim();
+    let genres =
+      Array.isArray(params.genres) && params.genres.length > 0
+        ? params.genres
+        : matchingSub?.genres || [];
+    let region: MediaRegion = params.region || matchingSub?.region || '其他';
+    let poster = String(params.poster || matchingSub?.poster || '').trim();
+    let overview = String(params.overview || matchingSub?.overview || '').trim();
+    let seasonMap = matchingSub?.season_map;
+    let sourceLabel = matchingSub
+      ? `手动选片（订阅 #${matchingSub.id}）`
+      : tmdbId > 0 && tmdbId < 9000000
+        ? `手动选片（TMDB #${tmdbId}）`
+        : '手动选片';
+
+    if (tmdbId > 0 && tmdbId < 9000000 && this.secrets.tmdb_api_key.trim()) {
+      const dRes = await fetchTmdbDetail({
+        base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
+        apiKey: this.secrets.tmdb_api_key,
+        mediaType,
+        tmdbId,
+      });
+      if (dRes.ok && dRes.item) {
+        const d = dRes.item;
+        title = d.title || title;
+        originalTitle = d.original_title || originalTitle;
+        year = d.year || year;
+        if (d.genres && d.genres.length > 0) genres = d.genres;
+        if (d.region && d.region !== '其他') region = d.region;
+        poster = d.poster || poster;
+        overview = d.overview || overview;
+        if (d.season_map && d.season_map.length > 0) seasonMap = d.season_map;
+        sourceLabel = `手动选片（TMDB ${mediaType === 'movie' ? '电影' : '剧集'} #${tmdbId}）`;
+      }
+    }
+
+    region = inferSmartRegion({ region, title, alias: originalTitle, overview });
+    return {
+      tmdbId,
+      mediaType,
+      title,
+      originalTitle,
+      year,
+      genres,
+      region,
+      poster,
+      overview,
+      categoryOverride: matchingSub?.category_override,
+      seasonMap,
+      sourceLabel,
+    };
+  }
+
+  async overrideLibraryRectifyItem(params: {
+    scanId: string;
+    itemId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    title?: string;
+    originalTitle?: string;
+    year?: string;
+    genres?: string[];
+    region?: MediaRegion;
+    poster?: string;
+    overview?: string;
+    seasonNumber?: number;
+  }): Promise<{
+    ok: boolean;
+    item?: LibraryRectifyItem;
+    scanResult?: LibraryRectifyScanResult;
+    msg: string;
+  }> {
+    const scanId = String(params.scanId || '').trim();
+    const itemId = String(params.itemId || '').trim();
+    const cached = this.rectifyScanCache.get(scanId);
+    if (!cached) {
+      return { ok: false, msg: '当前扫描缓存已过期，请重新扫描后再手动选片' };
+    }
+    const idx = cached.items.findIndex((x) => x.id === itemId);
+    if (idx < 0) {
+      return { ok: false, msg: '未找到对应的待矫正条目' };
+    }
+
+    const item = cached.items[idx];
+    const meta = await this.resolveAuthoritativeManualMedia(params);
+    if (!meta.title) {
+      return { ok: false, msg: '未能确定目标片名，请重新选择有效影片' };
+    }
+
+    const pred = this.buildRectifyCandidatePrediction({
+      tmdbId: meta.tmdbId,
+      mediaType: meta.mediaType,
+      title: meta.title,
+      originalTitle: meta.originalTitle,
+      year: meta.year,
+      genres: meta.genres,
+      region: meta.region,
+      overview: meta.overview,
+      categoryOverride: meta.categoryOverride,
+    });
+    const seasonOverride =
+      typeof params.seasonNumber === 'number' &&
+      Number.isInteger(params.seasonNumber) &&
+      params.seasonNumber >= 0 &&
+      params.seasonNumber <= 99
+        ? params.seasonNumber
+        : undefined;
+
+    const customReplaceRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+    const libRootSegs = splitCloudPathSegments(this.cfg.library_root_path || '/媒体库');
+
+    const applySeasonOverrideToNaming = (
+      ev: ReturnType<typeof evaluateMatchAndNaming>
+    ): { seasonDir: string | null; formattedFile: string } => {
+      let seasonDir = ev.season_dir;
+      let formattedFile = ev.formatted_file;
+      if (meta.mediaType === 'tv' && seasonOverride !== undefined) {
+        const sPad = String(seasonOverride).padStart(2, '0');
+        seasonDir = `Season ${sPad}`;
+        if (/S\d{1,2}E\d{1,4}/i.test(formattedFile)) {
+          formattedFile = formattedFile.replace(/S\d{1,2}(E\d{1,4})/i, `S${sPad}$1`);
+        }
+      }
+      return { seasonDir, formattedFile };
+    };
+
+    const overrideBadge = {
+      tmdbId: meta.tmdbId,
+      mediaType: meta.mediaType,
+      title: meta.title,
+      originalTitle: meta.originalTitle || undefined,
+      year: meta.year,
+      category: pred.predictedCategory,
+      subCategory: pred.predictedSubCategory,
+      poster: meta.poster ? wrapPosterForWebProxy(meta.poster) : undefined,
+      seasonNumber: seasonOverride,
+    };
+
+    if (cached.scope === 'local_strm') {
+      const plan = cached.localPlans?.[itemId];
+      if (!plan) return { ok: false, msg: '该条目没有可修改的本地执行计划' };
+      const targetShowRel = [
+        sanitizeFsSegment(pred.predictedCategoryFolder),
+        sanitizeFsSegment(pred.predictedSubCategory),
+        pred.canonicalShowDir,
+      ].join('/');
+
+      if (plan.op === 'local_move_dir' || plan.op === 'local_merge_dir') {
+        cached.localPlans![itemId] = {
+          op: 'local_move_dir',
+          srcRelDir: plan.srcRelDir,
+          dstRelDir: targetShowRel,
+        };
+        const updated: LibraryRectifyItem = {
+          ...item,
+          kind: 'misclassified_dir',
+          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+          targetPath: `/${targetShowRel}`,
+          actionLabel: '手动指定迁移',
+          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
+          selectedByDefault: true,
+          canManualPick: true,
+          manualOverride: overrideBadge,
+        };
+        cached.items[idx] = updated;
+      } else if (
+        plan.op === 'local_move_file' ||
+        (plan.op === 'local_delete_files' && plan.relFiles.length === 1)
+      ) {
+        const srcRelFile = plan.op === 'local_move_file' ? plan.srcRelFile : plan.relFiles[0];
+        const baseName = path.posix.basename(srcRelFile);
+        const pseudoVideo = baseName.replace(/\.strm$/i, '.mkv');
+        const ev = evaluateMatchAndNaming({
+          subTitle: meta.title,
+          alias: meta.originalTitle,
+          subYear: meta.year,
+          tmdbId: meta.tmdbId,
+          mediaType: meta.mediaType,
+          genres: meta.genres,
+          region: meta.region,
+          categoryOverride: meta.categoryOverride,
+          overview: meta.overview,
+          categoryDirs: this.cfg.category_dirs,
+          note: pseudoVideo,
+          fileNameOnly: pseudoVideo,
+          seasonMap: meta.seasonMap,
+          ext: 'mkv',
+          customReplaceRules,
+        });
+        const { seasonDir, formattedFile } = applySeasonOverrideToNaming(ev);
+        const dstSegs = [
+          sanitizeFsSegment(pred.predictedCategoryFolder),
+          sanitizeFsSegment(pred.predictedSubCategory),
+          pred.canonicalShowDir,
+        ];
+        if (seasonDir) dstSegs.push(seasonDir);
+        const rootResolved = path.resolve(this.cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
+        const dstStrmAbs = resolveSafeStrmPath(rootResolved, dstSegs, formattedFile);
+        const dstRelFile = path.relative(rootResolved, dstStrmAbs).split(path.sep).join('/');
+        cached.localPlans![itemId] = {
+          op: 'local_move_file',
+          srcRelFile,
+          dstRelFile,
+        };
+        const updated: LibraryRectifyItem = {
+          ...item,
+          title: baseName,
+          targetPath: `/${dstRelFile}`,
+          actionLabel: '手动指定归档 STRM',
+          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}），将迁移并规范命名`,
+          selectedByDefault: true,
+          canManualPick: true,
+          manualOverride: overrideBadge,
+        };
+        cached.items[idx] = updated;
+      } else {
+        return { ok: false, msg: '该类型条目不支持手动选片重定向' };
+      }
+    } else {
+      const plan = cached.plans[itemId];
+      if (!plan) return { ok: false, msg: '该条目没有可修改的 115 执行计划' };
+
+      if (plan.op === 'move_or_merge_dir') {
+        cached.plans[itemId] = {
+          ...plan,
+          targetSubCatSegments: [pred.predictedCategoryFolder, pred.predictedSubCategory],
+          canonicalShowDir: pred.canonicalShowDir,
+        };
+        const targetPath = `/${[...libRootSegs, pred.predictedCategoryFolder, pred.predictedSubCategory, pred.canonicalShowDir].join('/')}`;
+        cached.items[idx] = {
+          ...item,
+          kind: 'misclassified_dir',
+          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+          targetPath,
+          actionLabel: '手动指定归档',
+          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
+          selectedByDefault: true,
+          canManualPick: true,
+          manualOverride: overrideBadge,
+        };
+      } else if (plan.op === 'merge_dup_dir') {
+        cached.plans[itemId] = {
+          op: 'move_or_merge_dir',
+          fid: plan.srcCid,
+          parentCid: plan.parentCid,
+          currentName: item.title,
+          targetSubCatSegments: [pred.predictedCategoryFolder, pred.predictedSubCategory],
+          canonicalShowDir: pred.canonicalShowDir,
+        };
+        const targetPath = `/${[...libRootSegs, pred.predictedCategoryFolder, pred.predictedSubCategory, pred.canonicalShowDir].join('/')}`;
+        cached.items[idx] = {
+          ...item,
+          kind: 'misclassified_dir',
+          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+          targetPath,
+          actionLabel: '手动指定归档',
+          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
+          selectedByDefault: true,
+          canManualPick: true,
+          manualOverride: overrideBadge,
+        };
+      } else if (
+        plan.op === 'route_video_to_sub' ||
+        (plan.op === 'trash_files' && item.kind === 'mixed_wrong_video' && plan.parentCid)
+      ) {
+        const primaryFid = plan.fids[0];
+        const parentCid = plan.op === 'route_video_to_sub' ? plan.parentCid : plan.parentCid!;
+        const origFileName =
+          plan.op === 'trash_files' && plan.primaryFileName
+            ? plan.primaryFileName
+            : path.posix.basename(item.currentPath) || item.title;
+        const ext = origFileName.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+        const ev = evaluateMatchAndNaming({
+          subTitle: meta.title,
+          alias: meta.originalTitle,
+          subYear: meta.year,
+          tmdbId: meta.tmdbId,
+          mediaType: meta.mediaType,
+          genres: meta.genres,
+          region: meta.region,
+          categoryOverride: meta.categoryOverride,
+          overview: meta.overview,
+          categoryDirs: this.cfg.category_dirs,
+          note: origFileName,
+          fileNameOnly: origFileName,
+          seasonMap: meta.seasonMap,
+          ext: ext.replace(/^\./, ''),
+          customReplaceRules,
+        });
+        const { seasonDir, formattedFile } = applySeasonOverrideToNaming(ev);
+        const targetSegments = [
+          pred.predictedCategoryFolder,
+          pred.predictedSubCategory,
+          pred.canonicalShowDir,
+        ];
+        if (seasonDir) targetSegments.push(seasonDir);
+
+        const renames: Array<{ fid: string; newName: string }> = [];
+        if (primaryFid && formattedFile !== origFileName) {
+          renames.push({ fid: primaryFid, newName: formattedFile });
+        }
+        // Preserve any sibling subtitle renames when updating an existing route plan
+        if (plan.op === 'route_video_to_sub' && plan.renames.length > 0) {
+          const newStem = formattedFile.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+          for (const oldR of plan.renames) {
+            if (oldR.fid === primaryFid) continue;
+            const subExtMatch = oldR.newName.match(/(\.[^.]+(?:\.(?:ass|srt|ssa|sub|sup|vtt))|\.(?:ass|srt|ssa|sub|sup|vtt))$/i);
+            if (subExtMatch) {
+              renames.push({ fid: oldR.fid, newName: `${newStem}${subExtMatch[1]}` });
+            }
+          }
+        }
+
+        cached.plans[itemId] = {
+          op: 'route_video_to_sub',
+          fids: plan.fids,
+          parentCid,
+          renames,
+          targetSegments,
+        };
+        const targetPath = `/${[...libRootSegs, ...targetSegments, formattedFile].join('/')}`;
+        cached.items[idx] = {
+          ...item,
+          title: origFileName,
+          targetPath,
+          actionLabel: '手动指定归档',
+          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}），将规范重命名并迁移`,
+          selectedByDefault: true,
+          canManualPick: true,
+          manualOverride: overrideBadge,
+        };
+      } else {
+        return { ok: false, msg: '该类型条目不支持手动选片重定向' };
+      }
+    }
+
+    if (this.rectifyTask.scanResult && this.rectifyTask.scanResult.scanId === scanId) {
+      this.rectifyTask.scanResult = {
+        ...this.rectifyTask.scanResult,
+        items: [...cached.items],
+      };
+    }
+
+    const updatedItem = cached.items[idx];
+    this.addLog(
+      'INFO',
+      '手动选片矫正',
+      `已将「${item.currentPath}」的目标手动指定为《${meta.title}${meta.year ? ` (${meta.year})` : ''}》→ ${updatedItem.targetPath}`
+    );
+    return {
+      ok: true,
+      item: updatedItem,
+      scanResult: this.rectifyTask.scanResult,
+      msg: `已将目标指定为《${meta.title}${meta.year ? ` (${meta.year})` : ''}》`,
+    };
+  }
+
+  async addManualLibraryRectifyItem(params: {
+    scope: 'cloud_115' | 'local_strm';
+    scanId?: string;
+    folderCid?: string;
+    parentCid?: string;
+    folderPath: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    title?: string;
+    originalTitle?: string;
+    year?: string;
+    genres?: string[];
+    region?: MediaRegion;
+    poster?: string;
+    overview?: string;
+  }): Promise<{
+    ok: boolean;
+    scanId?: string;
+    item?: LibraryRectifyItem;
+    scanResult?: LibraryRectifyScanResult;
+    msg: string;
+  }> {
+    const scope: 'cloud_115' | 'local_strm' = params.scope === 'local_strm' ? 'local_strm' : 'cloud_115';
+    const rawFolderPath = String(params.folderPath || '').trim();
+    if (!rawFolderPath) {
+      return { ok: false, msg: '请先选择需要手动矫正的目录' };
+    }
+
+    const meta = await this.resolveAuthoritativeManualMedia(params);
+    if (!meta.title) {
+      return { ok: false, msg: '请选择有效的目标影片' };
+    }
+
+    const pred = this.buildRectifyCandidatePrediction({
+      tmdbId: meta.tmdbId,
+      mediaType: meta.mediaType,
+      title: meta.title,
+      originalTitle: meta.originalTitle,
+      year: meta.year,
+      genres: meta.genres,
+      region: meta.region,
+      overview: meta.overview,
+      categoryOverride: meta.categoryOverride,
+    });
+
+    const overrideBadge = {
+      tmdbId: meta.tmdbId,
+      mediaType: meta.mediaType,
+      title: meta.title,
+      originalTitle: meta.originalTitle || undefined,
+      year: meta.year,
+      category: pred.predictedCategory,
+      subCategory: pred.predictedSubCategory,
+      poster: meta.poster ? wrapPosterForWebProxy(meta.poster) : undefined,
+    };
+
+    const libRootSegs = splitCloudPathSegments(this.cfg.library_root_path || '/媒体库');
+    let itemId = `mrect_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    let newItem: LibraryRectifyItem;
+    let cloudPlan: LibraryRectifyExecPlan | undefined;
+    let localPlan: LocalStrmRectifyExecPlan | undefined;
+
+    if (scope === 'cloud_115') {
+      const folderCid = String(params.folderCid || '').trim();
+      const parentCid = String(params.parentCid || '0').trim() || '0';
+      if (!folderCid || folderCid === '0') {
+        return { ok: false, msg: '不能直接移动 115 根目录，请选择具体的影视目录' };
+      }
+      const protectedCids = collectProtected115Cids(this.getLibraryManageCtx());
+      if (protectedCids.has(folderCid)) {
+        return { ok: false, msg: '安全保护：所选目录为媒体库根目录或系统分类目录，禁止直接移动' };
+      }
+      const segs = splitCloudPathSegments(rawFolderPath);
+      const currentName = segs[segs.length - 1] || rawFolderPath;
+      const currentPath = segs.length > 0 ? `/${segs.join('/')}` : rawFolderPath;
+      const targetPath = `/${[...libRootSegs, pred.predictedCategoryFolder, pred.predictedSubCategory, pred.canonicalShowDir].join('/')}`;
+      cloudPlan = {
+        op: 'move_or_merge_dir',
+        fid: folderCid,
+        parentCid,
+        currentName,
+        targetSubCatSegments: [pred.predictedCategoryFolder, pred.predictedSubCategory],
+        canonicalShowDir: pred.canonicalShowDir,
+      };
+      newItem = {
+        id: itemId,
+        kind: 'misclassified_dir',
+        severity: 'high',
+        title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+        currentPath,
+        targetPath,
+        actionLabel: '手动指定归档',
+        reason: `人工手动指定目录「${currentName}」归属《${meta.title}${meta.year ? ` (${meta.year})` : ''}》（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
+        selectedByDefault: true,
+        canManualPick: true,
+        isManualAdded: true,
+        manualOverride: overrideBadge,
+      };
+    } else {
+      const rootResolved = path.resolve(this.cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
+      const cleanRel = rawFolderPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+      if (!cleanRel || cleanRel.includes('..')) {
+        return { ok: false, msg: '本地 STRM 目录路径非法或存在越界风险' };
+      }
+      const relParts = cleanRel.split('/').filter(Boolean);
+      if (relParts.length < 2) {
+        return { ok: false, msg: '安全保护：不能移动 STRM 根目录或一级分类目录，请填写具体影片目录（如 动漫/日本动漫/海贼王）' };
+      }
+      const absDir = path.resolve(rootResolved, cleanRel);
+      if (!absDir.startsWith(rootResolved + path.sep)) {
+        return { ok: false, msg: '安全保护：路径越界，已拦截' };
+      }
+      if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+        return { ok: false, msg: `本地 STRM 目录不存在：/${cleanRel}` };
+      }
+      const targetRelDir = [
+        sanitizeFsSegment(pred.predictedCategoryFolder),
+        sanitizeFsSegment(pred.predictedSubCategory),
+        pred.canonicalShowDir,
+      ].join('/');
+      localPlan = {
+        op: 'local_move_dir',
+        srcRelDir: cleanRel,
+        dstRelDir: targetRelDir,
+      };
+      newItem = {
+        id: itemId,
+        kind: 'misclassified_dir',
+        severity: 'high',
+        title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
+        currentPath: `/${cleanRel}`,
+        targetPath: `/${targetRelDir}`,
+        actionLabel: '手动指定迁移',
+        reason: `人工手动指定本地目录「${relParts[relParts.length - 1]}」归属《${meta.title}${meta.year ? ` (${meta.year})` : ''}》（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
+        selectedByDefault: true,
+        canManualPick: true,
+        isManualAdded: true,
+        manualOverride: overrideBadge,
+      };
+    }
+
+    let targetScanId = String(params.scanId || '').trim();
+    let cached = targetScanId ? this.rectifyScanCache.get(targetScanId) : undefined;
+    if (!cached || cached.scope !== scope) {
+      targetScanId = `mscan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      cached = {
+        createdAt: Date.now(),
+        scope,
+        items: [],
+        plans: {},
+        localPlans: scope === 'local_strm' ? {} : undefined,
+      };
+      this.rectifyScanCache.set(targetScanId, cached);
+    }
+
+    // Deduplicate if user manually added the exact same currentPath before
+    const dupIdx = cached.items.findIndex(
+      (x) => x.currentPath.toLowerCase() === newItem.currentPath.toLowerCase()
+    );
+    if (dupIdx >= 0) {
+      const existingId = cached.items[dupIdx].id;
+      itemId = existingId;
+      newItem.id = existingId;
+      cached.items[dupIdx] = newItem;
+    } else {
+      cached.items.unshift(newItem);
+    }
+
+    if (scope === 'cloud_115' && cloudPlan) {
+      cached.plans[itemId] = cloudPlan;
+    } else if (scope === 'local_strm' && localPlan) {
+      if (!cached.localPlans) cached.localPlans = {};
+      cached.localPlans[itemId] = localPlan;
+    }
+
+    const baseScanResult: LibraryRectifyScanResult =
+      this.rectifyTask.scanResult && this.rectifyTask.scanResult.scanId === targetScanId
+        ? {
+            ...this.rectifyTask.scanResult,
+            items: [...cached.items],
+          }
+        : {
+            ok: true,
+            scanId: targetScanId,
+            scope,
+            scannedRoots: [
+              {
+                cid: scope === 'cloud_115' ? String(params.folderCid || '0') : 'local_strm',
+                path: newItem.currentPath,
+              },
+            ],
+            scannedDirs: 1,
+            scannedShows: cached.items.length,
+            scannedVideos: 0,
+            items: [...cached.items],
+            msg: `已手动加入 ${cached.items.length} 项待矫正条目，请核对目标路径后执行矫正`,
+          };
+
+    this.rectifyTask.scanResult = baseScanResult;
+    this.rectifyTask.foundIssues = cached.items.length;
+    this.rectifyTask.updatedAt = nowSec();
+    if (this.rectifyTask.phase === 'idle') {
+      this.rectifyTask.phase = 'done';
+      this.rectifyTask.stageLabel = '已就绪（手动选片）';
+    }
+
+    this.addLog(
+      'INFO',
+      '手动选片矫正',
+      `已手动添加目录矫正：「${newItem.currentPath}」→「${newItem.targetPath}」`
+    );
+    return {
+      ok: true,
+      scanId: targetScanId,
+      item: newItem,
+      scanResult: baseScanResult,
+      msg: `已加入矫正列表：将迁移至《${meta.title}${meta.year ? ` (${meta.year})` : ''}》`,
     };
   }
 

@@ -890,6 +890,37 @@ export type LibraryRectifyKind =
   | 'broken_strm'
   | 'empty_or_junk';
 
+export interface LibraryRectifyManualOverride {
+  tmdbId: number;
+  mediaType: MediaType;
+  title: string;
+  originalTitle?: string;
+  year: string;
+  category: MediaCategory;
+  subCategory: string;
+  poster?: string;
+  seasonNumber?: number;
+}
+
+export interface RectifyMediaCandidate {
+  tmdb_id: number;
+  media_type: MediaType;
+  title: string;
+  original_title?: string;
+  year: string;
+  poster: string;
+  overview?: string;
+  genres: string[];
+  region: MediaRegion;
+  vote?: number;
+  source: 'sub' | 'tmdb' | 'domestic';
+  subId?: number;
+  predictedCategory: MediaCategory;
+  predictedCategoryFolder: string;
+  predictedSubCategory: string;
+  canonicalShowDir: string;
+}
+
 export interface LibraryRectifyItem {
   id: string;
   kind: LibraryRectifyKind;
@@ -901,6 +932,9 @@ export interface LibraryRectifyItem {
   reason: string;
   selectedByDefault: boolean;
   fileCount?: number;
+  canManualPick?: boolean;
+  manualOverride?: LibraryRectifyManualOverride;
+  isManualAdded?: boolean;
 }
 
 export interface LibraryRectifyScanResult {

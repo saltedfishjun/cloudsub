@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Crosshair,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -18,6 +19,7 @@ import {
   ScanSearch,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Trash2,
   X,
@@ -25,6 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { RectifyManualPickModal } from './RectifyManualPickModal';
 import type {
   CloudDirItem,
   EmbyServerMode,
@@ -123,6 +126,11 @@ export function LibraryRectifyPanel({
   const [kindFilter, setKindFilter] = useState<'all' | LibraryRectifyKind>('all');
   const [kwFilter, setKwFilter] = useState('');
   const [applyMap, setApplyMap] = useState<Record<string, { ok: boolean; msg: string }>>({});
+  const [manualModal, setManualModal] = useState<
+    | null
+    | { mode: 'override'; item: LibraryRectifyItem }
+    | { mode: 'manual_add' }
+  >(null);
 
   const lastHandledScanIdRef = useRef<string>('');
   const lastHandledApplyJobRef = useRef<string>('');
@@ -465,6 +473,16 @@ export function LibraryRectifyPanel({
                 </button>
               )}
             </div>
+
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => setManualModal({ mode: 'manual_add' })}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Crosshair className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              手动指定目录矫正
+            </button>
 
             <button
               type="button"
@@ -920,6 +938,13 @@ export function LibraryRectifyPanel({
                   const isDone = Boolean(doneState?.ok);
                   const isChecked = checkedIds.has(item.id);
                   const meta = KIND_META[item.kind];
+                  const canManualPick =
+                    !isDone &&
+                    (item.canManualPick ||
+                      item.kind === 'misclassified_dir' ||
+                      item.kind === 'mixed_wrong_video' ||
+                      item.kind === 'loose_video_archive' ||
+                      item.kind === 'duplicate_dir');
                   return (
                     <div
                       key={item.id}
@@ -957,26 +982,42 @@ export function LibraryRectifyPanel({
                                 {item.actionLabel}
                               </span>
                             </div>
-                            <span className="shrink-0">
-                              {doneState ? (
-                                doneState.ok ? (
-                                  <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    已矫正
-                                  </span>
-                                ) : (
-                                  <span
-                                    className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400"
-                                    title={doneState.msg}
-                                  >
-                                    <XCircle className="h-3.5 w-3.5" />
-                                    失败
-                                  </span>
-                                )
-                              ) : (
-                                <span className="text-slate-400">待核验</span>
+                            <div
+                              className="flex shrink-0 items-center gap-2"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {canManualPick && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setManualModal({ mode: 'override', item })}
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                                >
+                                  <SlidersHorizontal className="h-3 w-3" />
+                                  手动选片
+                                </button>
                               )}
-                            </span>
+                              <span>
+                                {doneState ? (
+                                  doneState.ok ? (
+                                    <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      已矫正
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400"
+                                      title={doneState.msg}
+                                    >
+                                      <XCircle className="h-3.5 w-3.5" />
+                                      失败
+                                    </span>
+                                  )
+                                ) : (
+                                  <span className="text-slate-400">待核验</span>
+                                )}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="font-medium text-slate-900 break-words dark:text-slate-100">
@@ -987,6 +1028,15 @@ export function LibraryRectifyPanel({
                               </span>
                             ) : null}
                           </div>
+                          {item.manualOverride && (
+                            <div className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                              已手动指定 · {item.manualOverride.title}
+                              {item.manualOverride.year ? ` (${item.manualOverride.year})` : ''}
+                              {item.manualOverride.tmdbId > 0 && item.manualOverride.tmdbId < 9000000
+                                ? ` · TMDB #${item.manualOverride.tmdbId}`
+                                : ''}
+                            </div>
+                          )}
 
                           <div className="rounded-lg bg-slate-50 px-2.5 py-2 space-y-1 dark:bg-slate-950/70">
                             <div className="break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
@@ -1010,14 +1060,14 @@ export function LibraryRectifyPanel({
 
               {/* Desktop Issues Table */}
               <div className="hidden overflow-x-auto md:block">
-                <table className="w-full min-w-[840px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[880px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
                       <th className="w-10 px-4 py-2.5 text-center">选</th>
                       <th className="px-3 py-2.5 font-medium">类型与动作</th>
                       <th className="px-3 py-2.5 font-medium">当前路径 → 矫正目标</th>
                       <th className="px-3 py-2.5 font-medium">核验依据</th>
-                      <th className="px-4 py-2.5 text-right font-medium">状态</th>
+                      <th className="px-4 py-2.5 text-right font-medium">操作与状态</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1026,6 +1076,13 @@ export function LibraryRectifyPanel({
                       const isDone = Boolean(doneState?.ok);
                       const isChecked = checkedIds.has(item.id);
                       const meta = KIND_META[item.kind];
+                      const canManualPick =
+                        !isDone &&
+                        (item.canManualPick ||
+                          item.kind === 'misclassified_dir' ||
+                          item.kind === 'mixed_wrong_video' ||
+                          item.kind === 'loose_video_archive' ||
+                          item.kind === 'duplicate_dir');
                       return (
                         <tr
                           key={item.id}
@@ -1072,6 +1129,15 @@ export function LibraryRectifyPanel({
                                 </span>
                               ) : null}
                             </div>
+                            {item.manualOverride && (
+                              <div className="mt-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                                已手动指定 · {item.manualOverride.title}
+                                {item.manualOverride.year ? ` (${item.manualOverride.year})` : ''}
+                                {item.manualOverride.tmdbId > 0 && item.manualOverride.tmdbId < 9000000
+                                  ? ` · TMDB #${item.manualOverride.tmdbId}`
+                                  : ''}
+                              </div>
+                            )}
                             <div className="mt-1 break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
                               {item.currentPath}
                             </div>
@@ -1083,25 +1149,41 @@ export function LibraryRectifyPanel({
                           <td className="max-w-xs px-3 py-3 text-slate-600 dark:text-slate-300">
                             {item.reason}
                           </td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap">
-                            {doneState ? (
-                              doneState.ok ? (
-                                <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                  已矫正
-                                </span>
-                              ) : (
-                                <span
-                                  className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400"
-                                  title={doneState.msg}
+                          <td
+                            className="px-4 py-3 text-right whitespace-nowrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="inline-flex items-center justify-end gap-2">
+                              {canManualPick && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setManualModal({ mode: 'override', item })}
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300 dark:hover:bg-sky-500/20"
                                 >
-                                  <XCircle className="h-3.5 w-3.5" />
-                                  失败
-                                </span>
-                              )
-                            ) : (
-                              <span className="text-slate-400">待核验</span>
-                            )}
+                                  <SlidersHorizontal className="h-3 w-3" />
+                                  手动选片
+                                </button>
+                              )}
+                              {doneState ? (
+                                doneState.ok ? (
+                                  <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    已矫正
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400"
+                                    title={doneState.msg}
+                                  >
+                                    <XCircle className="h-3.5 w-3.5" />
+                                    失败
+                                  </span>
+                                )
+                              ) : (
+                                <span className="text-slate-400">待核验</span>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1119,6 +1201,14 @@ export function LibraryRectifyPanel({
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 {scanResult.msg}
               </p>
+              <button
+                type="button"
+                onClick={() => setManualModal({ mode: 'manual_add' })}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <Crosshair className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                仍有识别错误的目录？点此手动指定矫正
+              </button>
             </div>
           )}
 
@@ -1136,6 +1226,53 @@ export function LibraryRectifyPanel({
             </div>
           </div>
         </div>
+      )}
+
+      {manualModal && (
+        <RectifyManualPickModal
+          mode={manualModal.mode}
+          scope={
+            manualModal.mode === 'override'
+              ? scanResult?.scope === 'local_strm'
+                ? 'local_strm'
+                : 'cloud_115'
+              : scanMode === 'local_strm' && !isStandalone
+                ? 'local_strm'
+                : 'cloud_115'
+          }
+          scanId={scanResult?.scanId}
+          targetItem={manualModal.mode === 'override' ? manualModal.item : null}
+          onClose={() => setManualModal(null)}
+          onToast={onToast}
+          onSuccess={({ scanId: nextScanId, item, scanResult: nextScanResult, msg }) => {
+            lastHandledScanIdRef.current = nextScanId;
+            if (nextScanResult) {
+              setScanResult(nextScanResult);
+            } else {
+              setScanResult((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      items: prev.items.map((x) => (x.id === item.id ? item : x)),
+                    }
+                  : prev
+              );
+            }
+            setCheckedIds((prev) => {
+              const next = new Set(prev);
+              next.add(item.id);
+              return next;
+            });
+            setApplyMap((prev) => {
+              if (!prev[item.id]) return prev;
+              const next = { ...prev };
+              delete next[item.id];
+              return next;
+            });
+            setManualModal(null);
+            onToast(msg);
+          }}
+        />
       )}
     </div>
   );

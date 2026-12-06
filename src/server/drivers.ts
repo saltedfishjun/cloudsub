@@ -548,6 +548,280 @@ export async function fetchTmdbDetail(params: {
   }
 }
 
+const TMDB_ALT_TITLES_TTL_MS = 12 * 60 * 60 * 1000;
+const tmdbAltTitlesCache = new Map<string, { expiresAt: number; titles: string[] }>();
+
+/**
+ * Fetches official TMDB alternative titles (CN/TW/HK/JP/US AKAs) with 12-hour in-memory TTL cache.
+ * Solves TMDB zh-CN vs Mainland/HK/TW naming differences universally (e.g. "海贼王" -> #37854 "航海王",
+ * "死神" -> #30984 "境·界", "电锯人" -> #114410 "链锯人").
+ */
+export async function fetchTmdbAlternativeTitles(params: {
+  base: string;
+  apiKey: string;
+  mediaType: MediaType;
+  tmdbId: number;
+}): Promise<string[]> {
+  const apiKey = String(params.apiKey || '').trim();
+  const id = Number(params.tmdbId || 0);
+  if (!apiKey || !id || id >= 9000000) return [];
+  const cacheKey = `${params.mediaType}:${id}`;
+  const now = Date.now();
+  const cached = tmdbAltTitlesCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.titles;
+  }
+  try {
+    const req = buildTmdbRequest(
+      params.base || 'https://api.themoviedb.org/3',
+      apiKey,
+      `/${params.mediaType}/${id}/alternative_titles`,
+      {}
+    );
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 8000 });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      results?: Array<{ title?: string; iso_3166_1?: string }>;
+      titles?: Array<{ title?: string; iso_3166_1?: string }>;
+    };
+    const rawList = Array.isArray(json.results)
+      ? json.results
+      : Array.isArray(json.titles)
+        ? json.titles
+        : [];
+    const titles = Array.from(
+      new Set(
+        rawList
+          .map((x) => String(x?.title || '').trim())
+          .filter((t) => t.length >= 2)
+      )
+    ).slice(0, 40);
+    tmdbAltTitlesCache.set(cacheKey, { expiresAt: now + TMDB_ALT_TITLES_TTL_MS, titles });
+    if (tmdbAltTitlesCache.size > 500) {
+      const oldest = tmdbAltTitlesCache.keys().next().value;
+      if (oldest) tmdbAltTitlesCache.delete(oldest);
+    }
+    return titles;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Pure ranking helper for TMDB search candidates (also unit-testable without network).
+ * Prevents compound CJK collisions (海贼王 vs 海贼王女, 死神 vs 死神来了) and year mismatches,
+ * while supporting verified TMDB alternative titles & canonical synonyms (海贼王 <-> 航海王).
+ */
+export function rankTmdbSearchCandidates(params: {
+  query: string;
+  candidates: RankingItem[];
+  hintYear?: string;
+  preferMediaType?: 'tv' | 'movie' | 'any';
+  originalTitleHint?: string;
+  customReplaceRules?: Array<[string, string]>;
+  altTitlesByCandidate?: Map<string, string[]>;
+  minSim?: number;
+}): { best: RankingItem | null; bestSim: number; bestScore: number; matchedAlias?: string } {
+  const cleaned = String(params.query || '').trim();
+  const minSim = params.minSim ?? 0.72;
+  if (!cleaned || params.candidates.length === 0) {
+    return { best: null, bestSim: 0, bestScore: -Infinity };
+  }
+  const normQ = normalizeText(cleaned);
+  const hintYearNum = /^(?:19|20)\d{2}$/.test(String(params.hintYear || '').trim())
+    ? Number(params.hintYear)
+    : 0;
+  const origHint = String(params.originalTitleHint || '').trim();
+  const normOrigHint = normalizeText(origHint);
+
+  let best: RankingItem | null = null;
+  let bestSim = 0;
+  let bestScore = -Infinity;
+  let matchedAlias: string | undefined;
+
+  const list = params.candidates.slice(0, 10);
+  for (let idx = 0; idx < list.length; idx++) {
+    const cand = list[idx];
+    const candKey = `${cand.media_type}:${cand.tmdb_id}`;
+    const extraAlts = params.altTitlesByCandidate?.get(candKey) || [];
+    const combinedAlias = [cand.original_title || '', ...extraAlts].filter(Boolean).join(', ');
+
+    let sim = computeTitleSimilarityFast(
+      cleaned,
+      cand.title,
+      combinedAlias,
+      params.customReplaceRules || []
+    );
+    if (origHint) {
+      const origSim = computeTitleSimilarityFast(
+        origHint,
+        cand.title,
+        combinedAlias,
+        params.customReplaceRules || []
+      );
+      if (origSim > sim) sim = origSim;
+    }
+
+    if (sim < minSim) continue;
+
+    let score = sim * 5.0;
+    const nt = normalizeText(cand.title);
+    const no = normalizeText(cand.original_title || '');
+    const exactPrimary = Boolean(normQ && (nt === normQ || no === normQ));
+    const exactOrigHint = Boolean(normOrigHint && (nt === normOrigHint || no === normOrigHint));
+    const exactAlt = Boolean(
+      normQ && extraAlts.some((a) => normalizeText(a) === normQ)
+    );
+    if (exactPrimary || exactOrigHint) {
+      score += 2.6;
+    } else if (exactAlt) {
+      score += 2.3;
+    }
+
+    const candYearNum = /^(?:19|20)\d{2}$/.test(String(cand.year || '').trim())
+      ? Number(cand.year)
+      : 0;
+    if (hintYearNum > 0 && candYearNum > 0) {
+      const diff = Math.abs(candYearNum - hintYearNum);
+      if (diff === 0) score += 2.5;
+      else if (diff === 1) score += 0.9;
+      else if (diff <= 3) score -= 1.5;
+      else {
+        // Hard guard: a 1999 show must not match a 2021 show unless exact primary title match
+        if (!exactPrimary && !exactAlt && sim < 0.96) continue;
+        score -= 4.5;
+      }
+    }
+
+    if (params.preferMediaType === 'tv') {
+      score += cand.media_type === 'tv' ? 1.4 : -0.9;
+    } else if (params.preferMediaType === 'movie') {
+      score += cand.media_type === 'movie' ? 1.2 : -0.9;
+    }
+
+    // Popularity & TMDB rank tie-breaker ONLY after passing title similarity gate
+    const popBonus = Math.min(1.1, Math.log10(1 + Math.max(0, Number(cand.popularity || 0))) * 0.38);
+    const rankBonus = Math.max(0, (8 - idx) * 0.06);
+    score += popBonus + rankBonus;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestSim = sim;
+      best = cand;
+      matchedAlias = exactAlt ? extraAlts.find((a) => normalizeText(a) === normQ) : undefined;
+    }
+  }
+
+  return { best, bestSim, bestScore, matchedAlias };
+}
+
+/**
+ * Unified, AKA-aware TMDB candidate resolver used across Library Rectification, Local STRM Rectification,
+ * Staging Archive, Standalone Cloud Metadata Enrich, and Instant Ingest.
+ */
+export async function smartResolveTmdbCandidate(params: {
+  base?: string;
+  apiKey: string;
+  query: string;
+  hintYear?: string;
+  preferMediaType?: 'tv' | 'movie' | 'any';
+  originalTitleHint?: string;
+  customReplaceRules?: Array<[string, string]>;
+  minSim?: number;
+}): Promise<{ item: RankingItem | null; matchedAliases: string[] }> {
+  const apiKey = String(params.apiKey || '').trim();
+  const cleaned = String(params.query || '').trim();
+  if (!apiKey || cleaned.length < 2) return { item: null, matchedAliases: [] };
+
+  const tmdbBase = params.base || 'https://api.themoviedb.org/3';
+  const kind: 'multi' | 'tv' | 'movie' = 'multi';
+  const res = await searchTmdb({
+    base: tmdbBase,
+    apiKey,
+    kw: cleaned,
+    kind,
+  });
+
+  let candidates = res.ok ? res.items : [];
+  if (candidates.length === 0 && params.originalTitleHint?.trim()) {
+    const res2 = await searchTmdb({
+      base: tmdbBase,
+      apiKey,
+      kw: params.originalTitleHint.trim(),
+      kind,
+    });
+    if (res2.ok) candidates = res2.items;
+  }
+  if (candidates.length === 0) return { item: null, matchedAliases: [] };
+
+  const altMap = new Map<string, string[]>();
+  const firstPass = rankTmdbSearchCandidates({
+    query: cleaned,
+    candidates,
+    hintYear: params.hintYear,
+    preferMediaType: params.preferMediaType,
+    originalTitleHint: params.originalTitleHint,
+    customReplaceRules: params.customReplaceRules,
+    minSim: params.minSim,
+  });
+
+  // Universal TMDB AKA Verification:
+  // If TMDB returned a top-ranked candidate (rank #0-#2) whose zh-CN title didn't directly match our query
+  // (e.g. searching "海贼王" returns #1 "航海王", or searching a TW/HK title returns a different CN title),
+  // check its official TMDB /alternative_titles (cached 12h) before settling on a weaker candidate or null!
+  const needsAltCheck = candidates.slice(0, 3).filter((c, idx) => {
+    const directSim = computeTitleSimilarityFast(
+      cleaned,
+      c.title,
+      c.original_title || '',
+      params.customReplaceRules || []
+    );
+    if (directSim >= 0.92) return false;
+    return idx === 0 || (c.popularity || 0) >= 8 || !firstPass.best;
+  });
+
+  if (needsAltCheck.length > 0 && (!firstPass.best || firstPass.bestSim < 0.95)) {
+    const altResults = await Promise.all(
+      needsAltCheck.map(async (c) => ({
+        key: `${c.media_type}:${c.tmdb_id}`,
+        titles: await fetchTmdbAlternativeTitles({
+          base: tmdbBase,
+          apiKey,
+          mediaType: c.media_type,
+          tmdbId: c.tmdb_id,
+        }),
+      }))
+    );
+    for (const r of altResults) {
+      if (r.titles.length > 0) altMap.set(r.key, r.titles);
+    }
+    const secondPass = rankTmdbSearchCandidates({
+      query: cleaned,
+      candidates,
+      hintYear: params.hintYear,
+      preferMediaType: params.preferMediaType,
+      originalTitleHint: params.originalTitleHint,
+      customReplaceRules: params.customReplaceRules,
+      altTitlesByCandidate: altMap,
+      minSim: params.minSim,
+    });
+    if (secondPass.best) {
+      const winnerKey = `${secondPass.best.media_type}:${secondPass.best.tmdb_id}`;
+      return {
+        item: secondPass.best,
+        matchedAliases: altMap.get(winnerKey) || [],
+      };
+    }
+  }
+
+  return {
+    item: firstPass.best,
+    matchedAliases: firstPass.best
+      ? altMap.get(`${firstPass.best.media_type}:${firstPass.best.tmdb_id}`) || []
+      : [],
+  };
+}
+
 export interface TmdbCrossFormatConflictResult {
   hasConflict: boolean;
   conflictTmdbId?: number;
@@ -3762,37 +4036,17 @@ export async function archive115StagingReal(params: {
     const cacheKey = `${cleaned}::${hintYear}::${looksEpisodic ? 'tv' : 'any'}`;
     if (tmdbCache.has(cacheKey)) return tmdbCache.get(cacheKey) || null;
 
-    const res = await searchTmdb({
+    const resolved = await smartResolveTmdbCandidate({
       base: params.tmdbBase || 'https://api.themoviedb.org/3',
       apiKey: params.tmdbApiKey,
-      kw: cleaned,
-      kind: 'multi',
+      query: cleaned,
+      hintYear,
+      preferMediaType: looksEpisodic ? 'tv' : 'movie',
+      customReplaceRules: params.customReplaceRules,
+      minSim: 0.72,
     });
-    if (!res.ok || res.items.length === 0) {
-      tmdbCache.set(cacheKey, null);
-      return null;
-    }
-
-    const normClean = normalizeText(cleaned);
-    let best: RankingItem = res.items[0];
-    let bestScore = -1;
-    for (const item of res.items.slice(0, 8)) {
-      let score = 0;
-      const normTitle = normalizeText(item.title);
-      const normOrig = normalizeText(item.original_title || '');
-      if (normClean && (normTitle === normClean || normOrig === normClean)) score += 3;
-      else if (normClean && (normTitle.includes(normClean) || normClean.includes(normTitle))) score += 1.5;
-      if (hintYear && item.year === hintYear) score += 2.5;
-      else if (hintYear && item.year && Math.abs(Number(item.year) - Number(hintYear)) <= 1) score += 0.8;
-      if (looksEpisodic && item.media_type === 'tv') score += 1.5;
-      if (!looksEpisodic && item.media_type === 'movie') score += 0.8;
-      if (score > bestScore) {
-        bestScore = score;
-        best = item;
-      }
-    }
-    tmdbCache.set(cacheKey, best);
-    return best;
+    tmdbCache.set(cacheKey, resolved.item);
+    return resolved.item;
   };
 
   interface PlannedGroup {
@@ -4956,6 +5210,8 @@ export type LibraryRectifyExecPlan =
   | {
       op: 'trash_files';
       fids: string[];
+      parentCid?: string;
+      primaryFileName?: string;
     };
 
 const SEASON_FOLDER_RE = /^(season\s*\d+|specials?|sp|ova|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+)$/i;
@@ -5130,48 +5386,27 @@ export async function scan115LibraryAuditReal(params: {
     rawQuery: string,
     hintYear: string,
     preferTv: boolean
-  ): Promise<RankingItem | null> => {
+  ): Promise<{ item: RankingItem; matchedAliases: string[] } | null> => {
     if (!params.tmdbApiKey?.trim()) return null;
     const cleaned = cleanTitleForDiscovery(rawQuery, params.customReplaceRules).slice(0, 36);
     if (!cleaned || cleaned.length < 2) return null;
     const key = `${cleaned}::${hintYear}::${preferTv ? 'tv' : 'movie'}`;
-    if (tmdbSearchCache.has(key)) return tmdbSearchCache.get(key) || null;
+    if (tmdbSearchCache.has(key)) {
+      const cached = tmdbSearchCache.get(key);
+      return cached ? { item: cached, matchedAliases: [] } : null;
+    }
 
-    const res = await searchTmdb({
+    const resolved = await smartResolveTmdbCandidate({
       base: params.tmdbBase || 'https://api.themoviedb.org/3',
       apiKey: params.tmdbApiKey,
-      kw: cleaned,
-      kind: 'multi',
+      query: cleaned,
+      hintYear,
+      preferMediaType: preferTv ? 'tv' : 'movie',
+      customReplaceRules: params.customReplaceRules,
+      minSim: 0.72,
     });
-    if (!res.ok || res.items.length === 0) {
-      tmdbSearchCache.set(key, null);
-      return null;
-    }
-    const normQ = normalizeText(cleaned);
-    let best: RankingItem | null = null;
-    let bestScore = 0;
-    for (const cand of res.items.slice(0, 8)) {
-      const sim = computeTitleSimilarityFast(
-        cleaned,
-        cand.title,
-        cand.original_title || '',
-        params.customReplaceRules || []
-      );
-      let score = sim * 4;
-      const nt = normalizeText(cand.title);
-      const no = normalizeText(cand.original_title || '');
-      if (normQ && (nt === normQ || no === normQ)) score += 2;
-      if (hintYear && cand.year === hintYear) score += 2;
-      else if (hintYear && cand.year && Math.abs(Number(cand.year) - Number(hintYear)) <= 1) score += 0.6;
-      if (preferTv && cand.media_type === 'tv') score += 1.2;
-      if (!preferTv && cand.media_type === 'movie') score += 1.0;
-      if (sim >= 0.72 && score > bestScore) {
-        bestScore = score;
-        best = cand;
-      }
-    }
-    tmdbSearchCache.set(key, best);
-    return best;
+    tmdbSearchCache.set(key, resolved.item);
+    return resolved.item ? { item: resolved.item, matchedAliases: resolved.matchedAliases } : null;
   };
 
   const resolveShowMeta = async (
@@ -5255,11 +5490,11 @@ export async function scan115LibraryAuditReal(params: {
           }
         } else {
           // Synthetic Douban/Bangumi ID: search TMDB by title + year to get authoritative region/id
-          const hit = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
-          if (hit) {
-            tmdbItem = hit;
-            if (hit.tmdb_id > 0 && hit.tmdb_id < 9000000) {
-              effectiveTmdbId = hit.tmdb_id;
+          const hitRes = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
+          if (hitRes?.item) {
+            tmdbItem = hitRes.item;
+            if (hitRes.item.tmdb_id > 0 && hitRes.item.tmdb_id < 9000000) {
+              effectiveTmdbId = hitRes.item.tmdb_id;
             }
           }
         }
@@ -5357,64 +5592,96 @@ export async function scan115LibraryAuditReal(params: {
       }
     }
 
-    // 2. Authoritative TMDB detail lookup by {tmdb-id}
+    // 2. Authoritative TMDB detail lookup by {tmdb-id} (with alternative_titles AKA verification so e.g.
+    // "海贼王 (1999) {tmdb-37854}" is NEVER rejected against TMDB zh-CN title "航海王"!)
     if (parsedTmdbId > 0 && params.tmdbApiKey?.trim()) {
       const order: MediaType[] = hasEpisodicContent ? ['tv', 'movie'] : ['movie', 'tv'];
       for (const mt of order) {
         const cacheKey = `${mt}:${parsedTmdbId}`;
+        let resolved: ResolvedShowMeta | null = null;
         if (tmdbDetailCache.has(cacheKey)) {
-          const cached = tmdbDetailCache.get(cacheKey);
-          if (cached) {
-            const sim = computeTitleSimilarityFast(
-              strippedName,
-              cached.title,
-              cached.alias,
-              params.customReplaceRules || []
-            );
-            if (sim >= 0.65 || !strippedName) return cached;
-          }
-          continue;
-        }
-        const detail = await fetchTmdbDetail({
-          base: params.tmdbBase || 'https://api.themoviedb.org/3',
-          apiKey: params.tmdbApiKey,
-          tmdbId: parsedTmdbId,
-          mediaType: mt,
-        });
-        if (detail.ok && detail.item) {
-          const d = detail.item;
-          const resolved: ResolvedShowMeta = {
-            title: d.title,
-            alias: d.original_title || '',
-            year: d.year || parsedYear,
+          resolved = tmdbDetailCache.get(cacheKey) || null;
+        } else {
+          const detail = await fetchTmdbDetail({
+            base: params.tmdbBase || 'https://api.themoviedb.org/3',
+            apiKey: params.tmdbApiKey,
             tmdbId: parsedTmdbId,
             mediaType: mt,
-            genres: d.genres || [],
-            region: d.region || '其他',
-            overview: d.overview || '',
-            source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${parsedTmdbId}`,
-          };
-          tmdbDetailCache.set(cacheKey, resolved);
-          const sim = computeTitleSimilarityFast(
-            strippedName,
-            resolved.title,
-            resolved.alias,
-            params.customReplaceRules || []
-          );
-          if (sim >= 0.65 || !strippedName) return resolved;
-        } else {
-          tmdbDetailCache.set(cacheKey, null);
+          });
+          if (detail.ok && detail.item) {
+            const d = detail.item;
+            resolved = {
+              title: d.title,
+              alias: d.original_title || '',
+              year: d.year || parsedYear,
+              tmdbId: parsedTmdbId,
+              mediaType: mt,
+              genres: d.genres || [],
+              region: d.region || '其他',
+              overview: d.overview || '',
+              source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${parsedTmdbId}`,
+            };
+            tmdbDetailCache.set(cacheKey, resolved);
+          } else {
+            tmdbDetailCache.set(cacheKey, null);
+          }
+        }
+        if (!resolved) continue;
+
+        let sim = computeTitleSimilarityFast(
+          strippedName,
+          resolved.title,
+          resolved.alias,
+          params.customReplaceRules || []
+        );
+        if (sim < 0.65 && strippedName) {
+          const alts = await fetchTmdbAlternativeTitles({
+            base: params.tmdbBase || 'https://api.themoviedb.org/3',
+            apiKey: params.tmdbApiKey,
+            mediaType: mt,
+            tmdbId: parsedTmdbId,
+          });
+          if (alts.length > 0) {
+            const mergedAlias = Array.from(
+              new Set([resolved.alias, ...alts].filter(Boolean))
+            ).join(', ');
+            sim = computeTitleSimilarityFast(
+              strippedName,
+              resolved.title,
+              mergedAlias,
+              params.customReplaceRules || []
+            );
+            if (sim >= 0.65) {
+              resolved = { ...resolved, alias: mergedAlias };
+              tmdbDetailCache.set(cacheKey, resolved);
+            }
+          }
+        }
+        const explicitYearMatch =
+          Boolean(parsedYear && resolved.year && Math.abs(Number(parsedYear) - Number(resolved.year)) <= 1);
+        if (sim >= 0.65 || !strippedName || explicitYearMatch) {
+          if (strippedName && !resolved.alias.includes(strippedName)) {
+            resolved = {
+              ...resolved,
+              alias: [resolved.alias, strippedName].filter(Boolean).join(', '),
+            };
+          }
+          return resolved;
         }
       }
     }
 
     // 3. Fallback TMDB search by folder name + year
     if (strippedName.length >= 2 && params.tmdbApiKey?.trim()) {
-      const hit = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
-      if (hit) {
+      const hitRes = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
+      if (hitRes?.item) {
+        const hit = hitRes.item;
+        const mergedAlias = Array.from(
+          new Set([hit.original_title || '', ...hitRes.matchedAliases, strippedName].filter(Boolean))
+        ).join(', ');
         return {
           title: hit.title,
-          alias: hit.original_title || '',
+          alias: mergedAlias,
           year: hit.year || parsedYear,
           tmdbId: hit.tmdb_id,
           mediaType: hit.media_type,
@@ -5614,6 +5881,7 @@ export async function scan115LibraryAuditReal(params: {
           reason: `按 ${meta.source} 判定应归属「${cls.categoryFolder}/${cls.subCategory}」，当前位于${fromCatLabel}`,
           selectedByDefault: true,
           fileCount: allVideos.length,
+          canManualPick: true,
         },
         {
           op: 'move_or_merge_dir',
@@ -5636,6 +5904,7 @@ export async function scan115LibraryAuditReal(params: {
           reason: `分类分区正确，可补全规范目录名「${canonicalShowDir}」便于 Emby 精准识别`,
           selectedByDefault: false,
           fileCount: allVideos.length,
+          canManualPick: true,
         },
         {
           op: 'move_or_merge_dir',
@@ -5776,6 +6045,7 @@ export async function scan115LibraryAuditReal(params: {
               actionLabel: '分流至正确订阅',
               reason: `${wrongReason}；已命中订阅「${oTitle}」，可直接规范改名并迁移`,
               selectedByDefault: true,
+              canManualPick: true,
             },
             {
               op: 'route_video_to_sub',
@@ -5796,8 +6066,14 @@ export async function scan115LibraryAuditReal(params: {
               actionLabel: '移出疑似错剧',
               reason: wrongReason,
               selectedByDefault: true,
+              canManualPick: true,
             },
-            { op: 'trash_files', fids: fidsToHandle }
+            {
+              op: 'trash_files',
+              fids: fidsToHandle,
+              parentCid: batch.folderCid,
+              primaryFileName: vid.name,
+            }
           );
         }
       }
@@ -6059,11 +6335,12 @@ export async function scan115LibraryAuditReal(params: {
         } else {
           const ym = vid.name.match(/(?:^|[^\d])(19[5-9]\d|20[0-3]\d)(?![\dxXpPkKmMgG])/);
           const isEp = /S\d{1,2}\s*E\d{1,3}|第\s*\d+\s*[集话]|EP\s*\d{1,3}/i.test(vid.name);
-          const hit = await lookupTmdbSearchSmart(vid.name, ym ? ym[1] : '', isEp);
+          const hitRes = await lookupTmdbSearchSmart(vid.name, ym ? ym[1] : '', isEp);
+          const hit = hitRes?.item || null;
           if (hit) {
             const ev = evaluateMatchAndNaming({
               subTitle: hit.title,
-              alias: hit.original_title || '',
+              alias: [hit.original_title || '', ...(hitRes?.matchedAliases || [])].filter(Boolean).join(', '),
               subYear: hit.year,
               tmdbId: hit.tmdb_id,
               mediaType: hit.media_type,
@@ -6118,6 +6395,7 @@ export async function scan115LibraryAuditReal(params: {
               actionLabel: '归整入库',
               reason: `目录内散落视频（${matchedLabel}），可规范改名并归档至对应分类目录`,
               selectedByDefault: true,
+              canManualPick: true,
             },
             {
               op: 'route_video_to_sub',
@@ -6155,6 +6433,7 @@ export async function scan115LibraryAuditReal(params: {
             ? `检测到与「${canonical.name}」重复的 (1) 目录，可合并内容并清理空目录`
             : `检测到孤立 (1) 后缀目录，可去掉后缀恢复规范目录名`,
           selectedByDefault: true,
+          canManualPick: true,
         },
         {
           op: 'merge_dup_dir',

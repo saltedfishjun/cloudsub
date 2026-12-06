@@ -21,7 +21,7 @@ import type {
   RankingSource,
   RankingSourceMode,
 } from '../types/cloudsub.ts';
-import { searchTmdb } from './drivers.ts';
+import { searchTmdb, smartResolveTmdbCandidate } from './drivers.ts';
 import { inferSmartRegion } from './matcher.ts';
 import { buildTmdbImageUrl, getTmdbNetworkConfig, tmdbFetch } from './tmdbHttp.ts';
 
@@ -1440,53 +1440,18 @@ export async function resolveExternalToTmdb(params: {
     };
   }
 
-  const queries = Array.from(
-    new Set([title, String(params.originalTitle || '').trim()].filter(Boolean))
-  );
+  const resolved = await smartResolveTmdbCandidate({
+    base: params.tmdbBase,
+    apiKey,
+    query: title,
+    hintYear: params.year,
+    preferMediaType: params.mediaType,
+    originalTitleHint: params.originalTitle,
+    minSim: 0.72,
+  });
 
-  let bestItem: RankingItem | null = null;
-  let bestScore = -1;
-  const targetNorm = normalizeCompareTitle(title);
-  const targetOrigNorm = normalizeCompareTitle(params.originalTitle || '');
-
-  for (const q of queries) {
-    const res = await searchTmdb({
-      base: params.tmdbBase,
-      apiKey,
-      kw: q,
-      kind: 'multi',
-    });
-    if (!res.ok || res.items.length === 0) continue;
-
-    for (const cand of res.items.slice(0, 8)) {
-      let score = 0;
-      const candNorm = normalizeCompareTitle(cand.title);
-      const candOrigNorm = normalizeCompareTitle(cand.original_title || '');
-      if (candNorm === targetNorm || (targetOrigNorm && candOrigNorm === targetOrigNorm)) {
-        score += 100;
-      } else if (candNorm.includes(targetNorm) || targetNorm.includes(candNorm)) {
-        score += 55;
-      } else if (targetOrigNorm && (candOrigNorm.includes(targetOrigNorm) || targetOrigNorm.includes(candOrigNorm))) {
-        score += 50;
-      }
-      if (cand.media_type === params.mediaType) score += 25;
-      if (params.year && cand.year) {
-        const diff = Math.abs(Number(params.year) - Number(cand.year));
-        if (diff === 0) score += 30;
-        else if (diff === 1) score += 15;
-        else if (diff >= 3) score -= 20;
-      }
-      score += Math.min(10, (cand.popularity || 0) / 50);
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestItem = cand;
-      }
-    }
-    if (bestScore >= 120) break;
-  }
-
-  if (bestItem && bestScore >= 60) {
+  if (resolved.item) {
+    const bestItem = resolved.item;
     tmdbResolveCache.set(cacheKey, {
       expiresAt: Date.now() + 24 * 60 * 60 * 1000,
       tmdbId: bestItem.tmdb_id,

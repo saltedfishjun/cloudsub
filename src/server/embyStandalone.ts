@@ -67,6 +67,7 @@ import {
   searchDomesticExternal,
 } from './externalRankings.ts';
 import { hasFuzzyMinimumQuery, scoreMediaFuzzyMatch } from './fuzzySearch.ts';
+import { computeTitleSimilarityFast } from './matcher.ts';
 import { serveOptimizedPosterResponse } from './posterCache.ts';
 import {
   isSafeRedirectCdnUrl,
@@ -2045,8 +2046,11 @@ export async function enrichSingleCloudTitleReal(
         const normTitle = normalizeCompareTitle(t.title);
         const best =
           dom.items.find((x) => normalizeCompareTitle(x.title) === normTitle) ||
-          dom.items.find((x) => !t.year || !x.year || x.year === t.year) ||
-          dom.items[0];
+          dom.items.find((x) => {
+            const sim = computeTitleSimilarityFast(t.title, x.title, x.original_title || '');
+            const yearOk = !t.year || !x.year || Math.abs(Number(t.year) - Number(x.year)) <= 1;
+            return sim >= 0.78 && yearOk;
+          });
         if (best) {
           if (!t.poster && best.poster) {
             t.poster = best.poster;
