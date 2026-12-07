@@ -158,6 +158,8 @@ import {
   pruneExpiredShareProbeSnapshots,
   putFullShareProbeSnapshot,
 } from './shareProbeCache.ts';
+import { sanitizeSeasonMap } from './rectifyCore.ts';
+import { sanitizeSeasonMap } from './rectifyCore.ts';
 import { embyProxyManager } from './embyProxy.ts';
 import {
   DEFAULT_VIRTUAL_VIEW_KEYS,
@@ -410,6 +412,7 @@ export class CloudSubStore {
       items: LibraryRectifyItem[];
       plans: Record<string, LibraryRectifyExecPlan>;
       localPlans?: Record<string, LocalStrmRectifyExecPlan>;
+      scanResult?: LibraryRectifyScanResult;
     }
   >();
 
@@ -443,6 +446,10 @@ export class CloudSubStore {
   private tmdbStatusRefreshAt = new Map<number, number>();
   private tmdbAliasRefreshAt = new Map<number, number>();
   private manualAliasEditedSubIds = new Set<number>();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistDirty = false;
+  private persistFirstDirtyAt = 0;
+  private persistFlushCount = 0;
   private promotingVirtualKeys = new Set<string>();
   private embyPostRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private embyPostRefreshInFlight = false;
@@ -1731,6 +1738,7 @@ export class CloudSubStore {
       }
       this.syncSequenceCounters();
       this.reconcileAllSubscriptionsRealCounts({ silent: false });
+      this.loadRectifyScanCacheFromDb();
       if (healedRegions > 0) this.persist();
     } else {
       const cleanStart = String(process.env.CLOUDSUB_CLEAN_START || '').toLowerCase() === 'true';
@@ -1839,7 +1847,47 @@ export class CloudSubStore {
     this.nextInstantId = maxId(this.instantTasks, 0);
   }
 
-  persist(): void {
+  /**
+   * Coalesced SQLite persistence: collapses rapid back-to-back mutations (e.g. inside
+   * batch loops) into a single SQLite transaction (350ms debounce, 1500ms max-wait ceiling).
+   * Pass `{ immediate: true }` for critical settings/backup mutations or call `flushPersist()`
+   * during graceful shutdown.
+   */
+  persist(opts?: { immediate?: boolean }): void {
+    this.persistDirty = true;
+    const now = Date.now();
+    if (!this.persistFirstDirtyAt) this.persistFirstDirtyAt = now;
+
+    if (opts?.immediate || now - this.persistFirstDirtyAt >= 1500) {
+      this.flushPersist();
+      return;
+    }
+
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+    }
+    const remainingMaxWait = Math.max(20, 1500 - (now - this.persistFirstDirtyAt));
+    const delayMs = Math.min(350, remainingMaxWait);
+    this.persistTimer = setTimeout(() => {
+      this.flushPersist();
+    }, delayMs);
+    // Do not keep CLI scripts or short-lived processes alive waiting for a flush timer
+    if (typeof this.persistTimer.unref === 'function') {
+      this.persistTimer.unref();
+    }
+  }
+
+  /**
+   * Immediately flushes any pending dirty state to SQLite synchronously.
+   */
+  flushPersist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (!this.persistDirty) return;
+    this.persistDirty = false;
+    this.persistFirstDirtyAt = 0;
     try {
       this.db.saveAll({
         cfg: this.cfg as unknown as Record<string, unknown>,
@@ -1856,8 +1904,61 @@ export class CloudSubStore {
         logs: this.logs,
         jobs: this.jobs,
       });
+      this.persistFlushCount += 1;
     } catch (err) {
+      this.persistDirty = true;
       console.error('[CloudSub] Failed to persist SQLite state:', err);
+    }
+  }
+
+  /** Diagnostics counter for tests / telemetry */
+  getPersistStats(): { dirty: boolean; flushCount: number } {
+    return { dirty: this.persistDirty, flushCount: this.persistFlushCount };
+  }
+
+  /**
+   * Unified helper to sync authoritative TMDB region/alias/genres/season_map corrections
+   * discovered during either 115 Cloud Rectify or Local STRM Rectify back to subscriptions.
+   */
+  private applyRectifySubCorrections(
+    corrections: Array<{
+      subId: number;
+      region?: Subscription['region'];
+      alias?: string;
+      genres?: string[];
+      tmdbId?: number;
+      seasonMap?: Subscription['season_map'];
+    }>,
+    sourceLabel: string
+  ): void {
+    for (const corr of corrections) {
+      const sub = this.subs.find((s) => s.id === corr.subId);
+      if (!sub) continue;
+      const prevRegion = sub.region;
+      if (corr.region && corr.region !== sub.region) sub.region = corr.region;
+      if (corr.alias && !sub.alias) sub.alias = corr.alias;
+      if (corr.genres && corr.genres.length > 0) sub.genres = corr.genres;
+      if (
+        corr.seasonMap &&
+        corr.seasonMap.length > 0 &&
+        (!sub.season_map || sub.season_map.length === 0 || corr.seasonMap.length > sub.season_map.length)
+      ) {
+        sub.season_map = corr.seasonMap;
+      }
+      if (
+        corr.tmdbId &&
+        corr.tmdbId > 0 &&
+        !this.subs.some((o) => o.id !== sub.id && o.tmdb_id === corr.tmdbId && o.media_type === sub.media_type)
+      ) {
+        sub.tmdb_id = corr.tmdbId;
+      }
+      if (corr.region && corr.region !== prevRegion) {
+        this.addLog(
+          'INFO',
+          '订阅分区纠偏',
+          `${sourceLabel}已自动修正订阅《${sub.official || sub.title}》区域：${prevRegion} → ${corr.region}`
+        );
+      }
     }
   }
 
@@ -2553,11 +2654,16 @@ export class CloudSubStore {
         prunedEntries += 1;
       }
     }
+    let prunedRectifyCache = false;
     for (const [scanId, cached] of this.rectifyScanCache.entries()) {
-      if (now - cached.createdAt > 2 * 3600 * 1000) {
+      if (now - cached.createdAt > 12 * 3600 * 1000) {
         this.rectifyScanCache.delete(scanId);
         prunedEntries += 1;
+        prunedRectifyCache = true;
       }
+    }
+    if (prunedRectifyCache) {
+      this.saveRectifyScanCacheToDb();
     }
 
     prunedEntries += pruneExpiredStreamCaches();
@@ -8722,49 +8828,7 @@ export class CloudSubStore {
     );
 
     const scanId = `scan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    if (res.ok) {
-      // Sync authoritative TMDB/smart-region corrections back to subscriptions so future transfers & views stay accurate
-      for (const corr of res.subCorrections || []) {
-        const sub = this.subs.find((s) => s.id === corr.subId);
-        if (!sub) continue;
-        const prevRegion = sub.region;
-        if (corr.region && corr.region !== sub.region) sub.region = corr.region;
-        if (corr.alias && !sub.alias) sub.alias = corr.alias;
-        if (corr.genres && corr.genres.length > 0) sub.genres = corr.genres;
-        if (
-          corr.tmdbId &&
-          corr.tmdbId > 0 &&
-          !this.subs.some((o) => o.id !== sub.id && o.tmdb_id === corr.tmdbId && o.media_type === sub.media_type)
-        ) {
-          sub.tmdb_id = corr.tmdbId;
-        }
-        if (corr.region && corr.region !== prevRegion) {
-          this.addLog(
-            'INFO',
-            '订阅分区纠偏',
-            `扫描矫正已自动修正订阅《${sub.official || sub.title}》区域：${prevRegion} → ${corr.region}`
-          );
-        }
-      }
-
-      this.rectifyScanCache.set(scanId, {
-        createdAt: Date.now(),
-        scope: 'cloud_115',
-        items: res.items,
-        plans: res.plans,
-      });
-      // Keep only the 3 most recent scan caches
-      if (this.rectifyScanCache.size > 3) {
-        const oldestKey = [...this.rectifyScanCache.entries()].sort(
-          (a, b) => a[1].createdAt - b[1].createdAt
-        )[0]?.[0];
-        if (oldestKey) this.rectifyScanCache.delete(oldestKey);
-      }
-    }
-
-    this.addLog(res.ok ? 'INFO' : 'WARN', '媒体库扫描矫正', res.msg);
-    this.persist();
-    return {
+    const scanResult: LibraryRectifyScanResult = {
       ok: res.ok,
       scanId,
       scope: 'cloud_115',
@@ -8776,6 +8840,22 @@ export class CloudSubStore {
       items: res.items,
       msg: res.msg,
     };
+    if (res.ok) {
+      this.applyRectifySubCorrections(res.subCorrections || [], '扫描矫正');
+
+      this.rectifyScanCache.set(scanId, {
+        createdAt: Date.now(),
+        scope: 'cloud_115',
+        items: res.items,
+        plans: res.plans,
+        scanResult,
+      });
+      this.pruneAndPersistRectifyScanCache();
+    }
+
+    this.addLog(res.ok ? 'INFO' : 'WARN', '媒体库扫描矫正', res.msg);
+    this.persist();
+    return scanResult;
   }
 
   async scanLibraryRectifyLocalStrm(): Promise<LibraryRectifyScanResult> {
@@ -8814,48 +8894,7 @@ export class CloudSubStore {
     });
 
     const scanId = `lscan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    if (res.ok) {
-      for (const corr of res.subCorrections || []) {
-        const sub = this.subs.find((s) => s.id === corr.subId);
-        if (!sub) continue;
-        const prevRegion = sub.region;
-        if (corr.region && corr.region !== sub.region) sub.region = corr.region;
-        if (corr.alias && !sub.alias) sub.alias = corr.alias;
-        if (corr.genres && corr.genres.length > 0) sub.genres = corr.genres;
-        if (
-          corr.tmdbId &&
-          corr.tmdbId > 0 &&
-          !this.subs.some((o) => o.id !== sub.id && o.tmdb_id === corr.tmdbId && o.media_type === sub.media_type)
-        ) {
-          sub.tmdb_id = corr.tmdbId;
-        }
-        if (corr.region && corr.region !== prevRegion) {
-          this.addLog(
-            'INFO',
-            '订阅分区纠偏',
-            `本地 STRM 核验已自动修正订阅《${sub.official || sub.title}》区域：${prevRegion} → ${corr.region}`
-          );
-        }
-      }
-
-      this.rectifyScanCache.set(scanId, {
-        createdAt: Date.now(),
-        scope: 'local_strm',
-        items: res.items,
-        plans: {},
-        localPlans: res.plans,
-      });
-      if (this.rectifyScanCache.size > 3) {
-        const oldestKey = [...this.rectifyScanCache.entries()].sort(
-          (a, b) => a[1].createdAt - b[1].createdAt
-        )[0]?.[0];
-        if (oldestKey) this.rectifyScanCache.delete(oldestKey);
-      }
-    }
-
-    this.addLog(res.ok ? 'INFO' : 'WARN', '本地 STRM 核验', res.msg);
-    this.persist();
-    return {
+    const scanResult: LibraryRectifyScanResult = {
       ok: res.ok,
       scanId,
       scope: 'local_strm',
@@ -8866,6 +8905,153 @@ export class CloudSubStore {
       items: res.items,
       msg: res.msg,
     };
+    if (res.ok) {
+      this.applyRectifySubCorrections(res.subCorrections || [], '本地 STRM 核验');
+
+      this.rectifyScanCache.set(scanId, {
+        createdAt: Date.now(),
+        scope: 'local_strm',
+        items: res.items,
+        plans: {},
+        localPlans: res.plans,
+        scanResult,
+      });
+      this.pruneAndPersistRectifyScanCache();
+    }
+
+    this.addLog(res.ok ? 'INFO' : 'WARN', '本地 STRM 核验', res.msg);
+    this.persist();
+    return scanResult;
+  }
+
+  private pruneAndPersistRectifyScanCache(): void {
+    while (this.rectifyScanCache.size > 3) {
+      const oldestKey = [...this.rectifyScanCache.entries()].sort(
+        (a, b) => a[1].createdAt - b[1].createdAt
+      )[0]?.[0];
+      if (!oldestKey) break;
+      this.rectifyScanCache.delete(oldestKey);
+    }
+    this.saveRectifyScanCacheToDb();
+  }
+
+  private saveRectifyScanCacheToDb(): void {
+    try {
+      const now = Date.now();
+      const ttlMs = 12 * 3600 * 1000;
+      const entries = [...this.rectifyScanCache.entries()]
+        .filter(([, v]) => now - v.createdAt <= ttlMs)
+        .sort((a, b) => b[1].createdAt - a[1].createdAt)
+        .slice(0, 2)
+        .map(([scanId, v]) => ({
+          scanId,
+          createdAt: v.createdAt,
+          scope: v.scope,
+          items: v.items,
+          plans: v.plans,
+          localPlans: v.localPlans,
+          scanResult: v.scanResult
+            ? { ...v.scanResult, items: v.items }
+            : undefined,
+        }));
+      // Guard against oversized payloads (cap at ~4MB serialized JSON)
+      let payload = entries;
+      if (payload.length > 0 && JSON.stringify(payload).length > 4 * 1024 * 1024) {
+        payload = payload.slice(0, 1);
+      }
+      if (payload.length > 0 && JSON.stringify(payload).length > 4 * 1024 * 1024) {
+        return;
+      }
+      this.db.setKv('rectify_scan_cache_v1', payload);
+    } catch {
+      // non-fatal cache persistence failure
+    }
+  }
+
+  private loadRectifyScanCacheFromDb(): void {
+    try {
+      const saved = this.db.getKv<
+        Array<{
+          scanId: string;
+          createdAt: number;
+          scope: 'cloud_115' | 'local_strm';
+          items: LibraryRectifyItem[];
+          plans: Record<string, LibraryRectifyExecPlan>;
+          localPlans?: Record<string, LocalStrmRectifyExecPlan>;
+          scanResult?: LibraryRectifyScanResult;
+        }>
+      >('rectify_scan_cache_v1');
+      if (!Array.isArray(saved) || saved.length === 0) return;
+
+      const now = Date.now();
+      const ttlMs = 12 * 3600 * 1000;
+      let droppedExpired = false;
+      let newest: (typeof saved)[number] | null = null;
+
+      for (const entry of saved) {
+        if (!entry || typeof entry.scanId !== 'string' || !Array.isArray(entry.items)) {
+          droppedExpired = true;
+          continue;
+        }
+        if (now - Number(entry.createdAt || 0) > ttlMs) {
+          droppedExpired = true;
+          continue;
+        }
+        this.rectifyScanCache.set(entry.scanId, {
+          createdAt: entry.createdAt,
+          scope: entry.scope === 'local_strm' ? 'local_strm' : 'cloud_115',
+          items: entry.items,
+          plans: entry.plans || {},
+          localPlans: entry.localPlans,
+          scanResult: entry.scanResult,
+        });
+        if (!newest || entry.createdAt > newest.createdAt) {
+          newest = entry;
+        }
+      }
+
+      if (newest && this.rectifyTask.phase === 'idle') {
+        const restoredScanResult: LibraryRectifyScanResult = newest.scanResult
+          ? { ...newest.scanResult, items: newest.items }
+          : {
+              ok: true,
+              scanId: newest.scanId,
+              scope: newest.scope,
+              scannedRoots: [],
+              scannedDirs: 0,
+              scannedShows: newest.items.length,
+              scannedVideos: 0,
+              items: newest.items,
+              msg: `已恢复上次扫描结果（共 ${newest.items.length} 项待矫正）`,
+            };
+        const tsSec = Math.floor(newest.createdAt / 1000);
+        this.rectifyTask = {
+          ...this.rectifyTask,
+          phase: 'done',
+          mode: newest.scope === 'local_strm' ? 'local_strm' : 'full',
+          startedAt: tsSec,
+          updatedAt: tsSec,
+          stageLabel: '已恢复上次扫描结果（重启保留）',
+          scannedDirs: restoredScanResult.scannedDirs,
+          scannedShows: restoredScanResult.scannedShows,
+          scannedVideos: restoredScanResult.scannedVideos,
+          foundIssues: restoredScanResult.items.length,
+          scanResult: restoredScanResult,
+          recentEvents: [
+            {
+              ts: nowSec(),
+              text: `服务重启后已自动恢复最近一次扫描缓存（${restoredScanResult.items.length} 项，12 小时内有效）`,
+            },
+          ],
+        };
+      }
+
+      if (droppedExpired) {
+        this.saveRectifyScanCacheToDb();
+      }
+    } catch {
+      // non-fatal cache load failure
+    }
   }
 
   getLibraryRectifyTaskState(): LibraryRectifyTaskState {
@@ -9497,7 +9683,9 @@ export class CloudSubStore {
         ...this.rectifyTask.scanResult,
         items: [...cached.items],
       };
+      cached.scanResult = this.rectifyTask.scanResult;
     }
+    this.saveRectifyScanCacheToDb();
 
     const updatedItem = cached.items[idx];
     this.addLog(
@@ -9711,6 +9899,8 @@ export class CloudSubStore {
             msg: `已手动加入 ${cached.items.length} 项待矫正条目，请核对目标路径后执行矫正`,
           };
 
+    cached.scanResult = baseScanResult;
+    cached.scanResult = baseScanResult;
     this.rectifyTask.scanResult = baseScanResult;
     this.rectifyTask.foundIssues = cached.items.length;
     this.rectifyTask.updatedAt = nowSec();
@@ -9718,6 +9908,8 @@ export class CloudSubStore {
       this.rectifyTask.phase = 'done';
       this.rectifyTask.stageLabel = '已就绪（手动选片）';
     }
+    this.pruneAndPersistRectifyScanCache();
+    this.pruneAndPersistRectifyScanCache();
 
     this.addLog(
       'INFO',
@@ -10844,6 +11036,7 @@ export class CloudSubStore {
           missing_eps: Math.max(0, Number(s.missing_eps || 0)),
           special_eps: Math.max(0, Number(s.special_eps || 0)),
           extra_list: Array.isArray(s.extra_list) ? s.extra_list.map(String).slice(0, 20) : [],
+          season_map: sanitizeSeasonMap(s.season_map),
           tmdb_status: typeof s.tmdb_status === 'string' ? s.tmdb_status.slice(0, 40) : undefined,
           skip_rounds: Math.max(0, Number(s.skip_rounds || 0)),
           miss_rounds: Math.max(0, Number(s.miss_rounds || 0)),
@@ -10864,7 +11057,7 @@ export class CloudSubStore {
     this.syncSequenceCounters();
     const msg = `备份恢复成功：已导入配置、纠偏表及 ${restoredSubs} 条订阅（云盘 Cookie 与密钥保持现状未覆盖）`;
     this.addLog('INFO', '恢复备份', msg);
-    this.persist();
+    this.persist({ immediate: true });
     return { ok: true, restoredSubs, msg };
   }
 

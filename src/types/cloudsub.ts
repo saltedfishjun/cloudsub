@@ -1041,6 +1041,7 @@ export interface LibraryRectifyTargetRoot {
 
 export type LibraryRectifyKind =
   | 'misclassified_dir'
+  | 'season_misaligned'
   | 'duplicate_dir'
   | 'mixed_wrong_video'
   | 'duplicate_episode'

@@ -5,9 +5,6 @@ import type {
   LibraryRectifyApplyResult,
   LibraryRectifyItem,
   LibraryRectifyTargetRoot,
-  MediaRegion,
-  MediaType,
-  RankingItem,
   Subscription,
 } from '../types/cloudsub.ts';
 import {
@@ -18,7 +15,6 @@ import {
   smartResolveTmdbCandidate,
   stripDuplicateSuffix,
   stripFileDuplicateSuffix,
-  type LibraryRectifySubCorrection,
 } from './drivers.ts';
 import {
   classifyMediaCategory,
@@ -26,10 +22,17 @@ import {
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
   hasShareEntryFormatOrYearConflict,
-  inferSmartRegion,
   normalizeText,
   type ShareOwnershipSubRef,
 } from './matcher.ts';
+import {
+  createRectifyShowResolver,
+  evaluateTvFileSeasonMisalignment,
+  formatSeasonMisalignmentReason,
+  parseSeasonFolderNumber,
+  sortRectifyExecItemsByPhase,
+  type LibraryRectifySubCorrection,
+} from './rectifyCore.ts';
 import {
   buildStrmPlayUrl,
   computeSimpleQualityRank,
@@ -67,6 +70,10 @@ export type LocalStrmRectifyExecPlan =
       dstRelFile: string;
     }
   | {
+      op: 'local_move_files_batch';
+      moves: Array<{ srcRelFile: string; dstRelFile: string }>;
+    }
+  | {
       op: 'local_rewrite_strm';
       relFiles: Array<{ relFile: string; pickCode: string; mediaFileName: string }>;
     }
@@ -91,18 +98,7 @@ export interface LocalStrmAuditResult {
   msg: string;
 }
 
-interface ResolvedLocalShowMeta {
-  title: string;
-  alias: string;
-  year: string;
-  tmdbId: number;
-  mediaType: MediaType;
-  genres: string[];
-  region: MediaRegion;
-  categoryOverride?: Subscription['category_override'];
-  overview: string;
-  source: string;
-}
+
 
 function resolveContainedPath(rootResolved: string, relPath: string): string | null {
   const cleanRel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
@@ -288,8 +284,6 @@ export async function scanLocalStrmAuditReal(params: {
   const items: LibraryRectifyItem[] = [];
   const plans: Record<string, LocalStrmRectifyExecPlan> = {};
   const subCorrectionMap = new Map<number, LibraryRectifySubCorrection>();
-  const tmdbDetailCache = new Map<string, ResolvedLocalShowMeta | null>();
-  const tmdbSearchCache = new Map<string, RankingItem | null>();
 
   let issueSeq = 0;
   let scannedDirs = 0;
@@ -325,295 +319,19 @@ export async function scanLocalStrmAuditReal(params: {
     emitProgress('正在核验本地 STRM…', item.currentPath, `检出【${item.actionLabel}】${item.title}`);
   };
 
-  const lookupTmdbSearchSmart = async (
-    rawTitle: string,
-    hintYear: string,
-    preferTv: boolean
-  ): Promise<{ item: RankingItem; matchedAliases: string[] } | null> => {
-    if (!params.tmdbApiKey?.trim()) return null;
-    const cleaned = rawTitle
-      .replace(/\{tmdb-\d+\}/gi, '')
-      .replace(/[（(](19[5-9]\d|20[0-3]\d)[)）]/g, '')
-      .trim();
-    if (!cleaned || cleaned.length < 2) return null;
-    const key = `${preferTv ? 'tv' : 'mv'}:${cleaned.toLowerCase()}:${hintYear}`;
-    if (tmdbSearchCache.has(key)) {
-      const cached = tmdbSearchCache.get(key);
-      return cached ? { item: cached, matchedAliases: [] } : null;
-    }
-    const resolved = await smartResolveTmdbCandidate({
-      base: params.tmdbBase || 'https://api.themoviedb.org/3',
-      apiKey: params.tmdbApiKey,
-      query: cleaned,
-      hintYear,
-      preferMediaType: preferTv ? 'tv' : 'movie',
-      customReplaceRules: params.customReplaceRules,
-      minSim: 0.72,
-    });
-    tmdbSearchCache.set(key, resolved.item);
-    return resolved.item ? { item: resolved.item, matchedAliases: resolved.matchedAliases } : null;
-  };
-
-  const resolveShowMeta = async (
-    rawFolderName: string,
-    hasEpisodicContent: boolean
-  ): Promise<ResolvedLocalShowMeta | null> => {
-    const tmdbMatch = rawFolderName.match(/[\[{]tmdb(?:id)?[-=](\d+)[\]}]/i);
-    const parsedTmdbId = tmdbMatch ? Number(tmdbMatch[1]) : 0;
-    const yearMatch = rawFolderName.match(/[（(](19[5-9]\d|20[0-3]\d)[)）]/);
-    const parsedYear = yearMatch ? yearMatch[1] : '';
-    const strippedName = rawFolderName
-      .replace(/[\[{]tmdb(?:id)?[-=]\d+[\]}]/gi, '')
-      .replace(/[（(](19[5-9]\d|20[0-3]\d)[)）]/g, '')
-      .trim();
-    const normFolder = normalizeText(strippedName);
-
-    const verifySubMetaWithTmdb = async (sub: Subscription): Promise<ResolvedLocalShowMeta> => {
-      const baseTitle = sub.official || sub.title;
-      let effectiveRegion: MediaRegion = inferSmartRegion({
-        region: sub.region || '其他',
-        title: baseTitle,
-        alias: sub.alias || '',
-        overview: sub.overview || '',
-      });
-      let effectiveGenres = sub.genres || [];
-      let effectiveAlias = sub.alias || '';
-      let effectiveTmdbId = sub.tmdb_id;
-      let sourceLabel = `订阅 #${sub.id}`;
-
-      const hasRealTmdbId = sub.tmdb_id > 0 && sub.tmdb_id < 9000000;
-      const needsGenericGenres =
-        effectiveGenres.length === 0 ||
-        effectiveGenres.every((g) => g === '剧集' || g === '电影' || g === '剧情');
-
-      if (!sub.category_override && params.tmdbApiKey?.trim()) {
-        let tmdbItem: RankingItem | null = null;
-        if (hasRealTmdbId) {
-          const cacheKey = `${sub.media_type}:${sub.tmdb_id}`;
-          if (tmdbDetailCache.has(cacheKey)) {
-            const cached = tmdbDetailCache.get(cacheKey);
-            if (cached) {
-              tmdbItem = {
-                tmdb_id: cached.tmdbId,
-                media_type: cached.mediaType,
-                title: cached.title,
-                original_title: cached.alias || undefined,
-                year: cached.year,
-                poster: '',
-                vote: 0,
-                popularity: 0,
-                overview: cached.overview,
-                genres: cached.genres,
-                region: cached.region,
-                res: { total: 0, by: {} },
-              };
-            }
-          } else {
-            const dRes = await fetchTmdbDetail({
-              base: params.tmdbBase || 'https://api.themoviedb.org/3',
-              apiKey: params.tmdbApiKey,
-              tmdbId: sub.tmdb_id,
-              mediaType: sub.media_type,
-            });
-            if (dRes.ok && dRes.item) {
-              tmdbItem = dRes.item;
-              tmdbDetailCache.set(cacheKey, {
-                title: dRes.item.title,
-                alias: dRes.item.original_title || '',
-                year: dRes.item.year || sub.year || parsedYear,
-                tmdbId: dRes.item.tmdb_id,
-                mediaType: sub.media_type,
-                genres: dRes.item.genres || [],
-                region: dRes.item.region || '其他',
-                overview: dRes.item.overview || '',
-                source: `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${dRes.item.tmdb_id}`,
-              });
-            } else {
-              tmdbDetailCache.set(cacheKey, null);
-            }
-          }
-        } else {
-          const hitRes = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
-          if (hitRes?.item) {
-            tmdbItem = hitRes.item;
-            if (hitRes.item.tmdb_id > 0 && hitRes.item.tmdb_id < 9000000) effectiveTmdbId = hitRes.item.tmdb_id;
-          }
-        }
-
-        if (tmdbItem) {
-          if (tmdbItem.region && tmdbItem.region !== '其他') effectiveRegion = tmdbItem.region;
-          if (!effectiveAlias && tmdbItem.original_title) effectiveAlias = tmdbItem.original_title;
-          if (needsGenericGenres && tmdbItem.genres && tmdbItem.genres.length > 0) effectiveGenres = tmdbItem.genres;
-          if (effectiveRegion !== sub.region) {
-            sourceLabel = `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${effectiveTmdbId}（已纠偏订阅区域：${sub.region || '其他'} → ${effectiveRegion}）`;
-          }
-        }
-      }
-
-      const correction: LibraryRectifySubCorrection = { subId: sub.id };
-      let hasCorr = false;
-      if (effectiveRegion !== sub.region) {
-        correction.region = effectiveRegion;
-        hasCorr = true;
-      }
-      if (!sub.alias && effectiveAlias) {
-        correction.alias = effectiveAlias;
-        hasCorr = true;
-      }
-      if (needsGenericGenres && effectiveGenres !== sub.genres && effectiveGenres.length > 0) {
-        correction.genres = effectiveGenres;
-        hasCorr = true;
-      }
-      if (!hasRealTmdbId && effectiveTmdbId > 0 && effectiveTmdbId < 9000000) {
-        correction.tmdbId = effectiveTmdbId;
-        hasCorr = true;
-      }
-      if (hasCorr) subCorrectionMap.set(sub.id, correction);
-
-      return {
-        title: baseTitle,
-        alias: effectiveAlias,
-        year: sub.year || parsedYear,
-        tmdbId: effectiveTmdbId,
-        mediaType: sub.media_type,
-        genres: effectiveGenres,
-        region: effectiveRegion,
-        categoryOverride: sub.category_override,
-        overview: sub.overview || '',
-        source: sourceLabel,
-      };
-    };
-
-    if (parsedTmdbId > 0) {
-      const sameIdSubs = params.subs.filter((s) => s.tmdb_id === parsedTmdbId);
-      const exactSub =
-        sameIdSubs.find((s) => {
-          const sim = computeTitleSimilarityFast(
-            strippedName,
-            s.official || s.title,
-            s.alias || '',
-            params.customReplaceRules || []
-          );
-          return sim >= 0.75;
-        }) || (sameIdSubs.length === 1 ? sameIdSubs[0] : undefined);
-      if (exactSub) return await verifySubMetaWithTmdb(exactSub);
-    } else if (normFolder.length >= 2) {
-      let bestSub: Subscription | null = null;
-      let bestSim = 0;
-      for (const s of params.subs) {
-        const sim = computeTitleSimilarityFast(
-          strippedName,
-          s.official || s.title,
-          s.alias || '',
-          params.customReplaceRules || []
-        );
-        const yearOk = !parsedYear || !s.year || parsedYear === s.year;
-        if (sim >= 0.85 && yearOk && sim > bestSim) {
-          bestSim = sim;
-          bestSub = s;
-        }
-      }
-      if (bestSub) return await verifySubMetaWithTmdb(bestSub);
-    }
-
-    if (parsedTmdbId > 0 && params.tmdbApiKey?.trim()) {
-      const order: MediaType[] = hasEpisodicContent ? ['tv', 'movie'] : ['movie', 'tv'];
-      for (const mt of order) {
-        const cacheKey = `${mt}:${parsedTmdbId}`;
-        let resolved: ResolvedLocalShowMeta | null = null;
-        if (tmdbDetailCache.has(cacheKey)) {
-          resolved = tmdbDetailCache.get(cacheKey) || null;
-        } else {
-          const dRes = await fetchTmdbDetail({
-            base: params.tmdbBase || 'https://api.themoviedb.org/3',
-            apiKey: params.tmdbApiKey,
-            tmdbId: parsedTmdbId,
-            mediaType: mt,
-          });
-          if (dRes.ok && dRes.item) {
-            resolved = {
-              title: dRes.item.title,
-              alias: dRes.item.original_title || '',
-              year: dRes.item.year || parsedYear,
-              tmdbId: dRes.item.tmdb_id,
-              mediaType: mt,
-              genres: dRes.item.genres || [],
-              region: dRes.item.region || '其他',
-              overview: dRes.item.overview || '',
-              source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${dRes.item.tmdb_id}`,
-            };
-            tmdbDetailCache.set(cacheKey, resolved);
-          } else {
-            tmdbDetailCache.set(cacheKey, null);
-          }
-        }
-        if (!resolved) continue;
-
-        let sim = computeTitleSimilarityFast(
-          strippedName,
-          resolved.title,
-          resolved.alias,
-          params.customReplaceRules || []
-        );
-        if (sim < 0.65 && strippedName) {
-          const alts = await fetchTmdbAlternativeTitles({
-            base: params.tmdbBase || 'https://api.themoviedb.org/3',
-            apiKey: params.tmdbApiKey,
-            mediaType: mt,
-            tmdbId: parsedTmdbId,
-          });
-          if (alts.length > 0) {
-            const mergedAlias = Array.from(new Set([resolved.alias, ...alts].filter(Boolean))).join(', ');
-            sim = computeTitleSimilarityFast(
-              strippedName,
-              resolved.title,
-              mergedAlias,
-              params.customReplaceRules || []
-            );
-            if (sim >= 0.65) {
-              resolved = { ...resolved, alias: mergedAlias };
-              tmdbDetailCache.set(cacheKey, resolved);
-            }
-          }
-        }
-        const explicitYearMatch = Boolean(
-          parsedYear && resolved.year && Math.abs(Number(parsedYear) - Number(resolved.year)) <= 1
-        );
-        if (sim >= 0.65 || !strippedName || explicitYearMatch) {
-          if (strippedName && !resolved.alias.includes(strippedName)) {
-            resolved = {
-              ...resolved,
-              alias: [resolved.alias, strippedName].filter(Boolean).join(', '),
-            };
-          }
-          return resolved;
-        }
-      }
-    }
-
-    if (strippedName.length >= 2) {
-      const hitRes = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
-      if (hitRes?.item) {
-        const hit = hitRes.item;
-        const mergedAlias = Array.from(
-          new Set([hit.original_title || '', ...hitRes.matchedAliases, strippedName].filter(Boolean))
-        ).join(', ');
-        return {
-          title: hit.title,
-          alias: mergedAlias,
-          year: hit.year || parsedYear,
-          tmdbId: hit.tmdb_id,
-          mediaType: hit.media_type,
-          genres: hit.genres || [],
-          region: hit.region || '其他',
-          overview: hit.overview || '',
-          source: `TMDB 搜索命中 #${hit.tmdb_id}`,
-        };
-      }
-    }
-
-    return null;
-  };
+  const { resolveShowMeta } = createRectifyShowResolver({
+    subs: params.subs,
+    tmdbBase: params.tmdbBase,
+    tmdbApiKey: params.tmdbApiKey,
+    customReplaceRules: params.customReplaceRules,
+    subCorrectionMap,
+    deps: {
+      fetchTmdbDetail,
+      fetchTmdbAlternativeTitles,
+      smartResolveTmdbCandidate,
+    },
+    searchSourceLabel: 'TMDB 搜索命中',
+  });
 
   const inspectShowDir = async (relSegs: string[], absDir: string, entries: fs.Dirent[]) => {
     if (isCancelled()) return;
@@ -1038,6 +756,96 @@ export async function scanLocalStrmAuditReal(params: {
         }
       }
 
+      // Check B.6: TV season misalignment & TMDB absolute-episode-to-season mapping (via shared rectifyCore)
+      if (meta.mediaType === 'tv') {
+        const currentSeasonNum = batch.isSeasonSubdir ? parseSeasonFolderNumber(batch.folderName) : null;
+        const seasonMoveGroups = new Map<
+          string,
+          {
+            targetSeasonDir: string;
+            moves: Array<{ srcRelFile: string; dstRelFile: string }>;
+            absSamples: string[];
+            absMappedCount: number;
+            looseRootCount: number;
+          }
+        >();
+
+        for (const strmName of batch.strms) {
+          if (flaggedNames.has(strmName)) continue;
+          const relFile = `${batch.folderRel}/${strmName}`;
+          const pseudoVideoName = strmName.replace(/\.strm$/i, '.mkv');
+          const ev = evaluateTvFileSeasonMisalignment({
+            meta,
+            fileName: pseudoVideoName,
+            ext: 'mkv',
+            isSeasonSubdir: batch.isSeasonSubdir,
+            currentFolderName: batch.folderName,
+            currentSeasonNum,
+            categoryDirs: params.categoryDirs,
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (!ev || !ev.misaligned) continue;
+
+          const targetSeasonDir = ev.seasonDir;
+          const dstStrmAbs = resolveSafeStrmPath(
+            rootResolved,
+            [cls.categoryFolder, cls.subCategory, canonicalShowDir, targetSeasonDir],
+            ev.formattedFile
+          );
+          const dstRelFile = path.relative(rootResolved, dstStrmAbs).split(path.sep).join('/');
+          if (dstRelFile.toLowerCase() === relFile.toLowerCase()) continue;
+
+          flaggedNames.add(strmName);
+          let grp = seasonMoveGroups.get(targetSeasonDir);
+          if (!grp) {
+            grp = {
+              targetSeasonDir,
+              moves: [],
+              absSamples: [],
+              absMappedCount: 0,
+              looseRootCount: 0,
+            };
+            seasonMoveGroups.set(targetSeasonDir, grp);
+          }
+          grp.moves.push({ srcRelFile: relFile, dstRelFile });
+          if (ev.mappedFromAbs) {
+            grp.absMappedCount += 1;
+            if (ev.absSample && grp.absSamples.length < 3) grp.absSamples.push(ev.absSample);
+          }
+          if (ev.looseInShowRoot) grp.looseRootCount += 1;
+        }
+
+        for (const grp of seasonMoveGroups.values()) {
+          const srcLabel = batch.isSeasonSubdir ? batch.folderName : '剧集根目录';
+          const single = grp.moves.length === 1 ? grp.moves[0] : null;
+
+          addIssue(
+            {
+              kind: 'season_misaligned',
+              severity: 'high',
+              title: `${meta.title} · ${srcLabel} → ${grp.targetSeasonDir}${grp.moves.length > 1 ? `（${grp.moves.length} 集）` : ''}`,
+              currentPath: single ? `/${single.srcRelFile}` : `/${batch.folderRel}（共 ${grp.moves.length} 集错位）`,
+              targetPath: single ? `/${single.dstRelFile}` : `/${targetRelDir}/${grp.targetSeasonDir}`,
+              actionLabel: grp.absMappedCount > 0 ? '绝对集数季矫正' : '修正季目录归属',
+              reason: formatSeasonMisalignmentReason({
+                scope: 'local_strm',
+                totalCount: grp.moves.length,
+                absMappedCount: grp.absMappedCount,
+                absSamples: grp.absSamples,
+                looseRootCount: grp.looseRootCount,
+                srcFolderLabel: srcLabel,
+                targetSeasonDir: grp.targetSeasonDir,
+                metaSource: meta.source,
+              }),
+              selectedByDefault: true,
+              fileCount: grp.moves.length,
+              canManualPick: false,
+            },
+            { op: 'local_move_files_batch', moves: grp.moves }
+          );
+        }
+      }
+
       // Check C: Duplicate exact "(n)" and lower-quality .strm files in the same local folder
       const remaining = batch.strms.filter((n) => !flaggedNames.has(n));
       if (remaining.length >= 2) {
@@ -1358,8 +1166,26 @@ export async function applyLocalStrmRectifyReal(params: {
     return deleted;
   };
 
-  for (let i = 0; i < params.selectedItems.length; i++) {
-    const entry = params.selectedItems[i];
+  const movedDirMappings: Array<{ src: string; dst: string }> = [];
+  const movedFileMappings = new Map<string, string>();
+  const remapMovedSrcRel = (relPath: string): string => {
+    const clean = relPath.replace(/\/+$/, '');
+    const direct = movedFileMappings.get(clean);
+    if (direct) return direct;
+    let cur = clean;
+    for (const m of movedDirMappings) {
+      if (cur === m.src) {
+        cur = m.dst;
+      } else if (cur.startsWith(`${m.src}/`)) {
+        cur = `${m.dst}${cur.slice(m.src.length)}`;
+      }
+    }
+    return movedFileMappings.get(cur) || cur;
+  };
+
+  const orderedItems = sortRectifyExecItemsByPhase(params.selectedItems);
+  for (let i = 0; i < orderedItems.length; i++) {
+    const entry = orderedItems[i];
     const plan = entry.plan;
     params.onProgress?.({
       stage: `正在执行本地 STRM 矫正 (${i + 1}/${total})`,
@@ -1371,23 +1197,55 @@ export async function applyLocalStrmRectifyReal(params: {
     });
 
     try {
+      const moveSiblingSubtitles = (srcFileAbs: string, dstFileAbs: string) => {
+        try {
+          const srcDir = path.dirname(srcFileAbs);
+          const dstDir = path.dirname(dstFileAbs);
+          const srcStem = path.basename(srcFileAbs).replace(/\.[^.]+$/, '');
+          const dstStem = path.basename(dstFileAbs).replace(/\.[^.]+$/, '');
+          if (!srcStem || !dstStem || !fs.existsSync(srcDir)) return;
+          const srcStemLower = srcStem.toLowerCase();
+          const SUB_EXT_RE = /\.(srt|ass|ssa|sub|vtt|sup|idx)$/i;
+          for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+            if (!ent.isFile() || !SUB_EXT_RE.test(ent.name)) continue;
+            const lowerName = ent.name.toLowerCase();
+            if (!lowerName.startsWith(srcStemLower)) continue;
+            const suffix = ent.name.slice(srcStem.length);
+            // Require dot/space/dash/underscore boundary so E01 doesn't match E010
+            if (!/^[.\-_ ]/.test(suffix)) continue;
+            const subSrc = path.join(srcDir, ent.name);
+            const subDst = path.join(dstDir, `${dstStem}${suffix}`);
+            if (subSrc !== subDst && fs.existsSync(subSrc)) {
+              safeMoveLocalFile(subSrc, subDst);
+            }
+          }
+        } catch {
+          // best-effort sibling subtitle migration
+        }
+      };
+
       if (plan.op === 'local_move_dir' || plan.op === 'local_merge_dir') {
         const srcAbs = resolveContainedPath(rootResolved, plan.srcRelDir);
         const dstAbs = resolveContainedPath(rootResolved, plan.dstRelDir);
         if (!srcAbs || !dstAbs) throw new Error('路径越界，已安全拦截');
         if (!fs.existsSync(srcAbs)) throw new Error('源本地目录已不存在');
         const movedFiles = mergeMoveDir(srcAbs, dstAbs);
+        movedDirMappings.push({ src: plan.srcRelDir.replace(/\/+$/, ''), dst: plan.dstRelDir.replace(/\/+$/, '') });
         succeeded += 1;
         results.push({ id: entry.id, ok: true, msg: `已迁移合并 ${movedFiles} 个本地文件` });
       } else if (plan.op === 'local_move_file') {
-        const srcAbs = resolveContainedPath(rootResolved, plan.srcRelFile);
+        const effSrcRel = remapMovedSrcRel(plan.srcRelFile);
+        const srcAbs = resolveContainedPath(rootResolved, effSrcRel);
         const dstAbs = resolveContainedPath(rootResolved, plan.dstRelFile);
         if (!srcAbs || !dstAbs) throw new Error('文件路径越界，已安全拦截');
         if (!fs.existsSync(srcAbs)) throw new Error('源 STRM 文件已不存在');
         const oldRel = toRel(srcAbs);
         const newRel = toRel(dstAbs);
         safeMoveLocalFile(srcAbs, dstAbs);
+        moveSiblingSubtitles(srcAbs, dstAbs);
         pruneEmptyLocalAncestors(path.dirname(srcAbs), rootResolved);
+        movedFileMappings.set(plan.srcRelFile, newRel);
+        movedFileMappings.set(oldRel, newRel);
         const prev = manifest[oldRel];
         if (prev) {
           delete manifest[oldRel];
@@ -1396,11 +1254,43 @@ export async function applyLocalStrmRectifyReal(params: {
         }
         succeeded += 1;
         results.push({ id: entry.id, ok: true, msg: '已迁移本地 STRM 文件' });
+      } else if (plan.op === 'local_move_files_batch') {
+        let movedCount = 0;
+        const touchedSrcDirs = new Set<string>();
+        for (const mv of plan.moves) {
+          const effSrcRel = remapMovedSrcRel(mv.srcRelFile);
+          const srcAbs = resolveContainedPath(rootResolved, effSrcRel);
+          const dstAbs = resolveContainedPath(rootResolved, mv.dstRelFile);
+          if (!srcAbs || !dstAbs) continue;
+          if (!fs.existsSync(srcAbs)) continue;
+          const oldRel = toRel(srcAbs);
+          const newRel = toRel(dstAbs);
+          if (oldRel === newRel) continue;
+          safeMoveLocalFile(srcAbs, dstAbs);
+          moveSiblingSubtitles(srcAbs, dstAbs);
+          touchedSrcDirs.add(path.dirname(srcAbs));
+          movedCount += 1;
+          movedFileMappings.set(mv.srcRelFile, newRel);
+          movedFileMappings.set(oldRel, newRel);
+          const prev = manifest[oldRel];
+          if (prev) {
+            delete manifest[oldRel];
+            manifest[newRel] = { ...prev, relPath: newRel };
+            manifestDirty = true;
+          }
+        }
+        for (const d of touchedSrcDirs) {
+          pruneEmptyLocalAncestors(d, rootResolved);
+        }
+        if (movedCount === 0) throw new Error('目标源 STRM 文件已不存在或已在正确位置');
+        succeeded += 1;
+        results.push({ id: entry.id, ok: true, msg: `已批量矫正迁移 ${movedCount} 个本地 STRM 文件` });
       } else if (plan.op === 'local_rewrite_strm') {
         let rewritten = 0;
         const nowSec = Math.floor(Date.now() / 1000);
         for (const f of plan.relFiles) {
-          const abs = resolveContainedPath(rootResolved, f.relFile);
+          const effRel = remapMovedSrcRel(f.relFile);
+          const abs = resolveContainedPath(rootResolved, effRel);
           if (!abs || !fs.existsSync(abs)) continue;
           const playUrl = buildStrmPlayUrl({
             baseUrl: params.strmBaseUrl,
@@ -1410,9 +1300,12 @@ export async function applyLocalStrmRectifyReal(params: {
           });
           fs.writeFileSync(abs, `${playUrl}\n`, 'utf8');
           rewritten += 1;
-          const prev: StrmManifestEntry | undefined = manifest[f.relFile];
-          manifest[f.relFile] = {
-            relPath: f.relFile,
+          const prev: StrmManifestEntry | undefined = manifest[effRel] || manifest[f.relFile];
+          if (effRel !== f.relFile && manifest[f.relFile]) {
+            delete manifest[f.relFile];
+          }
+          manifest[effRel] = {
+            relPath: effRel,
             fid: prev?.fid || '',
             pickCode: f.pickCode,
             fileName: f.mediaFileName,
@@ -1425,11 +1318,16 @@ export async function applyLocalStrmRectifyReal(params: {
       } else if (plan.op === 'local_delete_files') {
         let deleted = 0;
         for (const rf of plan.relFiles) {
-          const abs = resolveContainedPath(rootResolved, rf);
+          const effRel = remapMovedSrcRel(rf);
+          const abs = resolveContainedPath(rootResolved, effRel);
           if (!abs || !fs.existsSync(abs)) continue;
           fs.unlinkSync(abs);
           deleted += 1;
-          if (manifest[rf]) {
+          if (manifest[effRel]) {
+            delete manifest[effRel];
+            manifestDirty = true;
+          }
+          if (effRel !== rf && manifest[rf]) {
             delete manifest[rf];
             manifestDirty = true;
           }
@@ -1438,7 +1336,8 @@ export async function applyLocalStrmRectifyReal(params: {
         succeeded += 1;
         results.push({ id: entry.id, ok: true, msg: `已清理 ${deleted} 个本地文件` });
       } else if (plan.op === 'local_delete_dir') {
-        const abs = resolveContainedPath(rootResolved, plan.relDir);
+        const effRelDir = remapMovedSrcRel(plan.relDir);
+        const abs = resolveContainedPath(rootResolved, effRelDir);
         if (!abs) throw new Error('目录路径越界，已安全拦截');
         if (fs.existsSync(abs)) {
           deleteDirTree(abs);

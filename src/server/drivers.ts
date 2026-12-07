@@ -34,6 +34,15 @@ import {
   stripAdPromoSegments,
   type ShareOwnershipSubRef,
 } from './matcher.ts';
+import {
+  createRectifyShowResolver,
+  evaluateTvFileSeasonMisalignment,
+  formatSeasonMisalignmentReason,
+  parseSeasonFolderNumber,
+  sortRectifyExecItemsByPhase,
+  type LibraryRectifySubCorrection,
+  type ResolvedRectifyShowMeta,
+} from './rectifyCore.ts';
 import { putShallowShareProbeSnapshot } from './shareProbeCache.ts';
 import { recordStrmManifestEntry, removeStrmFilesInFolder, writeStrmFile } from './strm.ts';
 import { buildTmdbImageUrl, tmdbFetch } from './tmdbHttp.ts';
@@ -5563,13 +5572,7 @@ export function splitCloudPathSegments(p: string): string[] {
   return segs;
 }
 
-export interface LibraryRectifySubCorrection {
-  subId: number;
-  region?: MediaRegion;
-  alias?: string;
-  genres?: string[];
-  tmdbId?: number;
-}
+export type { LibraryRectifySubCorrection };
 
 /**
  * Read-only multi-path 115 media library audit (媒体库扫描矫正 - 预览阶段):
@@ -5695,336 +5698,19 @@ export async function scan115LibraryAuditReal(params: {
     emitProgress('检出异常待核验', item.currentPath, `检出 [${item.actionLabel}] ${item.title}`);
   };
 
-  interface ResolvedShowMeta {
-    title: string;
-    alias: string;
-    year: string;
-    tmdbId: number;
-    mediaType: MediaType;
-    genres: string[];
-    region: MediaRegion;
-    categoryOverride?: MediaCategory | '';
-    overview: string;
-    hasCrossFormatCounterpart?: boolean;
-    counterpartYear?: string;
-    source: string;
-  }
-
-  const tmdbDetailCache = new Map<string, ResolvedShowMeta | null>();
-  const tmdbSearchCache = new Map<string, RankingItem | null>();
-
-  const lookupTmdbSearchSmart = async (
-    rawQuery: string,
-    hintYear: string,
-    preferTv: boolean
-  ): Promise<{ item: RankingItem; matchedAliases: string[] } | null> => {
-    if (!params.tmdbApiKey?.trim()) return null;
-    const cleaned = cleanTitleForDiscovery(rawQuery, params.customReplaceRules).slice(0, 36);
-    if (!cleaned || cleaned.length < 2) return null;
-    const key = `${cleaned}::${hintYear}::${preferTv ? 'tv' : 'movie'}`;
-    if (tmdbSearchCache.has(key)) {
-      const cached = tmdbSearchCache.get(key);
-      return cached ? { item: cached, matchedAliases: [] } : null;
-    }
-
-    const resolved = await smartResolveTmdbCandidate({
-      base: params.tmdbBase || 'https://api.themoviedb.org/3',
-      apiKey: params.tmdbApiKey,
-      query: cleaned,
-      hintYear,
-      preferMediaType: preferTv ? 'tv' : 'movie',
-      customReplaceRules: params.customReplaceRules,
-      minSim: 0.72,
-    });
-    tmdbSearchCache.set(key, resolved.item);
-    return resolved.item ? { item: resolved.item, matchedAliases: resolved.matchedAliases } : null;
-  };
-
-  const resolveShowMeta = async (
-    rawFolderName: string,
-    hasEpisodicContent: boolean
-  ): Promise<ResolvedShowMeta | null> => {
-    const tmdbMatch = rawFolderName.match(/\{tmdb-(\d+)\}/i);
-    const parsedTmdbId = tmdbMatch ? Number(tmdbMatch[1]) : 0;
-    const yearMatch = rawFolderName.match(/[（(](19[5-9]\d|20[0-3]\d)[)）]/);
-    const parsedYear = yearMatch ? yearMatch[1] : '';
-    const strippedName = rawFolderName
-      .replace(/\{tmdb-\d+\}/gi, '')
-      .replace(/[（(](19[5-9]\d|20[0-3]\d)[)）]/g, '')
-      .trim();
-    const normFolder = normalizeText(strippedName);
-
-    const verifySubMetaWithTmdb = async (sub: Subscription): Promise<ResolvedShowMeta> => {
-      const baseTitle = sub.official || sub.title;
-      let effectiveRegion: MediaRegion = inferSmartRegion({
-        region: sub.region || '其他',
-        title: baseTitle,
-        alias: sub.alias || '',
-        overview: sub.overview || '',
-      });
-      let effectiveGenres = sub.genres || [];
-      let effectiveAlias = sub.alias || '';
-      let effectiveTmdbId = sub.tmdb_id;
-      let sourceLabel = `订阅 #${sub.id}`;
-
-      const hasRealTmdbId = sub.tmdb_id > 0 && sub.tmdb_id < 9000000;
-      const needsGenericGenres =
-        effectiveGenres.length === 0 ||
-        effectiveGenres.every((g) => g === '剧集' || g === '电影' || g === '剧情');
-
-      // Cross-verify region/genres/original_title against authoritative TMDB unless user set an explicit category_override
-      if (!sub.category_override && params.tmdbApiKey?.trim()) {
-        let tmdbItem: RankingItem | null = null;
-        if (hasRealTmdbId) {
-          const cacheKey = `${sub.media_type}:${sub.tmdb_id}`;
-          if (tmdbDetailCache.has(cacheKey)) {
-            const cached = tmdbDetailCache.get(cacheKey);
-            if (cached) {
-              tmdbItem = {
-                tmdb_id: cached.tmdbId,
-                media_type: cached.mediaType,
-                title: cached.title,
-                original_title: cached.alias || undefined,
-                year: cached.year,
-                poster: '',
-                vote: 0,
-                popularity: 0,
-                overview: cached.overview,
-                genres: cached.genres,
-                region: cached.region,
-                res: { total: 0, by: {} },
-              };
-            }
-          } else {
-            const dRes = await fetchTmdbDetail({
-              base: params.tmdbBase || 'https://api.themoviedb.org/3',
-              apiKey: params.tmdbApiKey,
-              tmdbId: sub.tmdb_id,
-              mediaType: sub.media_type,
-            });
-            if (dRes.ok && dRes.item) {
-              tmdbItem = dRes.item;
-              tmdbDetailCache.set(cacheKey, {
-                title: dRes.item.title,
-                alias: dRes.item.original_title || '',
-                year: dRes.item.year || sub.year || parsedYear,
-                tmdbId: dRes.item.tmdb_id,
-                mediaType: sub.media_type,
-                genres: dRes.item.genres || [],
-                region: dRes.item.region || '其他',
-                overview: dRes.item.overview || '',
-                source: `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${dRes.item.tmdb_id}`,
-              });
-            } else {
-              tmdbDetailCache.set(cacheKey, null);
-            }
-          }
-        } else {
-          // Synthetic Douban/Bangumi ID: search TMDB by title + year to get authoritative region/id
-          const hitRes = await lookupTmdbSearchSmart(baseTitle, sub.year || parsedYear, sub.media_type === 'tv');
-          if (hitRes?.item) {
-            tmdbItem = hitRes.item;
-            if (hitRes.item.tmdb_id > 0 && hitRes.item.tmdb_id < 9000000) {
-              effectiveTmdbId = hitRes.item.tmdb_id;
-            }
-          }
-        }
-
-        if (tmdbItem) {
-          if (tmdbItem.region && tmdbItem.region !== '其他') {
-            effectiveRegion = tmdbItem.region;
-          }
-          if (!effectiveAlias && tmdbItem.original_title) {
-            effectiveAlias = tmdbItem.original_title;
-          }
-          if (needsGenericGenres && tmdbItem.genres && tmdbItem.genres.length > 0) {
-            effectiveGenres = tmdbItem.genres;
-          }
-          if (effectiveRegion !== sub.region) {
-            sourceLabel = `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${effectiveTmdbId}（已纠偏订阅区域：${sub.region || '其他'} → ${effectiveRegion}）`;
-          }
-        }
-      }
-
-      if (effectiveRegion !== sub.region && sourceLabel === `订阅 #${sub.id}`) {
-        sourceLabel = `订阅 #${sub.id}（已纠偏区域：${sub.region || '其他'} → ${effectiveRegion}）`;
-      }
-
-      const correction: LibraryRectifySubCorrection = { subId: sub.id };
-      let hasCorrection = false;
-      if (effectiveRegion !== sub.region) {
-        correction.region = effectiveRegion;
-        hasCorrection = true;
-      }
-      if (!sub.alias && effectiveAlias) {
-        correction.alias = effectiveAlias;
-        hasCorrection = true;
-      }
-      if (needsGenericGenres && effectiveGenres !== sub.genres && effectiveGenres.length > 0) {
-        correction.genres = effectiveGenres;
-        hasCorrection = true;
-      }
-      if (!hasRealTmdbId && effectiveTmdbId > 0 && effectiveTmdbId < 9000000) {
-        correction.tmdbId = effectiveTmdbId;
-        hasCorrection = true;
-      }
-      if (hasCorrection) {
-        subCorrectionMap.set(sub.id, correction);
-      }
-
-      return {
-        title: baseTitle,
-        alias: effectiveAlias,
-        year: sub.year || parsedYear,
-        tmdbId: effectiveTmdbId,
-        mediaType: sub.media_type,
-        genres: effectiveGenres,
-        region: effectiveRegion,
-        categoryOverride: sub.category_override,
-        overview: sub.overview || '',
-        source: sourceLabel,
-      };
-    };
-
-    // 1. Check user subscriptions first (with TMDB region cross-verification to catch stale '华语' defaults)
-    if (parsedTmdbId > 0) {
-      const sameIdSubs = params.subs.filter((s) => s.tmdb_id === parsedTmdbId);
-      const exactSub =
-        sameIdSubs.find((s) => {
-          const sim = computeTitleSimilarityFast(
-            strippedName,
-            s.official || s.title,
-            s.alias || '',
-            params.customReplaceRules || []
-          );
-          return sim >= 0.75;
-        }) || (sameIdSubs.length === 1 ? sameIdSubs[0] : undefined);
-      if (exactSub) {
-        return await verifySubMetaWithTmdb(exactSub);
-      }
-    } else if (normFolder.length >= 2) {
-      let bestSub: Subscription | null = null;
-      let bestSim = 0;
-      for (const s of params.subs) {
-        const sim = computeTitleSimilarityFast(
-          strippedName,
-          s.official || s.title,
-          s.alias || '',
-          params.customReplaceRules || []
-        );
-        const yearOk = !parsedYear || !s.year || parsedYear === s.year;
-        if (sim >= 0.85 && yearOk && sim > bestSim) {
-          bestSim = sim;
-          bestSub = s;
-        }
-      }
-      if (bestSub) {
-        return await verifySubMetaWithTmdb(bestSub);
-      }
-    }
-
-    // 2. Authoritative TMDB detail lookup by {tmdb-id} (with alternative_titles AKA verification so e.g.
-    // "海贼王 (1999) {tmdb-37854}" is NEVER rejected against TMDB zh-CN title "航海王"!)
-    if (parsedTmdbId > 0 && params.tmdbApiKey?.trim()) {
-      const order: MediaType[] = hasEpisodicContent ? ['tv', 'movie'] : ['movie', 'tv'];
-      for (const mt of order) {
-        const cacheKey = `${mt}:${parsedTmdbId}`;
-        let resolved: ResolvedShowMeta | null = null;
-        if (tmdbDetailCache.has(cacheKey)) {
-          resolved = tmdbDetailCache.get(cacheKey) || null;
-        } else {
-          const detail = await fetchTmdbDetail({
-            base: params.tmdbBase || 'https://api.themoviedb.org/3',
-            apiKey: params.tmdbApiKey,
-            tmdbId: parsedTmdbId,
-            mediaType: mt,
-          });
-          if (detail.ok && detail.item) {
-            const d = detail.item;
-            resolved = {
-              title: d.title,
-              alias: d.original_title || '',
-              year: d.year || parsedYear,
-              tmdbId: parsedTmdbId,
-              mediaType: mt,
-              genres: d.genres || [],
-              region: d.region || '其他',
-              overview: d.overview || '',
-              source: `TMDB ${mt === 'movie' ? '电影' : '剧集'} #${parsedTmdbId}`,
-            };
-            tmdbDetailCache.set(cacheKey, resolved);
-          } else {
-            tmdbDetailCache.set(cacheKey, null);
-          }
-        }
-        if (!resolved) continue;
-
-        let sim = computeTitleSimilarityFast(
-          strippedName,
-          resolved.title,
-          resolved.alias,
-          params.customReplaceRules || []
-        );
-        if (sim < 0.65 && strippedName) {
-          const alts = await fetchTmdbAlternativeTitles({
-            base: params.tmdbBase || 'https://api.themoviedb.org/3',
-            apiKey: params.tmdbApiKey,
-            mediaType: mt,
-            tmdbId: parsedTmdbId,
-          });
-          if (alts.length > 0) {
-            const mergedAlias = Array.from(
-              new Set([resolved.alias, ...alts].filter(Boolean))
-            ).join(', ');
-            sim = computeTitleSimilarityFast(
-              strippedName,
-              resolved.title,
-              mergedAlias,
-              params.customReplaceRules || []
-            );
-            if (sim >= 0.65) {
-              resolved = { ...resolved, alias: mergedAlias };
-              tmdbDetailCache.set(cacheKey, resolved);
-            }
-          }
-        }
-        const explicitYearMatch =
-          Boolean(parsedYear && resolved.year && Math.abs(Number(parsedYear) - Number(resolved.year)) <= 1);
-        if (sim >= 0.65 || !strippedName || explicitYearMatch) {
-          if (strippedName && !resolved.alias.includes(strippedName)) {
-            resolved = {
-              ...resolved,
-              alias: [resolved.alias, strippedName].filter(Boolean).join(', '),
-            };
-          }
-          return resolved;
-        }
-      }
-    }
-
-    // 3. Fallback TMDB search by folder name + year
-    if (strippedName.length >= 2 && params.tmdbApiKey?.trim()) {
-      const hitRes = await lookupTmdbSearchSmart(strippedName, parsedYear, hasEpisodicContent);
-      if (hitRes?.item) {
-        const hit = hitRes.item;
-        const mergedAlias = Array.from(
-          new Set([hit.original_title || '', ...hitRes.matchedAliases, strippedName].filter(Boolean))
-        ).join(', ');
-        return {
-          title: hit.title,
-          alias: mergedAlias,
-          year: hit.year || parsedYear,
-          tmdbId: hit.tmdb_id,
-          mediaType: hit.media_type,
-          genres: hit.genres || [],
-          region: hit.region || '其他',
-          overview: hit.overview || '',
-          source: `TMDB 检索 #${hit.tmdb_id}`,
-        };
-      }
-    }
-    return null;
-  };
+  const { lookupTmdbSearchSmart, resolveShowMeta } = createRectifyShowResolver({
+    subs: params.subs,
+    tmdbBase: params.tmdbBase,
+    tmdbApiKey: params.tmdbApiKey,
+    customReplaceRules: params.customReplaceRules,
+    subCorrectionMap,
+    deps: {
+      fetchTmdbDetail,
+      fetchTmdbAlternativeTitles,
+      smartResolveTmdbCandidate,
+    },
+    searchSourceLabel: 'TMDB 检索',
+  });
 
   const getRelSegmentsFromLibrary = (fullPathSegs: string[]): string[] | null => {
     if (libRootSegs.length === 0) return fullPathSegs;
@@ -6469,6 +6155,122 @@ export async function scan115LibraryAuditReal(params: {
               parentCid: batch.folderCid,
               renames,
               targetSegments: expectedRel,
+            }
+          );
+        }
+      }
+
+      // Check 2.6: TV season misalignment & TMDB absolute-episode-to-season overflow rectification (via shared rectifyCore)
+      if (meta.mediaType === 'tv') {
+        const currentSeasonNum = batch.isSeasonSubdir ? parseSeasonFolderNumber(batch.subDirName) : null;
+        const seasonMoveGroups = new Map<
+          string,
+          {
+            targetSeasonDir: string;
+            videos: P115FileEntry[];
+            fids: string[];
+            renames: Array<{ fid: string; newName: string }>;
+            absSamples: string[];
+            absMappedCount: number;
+            looseRootCount: number;
+          }
+        >();
+
+        for (const vid of batch.videos) {
+          if (flaggedFids.has(vid.fid)) continue;
+          const ext = vid.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+          const ev = evaluateTvFileSeasonMisalignment({
+            meta: meta as ResolvedRectifyShowMeta,
+            fileName: vid.name,
+            ext,
+            isSeasonSubdir: batch.isSeasonSubdir,
+            currentFolderName: batch.subDirName,
+            currentSeasonNum,
+            categoryDirs: params.categoryDirs,
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (!ev || !ev.misaligned) continue;
+
+          flaggedFids.add(vid.fid);
+          const vidStem = vid.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+          const siblingSubs = batch.subtitles.filter((s) => {
+            const { stem } = extractSubtitleLangAndExt(s.name);
+            const low = stem.toLowerCase();
+            return low === vidStem || low.startsWith(`${vidStem}.`);
+          });
+
+          const targetSeasonDir = ev.seasonDir;
+          let grp = seasonMoveGroups.get(targetSeasonDir);
+          if (!grp) {
+            grp = {
+              targetSeasonDir,
+              videos: [],
+              fids: [],
+              renames: [],
+              absSamples: [],
+              absMappedCount: 0,
+              looseRootCount: 0,
+            };
+            seasonMoveGroups.set(targetSeasonDir, grp);
+          }
+
+          grp.videos.push(vid);
+          grp.fids.push(vid.fid, ...siblingSubs.map((s) => s.fid));
+          if (ev.formattedFile !== vid.name) {
+            grp.renames.push({ fid: vid.fid, newName: ev.formattedFile });
+          }
+          const finalStem = ev.formattedFile.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+          for (const subFile of siblingSubs) {
+            const { suffix } = extractSubtitleLangAndExt(subFile.name);
+            const newSubName = `${finalStem}${suffix}`;
+            if (newSubName !== subFile.name) {
+              grp.renames.push({ fid: subFile.fid, newName: newSubName });
+            }
+          }
+          if (ev.mappedFromAbs) {
+            grp.absMappedCount += 1;
+            if (ev.absSample && grp.absSamples.length < 3) grp.absSamples.push(ev.absSample);
+          }
+          if (ev.looseInShowRoot) grp.looseRootCount += 1;
+        }
+
+        for (const grp of seasonMoveGroups.values()) {
+          const srcLabel = batch.isSeasonSubdir && batch.subDirName ? batch.subDirName : '剧集根目录';
+          const singleVid = grp.videos.length === 1 ? grp.videos[0] : null;
+          const singleNewName = singleVid
+            ? grp.renames.find((r) => r.fid === singleVid.fid)?.newName || singleVid.name
+            : '';
+
+          addIssue(
+            {
+              kind: 'season_misaligned',
+              severity: 'high',
+              title: `${meta.title} · ${srcLabel} → ${grp.targetSeasonDir}${grp.videos.length > 1 ? `（${grp.videos.length} 集）` : ''}`,
+              currentPath: singleVid
+                ? `${batch.folderPath}/${singleVid.name}`
+                : `${batch.folderPath}（共 ${grp.videos.length} 集错位）`,
+              targetPath: `/${[...libRootSegs, ...expectedRel, grp.targetSeasonDir].join('/')}${singleNewName ? `/${singleNewName}` : ''}`,
+              actionLabel: grp.absMappedCount > 0 ? '绝对集数季矫正' : '修正季目录归属',
+              reason: formatSeasonMisalignmentReason({
+                scope: 'cloud_115',
+                totalCount: grp.videos.length,
+                absMappedCount: grp.absMappedCount,
+                absSamples: grp.absSamples,
+                looseRootCount: grp.looseRootCount,
+                srcFolderLabel: srcLabel,
+                targetSeasonDir: grp.targetSeasonDir,
+                metaSource: meta.source,
+              }),
+              selectedByDefault: true,
+              fileCount: grp.videos.length,
+              canManualPick: false,
+            },
+            {
+              op: 'route_video_to_sub',
+              fids: [...new Set(grp.fids)],
+              parentCid: batch.folderCid,
+              renames: grp.renames,
+              targetSegments: [...expectedRel, grp.targetSeasonDir],
             }
           );
         }
@@ -7016,8 +6818,12 @@ export async function apply115LibraryRectifyReal(params: {
 
   emitApplyProgress('高优先级执行矫正', `共 ${totalSelected} 项`, `开始高优先级执行 ${totalSelected} 项矫正`);
 
-  for (let idx = 0; idx < params.selectedItems.length; idx++) {
-    const entry = params.selectedItems[idx];
+  // Execute directory moves/merges before file/season moves and deletions so target show folders exist first
+  const orderedItems = sortRectifyExecItemsByPhase(params.selectedItems);
+  let dirTreeMutated = false;
+
+  for (let idx = 0; idx < orderedItems.length; idx++) {
+    const entry = orderedItems[idx];
     emitApplyProgress(`高优先级矫正 (${idx + 1}/${totalSelected})`, entry.title);
     if (rateLimitErr) {
       failed += 1;
@@ -7089,6 +6895,7 @@ export async function apply115LibraryRectifyReal(params: {
             candidateEmptyParents.add(plan.parentCid);
           }
           succeeded += 1;
+          dirTreeMutated = true;
           results.push({
             id: entry.id,
             ok: true,
@@ -7114,6 +6921,7 @@ export async function apply115LibraryRectifyReal(params: {
             candidateEmptyParents.add(plan.parentCid);
           }
           succeeded += 1;
+          dirTreeMutated = true;
           results.push({
             id: entry.id,
             ok: true,
@@ -7135,6 +6943,7 @@ export async function apply115LibraryRectifyReal(params: {
           const chk = await list115FilesReal(params.cookie, plan.srcCid, 5);
           if (chk.ok && chk.items.length === 0) await delete115Real(params.cookie, [plan.srcCid]);
           succeeded += 1;
+          dirTreeMutated = true;
           results.push({ id: entry.id, ok: true, msg: '已合并重复 (1) 目录并清理空目录' });
         } else {
           failed += 1;
@@ -7144,6 +6953,7 @@ export async function apply115LibraryRectifyReal(params: {
         const rn = await rename115Real(params.cookie, plan.srcCid, plan.cleanName, plan.parentCid);
         if (rn.ok) {
           succeeded += 1;
+          dirTreeMutated = true;
           results.push({ id: entry.id, ok: true, msg: `已重命名为「${plan.cleanName}」` });
         } else {
           if (rn.rateLimited) rateLimitErr = rn.error || '115 触发频率保护';
@@ -7155,8 +6965,14 @@ export async function apply115LibraryRectifyReal(params: {
     }
 
     if (plan.op === 'route_video_to_sub') {
+      // Flush stale 115 directory cache if an earlier Phase-1 move_or_merge_dir relocated a show dir
+      if (dirTreeMutated) {
+        clear115DirCache();
+        dirTreeMutated = false;
+      }
       const ensured = await ensure115PathReal(params.cookie, libRootCid, plan.targetSegments);
       if (!ensured.ok || !ensured.cid) {
+        if (ensured.error?.includes('频率保护')) rateLimitErr = ensured.error;
         failed += 1;
         results.push({ id: entry.id, ok: false, msg: `创建目标目录失败：${ensured.error}` });
         continue;

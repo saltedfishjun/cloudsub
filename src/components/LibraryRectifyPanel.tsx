@@ -53,6 +53,11 @@ const KIND_META: Record<
     badgeClass:
       'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300',
   },
+  season_misaligned: {
+    label: '季错位',
+    badgeClass:
+      'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-300',
+  },
   mixed_wrong_video: {
     label: '疑似错剧',
     badgeClass:
@@ -511,8 +516,13 @@ export function LibraryRectifyPanel({
         </div>
 
         {scanMode === 'local_strm' && (
-          <div className="mt-3 rounded-lg border border-violet-200/80 bg-violet-50/50 px-3.5 py-2.5 text-xs text-violet-900 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-200">
-            纯本地磁盘核验（零 115 接口消耗）：自动排查本地 STRM 目录中的历史错分区目录、重复 <span className="font-mono">(1)</span> 目录、同集多版冗余 STRM、签名或基址失效的 STRM、错剧混入及空目录/刮削残留，勾选后原地安全修复并自动刷新 Emby。
+          <div className="mt-3 space-y-1.5 rounded-lg border border-violet-200/80 bg-violet-50/50 px-3.5 py-2.5 text-xs text-violet-900 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-200">
+            <div>
+              纯本地磁盘核验（零 115 接口消耗）：自动排查本地 STRM 目录中的历史错分区目录、剧集季错位（含绝对集数越界）、重复 <span className="font-mono">(1)</span> 目录、同集多版冗余 STRM、签名或基址失效的 STRM、错剧混入及空目录/刮削残留，勾选后原地安全修复并自动刷新 Emby。
+            </div>
+            <div className="text-[11px] text-amber-800 dark:text-amber-300">
+              提示：若检测到「分类错位 / 季错位」，本地矫正仅修改本地 STRM；请先在「115 云端全库/多路径」完成云端矫正，否则下次全量 STRM 同步仍会按 115 云端旧目录结构覆盖还原。
+            </div>
           </div>
         )}
 
@@ -864,6 +874,7 @@ export function LibraryRectifyPanel({
                     [
                       ['all', '全部'],
                       ['misclassified_dir', '分类错位'],
+                      ['season_misaligned', '季错位'],
                       ['broken_strm', '失效 STRM'],
                       ['mixed_wrong_video', '疑似错剧'],
                       ['duplicate_dir', '重复目录'],

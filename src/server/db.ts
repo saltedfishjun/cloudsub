@@ -98,6 +98,7 @@ export class CloudSubDatabase {
         missing_eps INTEGER NOT NULL DEFAULT 1,
         special_eps INTEGER NOT NULL DEFAULT 0,
         extra_json TEXT NOT NULL DEFAULT '[]',
+        season_map_json TEXT NOT NULL DEFAULT '[]',
         py TEXT NOT NULL DEFAULT '',
         pyi TEXT NOT NULL DEFAULT '',
         sub_source TEXT NOT NULL DEFAULT 'manual',
@@ -224,6 +225,7 @@ export class CloudSubDatabase {
       ['missing_eps', 'INTEGER NOT NULL DEFAULT 1'],
       ['special_eps', 'INTEGER NOT NULL DEFAULT 0'],
       ['extra_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['season_map_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['py', "TEXT NOT NULL DEFAULT ''"],
       ['pyi', "TEXT NOT NULL DEFAULT ''"],
       ['sub_source', "TEXT NOT NULL DEFAULT 'manual'"],
@@ -329,6 +331,7 @@ export class CloudSubDatabase {
       const official = String(r.official || r.title || '').trim() || title;
       let genres: string[] = [];
       let extraList: string[] = [];
+      let seasonMap: Subscription['season_map'] = undefined;
       try {
         genres = JSON.parse(String(r.genres_json || '[]'));
       } catch {
@@ -338,6 +341,14 @@ export class CloudSubDatabase {
         extraList = JSON.parse(String(r.extra_json || '[]'));
       } catch {
         extraList = [];
+      }
+      try {
+        const parsedSeasons = JSON.parse(String(r.season_map_json || '[]'));
+        if (Array.isArray(parsedSeasons) && parsedSeasons.length > 0) {
+          seasonMap = parsedSeasons;
+        }
+      } catch {
+        seasonMap = undefined;
       }
       return {
         id: Number(r.id || 0),
@@ -363,6 +374,7 @@ export class CloudSubDatabase {
         missing_eps: Number(r.missing_eps || 0),
         special_eps: Number(r.special_eps || 0),
         extra_list: Array.isArray(extraList) ? extraList : [],
+        season_map: seasonMap,
         py: String(r.py || title.toLowerCase()),
         pyi: String(r.pyi || title.slice(0, 4).toLowerCase()),
         sub_source:
@@ -462,8 +474,8 @@ export class CloudSubDatabase {
           id, tmdb_id, media_type, title, official, year, poster, overview,
           genres_json, region, category_override, status, state, state_detail, alias,
           include_words, exclude_words, year_strict, total_eps, have_eps,
-          missing_eps, special_eps, extra_json, py, pyi, sub_source, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          missing_eps, special_eps, extra_json, season_map_json, py, pyi, sub_source, created_at, last_poll_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -492,6 +504,7 @@ export class CloudSubDatabase {
           s.missing_eps,
           s.special_eps,
           JSON.stringify(s.extra_list || []),
+          JSON.stringify(Array.isArray(s.season_map) ? s.season_map : []),
           s.py || safeTitle.toLowerCase(),
           s.pyi || safeTitle.slice(0, 4).toLowerCase(),
           s.sub_source || 'manual',

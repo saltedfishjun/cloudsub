@@ -793,6 +793,42 @@ export function mapAbsoluteEpisodeToTmdbSeason(
   };
 }
 
+/**
+ * Detects when an explicitly tagged season+episode (e.g. "S01E110" or "Season 01 / E110" or "S02E80")
+ * actually carries an absolute episode number that overflows TMDB's season episode count.
+ * - Requires >= 2 regular seasons on TMDB.
+ * - For Season 1: any episode > S1.episode_count is guaranteed absolute overflow (since S2+ exist).
+ * - For Season >= 2: only triggers when episode > currentSeason.episode_count AND episode > cumulative
+ *   previous-season offset (proving it is an absolute number, never a slightly stale ongoing season count).
+ */
+export function shouldRemapExplicitSeasonAsAbsolute(
+  season: number,
+  episodeStr: string,
+  seasonMap?: TmdbSeasonInfo[]
+): boolean {
+  if (!seasonMap || seasonMap.length < 2 || season < 1) return false;
+  const regularSeasons = seasonMap
+    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+    .sort((a, b) => a.season_number - b.season_number);
+  if (regularSeasons.length < 2) return false;
+
+  const epInt = Math.floor(Number(episodeStr));
+  if (!Number.isFinite(epInt) || epInt <= 0) return false;
+
+  if (season === regularSeasons[0].season_number) {
+    return epInt > regularSeasons[0].episode_count;
+  }
+
+  let prevOffset = 0;
+  for (const s of regularSeasons) {
+    if (s.season_number === season) {
+      return epInt > s.episode_count && epInt > prevOffset;
+    }
+    prevOffset += s.episode_count;
+  }
+  return false;
+}
+
 function parseSeasonAndEpisode(
   note: string,
   mediaType: 'movie' | 'tv',
@@ -879,7 +915,13 @@ function parseSeasonAndEpisode(
   }
 
   let mappedFromAbsolute: number | undefined;
-  if (!isSpecial && !hasExplicitSeason && episode && options?.seasonMap?.length) {
+  const shouldMapAbsolute =
+    !isSpecial &&
+    Boolean(episode) &&
+    Boolean(options?.seasonMap?.length) &&
+    (!hasExplicitSeason || shouldRemapExplicitSeasonAsAbsolute(season, episode!, options?.seasonMap));
+
+  if (shouldMapAbsolute && episode && options?.seasonMap?.length) {
     const mapped = mapAbsoluteEpisodeToTmdbSeason(episode, options.seasonMap);
     if (mapped) {
       season = mapped.season;

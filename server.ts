@@ -4256,7 +4256,7 @@ async function startServer() {
     embyProxyManager.clearMediaCache();
     await reconcileEmbyProxy();
     store.addLog('INFO', '保存配置', '系统配置已持久化写入本地 SQLite 数据库');
-    store.persist();
+    store.persist({ immediate: true });
     res.json({ ok: true, cfg: store.getSafeConfig() });
   });
 
@@ -4648,12 +4648,36 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[CloudSub] Server running on http://0.0.0.0:${PORT} (DB: ${store.db.dbPath})`);
     startBackgroundScheduler();
     reconcileEmbyProxy().catch((err) => {
       console.error('[CloudSub] Emby 302 Proxy init error:', err);
     });
+  });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[CloudSub] Received ${signal}, flushing SQLite state and shutting down...`);
+    try {
+      store.flushPersist();
+    } catch (err) {
+      console.error('[CloudSub] Error flushing SQLite during shutdown:', err);
+    }
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    // Force exit after 4s in case keep-alive sockets hang
+    const forceTimer = setTimeout(() => process.exit(0), 4000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+  };
+
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('beforeExit', () => {
+    store.flushPersist();
   });
 }
 
