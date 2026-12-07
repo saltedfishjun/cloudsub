@@ -362,6 +362,11 @@ export interface PendingItem {
   reason: string;
   ai_verdict: string;
   state: 'wait' | 'done' | 'ignored' | 'failed';
+  ai_decision?: 'approve' | 'reject' | 'unsure' | 'split_bundle' | 'error';
+  reviewed_by?: 'ai' | 'user' | 'dead_link' | 'system';
+  reviewed_at?: number;
+  detected_works?: string[];
+  share_title?: string;
   from_staging?: boolean;
   source_sub_title?: string;
   staging_rx_cid?: string;
@@ -371,6 +376,51 @@ export interface PendingItem {
   link_check_msg?: string;
   link_checked_at?: number;
   created_at: number;
+}
+
+export interface ManualShareWorkPreview {
+  rawFolderName: string;
+  cleanedTitle: string;
+  year: string;
+  mediaType: MediaType;
+  fileCount: number;
+  totalSize: number;
+  sampleFiles: string[];
+  tmdbId?: number;
+  tmdbTitle?: string;
+  tmdbYear?: string;
+  tmdbPoster?: string;
+  tmdbGenres?: string[];
+  tmdbRegion?: MediaRegion;
+  tmdbOverview?: string;
+  matchedSubId?: number;
+  matchedSubTitle?: string;
+  stagingFiles?: PendingStagedFileRef[];
+}
+
+export interface ManualShareInspectResult {
+  ok: boolean;
+  cloud: CloudKind;
+  url: string;
+  pw: string;
+  shareTitle: string;
+  totalVideos: number;
+  totalSize: number;
+  isMultiWorkBundle: boolean;
+  works: ManualShareWorkPreview[];
+  primaryWork?: ManualShareWorkPreview;
+  candidates?: Array<{
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    original_title?: string;
+    year: string;
+    poster: string;
+    genres: string[];
+    region: MediaRegion;
+    overview: string;
+  }>;
+  msg: string;
 }
 
 export interface DiscoveredSeriesCandidate {

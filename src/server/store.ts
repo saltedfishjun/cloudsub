@@ -36,6 +36,8 @@ import type {
   LibraryRectifyTaskState,
   LogEntry,
   LogLevel,
+  ManualShareInspectResult,
+  ManualShareWorkPreview,
   MediaCategory,
   MediaRegion,
   MediaType,
@@ -103,6 +105,7 @@ import {
   get115RateLimitState,
   getAliRateLimitState,
   hasActive115Receive,
+  inspect115ShareReal,
   isValidCloudShareUrl,
   list115FilesReal,
   merge115DuplicateFoldersReal,
@@ -130,6 +133,7 @@ import {
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   extractSafeTmdbAliases,
+  extractShareWorkBuckets,
   inferSmartRegion,
   isGenericCompanionContainerFolder,
   isNoiseOrEpisodeRangeTitle,
@@ -139,7 +143,20 @@ import {
   scoreCompanionTmdbCandidate,
   splitAliasList,
 } from './matcher.ts';
-import { aliShareRapidTransferTo115Real, cleanAliTempDirReal, pruneRapid115Caches } from './rapid115.ts';
+import {
+  aliShareRapidTransferTo115Real,
+  cleanAliTempDirReal,
+  discardCachedAliShareVideos,
+  inspectAliShareReal,
+  pruneExpiredAliShareVideosCache,
+  pruneRapid115Caches,
+} from './rapid115.ts';
+import {
+  discardShareProbeSnapshot,
+  getShareProbeSnapshot,
+  pruneExpiredShareProbeSnapshots,
+  putFullShareProbeSnapshot,
+} from './shareProbeCache.ts';
 import { embyProxyManager } from './embyProxy.ts';
 import {
   DEFAULT_VIRTUAL_VIEW_KEYS,
@@ -1677,7 +1694,10 @@ export class CloudSubStore {
         return { ...s, title: (s.title || display).trim(), official: display };
       });
       this.found = snap.found || [];
-      this.pending = snap.pending || [];
+      // Crash-residual guard: strip heavy staging_files arrays from already-closed pending history items on startup
+      this.pending = (snap.pending || []).map((p) =>
+        p.state !== 'wait' && p.staging_files?.length ? { ...p, staging_files: undefined } : p
+      );
       this.suspects = snap.suspects || [];
       this.library = snap.library || [];
       this.ingested = snap.ingested || [];
@@ -2539,7 +2559,22 @@ export class CloudSubStore {
     prunedEntries += pruneExpiredVirtualCaches();
     prunedEntries += pruneStandaloneRuntimeCaches();
     prunedEntries += pruneRapid115Caches();
+    prunedEntries += pruneExpiredShareProbeSnapshots();
+    prunedEntries += pruneExpiredAliShareVideosCache();
     prunedEntries += prunePosterHotMemCache();
+
+    // Crash-residual cleanup: strip heavy file lists from any already-closed pending history items
+    let strippedHistoryFiles = 0;
+    for (const p of this.pending) {
+      if (p.state !== 'wait' && p.staging_files && p.staging_files.length > 0) {
+        p.staging_files = undefined;
+        strippedHistoryFiles += 1;
+      }
+    }
+    if (strippedHistoryFiles > 0) {
+      prunedEntries += strippedHistoryFiles;
+      this.persist();
+    }
 
     const dbMaint = this.db.runMaintenance();
     return {
@@ -6997,6 +7032,504 @@ export class CloudSubStore {
       });
   }
 
+  getPendingHistoryItems(limit = 150): PendingItem[] {
+    return this.pending
+      .filter((p) => p.state !== 'wait')
+      .sort((a, b) => (b.reviewed_at || b.created_at || 0) - (a.reviewed_at || a.created_at || 0))
+      .slice(0, Math.max(10, Math.min(300, limit)));
+  }
+
+  /**
+   * Read-only inspection of any 115 / Aliyun Drive share link:
+   * reads the real share title, lists internal videos (reusing Aliyun cache),
+   * and groups them into distinct movie/TV work buckets.
+   */
+  async inspectShareContentsReal(params: {
+    cloud: '115' | 'aliyun';
+    url: string;
+    pw?: string;
+    note?: string;
+    forceRefresh?: boolean;
+  }): Promise<{
+    ok: boolean;
+    shareTitle: string;
+    files: PendingStagedFileRef[];
+    buckets: ReturnType<typeof extractShareWorkBuckets>['buckets'];
+    isMultiWorkBundle: boolean;
+    reusedProbe?: 'full' | 'shallow';
+    error?: string;
+  }> {
+    const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+
+    // 1. Reuse ephemeral share-probe cache first (populated by liveness probe or recent scan)
+    if (!params.forceRefresh) {
+      const cached = getShareProbeSnapshot(params.cloud, params.url);
+      if (cached) {
+        if (cached.depth === 'full' && cached.buckets) {
+          return {
+            ok: true,
+            shareTitle: cached.shareTitle,
+            files: cached.files,
+            buckets: cached.buckets,
+            isMultiWorkBundle: Boolean(cached.isMultiWorkBundle),
+            reusedProbe: 'full',
+          };
+        }
+        // Flat share with no subdirectories and not truncated: liveness probe ALREADY captured every file!
+        if (cached.depth === 'shallow' && !cached.hasSubdirs && !cached.truncated && cached.files.length > 0) {
+          const grouped = extractShareWorkBuckets({
+            entries: cached.files.map((f) => ({
+              id: f.fid,
+              relFolders: f.relFolders || [],
+              fileName: f.name,
+            })),
+            shareTitle: cached.shareTitle,
+            shareNote: params.note,
+            customReplaceRules: customRules,
+          });
+          putFullShareProbeSnapshot({
+            cloud: params.cloud,
+            url: params.url,
+            shareTitle: cached.shareTitle,
+            files: cached.files,
+            buckets: grouped.buckets,
+            isMultiWorkBundle: grouped.isMultiWorkBundle,
+          });
+          return {
+            ok: true,
+            shareTitle: cached.shareTitle,
+            files: cached.files,
+            buckets: grouped.buckets,
+            isMultiWorkBundle: grouped.isMultiWorkBundle,
+            reusedProbe: 'shallow',
+          };
+        }
+      }
+    }
+
+    if (params.cloud === 'aliyun') {
+      const aliRes = await inspectAliShareReal({
+        shareUrl: params.url,
+        sharePw: params.pw,
+        maxFiles: 2000,
+        maxDepth: 4,
+      });
+      if (!aliRes.ok) {
+        return {
+          ok: false,
+          shareTitle: aliRes.shareTitle || '',
+          files: [],
+          buckets: [],
+          isMultiWorkBundle: false,
+          error: aliRes.error || '读取阿里云盘分享目录失败',
+        };
+      }
+      const stagedFiles: PendingStagedFileRef[] = aliRes.files.map((f) => ({
+        fid: f.fileId,
+        cid: f.parentFileId || 'root',
+        name: f.name,
+        size: Number(f.size || 0),
+        sha1: f.sha1 || undefined,
+        parentHint: f.parentHint || f.relFolders.join(' ') || undefined,
+        relFolders: f.relFolders,
+        isSubtitle: false,
+      }));
+      const grouped = extractShareWorkBuckets({
+        entries: aliRes.files.map((f) => ({
+          id: f.fileId,
+          relFolders: f.relFolders,
+          fileName: f.name,
+        })),
+        shareTitle: aliRes.shareTitle,
+        shareNote: params.note,
+        customReplaceRules: customRules,
+      });
+      putFullShareProbeSnapshot({
+        cloud: 'aliyun',
+        url: params.url,
+        shareTitle: aliRes.shareTitle,
+        files: stagedFiles,
+        buckets: grouped.buckets,
+        isMultiWorkBundle: grouped.isMultiWorkBundle,
+      });
+      return {
+        ok: true,
+        shareTitle: aliRes.shareTitle,
+        files: stagedFiles,
+        buckets: grouped.buckets,
+        isMultiWorkBundle: grouped.isMultiWorkBundle,
+      };
+    }
+
+    const p115Res = await inspect115ShareReal({
+      shareUrl: params.url,
+      sharePw: params.pw,
+      cookie115: this.secrets.cookie115,
+      maxFiles: 400,
+      maxDepth: 3,
+    });
+    if (!p115Res.ok) {
+      return {
+        ok: false,
+        shareTitle: p115Res.shareTitle || '',
+        files: [],
+        buckets: [],
+        isMultiWorkBundle: false,
+        error: p115Res.error || '读取 115 分享目录失败',
+      };
+    }
+    const stagedFiles: PendingStagedFileRef[] = p115Res.files.map((f) => ({
+      fid: f.fid,
+      cid: f.cid || '0',
+      name: f.name,
+      size: Number(f.size || 0),
+      sha1: f.sha1 || undefined,
+      parentHint: f.parentHint || undefined,
+      relFolders: f.relFolders,
+      isSubtitle: false,
+    }));
+    const grouped = extractShareWorkBuckets({
+      entries: p115Res.files.map((f) => ({
+        id: f.fid,
+        relFolders: f.relFolders,
+        fileName: f.name,
+      })),
+      shareTitle: p115Res.shareTitle,
+      shareNote: params.note,
+      customReplaceRules: customRules,
+    });
+    putFullShareProbeSnapshot({
+      cloud: '115',
+      url: params.url,
+      shareTitle: p115Res.shareTitle,
+      files: stagedFiles,
+      buckets: grouped.buckets,
+      isMultiWorkBundle: grouped.isMultiWorkBundle,
+    });
+    return {
+      ok: true,
+      shareTitle: p115Res.shareTitle,
+      files: stagedFiles,
+      buckets: grouped.buckets,
+      isMultiWorkBundle: grouped.isMultiWorkBundle,
+    };
+  }
+
+  /**
+   * Inspects a manually-fed share link end-to-end:
+   * reads internal files/folders, detects single work vs multi-work bundle,
+   * and resolves canonical TMDB metadata (plus existing subscription match) for every work.
+   */
+  async inspectManualShareReal(params: {
+    cloud?: '115' | 'aliyun';
+    url: string;
+    pw?: string;
+    note?: string;
+  }): Promise<ManualShareInspectResult> {
+    const rawUrl = String(params.url || '').trim();
+    const detectedCloud: '115' | 'aliyun' =
+      params.cloud === 'aliyun' || /alipan\.com|aliyundrive\.com/i.test(rawUrl) ? 'aliyun' : '115';
+    const pw = String(params.pw || '').trim();
+    const note = String(params.note || '').trim();
+
+    const inspected = await this.inspectShareContentsReal({
+      cloud: detectedCloud,
+      url: rawUrl,
+      pw,
+      note,
+    });
+    if (!inspected.ok) {
+      return {
+        ok: false,
+        cloud: detectedCloud,
+        url: rawUrl,
+        pw,
+        shareTitle: inspected.shareTitle || '',
+        totalVideos: 0,
+        totalSize: 0,
+        isMultiWorkBundle: false,
+        works: [],
+        msg: inspected.error || '无法读取该分享链接的目录内容',
+      };
+    }
+
+    const fileById = new Map(inspected.files.map((f) => [f.fid, f]));
+    const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+    const tmdbKey = this.secrets.tmdb_api_key.trim();
+    const works: ManualShareWorkPreview[] = [];
+
+    const bucketsToResolve = inspected.buckets.slice(0, 24);
+    for (const bucket of bucketsToResolve) {
+      const bucketFiles = bucket.entryIds
+        .map((id) => fileById.get(id))
+        .filter((f): f is PendingStagedFileRef => Boolean(f));
+      const totalSize = bucketFiles.reduce((acc, f) => acc + Number(f.size || 0), 0);
+
+      let tmdbId: number | undefined;
+      let tmdbTitle: string | undefined;
+      let tmdbYear: string | undefined;
+      let tmdbPoster: string | undefined;
+      let tmdbGenres: string[] | undefined;
+      let tmdbRegion: MediaRegion | undefined;
+      let tmdbOverview: string | undefined;
+      let resolvedMediaType: MediaType = bucket.mediaTypeGuess;
+
+      if (tmdbKey && bucket.cleanedTitle.length >= 2) {
+        const queryPlan = buildCompanionTmdbQueries({
+          cleanedTitle: bucket.cleanedTitle,
+          sourceSubTitle: inspected.shareTitle || note,
+          year: bucket.year || undefined,
+        });
+        const queryList =
+          queryPlan.queries.length > 0
+            ? queryPlan.queries
+            : [{ kw: bucket.cleanedTitle, year: bucket.year || undefined }];
+        for (const qObj of queryList.slice(0, 3)) {
+          const hit = await smartResolveTmdbCandidate({
+            base: this.cfg.tmdb_base,
+            apiKey: tmdbKey,
+            query: qObj.kw,
+            hintYear: qObj.year || bucket.year || undefined,
+            preferMediaType: bucket.mediaTypeGuess,
+            customReplaceRules: customRules,
+            minSim: 0.62,
+          });
+          if (hit.item && hit.item.tmdb_id > 0) {
+            tmdbId = hit.item.tmdb_id;
+            tmdbTitle = hit.item.title;
+            tmdbYear = hit.item.year || bucket.year;
+            tmdbPoster = hit.item.poster ? wrapPosterForWebProxy(hit.item.poster, this.cfg.poster_delivery_mode) : '';
+            tmdbGenres = hit.item.genres;
+            tmdbRegion = hit.item.region;
+            tmdbOverview = hit.item.overview;
+            resolvedMediaType = hit.item.media_type;
+            break;
+          }
+        }
+      }
+
+      const normTarget = normalizeText(tmdbTitle || bucket.cleanedTitle);
+      const matchedSub = this.subs.find((s) => {
+        if (tmdbId && s.tmdb_id === tmdbId && s.media_type === resolvedMediaType) return true;
+        const subNorm = normalizeText(s.official || s.title);
+        if (normTarget && subNorm && subNorm === normTarget && s.media_type === resolvedMediaType) return true;
+        return false;
+      });
+      if (matchedSub && !tmdbId && matchedSub.tmdb_id > 0) {
+        tmdbId = matchedSub.tmdb_id;
+        tmdbTitle = matchedSub.official || matchedSub.title;
+        tmdbYear = matchedSub.year || bucket.year;
+        tmdbPoster = matchedSub.poster;
+        tmdbGenres = matchedSub.genres;
+        tmdbRegion = matchedSub.region;
+        tmdbOverview = matchedSub.overview;
+        resolvedMediaType = matchedSub.media_type;
+      }
+
+      works.push({
+        rawFolderName: bucket.rawFolderName,
+        cleanedTitle: bucket.cleanedTitle,
+        year: bucket.year,
+        mediaType: resolvedMediaType,
+        fileCount: bucketFiles.length,
+        totalSize,
+        sampleFiles: bucket.sampleFiles,
+        tmdbId,
+        tmdbTitle,
+        tmdbYear,
+        tmdbPoster,
+        tmdbGenres,
+        tmdbRegion,
+        tmdbOverview,
+        matchedSubId: matchedSub?.id,
+        matchedSubTitle: matchedSub ? matchedSub.official || matchedSub.title : undefined,
+        stagingFiles: bucketFiles.slice(0, 200),
+      });
+    }
+
+    // For single-work shares, also return top TMDB candidates so the user can manually switch if needed
+    let candidates: ManualShareInspectResult['candidates'];
+    const primaryWork = works.length === 1 ? works[0] : undefined;
+    if (primaryWork && tmdbKey && primaryWork.cleanedTitle.length >= 2) {
+      const searchRes = await searchTmdb({
+        base: this.cfg.tmdb_base,
+        apiKey: tmdbKey,
+        kw: primaryWork.cleanedTitle,
+        kind: 'multi',
+      });
+      if (searchRes.ok && searchRes.items.length > 0) {
+        candidates = searchRes.items.slice(0, 8).map((c) => ({
+          tmdb_id: c.tmdb_id,
+          media_type: c.media_type,
+          title: c.title,
+          original_title: c.original_title,
+          year: c.year,
+          poster: c.poster ? wrapPosterForWebProxy(c.poster, this.cfg.poster_delivery_mode) : '',
+          genres: c.genres,
+          region: c.region || '其他',
+          overview: c.overview,
+        }));
+      }
+    }
+
+    const totalSize = inspected.files.reduce((acc, f) => acc + Number(f.size || 0), 0);
+    const matchedCount = works.filter((w) => Boolean(w.tmdbId)).length;
+    const msg = inspected.isMultiWorkBundle
+      ? `识别到多作品合集「${inspected.shareTitle || note || '网盘分享'}」：共 ${works.length} 部独立作品（已自动匹配 TMDB ${matchedCount}/${works.length} 部，共 ${inspected.files.length} 个视频）`
+      : primaryWork?.tmdbTitle
+        ? `已识别为《${primaryWork.tmdbTitle}${primaryWork.tmdbYear ? ` (${primaryWork.tmdbYear})` : ''}》（${primaryWork.mediaType === 'movie' ? '电影' : '剧集'} · TMDB #${primaryWork.tmdbId} · ${inspected.files.length} 个视频）`
+        : `已读取 ${inspected.files.length} 个视频（片名线索：${primaryWork?.cleanedTitle || inspected.shareTitle || '未知'}），暂未自动锁定 TMDB 条目，请手动选片或绑定订阅`;
+
+    return {
+      ok: true,
+      cloud: detectedCloud,
+      url: rawUrl,
+      pw,
+      shareTitle: inspected.shareTitle,
+      totalVideos: inspected.files.length,
+      totalSize,
+      isMultiWorkBundle: inspected.isMultiWorkBundle,
+      works,
+      primaryWork,
+      candidates,
+      msg,
+    };
+  }
+
+  /**
+   * Inspects a waiting PendingItem's real share directory tree to list internal videos/works,
+   * and optionally splits multi-work / theatrical movie bundles (e.g. 海贼王剧场版合集)
+   * into individual TMDB-matched PendingItems with prelisted files.
+   */
+  async inspectPendingItemReal(
+    id: number,
+    opts?: { splitCompanions?: boolean; actor?: 'ai' | 'user' }
+  ): Promise<{
+    ok: boolean;
+    item?: PendingItem;
+    splitCount: number;
+    detectedWorks: string[];
+    items: PendingItem[];
+    history: PendingItem[];
+    msg: string;
+  }> {
+    const item = this.pending.find((p) => p.id === id);
+    if (!item) {
+      return {
+        ok: false,
+        splitCount: 0,
+        detectedWorks: [],
+        items: this.getPendingWaitItems(),
+        history: this.getPendingHistoryItems(),
+        msg: '待确认条目不存在',
+      };
+    }
+    if (item.from_staging) {
+      return {
+        ok: true,
+        item,
+        splitCount: 0,
+        detectedWorks: item.detected_works || [],
+        items: this.getPendingWaitItems(),
+        history: this.getPendingHistoryItems(),
+        msg: '该条目已位于 115 暂存目录',
+      };
+    }
+    if (!isValidCloudShareUrl(item.url)) {
+      return {
+        ok: false,
+        item,
+        splitCount: 0,
+        detectedWorks: [],
+        items: this.getPendingWaitItems(),
+        history: this.getPendingHistoryItems(),
+        msg: '该条目链接不是有效的 115/阿里云盘分享链接',
+      };
+    }
+
+    const inspected = await this.inspectShareContentsReal({
+      cloud: item.cloud,
+      url: item.url,
+      pw: item.pw,
+      note: item.note,
+    });
+    if (!inspected.ok) {
+      return {
+        ok: false,
+        item,
+        splitCount: 0,
+        detectedWorks: [],
+        items: this.getPendingWaitItems(),
+        history: this.getPendingHistoryItems(),
+        msg: inspected.error || '扫描分享包内部目录失败',
+      };
+    }
+
+    item.share_title = inspected.shareTitle || item.share_title;
+    item.staging_files = inspected.files.slice(0, 300);
+    item.detected_works = inspected.buckets.map((b) =>
+      b.year && !b.rawFolderName.includes(b.year) ? `${b.rawFolderName} (${b.year})` : b.rawFolderName
+    );
+    item.link_status = 'ok';
+    item.link_check_msg = inspected.isMultiWorkBundle
+      ? `分享有效 · 包内含 ${inspected.buckets.length} 部作品 / ${inspected.files.length} 个视频`
+      : `分享有效 · 共 ${inspected.files.length} 个视频`;
+    item.link_checked_at = nowSec();
+
+    let splitCount = 0;
+    if (opts?.splitCompanions && inspected.buckets.length >= 2) {
+      const fileById = new Map(inspected.files.map((f) => [f.fid, f]));
+      const discovered: DiscoveredSeriesCandidate[] = inspected.buckets.map((b) => {
+        const groupFiles = b.entryIds
+          .map((fid) => fileById.get(fid))
+          .filter((f): f is PendingStagedFileRef => Boolean(f));
+        return {
+          rawFolderName: b.rawFolderName,
+          cleanedTitle: b.cleanedTitle,
+          year: b.year || undefined,
+          mediaTypeGuess: b.mediaTypeGuess,
+          fileCount: groupFiles.length,
+          relationReason: `从合集分享包「${inspected.shareTitle || item.note}」拆分识别（原关联：${item.title}）`,
+          sourceSubId: item.sub_id || 0,
+          sourceSubTitle: item.title,
+          cloud: item.cloud,
+          shareUrl: item.url,
+          sharePw: item.pw,
+          fromStaging: false,
+          stagingFiles: groupFiles.slice(0, 200),
+        };
+      });
+      splitCount = await this.handleDiscoveredCompanionSeries(discovered);
+      if (splitCount > 0) {
+        item.state = 'done';
+        item.staging_files = undefined;
+        item.reviewed_by = opts.actor || 'user';
+        item.reviewed_at = nowSec();
+        if (opts.actor === 'ai') item.ai_decision = 'split_bundle';
+        item.ai_verdict = `${opts.actor === 'ai' ? 'AI' : '人工'}识别为多作品合集，已拆分为 ${splitCount} 个独立待确认条目（共检出 ${inspected.buckets.length} 部）`;
+        discardShareProbeSnapshot(item.cloud, item.url);
+      }
+    }
+
+    const msg =
+      splitCount > 0
+        ? `已将「${inspected.shareTitle || item.title}」拆分为 ${splitCount} 个独立作品条目进入待确认队列（均已完成 TMDB 识别与文件清单记录）`
+        : inspected.isMultiWorkBundle
+          ? `已扫描包内目录：发现 ${inspected.buckets.length} 部独立作品（共 ${inspected.files.length} 个视频），可点击「拆分包内作品」逐部确认`
+          : `已扫描包内目录：共 ${inspected.files.length} 个视频`;
+    this.addLog('INFO', '待确认扫包', `[#${item.id} ${item.title}] ${msg}`);
+    this.persist();
+    return {
+      ok: true,
+      item,
+      splitCount,
+      detectedWorks: item.detected_works || [],
+      items: this.getPendingWaitItems(),
+      history: this.getPendingHistoryItems(),
+      msg,
+    };
+  }
+
   /**
    * Runs high-priority live link verification on waiting pending items (single or batch),
    * optionally pruning confirmed dead links automatically.
@@ -7013,6 +7546,7 @@ export class CloudSubStore {
     unknown: number;
     pruned: number;
     items: PendingItem[];
+    history: PendingItem[];
     msg: string;
   }> {
     return runWith115Priority('high', async () => {
@@ -7062,6 +7596,7 @@ export class CloudSubStore {
         item.link_status = chk.status;
         item.link_check_msg = chk.msg;
         item.link_checked_at = nowSec();
+        if (chk.shareTitle) item.share_title = chk.shareTitle;
         checked += 1;
         if (chk.status === 'ok') alive += 1;
         else if (chk.status === 'dead') dead += 1;
@@ -7074,6 +7609,8 @@ export class CloudSubStore {
           const isBadUrl = !item.from_staging && !isValidCloudShareUrl(item.url);
           if (item.state === 'wait' && (item.link_status === 'dead' || isBadUrl)) {
             item.state = 'ignored';
+            item.reviewed_by = 'dead_link';
+            item.reviewed_at = nowSec();
             pruned += 1;
           }
         }
@@ -7093,12 +7630,13 @@ export class CloudSubStore {
         unknown,
         pruned,
         items: this.getPendingWaitItems(),
+        history: this.getPendingHistoryItems(),
         msg,
       };
     });
   }
 
-  pruneDeadPendingReal(): { ok: boolean; pruned: number; items: PendingItem[]; msg: string } {
+  pruneDeadPendingReal(): { ok: boolean; pruned: number; items: PendingItem[]; history: PendingItem[]; msg: string } {
     let pruned = 0;
     for (const p of this.pending) {
       if (p.state !== 'wait') continue;
@@ -7107,6 +7645,8 @@ export class CloudSubStore {
         p.link_status === 'dead' || isBadUrl || /链接已失效|分享已取消|已过期/.test(p.reason || '');
       if (isDead) {
         p.state = 'ignored';
+        p.reviewed_by = 'dead_link';
+        p.reviewed_at = nowSec();
         pruned += 1;
       }
     }
@@ -7115,7 +7655,7 @@ export class CloudSubStore {
       this.addLog('INFO', '待确认清理死链', msg);
       this.persist();
     }
-    return { ok: true, pruned, items: this.getPendingWaitItems(), msg };
+    return { ok: true, pruned, items: this.getPendingWaitItems(), history: this.getPendingHistoryItems(), msg };
   }
 
   /**
@@ -9322,6 +9862,7 @@ export class CloudSubStore {
     reviewed: number;
     approved: number;
     rejected: number;
+    split: number;
     msg: string;
   }> {
     const waiting = this.pending.filter((p) => p.state === 'wait').slice(0, 5);
@@ -9335,7 +9876,7 @@ export class CloudSubStore {
         job.last_summary = msg;
       }
       this.persist();
-      return { ok: true, reviewed: 0, approved: 0, rejected: 0, msg };
+      return { ok: true, reviewed: 0, approved: 0, rejected: 0, split: 0, msg };
     }
 
     if (!this.cfg.llm_base.trim()) {
@@ -9346,78 +9887,219 @@ export class CloudSubStore {
         job.last_summary = msg;
       }
       this.persist();
-      return { ok: false, reviewed: 0, approved: 0, rejected: 0, msg };
+      return { ok: false, reviewed: 0, approved: 0, rejected: 0, split: 0, msg };
     }
 
     let reviewed = 0;
     let approved = 0;
     let rejected = 0;
+    let split = 0;
 
     for (const item of waiting) {
-      const sub = this.subs.find((s) => s.id === item.sub_id);
-      const prompt = [
-        '你是影视订阅审核助手。请判断候选资源是否与目标作品匹配，仅输出单行严格 JSON：{"verdict":"approve"|"reject"|"unsure","reason":"简短中文理由"}',
-        `目标作品：${item.title} (${item.year || '未知年份'})，类型：${item.media_type === 'movie' ? '电影' : '剧集'}，别名：${sub?.alias || '无'}`,
-        `候选标题：${item.note}`,
-        `来源：${item.cloud}，规则初评分：${item.score}，待审原因：${item.reason}`,
-        '规则：如果是同作品正片或高质量洗版则 approve；如果是无关作品/枪版/解说/广告/预告则 reject；拿不准则 unsure。',
-      ].join('\n');
+      try {
+        // Reuse ephemeral probe snapshot (or crawl once into ephemeral cache) BEFORE asking AI —
+        // do NOT persist heavy staging_files onto the item until we know it stays in 'wait'!
+        let inspectedFiles: PendingStagedFileRef[] = item.staging_files || [];
+        let shareTitle = item.share_title || '';
+        let detectedWorks = Array.isArray(item.detected_works) ? item.detected_works : [];
+        let reusedProbeTag = '';
 
-      const llmRes = await callLlmReal({
-        base: this.cfg.llm_base,
-        model: this.cfg.llm_model,
-        apiKey: this.secrets.llm_api_key,
-        prompt,
-      });
-      if (!llmRes.ok) {
-        item.ai_verdict = `AI 调用失败：${llmRes.reply.slice(0, 60)}`;
-        continue;
-      }
-
-      reviewed += 1;
-      const jsonMatch = llmRes.reply.match(/\{[\s\S]*\}/);
-      let verdict: 'approve' | 'reject' | 'unsure' = 'unsure';
-      let reason = llmRes.reply.slice(0, 80);
-      if (jsonMatch) {
-        try {
-          const parsed = JSON.parse(jsonMatch[0]) as { verdict?: string; reason?: string };
-          if (parsed.verdict === 'approve' || parsed.verdict === 'reject' || parsed.verdict === 'unsure') {
-            verdict = parsed.verdict;
+        if (!item.from_staging && inspectedFiles.length === 0 && isValidCloudShareUrl(item.url)) {
+          const probeRes = await this.inspectShareContentsReal({
+            cloud: item.cloud,
+            url: item.url,
+            pw: item.pw,
+            note: item.note,
+          });
+          if (probeRes.ok) {
+            inspectedFiles = probeRes.files.slice(0, 300);
+            shareTitle = probeRes.shareTitle || shareTitle;
+            detectedWorks = probeRes.buckets.map((b) =>
+              b.year && !b.rawFolderName.includes(b.year) ? `${b.rawFolderName} (${b.year})` : b.rawFolderName
+            );
+            item.share_title = shareTitle || item.share_title;
+            item.detected_works = detectedWorks.slice(0, 30);
+            item.link_status = 'ok';
+            item.link_checked_at = nowSec();
+            if (probeRes.reusedProbe) reusedProbeTag = `（复用${probeRes.reusedProbe === 'shallow' ? '探活' : '缓存'}快照）`;
           }
-          if (parsed.reason) reason = String(parsed.reason).slice(0, 100);
-        } catch {
-          // keep fallback
         }
-      }
 
-      item.ai_verdict = `${this.cfg.llm_model} 判定 [${verdict}]：${reason}`;
+        const sub = this.subs.find((s) => s.id === item.sub_id);
+        const sampleFiles = inspectedFiles.slice(0, 8).map((f) => f.name);
+        const hasMultiWorks = detectedWorks.length >= 2;
 
-      if (verdict === 'reject') {
-        item.state = 'ignored';
-        rejected += 1;
-      } else if (verdict === 'approve' && this.cfg.auto_transfer) {
-        const xfer = await this.executeTransferReal({
-          subId: item.sub_id || 0,
-          tmdbId: item.tmdb_id || sub?.tmdb_id,
-          mediaType: item.media_type,
-          subTitle: item.title,
-          year: item.year,
-          genres: sub?.genres,
-          region: sub?.region,
-          cloud: item.cloud,
-          url: item.url,
-          pw: item.pw,
-          note: item.note,
-          score: item.score,
+        const prompt = [
+          '你是影视订阅审核助手。请结合目标作品与分享包实际内部目录，判断候选资源如何处理，仅输出单行严格 JSON：{"verdict":"approve"|"reject"|"split_bundle"|"unsure","reason":"简短中文理由"}',
+          `目标作品：${item.title} (${item.year || '未知年份'})，类型：${item.media_type === 'movie' ? '电影' : '剧集'}，别名：${sub?.alias || '无'}`,
+          `候选标题：${item.note}`,
+          shareTitle ? `网盘分享原名：${shareTitle}` : '',
+          detectedWorks.length > 0
+            ? `包内实际识别到 ${detectedWorks.length} 个作品目录：${detectedWorks.slice(0, 15).join('、')}${detectedWorks.length > 15 ? '…' : ''}`
+            : '',
+          sampleFiles.length > 0 ? `包内抽样视频文件：${sampleFiles.join(' | ')}` : '',
+          `来源：${item.cloud}，规则初评分：${item.score}，待审原因：${item.reason}`,
+          '规则（务必严格遵守）：',
+          '1. 如果是同作品正片或高质量洗版，输出 approve；',
+          '2. 如果该分享是同系列/同IP的「剧场版合集 / 电影合集 / 番外多部合集」（例如订阅TV剧集《航海王》，但分享包内是 14 部海贼王剧场版电影合集），绝对不要输出 reject！若包内有多个独立作品目录则输出 split_bundle（系统会自动拆分为各部独立电影待确认），否则输出 unsure 留给人工决定；',
+          '3. 仅当确认为完全无关的不同作品（如《海贼王女》非《航海王》）、或枪版/解说/广告/预告/假资源时才输出 reject；',
+          '4. 拿不准或信息不足时输出 unsure（保留在待确认队列由人工核对）。',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const llmRes = await callLlmReal({
+          base: this.cfg.llm_base,
+          model: this.cfg.llm_model,
+          apiKey: this.secrets.llm_api_key,
+          prompt,
         });
-        if (xfer.ok) {
-          item.state = 'done';
-          approved += 1;
+        if (!llmRes.ok) {
+          item.ai_decision = 'error';
+          item.ai_verdict = `AI 调用失败：${llmRes.reply.slice(0, 80)}`;
+          if (inspectedFiles.length > 0 && (!item.staging_files || item.staging_files.length === 0)) {
+            item.staging_files = inspectedFiles;
+          }
+          this.addLog('WARN', 'AI核验明细', `[#${item.id} ${item.title}] AI 调用失败：${llmRes.reply.slice(0, 80)}`);
+          continue;
+        }
+
+        reviewed += 1;
+        const jsonMatch = llmRes.reply.match(/\{[\s\S]*\}/);
+        let verdict: 'approve' | 'reject' | 'split_bundle' | 'unsure' = 'unsure';
+        let reason = llmRes.reply.slice(0, 120);
+        if (jsonMatch) {
+          try {
+            const parsed = JSON.parse(jsonMatch[0]) as { verdict?: string; reason?: string };
+            if (
+              parsed.verdict === 'approve' ||
+              parsed.verdict === 'reject' ||
+              parsed.verdict === 'split_bundle' ||
+              parsed.verdict === 'unsure'
+            ) {
+              verdict = parsed.verdict;
+            }
+            if (parsed.reason) reason = String(parsed.reason).slice(0, 120);
+          } catch {
+            // keep fallback
+          }
+        }
+
+        // Guardrail: never let AI silently reject a same-franchise multi-movie / theatrical collection bundle!
+        const bundleText = `${item.note} ${shareTitle} ${detectedWorks.slice(0, 6).join(' ')}`;
+        const looksTheatricalBundle = /剧场版|大电影|电影合集|合集/i.test(bundleText);
+        const franchiseTokens = [item.title, ...splitAliasList(sub?.alias)].filter((t) => t.length >= 2);
+        const sharesFranchise = franchiseTokens.some((tok) =>
+          normalizeText(bundleText).includes(normalizeText(tok))
+        );
+        if (verdict === 'reject' && hasMultiWorks && looksTheatricalBundle && sharesFranchise) {
+          verdict = 'split_bundle';
+          reason = `${reason}（系统防误杀：检测到包内含 ${detectedWorks.length} 部同系列作品，自动转为拆包处理）`;
+        }
+
+        item.ai_decision = verdict;
+        item.ai_verdict = `${this.cfg.llm_model} 判定 [${verdict}]：${reason}`;
+        item.reviewed_by = 'ai';
+        item.reviewed_at = nowSec();
+
+        if (verdict === 'split_bundle') {
+          if (hasMultiWorks) {
+            const splitRes = await this.inspectPendingItemReal(item.id, { splitCompanions: true, actor: 'ai' });
+            if (splitRes.splitCount > 0) {
+              // Parent bundle is now closed -> immediately drop heavy staging_files from parent record
+              item.staging_files = undefined;
+              split += 1;
+              this.addLog(
+                'INFO',
+                'AI核验明细',
+                `[#${item.id} ${item.title}] AI 判定 [split_bundle]${reusedProbeTag}：已拆分为 ${splitRes.splitCount} 个独立待确认条目（${item.url}）`
+              );
+            } else {
+              // Keep waiting if split produced 0 new items (e.g. all already subscribed/pending)
+              item.ai_decision = 'unsure';
+              item.ai_verdict = `${this.cfg.llm_model} 判定 [split_bundle→保留]：${reason}（包内作品均已存在或无法继续拆分，已保留供人工核对）`;
+              if (inspectedFiles.length > 0) item.staging_files = inspectedFiles;
+              this.addLog('INFO', 'AI核验明细', `[#${item.id} ${item.title}] 拆包无可新增条目，保留待确认：${reason}`);
+            }
+          } else {
+            item.ai_decision = 'unsure';
+            item.ai_verdict = `${this.cfg.llm_model} 判定 [unsure]：${reason}`;
+            if (inspectedFiles.length > 0) item.staging_files = inspectedFiles;
+            this.addLog('INFO', 'AI核验明细', `[#${item.id} ${item.title}] 保留待确认：${reason}`);
+          }
+        } else if (verdict === 'reject') {
+          item.state = 'ignored';
+          item.staging_files = undefined; // Consume & discard heavy file list immediately on reject
+          rejected += 1;
+          this.addLog(
+            'WARN',
+            'AI核验明细',
+            `[#${item.id} ${item.title}] AI 判定 [reject]${reusedProbeTag} 已拦截：${reason}｜原候选：${item.note}｜链接：${item.url}`
+          );
+        } else if (verdict === 'approve' && this.cfg.auto_transfer) {
+          const xfer = await this.executeTransferReal({
+            subId: item.sub_id || 0,
+            tmdbId: item.tmdb_id || sub?.tmdb_id,
+            mediaType: item.media_type,
+            subTitle: item.title,
+            year: item.year,
+            genres: sub?.genres,
+            region: sub?.region,
+            cloud: item.cloud,
+            url: item.url,
+            pw: item.pw,
+            note: item.note,
+            score: item.score,
+          });
+          if (xfer.ok) {
+            item.state = 'done';
+            item.staging_files = undefined; // Consume & discard heavy file list after archive completes
+            approved += 1;
+            this.addLog(
+              'INFO',
+              'AI核验明细',
+              `[#${item.id} ${item.title}] AI 判定 [approve]${reusedProbeTag} 已放行归档：${reason}｜${xfer.msg}`
+            );
+          } else {
+            if (inspectedFiles.length > 0) item.staging_files = inspectedFiles;
+            this.addLog(
+              'WARN',
+              'AI核验明细',
+              `[#${item.id} ${item.title}] AI 判定 [approve] 但转存未成功，仍保留待确认：${xfer.msg}`
+            );
+          }
+        } else {
+          // Stays in 'wait' for human confirmation -> keep inspected file list for zero-rescan UI & confirm
+          if (inspectedFiles.length > 0 && (!item.staging_files || item.staging_files.length === 0)) {
+            item.staging_files = inspectedFiles;
+          }
+          this.addLog(
+            'INFO',
+            'AI核验明细',
+            `[#${item.id} ${item.title}] AI 判定 [${verdict}]${reusedProbeTag} 保留待确认：${reason}`
+          );
+        }
+      } finally {
+        // Consume-and-discard ephemeral probe caches immediately once AI finishes judging this share
+        if (!item.from_staging && isValidCloudShareUrl(item.url)) {
+          discardShareProbeSnapshot(item.cloud, item.url);
+          if (item.cloud === 'aliyun') {
+            discardCachedAliShareVideos(item.url);
+          }
         }
       }
     }
 
-    const msg = `AI 核验完成（模型 ${this.cfg.llm_model}）：处理 ${reviewed} 条，自动放行归档 ${approved} 条，拦截忽略 ${rejected} 条`;
+    // Keep all wait items + up to 200 most recent processed history records (stripping heavy staging_files from history)
+    const waitList = this.pending.filter((p) => p.state === 'wait');
+    const historyList = this.pending
+      .filter((p) => p.state !== 'wait')
+      .map((p) => (p.staging_files?.length ? { ...p, staging_files: undefined } : p))
+      .sort((a, b) => (b.reviewed_at || b.created_at || 0) - (a.reviewed_at || a.created_at || 0))
+      .slice(0, 200);
+    this.pending = [...waitList, ...historyList];
+
+    const msg = `AI 核验完成（模型 ${this.cfg.llm_model}）：处理 ${reviewed} 条，自动放行归档 ${approved} 条，合集拆包 ${split} 条，拦截忽略 ${rejected} 条`;
     if (job) {
       job.last_run_at = nowSec();
       job.last_status = 'ok';
@@ -9425,7 +10107,7 @@ export class CloudSubStore {
     }
     this.addLog('INFO', 'AI擦边核验', msg);
     this.persist();
-    return { ok: true, reviewed, approved, rejected, msg };
+    return { ok: true, reviewed, approved, rejected, split, msg };
   }
 
   async runDailyReport(): Promise<{ ok: boolean; pushed: boolean; msg: string; report: string }> {

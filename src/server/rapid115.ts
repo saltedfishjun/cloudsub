@@ -585,13 +585,54 @@ interface AliShareFile {
   parentHint: string;
 }
 
-// Short-lived in-memory cache for Aliyun share listings so confirming multiple legacy pending items
-// from the same share never re-crawls the share tree and triggers Aliyun rate-limiting.
+// Short-lived in-memory cache for Aliyun share listings so confirming multiple pending items
+// from the same share never re-crawls the share tree, with periodic TTL sweep and explicit discard.
 const aliShareVideosCache = new Map<string, { files: AliShareFile[]; expAt: number }>();
-const ALI_SHARE_CACHE_TTL_MS = 30 * 60 * 1000;
+const ALI_SHARE_CACHE_TTL_MS = 15 * 60 * 1000;
 const ALI_SHARE_CACHE_MAX = 24;
+let aliShareSweepStarted = false;
+
+export function pruneExpiredAliShareVideosCache(nowMs = Date.now()): number {
+  let removed = 0;
+  for (const [k, hit] of aliShareVideosCache.entries()) {
+    if (nowMs > hit.expAt) {
+      aliShareVideosCache.delete(k);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function ensureAliShareSweeper(): void {
+  if (aliShareSweepStarted) return;
+  aliShareSweepStarted = true;
+  const t = setInterval(() => {
+    pruneExpiredAliShareVideosCache();
+  }, 5 * 60 * 1000);
+  if (typeof t.unref === 'function') t.unref();
+}
+
+export function discardCachedAliShareVideos(shareUrlOrId: string, parentFileId?: string): boolean {
+  const raw = String(shareUrlOrId || '').trim();
+  const parsed = parseAliShareUrl(raw);
+  const shareId = parsed?.shareId || raw;
+  if (!shareId) return false;
+  const targetParent = parentFileId ?? parsed?.parentFileId ?? '';
+  let removed = false;
+  if (targetParent) {
+    removed = aliShareVideosCache.delete(`${shareId}::${targetParent}`) || removed;
+  }
+  for (const k of Array.from(aliShareVideosCache.keys())) {
+    if (k.startsWith(`${shareId}::`)) {
+      aliShareVideosCache.delete(k);
+      removed = true;
+    }
+  }
+  return removed;
+}
 
 function getCachedAliShareVideos(shareId: string, parentFileId: string): AliShareFile[] | null {
+  ensureAliShareSweeper();
   const key = `${shareId}::${parentFileId || 'root'}`;
   const hit = aliShareVideosCache.get(key);
   if (!hit) return null;
@@ -603,15 +644,17 @@ function getCachedAliShareVideos(shareId: string, parentFileId: string): AliShar
 }
 
 function setCachedAliShareVideos(shareId: string, parentFileId: string, files: AliShareFile[]): void {
+  ensureAliShareSweeper();
   const key = `${shareId}::${parentFileId || 'root'}`;
   if (aliShareVideosCache.size >= ALI_SHARE_CACHE_MAX && !aliShareVideosCache.has(key)) {
+    pruneExpiredAliShareVideosCache();
     const oldestKey = aliShareVideosCache.keys().next().value;
     if (oldestKey) aliShareVideosCache.delete(oldestKey);
   }
   aliShareVideosCache.set(key, { files, expAt: Date.now() + ALI_SHARE_CACHE_TTL_MS });
 }
 
-async function getAliShareTokenReal(
+export async function getAliShareTokenReal(
   shareId: string,
   sharePwd: string
 ): Promise<{ ok: boolean; shareToken?: string; rateLimited?: boolean; error?: string }> {
@@ -1067,6 +1110,105 @@ export async function listAliShareVideosReal(params: {
   }
   videos.sort(compareAliShareFilesNaturally);
   return { ok: true, files: videos };
+}
+
+/**
+ * Read-only inspection of an Aliyun Drive public share link:
+ * fetches the real share title (via anonymous info) + full video tree (with in-memory cache reuse)
+ * without copying or mutating any files in the user's cloud drive.
+ */
+export async function inspectAliShareReal(params: {
+  shareUrl: string;
+  sharePw?: string;
+  maxFiles?: number;
+  maxDepth?: number;
+}): Promise<{
+  ok: boolean;
+  shareTitle: string;
+  files: AliShareFile[];
+  rateLimited?: boolean;
+  error?: string;
+}> {
+  const parsed = parseAliShareUrl(params.shareUrl);
+  if (!parsed) {
+    return {
+      ok: false,
+      shareTitle: '',
+      files: [],
+      error: '无法解析阿里云盘分享链接（仅支持 alipan.com / aliyundrive.com 分享链接）',
+    };
+  }
+  const effectivePw = (params.sharePw || parsed.pwd || '').trim();
+
+  // Fetch anonymous share metadata for the real share title / top-level folder name
+  let shareTitle = '';
+  try {
+    const anonReq = await aliFetchJsonGuarded<{
+      display_name?: string;
+      share_name?: string;
+      share_title?: string;
+      file_infos?: Array<{ file_id?: string; file_name?: string; name?: string }>;
+    }>(
+      `https://api.alipan.com/adrive/v3/share_link/get_share_by_anonymous?share_id=${encodeURIComponent(parsed.shareId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': UA_WEB,
+          Referer: 'https://www.alipan.com/',
+          Origin: 'https://www.alipan.com',
+        },
+        body: JSON.stringify({ share_id: parsed.shareId }),
+        signal: AbortSignal.timeout(12000),
+      }
+    );
+    if (anonReq.ok && anonReq.status >= 200 && anonReq.status < 300 && anonReq.json) {
+      const topName = String(
+        anonReq.json.file_infos?.[0]?.file_name || anonReq.json.file_infos?.[0]?.name || ''
+      ).trim();
+      shareTitle = String(
+        anonReq.json.display_name || topName || anonReq.json.share_name || anonReq.json.share_title || ''
+      ).trim();
+    }
+  } catch {
+    // Non-fatal: share token + directory walk will still provide folder names
+  }
+
+  const stRes = await getAliShareTokenReal(parsed.shareId, effectivePw);
+  if (!stRes.ok || !stRes.shareToken) {
+    return {
+      ok: false,
+      shareTitle,
+      files: [],
+      rateLimited: stRes.rateLimited,
+      error: stRes.error || '获取阿里云盘分享令牌失败',
+    };
+  }
+
+  const listRes = await listAliShareVideosReal({
+    shareId: parsed.shareId,
+    shareToken: stRes.shareToken,
+    parentFileId: parsed.parentFileId,
+    maxDepth: params.maxDepth ?? 4,
+    maxFiles: params.maxFiles ?? 600,
+  });
+  if (!listRes.ok) {
+    return {
+      ok: false,
+      shareTitle,
+      files: listRes.files || [],
+      rateLimited: listRes.rateLimited,
+      error: listRes.error || '读取阿里云盘分享目录失败',
+    };
+  }
+  if (!shareTitle && listRes.files.length > 0) {
+    shareTitle = listRes.files[0].relFolders[0] || listRes.files[0].name;
+  }
+  return {
+    ok: true,
+    shareTitle,
+    files: listRes.files,
+  };
 }
 
 // ============================================================================

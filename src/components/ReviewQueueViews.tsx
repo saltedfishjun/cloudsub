@@ -8,7 +8,10 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FolderSearch,
   HelpCircle,
+  History,
+  Layers,
   Loader2,
   Plus,
   RefreshCw,
@@ -24,6 +27,7 @@ import { PosterArtwork } from './PosterArtwork';
 
 interface PendingViewProps {
   items: PendingItem[];
+  history?: PendingItem[];
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -37,11 +41,17 @@ function formatBytesShort(bytes: number): string {
   return `${n} B`;
 }
 
-export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
+export function PendingView({ items, history = [], onRefresh, onToast }: PendingViewProps) {
   const [localItems, setLocalItems] = useState<PendingItem[]>(items);
+  const [localHistory, setLocalHistory] = useState<PendingItem[]>(history);
+  const [activeTab, setActiveTab] = useState<'wait' | 'history'>('wait');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'ai_reject' | 'ai_approve' | 'split' | 'user' | 'dead'>('all');
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(new Set());
   const [expandedFileIds, setExpandedFileIds] = useState<Set<number>>(new Set());
   const [processingMap, setProcessingMap] = useState<Record<number, { action: string; label: string }>>({});
+  const [inspectingId, setInspectingId] = useState<number | null>(null);
+  const [splittingId, setSplittingId] = useState<number | null>(null);
+  const [restoringId, setRestoringId] = useState<number | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<number | null>(null);
   const [pruningDead, setPruningDead] = useState(false);
@@ -60,10 +70,26 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
     });
   }, [items]);
 
+  useEffect(() => {
+    setLocalHistory(history);
+  }, [history]);
+
   const visibleItems = useMemo(
     () => localItems.filter((item) => !dismissedIds.has(item.id)),
     [localItems, dismissedIds]
   );
+
+  const filteredHistory = useMemo(() => {
+    return localHistory.filter((it) => {
+      if (historyFilter === 'all') return true;
+      if (historyFilter === 'ai_reject') return it.reviewed_by === 'ai' && (it.ai_decision === 'reject' || it.state === 'ignored');
+      if (historyFilter === 'ai_approve') return it.reviewed_by === 'ai' && it.ai_decision === 'approve';
+      if (historyFilter === 'split') return it.ai_decision === 'split_bundle' || /拆分为/.test(it.ai_verdict || '');
+      if (historyFilter === 'user') return it.reviewed_by === 'user' || (!it.reviewed_by && it.state !== 'wait');
+      if (historyFilter === 'dead') return it.reviewed_by === 'dead_link' || it.link_status === 'dead';
+      return true;
+    });
+  }, [localHistory, historyFilter]);
 
   const stats = useMemo(() => {
     let alive = 0;
@@ -93,6 +119,7 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
         ok: boolean;
         pruned?: number;
         items: PendingItem[];
+        history?: PendingItem[];
         msg: string;
       }>('/api/pending/check', {
         method: 'POST',
@@ -100,6 +127,9 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
       });
       if (Array.isArray(res.items)) {
         setLocalItems(res.items);
+      }
+      if (Array.isArray(res.history)) {
+        setLocalHistory(res.history);
       }
       onToast(res.msg || '批量验活完成');
       void onRefresh();
@@ -117,6 +147,7 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
         ok: boolean;
         pruned?: number;
         items: PendingItem[];
+        history?: PendingItem[];
         msg: string;
       }>('/api/pending/check', {
         method: 'POST',
@@ -124,6 +155,9 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
       });
       if (Array.isArray(res.items)) {
         setLocalItems(res.items);
+      }
+      if (Array.isArray(res.history)) {
+        setLocalHistory(res.history);
       }
       const updated = (res.items || []).find((x) => x.id === id);
       if (updated) {
@@ -159,11 +193,15 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
       });
     }
     try {
-      const res = await apiRequest<{ ok: boolean; pruned: number; items: PendingItem[]; msg: string }>(
-        '/api/pending/prune_dead',
-        { method: 'POST', body: '{}' }
-      );
+      const res = await apiRequest<{
+        ok: boolean;
+        pruned: number;
+        items: PendingItem[];
+        history?: PendingItem[];
+        msg: string;
+      }>('/api/pending/prune_dead', { method: 'POST', body: '{}' });
       if (Array.isArray(res.items)) setLocalItems(res.items);
+      if (Array.isArray(res.history)) setLocalHistory(res.history);
       onToast(res.msg);
       void onRefresh();
     } catch (err) {
@@ -260,73 +298,303 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
     }
   };
 
-  if (visibleItems.length === 0) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
-        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">待确认队列已清空</p>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          入队前已自动执行网盘分享验活并拦截死链；仅高价值擦边候选或同系列衍生作品会进入此处。
-        </p>
-      </div>
-    );
-  }
+  const handleInspectShare = async (id: number, splitCompanions = false) => {
+    if (splitCompanions) setSplittingId(id);
+    else setInspectingId(id);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        items?: PendingItem[];
+        history?: PendingItem[];
+        msg: string;
+      }>('/api/pending/inspect', {
+        method: 'POST',
+        body: JSON.stringify({ id, splitCompanions }),
+      });
+      if (Array.isArray(res.items)) setLocalItems(res.items);
+      if (Array.isArray(res.history)) setLocalHistory(res.history);
+      onToast(res.msg || '扫包完成');
+      void onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      if (splitCompanions) setSplittingId(null);
+      else setInspectingId(null);
+    }
+  };
+
+  const handleRestoreHistory = async (item: PendingItem) => {
+    setRestoringId(item.id);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        items?: PendingItem[];
+        history?: PendingItem[];
+        msg?: string;
+      }>('/api/pending/act', {
+        method: 'POST',
+        body: JSON.stringify({ id: item.id, act: 'restore' }),
+      });
+      if (Array.isArray(res.items)) setLocalItems(res.items);
+      if (Array.isArray(res.history)) setLocalHistory(res.history);
+      onToast(res.msg || `已将《${item.title}》恢复至待确认队列`);
+      setActiveTab('wait');
+      void onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const aiRejectedCount = useMemo(
+    () => localHistory.filter((it) => it.reviewed_by === 'ai' && (it.ai_decision === 'reject' || it.state === 'ignored')).length,
+    [localHistory]
+  );
 
   return (
     <div className="space-y-4">
-      {/* Top Liveness Verification & Dead-Link Cleanup Toolbar */}
+      {/* Top Mode Tabs + Liveness Verification Toolbar */}
       <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-medium text-slate-800 dark:text-slate-200">
-            待核验 {stats.total} 条
-          </span>
-          <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
-            <CheckCircle2 className="h-3 w-3" />
-            有效 {stats.alive}
-          </span>
-          {stats.dead > 0 && (
-            <span className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-              <XCircle className="h-3 w-3" />
-              已失效 {stats.dead}
-            </span>
-          )}
-          {stats.unknown > 0 && (
-            <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
-              <HelpCircle className="h-3 w-3" />
-              未验活 {stats.unknown}
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={checkingAll || pruningDead}
-            onClick={() => void handleCheckAll(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
-          >
-            {checkingAll ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <ShieldCheck className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-            )}
-            {checkingAll ? '正在逐条验活并剔除死链…' : '一键验活并自动清死链'}
-          </button>
-
-          {stats.dead > 0 && (
+          <div className="inline-flex rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
             <button
               type="button"
-              disabled={pruningDead || checkingAll}
-              onClick={handlePruneDead}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-500 disabled:opacity-50 whitespace-nowrap"
+              onClick={() => setActiveTab('wait')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'wait'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              一键清理死链 ({stats.dead})
+              待处理
+              <span className="font-mono tabular-nums text-[11px] opacity-80">{stats.total}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('history')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'history'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+              处理与 AI 核验记录
+              <span className="font-mono tabular-nums text-[11px] opacity-80">{localHistory.length}</span>
+            </button>
+          </div>
+
+          {activeTab === 'wait' && (
+            <>
+              <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+                <CheckCircle2 className="h-3 w-3" />
+                有效 {stats.alive}
+              </span>
+              {stats.dead > 0 && (
+                <span className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                  <XCircle className="h-3 w-3" />
+                  已失效 {stats.dead}
+                </span>
+              )}
+              {stats.unknown > 0 && (
+                <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  <HelpCircle className="h-3 w-3" />
+                  未验活 {stats.unknown}
+                </span>
+              )}
+            </>
+          )}
+          {activeTab === 'history' && aiRejectedCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+              AI 拦截 {aiRejectedCount} 条（可随时核查并恢复）
+            </span>
           )}
         </div>
+
+        {activeTab === 'wait' ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={checkingAll || pruningDead || visibleItems.length === 0}
+              onClick={() => void handleCheckAll(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+            >
+              {checkingAll ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              )}
+              {checkingAll ? '正在逐条验活并剔除死链…' : '一键验活并自动清死链'}
+            </button>
+
+            {stats.dead > 0 && (
+              <button
+                type="button"
+                disabled={pruningDead || checkingAll}
+                onClick={handlePruneDead}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-500 disabled:opacity-50 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                一键清理死链 ({stats.dead})
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {(
+              [
+                { key: 'all', label: '全部' },
+                { key: 'ai_reject', label: 'AI 拦截' },
+                { key: 'ai_approve', label: 'AI 放行' },
+                { key: 'split', label: '合集拆包' },
+                { key: 'user', label: '人工处理' },
+                { key: 'dead', label: '死链剔除' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                onClick={() => setHistoryFilter(f.key)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  historyFilter === f.key
+                    ? 'bg-slate-900 text-white dark:bg-sky-600'
+                    : 'border border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Pending Items List */}
+      {activeTab === 'history' ? (
+        filteredHistory.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无匹配的处理与 AI 核验记录</p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              AI 自动拦截、自动放行、合集拆包、人工忽略与死链剔除的明细均会持久化保留于此，随时可核查与恢复。
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {filteredHistory.map((item) => {
+                const isAiReject = item.reviewed_by === 'ai' && (item.ai_decision === 'reject' || item.state === 'ignored');
+                const isAiApprove = item.reviewed_by === 'ai' && item.ai_decision === 'approve';
+                const isSplit = item.ai_decision === 'split_bundle' || /拆分为/.test(item.ai_verdict || '');
+                const isDeadPrune = item.reviewed_by === 'dead_link' || item.link_status === 'dead';
+                const badgeLabel = isSplit
+                  ? '合集已拆包'
+                  : isAiReject
+                    ? 'AI 拦截忽略'
+                    : isAiApprove
+                      ? 'AI 自动放行'
+                      : isDeadPrune
+                        ? '死链自动剔除'
+                        : item.state === 'done'
+                          ? '人工确认归档'
+                          : '人工忽略';
+                const badgeCls = isSplit
+                  ? 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300'
+                  : isAiReject
+                    ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300'
+                    : isAiApprove || item.state === 'done'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300'
+                      : isDeadPrune
+                        ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300'
+                        : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
+
+                return (
+                  <div key={item.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${badgeCls}`}>
+                          {badgeLabel}
+                        </span>
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </span>
+                        <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
+                          {item.year || '—'} · {item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 评分{' '}
+                          {(item.score * 100).toFixed(0)}%
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                          #{item.id} · {formatRelative(item.reviewed_at || item.created_at)}
+                        </span>
+                      </div>
+                      <div className="font-mono text-xs text-slate-700 break-all dark:text-slate-300">
+                        {item.note}
+                        {item.pw ? `  (提取码: ${item.pw})` : ''}
+                      </div>
+                      {item.url && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="break-all font-mono">{item.url}</span>
+                          <button
+                            type="button"
+                            onClick={() => void copyText(item.pw ? `${item.url} 提取码: ${item.pw}` : item.url)}
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-600 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-500/10"
+                          >
+                            <Copy className="h-3 w-3" />
+                            复制
+                          </button>
+                        </div>
+                      )}
+                      <div className="space-y-0.5 text-xs text-slate-600 dark:text-slate-400">
+                        <div>
+                          <span className="font-medium text-slate-700 dark:text-slate-200">进入原因：</span>
+                          {item.reason}
+                        </div>
+                        <div>
+                          <span className="font-medium text-slate-700 dark:text-slate-200">核验结论：</span>
+                          {item.ai_verdict || '—'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {item.state !== 'done' && (
+                        <button
+                          type="button"
+                          disabled={restoringId === item.id}
+                          onClick={() => void handleRestoreHistory(item)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                        >
+                          {restoringId === item.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          )}
+                          恢复至待确认
+                        </button>
+                      )}
+                      {isSafeHttpHref(item.url) && (
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          查看分享页
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )
+      ) : visibleItems.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">待确认队列已清空</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            入队前已自动执行网盘分享验活并拦截死链；可切换到「处理与 AI 核验记录」查看历史拦截与放行明细。
+          </p>
+        </div>
+      ) : (
+      /* Pending Items List */
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="divide-y divide-slate-200 dark:divide-slate-800">
           {visibleItems.map((item) => {
@@ -334,6 +602,9 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
             const isDead = item.link_status === 'dead';
             const isAlive = item.link_status === 'ok';
             const isCheckingThis = checkingId === item.id;
+            const isInspectingThis = inspectingId === item.id;
+            const isSplittingThis = splittingId === item.id;
+            const detectedWorks = Array.isArray(item.detected_works) ? item.detected_works : [];
 
             return (
               <div
@@ -413,7 +684,34 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
                       <span className="font-medium text-slate-700 dark:text-slate-200">核验说明：</span>
                       {item.ai_verdict}
                     </div>
+                    {item.share_title && item.share_title !== item.note && (
+                      <div>
+                        <span className="font-medium text-slate-700 dark:text-slate-200">分享原名：</span>
+                        {item.share_title}
+                      </div>
+                    )}
                   </div>
+
+                  {detectedWorks.length >= 2 && (
+                    <div className="rounded-lg border border-sky-200/80 bg-sky-50/70 px-3 py-2 text-xs dark:border-sky-500/30 dark:bg-sky-500/10">
+                      <div className="font-medium text-sky-900 dark:text-sky-200">
+                        包内检出 {detectedWorks.length} 部独立作品/剧场版：
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {detectedWorks.slice(0, 18).map((w, idx) => (
+                          <span
+                            key={`${w}-${idx}`}
+                            className="rounded border border-sky-200 bg-white/80 px-1.5 py-0.5 text-[11px] text-slate-700 dark:border-sky-500/30 dark:bg-slate-900/70 dark:text-slate-200"
+                          >
+                            {w}
+                          </span>
+                        ))}
+                        {detectedWorks.length > 18 && (
+                          <span className="text-[11px] text-slate-500">等共 {detectedWorks.length} 部</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {item.staging_files && item.staging_files.length > 0 ? (() => {
                     const stagedFiles = item.staging_files;
@@ -554,20 +852,52 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
                       </button>
                     )}
 
-                    {!item.from_staging && (
-                      <button
-                        type="button"
-                        disabled={Boolean(proc) || isCheckingThis}
-                        onClick={() => void handleCheckSingle(item.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                      >
-                        {isCheckingThis ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <ShieldCheck className="h-3.5 w-3.5" />
+                    {!item.from_staging && !isDead && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(proc) || isInspectingThis || isSplittingThis}
+                          onClick={() => void handleInspectShare(item.id, false)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          {isInspectingThis ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FolderSearch className="h-3.5 w-3.5" />
+                          )}
+                          {isInspectingThis ? '扫描中…' : '扫描包内目录'}
+                        </button>
+
+                        {detectedWorks.length >= 2 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(proc) || isInspectingThis || isSplittingThis}
+                            onClick={() => void handleInspectShare(item.id, true)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                          >
+                            {isSplittingThis ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Layers className="h-3.5 w-3.5" />
+                            )}
+                            {isSplittingThis ? '正在拆包识别 TMDB…' : `拆分为 ${detectedWorks.length} 条独立待确认`}
+                          </button>
                         )}
-                        {isCheckingThis ? '验活中…' : '单条验活'}
-                      </button>
+
+                        <button
+                          type="button"
+                          disabled={Boolean(proc) || isCheckingThis}
+                          onClick={() => void handleCheckSingle(item.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          {isCheckingThis ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                          )}
+                          {isCheckingThis ? '验活中…' : '单条验活'}
+                        </button>
+                      </>
                     )}
 
                     {isSafeHttpHref(item.url) && (
@@ -588,6 +918,7 @@ export function PendingView({ items, onRefresh, onToast }: PendingViewProps) {
           })}
         </div>
       </div>
+      )}
     </div>
   );
 }

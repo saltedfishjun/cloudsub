@@ -2495,6 +2495,156 @@ function hasStrictCrossFormatConflict(sampleText: string, sub: ShareOwnershipSub
   return false;
 }
 
+export interface ShareWorkBucket {
+  key: string;
+  rawFolderName: string;
+  cleanedTitle: string;
+  year: string;
+  mediaTypeGuess: MediaType;
+  inCompanionContainer: boolean;
+  entryIds: string[];
+  sampleFiles: string[];
+}
+
+/**
+ * Groups inspected videos from ANY 115/Aliyun share (without requiring a pre-bound subscription)
+ * into distinct show/movie work buckets, descending cleanly past structural season folders
+ * and generic theatrical/movie container folders (e.g. "海贼王 2000-2019 剧场版合集/剧场版/<14 movies>").
+ */
+export function extractShareWorkBuckets(params: {
+  entries: ShareVideoOwnershipInput[];
+  shareTitle?: string;
+  shareNote?: string;
+  customReplaceRules?: Array<[string, string]>;
+}): {
+  buckets: ShareWorkBucket[];
+  isMultiWorkBundle: boolean;
+} {
+  const { entries, shareTitle = '', shareNote = '', customReplaceRules = [] } = params;
+  if (entries.length === 0) {
+    return { buckets: [], isMultiWorkBundle: false };
+  }
+
+  const franchiseHintsBase = [shareTitle, shareNote]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+
+  const map = new Map<
+    string,
+    {
+      key: string;
+      rawFolderName: string;
+      cleanedTitle: string;
+      year: string;
+      inCompanionContainer: boolean;
+      entryIds: string[];
+      sampleFiles: string[];
+      episodeSignalCount: number;
+    }
+  >();
+
+  const EPISODE_NAME_RE = /(?:S\d{1,2}\s*E\d{1,4}|(?:^|[\s._\-\[\(【（])E(?:P)?\d{1,4}(?:$|[\s._\-\]\)】）])|第\s*\d{1,4}\s*[集话話])/i;
+
+  for (const ent of entries) {
+    if (BONUS_EXTRA_CLIP_RE.test(ent.fileName)) continue;
+
+    const nonStruct = ent.relFolders.filter((seg) => !isStructuralFolderName(seg));
+    const localHints = [...franchiseHintsBase, ...nonStruct.slice(0, -1)];
+    const isContainerSeg = (seg: string) => isGenericCompanionContainerFolder(seg, localHints);
+    const lastNonStruct = nonStruct[nonStruct.length - 1] || '';
+    const isFlatGenericContainer = Boolean(lastNonStruct && isContainerSeg(lastNonStruct));
+
+    let rawFolderName = '';
+    let inCompanionContainer = false;
+    let key = '__root__';
+    let explicitYear = '';
+
+    if (isFlatGenericContainer) {
+      inCompanionContainer = true;
+      const fileCleaned = cleanTitleForDiscovery(ent.fileName, customReplaceRules);
+      rawFolderName = fileCleaned || ent.fileName;
+      explicitYear = extractExplicitYearFromText(ent.fileName);
+      key = `__flat__::${normalizeText(rawFolderName) || ent.id}`;
+    } else {
+      const genericIdx = nonStruct.findIndex((seg) => isContainerSeg(seg));
+      if (genericIdx >= 0) inCompanionContainer = true;
+      const titleFolders = nonStruct.filter((seg) => !isContainerSeg(seg));
+      rawFolderName = titleFolders[titleFolders.length - 1] || '';
+      if (!rawFolderName) {
+        const cleanedFallback = cleanTitleForDiscovery(shareTitle || shareNote || ent.fileName, customReplaceRules);
+        rawFolderName = cleanedFallback || shareTitle || ent.fileName;
+        explicitYear = extractExplicitYearFromText(`${shareTitle} ${ent.fileName}`);
+        key = `__single__::${normalizeText(rawFolderName) || 'root'}`;
+      } else {
+        explicitYear = extractExplicitYearFromText(rawFolderName) || extractExplicitYearFromText(ent.fileName);
+        key = `folder::${normalizeText(rawFolderName) || rawFolderName}`;
+      }
+    }
+
+    const cleanedTitle = cleanTitleForDiscovery(rawFolderName, customReplaceRules) || rawFolderName;
+    if (isNoiseOrEpisodeRangeTitle(cleanedTitle) && shareTitle) {
+      const fallbackCleaned = cleanTitleForDiscovery(shareTitle, customReplaceRules);
+      if (fallbackCleaned) {
+        rawFolderName = shareTitle;
+        key = `folder::${normalizeText(fallbackCleaned)}`;
+      }
+    }
+
+    let rec = map.get(key);
+    if (!rec) {
+      rec = {
+        key,
+        rawFolderName,
+        cleanedTitle: cleanTitleForDiscovery(rawFolderName, customReplaceRules) || rawFolderName,
+        year: explicitYear,
+        inCompanionContainer,
+        entryIds: [],
+        sampleFiles: [],
+        episodeSignalCount: 0,
+      };
+      map.set(key, rec);
+    }
+    rec.entryIds.push(ent.id);
+    if (rec.sampleFiles.length < 5) rec.sampleFiles.push(ent.fileName);
+    if (!rec.year) {
+      const y = extractExplicitYearFromText(ent.fileName);
+      if (y) rec.year = y;
+    }
+    if (EPISODE_NAME_RE.test(ent.fileName)) {
+      rec.episodeSignalCount += 1;
+    }
+  }
+
+  const buckets: ShareWorkBucket[] = Array.from(map.values()).map((r) => {
+    const looksMovie =
+      r.inCompanionContainer ||
+      /剧场版|电影版|大电影|movie/i.test(`${r.rawFolderName} ${shareTitle}`) ||
+      (r.entryIds.length <= 2 && r.episodeSignalCount === 0);
+    const mediaTypeGuess: MediaType = looksMovie && r.episodeSignalCount === 0 ? 'movie' : 'tv';
+    return {
+      key: r.key,
+      rawFolderName: r.rawFolderName,
+      cleanedTitle: r.cleanedTitle,
+      year: r.year,
+      mediaTypeGuess,
+      inCompanionContainer: r.inCompanionContainer,
+      entryIds: r.entryIds,
+      sampleFiles: r.sampleFiles,
+    };
+  });
+
+  // Sort buckets by year then name so collections display chronologically
+  buckets.sort((a, b) => {
+    if (a.year && b.year && a.year !== b.year) return a.year.localeCompare(b.year);
+    return a.rawFolderName.localeCompare(b.rawFolderName, 'zh-Hans-CN', { numeric: true });
+  });
+
+  return {
+    buckets,
+    isMultiWorkBundle: buckets.length >= 2,
+  };
+}
+
 /**
  * Analyzes unpacked videos from a single PanSou share (115 or Aliyun) to:
  * 1) Keep videos belonging to the target subscription
@@ -3251,6 +3401,16 @@ export function buildCompanionTmdbQueries(params: {
       if (right.length >= 1) {
         prefix = left.replace(/[:：\-—·\s]+$/g, '').trim();
         subtitleOnly = right.replace(/^[:：\-—·\s]+/g, '').trim();
+      }
+    } else {
+      const dashIdx = cleanedTitle.search(/[-—–]/);
+      if (dashIdx > 0 && dashIdx < cleanedTitle.length - 1) {
+        const left = cleanedTitle.slice(0, dashIdx).replace(COMPANION_INSTALLMENT_RE, ' ').trim();
+        const right = cleanedTitle.slice(dashIdx + 1).trim();
+        if (countCjkChars(left) >= 2 && right.length >= 1) {
+          prefix = left.replace(/[:：\-—·\s]+$/g, '').trim();
+          subtitleOnly = right.replace(/^[:：\-—·\s]+/g, '').trim();
+        }
       }
     }
   }

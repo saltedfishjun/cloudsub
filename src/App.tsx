@@ -167,6 +167,7 @@ export default function App() {
 
   const [state, setState] = useState<AppStatePayload | null>(null);
   const [pendingItems, setPendingItems] = useState<PendingItem[]>([]);
+  const [pendingHistory, setPendingHistory] = useState<PendingItem[]>([]);
   const [suspectItems, setSuspectItems] = useState<SuspectItem[]>([]);
   const [ingestedItems, setIngestedItems] = useState<IngestedItem[]>([]);
   const [syncing, setSyncing] = useState(false);
@@ -212,12 +213,13 @@ export default function App() {
     try {
       const [st, pend, susp, ing] = await Promise.all([
         apiRequest<AppStatePayload>('/api/state?slim=1'),
-        apiRequest<{ items: PendingItem[] }>('/api/pending'),
+        apiRequest<{ items: PendingItem[]; history?: PendingItem[] }>('/api/pending'),
         apiRequest<{ items: SuspectItem[] }>('/api/suspect'),
         apiRequest<{ items: IngestedItem[] }>('/api/ingested'),
       ]);
       setState(st);
       setPendingItems(pend.items || []);
+      setPendingHistory(pend.history || []);
       setSuspectItems(susp.items || []);
       setIngestedItems(ing.items || []);
     } catch (err) {
@@ -859,7 +861,12 @@ export default function App() {
             )}
 
             {tab === 'pending' && (
-              <PendingView items={pendingItems} onRefresh={refreshAll} onToast={pushToast} />
+              <PendingView
+                items={pendingItems}
+                history={pendingHistory}
+                onRefresh={refreshAll}
+                onToast={pushToast}
+              />
             )}
 
             {tab === 'suspect' && (

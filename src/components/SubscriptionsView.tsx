@@ -1,7 +1,20 @@
 import { useMemo, useState } from 'react';
-import { Link2, Pause, Play, RefreshCw, Search, Send, SlidersHorizontal, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  FolderSearch,
+  Layers,
+  Link2,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  Send,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
-import type { Subscription } from '../types/cloudsub';
+import type { ManualShareInspectResult, RankingItem, Subscription } from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
 
 interface SubscriptionsViewProps {
@@ -65,14 +78,37 @@ export function SubscriptionsView({
   const [feedCloud, setFeedCloud] = useState<'115' | 'aliyun'>('115');
   const [feedNote, setFeedNote] = useState('');
   const [feeding, setFeeding] = useState(false);
+  const [inspectingFeed, setInspectingFeed] = useState(false);
+  const [feedInspect, setFeedInspect] = useState<ManualShareInspectResult | null>(null);
+  const [feedBundleMode, setFeedBundleMode] = useState<'split_pending' | 'archive_all'>('split_pending');
+  const [feedAutoSubscribe, setFeedAutoSubscribe] = useState(false);
+  const [manualTmdbPick, setManualTmdbPick] = useState<{
+    tmdb_id: number;
+    media_type: 'movie' | 'tv';
+    title: string;
+    year: string;
+    poster?: string;
+    genres?: string[];
+    region?: Subscription['region'];
+    overview?: string;
+  } | null>(null);
+  const [tmdbSearchKw, setTmdbSearchKw] = useState('');
+  const [tmdbSearchLoading, setTmdbSearchLoading] = useState(false);
+  const [tmdbSearchResults, setTmdbSearchResults] = useState<RankingItem[]>([]);
 
   const openFeedModal = (sub?: Subscription) => {
-    setFeedSubId(sub?.id || subs[0]?.id || 0);
+    setFeedSubId(sub?.id || 0);
     setFeedRaw('');
     setFeedUrl('');
     setFeedPw('');
     setFeedCloud('115');
     setFeedNote('');
+    setFeedInspect(null);
+    setFeedBundleMode('split_pending');
+    setFeedAutoSubscribe(false);
+    setManualTmdbPick(null);
+    setTmdbSearchKw('');
+    setTmdbSearchResults([]);
     setFeedOpen(true);
   };
 
@@ -82,6 +118,57 @@ export function SubscriptionsView({
     setFeedUrl(parsed.url);
     setFeedCloud(parsed.cloud);
     if (parsed.pw) setFeedPw(parsed.pw);
+    setFeedInspect(null);
+    setManualTmdbPick(null);
+  };
+
+  const handleInspectFeedLink = async () => {
+    const cleanUrl = feedUrl.trim();
+    if (!cleanUrl) {
+      onToast('请先粘贴有效的 115 或阿里云盘分享链接', 'error');
+      return;
+    }
+    setInspectingFeed(true);
+    setManualTmdbPick(null);
+    try {
+      const res = await apiRequest<ManualShareInspectResult>('/api/transfer/inspect', {
+        method: 'POST',
+        body: JSON.stringify({
+          cloud: feedCloud,
+          url: cleanUrl,
+          pw: feedPw.trim(),
+          note: feedNote.trim(),
+        }),
+      });
+      setFeedInspect(res);
+      if (res.primaryWork?.matchedSubId && feedSubId === 0) {
+        setFeedSubId(res.primaryWork.matchedSubId);
+      }
+      if (res.primaryWork && !res.primaryWork.tmdbId) {
+        setTmdbSearchKw(res.primaryWork.cleanedTitle || res.shareTitle || '');
+      }
+      onToast(res.msg);
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setInspectingFeed(false);
+    }
+  };
+
+  const handleManualTmdbSearch = async () => {
+    const q = tmdbSearchKw.trim();
+    if (!q) return;
+    setTmdbSearchLoading(true);
+    try {
+      const res = await apiRequest<{ items?: RankingItem[] }>(
+        `/api/search?kw=${encodeURIComponent(q)}&kind=multi`
+      );
+      setTmdbSearchResults((res.items || []).slice(0, 8));
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setTmdbSearchLoading(false);
+    }
   };
 
   const handleFeedSubmit = async (e: React.FormEvent) => {
@@ -92,30 +179,52 @@ export function SubscriptionsView({
       return;
     }
     const targetSub = subs.find((s) => s.id === feedSubId);
+    const pickedTmdb = manualTmdbPick || (feedInspect?.primaryWork?.tmdbId
+      ? {
+          tmdb_id: feedInspect.primaryWork.tmdbId,
+          media_type: feedInspect.primaryWork.mediaType,
+          title: feedInspect.primaryWork.tmdbTitle || feedInspect.primaryWork.cleanedTitle,
+          year: feedInspect.primaryWork.tmdbYear || feedInspect.primaryWork.year || '',
+          poster: feedInspect.primaryWork.tmdbPoster,
+          genres: feedInspect.primaryWork.tmdbGenres,
+          region: feedInspect.primaryWork.tmdbRegion,
+          overview: feedInspect.primaryWork.tmdbOverview,
+        }
+      : null);
+
     setFeeding(true);
     try {
       const res = await apiRequest<{ ok: boolean; msg: string }>('/api/transfer', {
         method: 'POST',
         body: JSON.stringify({
           sub_id: targetSub?.id || 0,
-          tmdb_id: targetSub?.tmdb_id,
-          media_type: targetSub?.media_type,
-          title: targetSub ? targetSub.official || targetSub.title : '手动喂链转存',
-          year: targetSub?.year,
-          genres: targetSub?.genres,
-          region: targetSub?.region,
+          tmdb_id: targetSub?.tmdb_id || pickedTmdb?.tmdb_id,
+          media_type: targetSub?.media_type || pickedTmdb?.media_type,
+          title: targetSub ? targetSub.official || targetSub.title : pickedTmdb?.title || '',
+          year: targetSub?.year || pickedTmdb?.year || '',
+          genres: targetSub?.genres || pickedTmdb?.genres,
+          region: targetSub?.region || pickedTmdb?.region,
+          poster: targetSub?.poster || pickedTmdb?.poster,
+          overview: targetSub?.overview || pickedTmdb?.overview,
           cloud: feedCloud,
           url: cleanUrl,
           pw: feedPw.trim(),
-          note: feedNote.trim() || (targetSub ? `${targetSub.official || targetSub.title} 手动喂链` : cleanUrl),
+          note: feedNote.trim() || (targetSub ? `${targetSub.official || targetSub.title} 手动喂链` : feedInspect?.shareTitle || ''),
+          auto_subscribe: !targetSub && feedAutoSubscribe,
+          bundle_mode: !targetSub && feedInspect?.isMultiWorkBundle ? feedBundleMode : '',
           score: 0.96,
         }),
       });
-      onToast(res.msg || '手动喂链转存并归档成功');
+      onToast(res.msg || '手动喂链全流程处理完成');
       setFeedOpen(false);
       await onRefresh();
     } catch (err) {
-      onToast((err as Error).message, 'error');
+      const msg = (err as Error).message;
+      onToast(msg, 'error');
+      // If server reports TMDB could not be auto-locked, auto-trigger inspect to show the TMDB picker
+      if (/手动选定|未能自动锁定|缺少真实片名/.test(msg) && !feedInspect) {
+        void handleInspectFeedLink();
+      }
     } finally {
       setFeeding(false);
     }
@@ -428,15 +537,15 @@ export function SubscriptionsView({
           <form
             onSubmit={handleFeedSubmit}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+            className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
           >
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  手动喂链转存与自动分类归档
+                  手动喂链转存（全流程 TMDB 识别与归档）
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  粘贴群组或网盘分享文案，自动识别 115 / 阿里云盘链接与提取码并走全链路归档与 STRM 生成。
+                  自动读取分享目录并匹配 TMDB（支持多片合集自动拆包），走规范改名、四分类归档、STRM 与 Emby 刷新全流程，绝不裸存。
                 </p>
               </div>
               <button
@@ -449,7 +558,7 @@ export function SubscriptionsView({
               </button>
             </div>
 
-            <div className="space-y-4 p-5">
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">关联目标订阅</span>
                 <select
@@ -457,7 +566,7 @@ export function SubscriptionsView({
                   onChange={(e) => setFeedSubId(Number(e.target.value))}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
-                  <option value={0}>不关联订阅（仅单次转存归档）</option>
+                  <option value={0}>不绑定已有订阅（自动扫描包内目录并走 TMDB 全流程识别）</option>
                   {subs.map((s) => (
                     <option key={s.id} value={s.id}>
                       #{s.id} {s.official || s.title} ({s.year || '—'}) · {s.media_type === 'movie' ? '电影' : '剧集'}
@@ -474,7 +583,7 @@ export function SubscriptionsView({
                   rows={3}
                   value={feedRaw}
                   onChange={(e) => handlePasteChange(e.target.value)}
-                  placeholder="例如：https://115cdn.com/s/swxxxx?password=abcd 或包含「提取码：abcd」的整段文案"
+                  placeholder="例如：https://www.aliyundrive.com/s/xxxx 或 https://115cdn.com/s/swxxxx?password=abcd"
                   className="w-full rounded-lg border border-slate-200 bg-white p-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </label>
@@ -514,8 +623,184 @@ export function SubscriptionsView({
               </div>
 
               {feedUrl && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-600 break-all dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                  识别链接：{feedUrl}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950">
+                  <span className="min-w-0 flex-1 font-mono text-[11px] text-slate-600 break-all dark:text-slate-400">
+                    识别链接：{feedUrl}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={inspectingFeed || feeding}
+                    onClick={() => void handleInspectFeedLink()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                  >
+                    {inspectingFeed ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderSearch className="h-3.5 w-3.5" />
+                    )}
+                    {inspectingFeed ? '正在扫描识别…' : '扫描包内作品与 TMDB'}
+                  </button>
+                </div>
+              )}
+
+              {/* Live Share Inspection & TMDB Recognition Preview */}
+              {feedInspect && feedSubId === 0 && (
+                <div className="space-y-3 rounded-lg border border-sky-200/80 bg-sky-50/50 p-3.5 dark:border-sky-500/30 dark:bg-sky-950/20">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-900 dark:text-sky-200">
+                      {feedInspect.isMultiWorkBundle ? (
+                        <Layers className="h-4 w-4 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>{feedInspect.msg}</span>
+                    </div>
+                  </div>
+
+                  {feedInspect.isMultiWorkBundle ? (
+                    <div className="space-y-2.5">
+                      <div className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-slate-200/80 bg-white/80 p-2 text-xs dark:border-slate-700/80 dark:bg-slate-900/70">
+                        {feedInspect.works.map((w, idx) => (
+                          <div key={`${w.rawFolderName}-${idx}`} className="flex items-center justify-between gap-2 py-0.5">
+                            <span className="min-w-0 truncate text-slate-800 dark:text-slate-200">
+                              {w.tmdbTitle ? (
+                                <>
+                                  <strong>{w.tmdbTitle}</strong>
+                                  {w.tmdbYear ? ` (${w.tmdbYear})` : ''}
+                                  <span className="ml-1.5 text-[11px] text-slate-400">← {w.rawFolderName}</span>
+                                </>
+                              ) : (
+                                <>
+                                  {w.rawFolderName}
+                                  <span className="ml-1.5 text-[11px] text-amber-600 dark:text-amber-400">未自动匹配 TMDB</span>
+                                </>
+                              )}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                              {w.mediaType === 'movie' ? '电影' : '剧集'} · {w.fileCount} 文件
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                          <input
+                            type="radio"
+                            name="bundle_mode"
+                            checked={feedBundleMode === 'split_pending'}
+                            onChange={() => setFeedBundleMode('split_pending')}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            <strong className="block text-slate-900 dark:text-slate-100">拆分入待确认（推荐）</strong>
+                            <span className="text-[11px] text-slate-500">每部作品独立入待确认并附文件清单，逐部决定是否入库</span>
+                          </span>
+                        </label>
+                        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                          <input
+                            type="radio"
+                            name="bundle_mode"
+                            checked={feedBundleMode === 'archive_all'}
+                            onChange={() => setFeedBundleMode('archive_all')}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            <strong className="block text-slate-900 dark:text-slate-100">全部按 TMDB 全流程入库</strong>
+                            <span className="text-[11px] text-slate-500">每部已识别作品分别走改名、分类、STRM 与 Emby 刷新</span>
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {(manualTmdbPick || feedInspect.primaryWork?.tmdbId) && (
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
+                          <span>
+                            已锁定 TMDB：
+                            <strong>
+                              {manualTmdbPick?.title || feedInspect.primaryWork?.tmdbTitle}
+                            </strong>
+                            {(manualTmdbPick?.year || feedInspect.primaryWork?.tmdbYear) &&
+                              ` (${manualTmdbPick?.year || feedInspect.primaryWork?.tmdbYear})`}
+                            {' · '}
+                            {(manualTmdbPick?.media_type || feedInspect.primaryWork?.mediaType) === 'movie'
+                              ? '电影'
+                              : '剧集'}
+                            {' · '}TMDB #{manualTmdbPick?.tmdb_id || feedInspect.primaryWork?.tmdbId}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Manual TMDB override search for single work */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <input
+                            value={tmdbSearchKw}
+                            onChange={(e) => setTmdbSearchKw(e.target.value)}
+                            placeholder="识别不对？输入片名搜索并手动指定 TMDB 条目…"
+                            className="flex-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                          />
+                          <button
+                            type="button"
+                            disabled={tmdbSearchLoading || !tmdbSearchKw.trim()}
+                            onClick={() => void handleManualTmdbSearch()}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                          >
+                            <Search className="h-3.5 w-3.5" />
+                            {tmdbSearchLoading ? '搜索中…' : '手动搜片'}
+                          </button>
+                        </div>
+                        {(tmdbSearchResults.length > 0 || (feedInspect.candidates && feedInspect.candidates.length > 0)) && (
+                          <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-slate-200 bg-white p-1.5 dark:border-slate-700 dark:bg-slate-900">
+                            {(tmdbSearchResults.length > 0 ? tmdbSearchResults : feedInspect.candidates || []).map((c) => {
+                              const selected = manualTmdbPick?.tmdb_id === c.tmdb_id && manualTmdbPick?.media_type === c.media_type;
+                              return (
+                                <button
+                                  key={`${c.media_type}-${c.tmdb_id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setManualTmdbPick({
+                                      tmdb_id: c.tmdb_id,
+                                      media_type: c.media_type,
+                                      title: c.title,
+                                      year: c.year || '',
+                                      poster: c.poster,
+                                      genres: c.genres,
+                                      region: c.region,
+                                      overview: c.overview,
+                                    })
+                                  }
+                                  className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs transition-colors ${
+                                    selected
+                                      ? 'bg-sky-100 text-sky-900 dark:bg-sky-500/20 dark:text-sky-200'
+                                      : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <span className="truncate font-medium">
+                                    {c.title} {c.year ? `(${c.year})` : ''}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                                    {c.media_type === 'movie' ? '电影' : '剧集'} · #{c.tmdb_id}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={feedAutoSubscribe}
+                      onChange={(e) => setFeedAutoSubscribe(e.target.checked)}
+                      className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                    />
+                    同时将识别到的作品加入追更订阅列表
+                  </label>
                 </div>
               )}
             </div>
@@ -531,7 +816,7 @@ export function SubscriptionsView({
               </button>
               <button
                 type="submit"
-                disabled={feeding || !feedUrl.trim()}
+                disabled={feeding || inspectingFeed || !feedUrl.trim()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
               >
                 {feeding ? (
@@ -539,7 +824,13 @@ export function SubscriptionsView({
                 ) : (
                   <Send className="h-3.5 w-3.5" />
                 )}
-                {feeding ? '转存归档中…' : '立即转存并归档'}
+                {feeding
+                  ? '全流程处理中…'
+                  : feedSubId === 0 && feedInspect?.isMultiWorkBundle
+                    ? feedBundleMode === 'split_pending'
+                      ? `拆分 ${feedInspect.works.length} 部入待确认`
+                      : `全部 ${feedInspect.works.length} 部走全流程入库`
+                    : '执行全流程转存归档'}
               </button>
             </div>
           </form>
