@@ -43,6 +43,7 @@ import type {
   MediaRegion,
   MediaType,
   PanSouItem,
+  TmdbEpisodeGroupSummary,
   PendingItem,
   PendingStagedFileRef,
   PosterDeliveryMode,
@@ -97,10 +98,13 @@ import {
   clean115ExpiredStagingReal,
   delete115Real,
   detectTmdbCrossFormatConflictReal,
+  extractTmdbEpisodeGroupId,
   fetchEmbyItemPlayableSourcesReal,
   fetchEmbyLibraryReal,
   fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
+  fetchTmdbEpisodeGroupDetail,
+  fetchTmdbEpisodeGroups,
   get115QueueStats,
   get115RateLimitState,
   getAliRateLimitState,
@@ -436,6 +440,8 @@ export class CloudSubStore {
   private cloudEnrichPauseRequested = false;
   private cloudEnrichLoopPromise: Promise<void> | null = null;
   private functionalAuditMgr: FunctionalAuditManager | null = null;
+  private runningJobs = new Map<string, number>();
+  private nextSchedulerTickAt = 0;
 
   constructor() {
     const t = nowSec();
@@ -1860,7 +1866,7 @@ export class CloudSubStore {
         archiveLedger: this.archiveLedger,
         instantTasks: this.instantTasks,
         logs: this.logs,
-        jobs: this.jobs,
+        jobs: this.jobs.map(({ running: _running, running_since: _runningSince, ...persisted }) => persisted),
       });
       this.persistFlushCount += 1;
     } catch (err) {
@@ -1872,6 +1878,26 @@ export class CloudSubStore {
   /** Diagnostics counter for tests / telemetry */
   getPersistStats(): { dirty: boolean; flushCount: number } {
     return { dirty: this.persistDirty, flushCount: this.persistFlushCount };
+  }
+
+  isJobRunning(key: string): boolean {
+    return this.runningJobs.has(key);
+  }
+
+  getJobRunningSince(key: string): number {
+    return this.runningJobs.get(key) || 0;
+  }
+
+  setJobRunning(key: string, startedAtSec: number | null): void {
+    if (startedAtSec && startedAtSec > 0) {
+      this.runningJobs.set(key, startedAtSec);
+    } else {
+      this.runningJobs.delete(key);
+    }
+  }
+
+  setNextSchedulerTickAt(epochSec: number): void {
+    this.nextSchedulerTickAt = Math.max(0, Math.floor(epochSec || 0));
   }
 
   /**
@@ -1897,6 +1923,7 @@ export class CloudSubStore {
       if (corr.alias && !sub.alias) sub.alias = corr.alias;
       if (corr.genres && corr.genres.length > 0) sub.genres = corr.genres;
       if (
+        !sub.tmdb_episode_group_id &&
         corr.seasonMap &&
         corr.seasonMap.length > 0 &&
         (!sub.season_map || sub.season_map.length === 0 || corr.seasonMap.length > sub.season_map.length)
@@ -1961,39 +1988,51 @@ export class CloudSubStore {
     const libRootCid = String(this.cfg.library_root_cid || '').trim();
     const now = nowSec();
     const schedOn = Boolean(this.cfg.jobs_enable);
+    const nextTickFallback =
+      this.nextSchedulerTickAt > now ? this.nextSchedulerTickAt : now + 30;
 
-    const nextInterval = (lastRun: number, intervalSec: number, enabled: boolean): number | undefined => {
-      if (!schedOn || !enabled) return undefined;
-      if (!lastRun || lastRun <= 0) return now + 60;
+    const nextInterval = (
+      lastRun: number,
+      intervalSec: number,
+      enabled: boolean,
+      isRunning: boolean
+    ): number | undefined => {
+      if (!schedOn || !enabled || isRunning) return undefined;
+      if (!lastRun || lastRun <= 0) return nextTickFallback;
       const target = lastRun + intervalSec;
-      return target > now ? target : now + 60;
+      return target > now ? target : nextTickFallback;
     };
 
     for (const job of this.jobs) {
+      const runningSince = this.runningJobs.get(job.key) || 0;
+      const isRunning = runningSince > 0;
+      job.running = isRunning;
+      job.running_since = isRunning ? runningSince : undefined;
+
       switch (job.key) {
         case 'watchdog': {
           job.interval_label = `每 ${pollMin} 分钟`;
           job.enabled = Boolean(this.cfg.pansou_url.trim());
-          job.next_run_at = nextInterval(job.last_run_at, pollMin * 60, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, pollMin * 60, job.enabled, isRunning);
           break;
         }
         case 'emby_sync': {
           job.interval_label = `每 ${embyMin} 分钟`;
           job.enabled =
             !isPureStandalone && Boolean(this.cfg.emby_url.trim() && this.secrets.emby_api_key.trim());
-          job.next_run_at = nextInterval(job.last_run_at, embyMin * 60, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, embyMin * 60, job.enabled, isRunning);
           break;
         }
         case 'skipwatch': {
           job.interval_label = `每 ${skipMin} 分钟`;
           job.enabled = true;
-          job.next_run_at = nextInterval(job.last_run_at, skipMin * 60, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, skipMin * 60, job.enabled, isRunning);
           break;
         }
         case 'clean_empty': {
           job.interval_label = `每 ${cleanMin} 分钟`;
           job.enabled = Boolean(this.secrets.cookie115.trim() || this.secrets.ali_refresh_token.trim());
-          job.next_run_at = nextInterval(job.last_run_at, cleanMin * 60, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, cleanMin * 60, job.enabled, isRunning);
           break;
         }
         case 'staging_auto': {
@@ -2001,7 +2040,7 @@ export class CloudSubStore {
           job.enabled = Boolean(
             this.secrets.cookie115.trim() && stagingCid && stagingCid !== '0' && stagingCid !== libRootCid
           );
-          job.next_run_at = nextInterval(job.last_run_at, 600, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, 600, job.enabled, isRunning);
           break;
         }
         case 'strm_sync': {
@@ -2009,34 +2048,35 @@ export class CloudSubStore {
           job.interval_label = `每 ${strmHours} 小时`;
           job.enabled =
             !isPureStandalone && Boolean(this.cfg.strm_enable && this.secrets.cookie115.trim());
-          job.next_run_at = nextInterval(job.last_run_at, strmHours * 3600, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, strmHours * 3600, job.enabled, isRunning);
           break;
         }
         case 'cloud_scan': {
           job.interval_label = `每 ${cloudScanHours} 小时`;
           job.enabled = isPureStandalone && Boolean(this.secrets.cookie115.trim());
-          job.next_run_at = nextInterval(job.last_run_at, cloudScanHours * 3600, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, cloudScanHours * 3600, job.enabled, isRunning);
           break;
         }
         case 'instant_cleanup': {
           job.interval_label = '每 15 分钟';
           job.enabled = Boolean(this.cfg.instant_enable);
-          job.next_run_at = nextInterval(job.last_run_at, 900, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, 900, job.enabled, isRunning);
           break;
         }
         case 'daily': {
           job.interval_label = `每日 ${dailyAt}`;
           job.enabled = true;
-          job.next_run_at = schedOn
-            ? this.computeNextDailyShanghaiEpoch(dailyAt, this.cfg.daily_report_last_date)
-            : undefined;
+          job.next_run_at =
+            schedOn && !isRunning
+              ? this.computeNextDailyShanghaiEpoch(dailyAt, this.cfg.daily_report_last_date)
+              : undefined;
           break;
         }
         case 'checkin_115': {
           job.interval_label = `每日 ${checkinAt}`;
           job.enabled = Boolean(this.cfg.checkin_115_enable && this.secrets.cookie115.trim());
           job.next_run_at =
-            schedOn && job.enabled
+            schedOn && job.enabled && !isRunning
               ? this.computeNextDailyShanghaiEpoch(checkinAt, this.cfg.checkin_115_last_date)
               : undefined;
           break;
@@ -2044,7 +2084,7 @@ export class CloudSubStore {
         case 'ai': {
           job.interval_label = `每 ${aiMin} 分钟`;
           job.enabled = Boolean(this.cfg.llm_base.trim());
-          job.next_run_at = nextInterval(job.last_run_at, aiMin * 60, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, aiMin * 60, job.enabled, isRunning);
           break;
         }
         case 'cover_auto': {
@@ -2055,7 +2095,7 @@ export class CloudSubStore {
               this.cfg.emby_url.trim() &&
               this.secrets.emby_api_key.trim()
           );
-          job.next_run_at = nextInterval(job.last_run_at, coverHours * 3600, job.enabled);
+          job.next_run_at = nextInterval(job.last_run_at, coverHours * 3600, job.enabled, isRunning);
           break;
         }
         default:
@@ -3462,7 +3502,8 @@ export class CloudSubStore {
         }
         const nextStatus = (detail.item.tmdb_status || '').trim();
         const isNowEnded = /^(?:ended|canceled|cancelled)$/i.test(nextStatus);
-        if (detail.item.episodes && detail.item.episodes > 0) {
+        const hasBoundEpisodeGroup = Boolean((sub.tmdb_episode_group_id || '').trim());
+        if (!hasBoundEpisodeGroup && detail.item.episodes && detail.item.episodes > 0) {
           if (
             detail.item.episodes > sub.total_eps ||
             (isNowEnded && sub.total_eps > detail.item.episodes && sub.have_eps >= detail.item.episodes)
@@ -3471,8 +3512,21 @@ export class CloudSubStore {
             sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
           }
         }
-        if (detail.item.season_map && detail.item.season_map.length > 0) {
+        if (!hasBoundEpisodeGroup && detail.item.season_map && detail.item.season_map.length > 0) {
           sub.season_map = detail.item.season_map;
+        }
+        if (hasBoundEpisodeGroup && sub.media_type === 'tv') {
+          const eg = await fetchTmdbEpisodeGroupDetail({
+            base: this.cfg.tmdb_base,
+            apiKey: this.secrets.tmdb_api_key,
+            groupId: sub.tmdb_episode_group_id!,
+          });
+          if (eg.ok && eg.seasonMap && eg.seasonMap.length > 0 && eg.totalEps && eg.totalEps > 0) {
+            sub.season_map = eg.seasonMap;
+            sub.total_eps = eg.totalEps;
+            sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+            if (eg.groupName) sub.tmdb_episode_group_name = eg.groupName;
+          }
         }
         if (nextStatus) {
           sub.tmdb_status = nextStatus;
@@ -3528,6 +3582,144 @@ export class CloudSubStore {
   markSubscriptionAliasManuallyEdited(subId: number): void {
     this.manualAliasEditedSubIds.add(subId);
     this.tmdbAliasRefreshAt.set(subId, Date.now());
+  }
+
+  /**
+   * Lists available TMDB Episode Groups for a given TV TMDB ID so users can pick alternate season groupings
+   * (e.g.《灵笼》TMDB 91097 -> S01:16 + S02:12 = 28 eps instead of default 24 eps).
+   */
+  async listTmdbEpisodeGroupsReal(tmdbId: number): Promise<{
+    ok: boolean;
+    groups: TmdbEpisodeGroupSummary[];
+    error?: string;
+  }> {
+    if (!this.secrets.tmdb_api_key.trim()) {
+      return { ok: false, groups: [], error: '未配置 TMDB API Key，无法拉取剧集组' };
+    }
+    if (!tmdbId || tmdbId <= 0 || isSyntheticExternalId(tmdbId)) {
+      return { ok: false, groups: [], error: '当前条目尚未关联标准 TMDB 剧集编号' };
+    }
+    return fetchTmdbEpisodeGroups({
+      base: this.cfg.tmdb_base,
+      apiKey: this.secrets.tmdb_api_key,
+      tmdbId,
+    });
+  }
+
+  /**
+   * Binds (or clears when empty) a TMDB Episode Group URL/ID on a TV subscription, immediately updating
+   * `season_map`, `total_eps`, `missing_eps`, and matching library `total_eps`.
+   */
+  async bindSubscriptionEpisodeGroupReal(
+    subId: number,
+    rawGroupIdOrUrl: string
+  ): Promise<{ ok: boolean; msg: string; sub?: Subscription }> {
+    const sub = this.subs.find((s) => s.id === subId);
+    if (!sub) return { ok: false, msg: '订阅不存在' };
+    if (sub.media_type !== 'tv') {
+      return { ok: false, msg: '仅剧集/动漫订阅支持绑定 TMDB 剧集组分季' };
+    }
+    const trimmed = String(rawGroupIdOrUrl || '').trim();
+    const showLabel = sub.official || sub.title;
+
+    // Clear binding and restore default TMDB seasons
+    if (!trimmed) {
+      sub.tmdb_episode_group_id = undefined;
+      sub.tmdb_episode_group_name = undefined;
+      let restoredDetail = '';
+      if (this.secrets.tmdb_api_key.trim() && sub.tmdb_id > 0 && !isSyntheticExternalId(sub.tmdb_id)) {
+        const detail = await fetchTmdbDetail({
+          base: this.cfg.tmdb_base,
+          apiKey: this.secrets.tmdb_api_key,
+          mediaType: 'tv',
+          tmdbId: sub.tmdb_id,
+        });
+        if (detail.ok && detail.item) {
+          if (detail.item.season_map && detail.item.season_map.length > 0) {
+            sub.season_map = detail.item.season_map;
+          }
+          if (detail.item.episodes && detail.item.episodes > 0) {
+            sub.total_eps = detail.item.episodes;
+          }
+          if (detail.item.tmdb_status) {
+            sub.tmdb_status = detail.item.tmdb_status;
+          }
+          restoredDetail = `（已恢复 TMDB 默认全集 ${sub.total_eps} 集）`;
+        }
+      }
+      sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+      if (sub.status === 'done' && sub.missing_eps > 0) {
+        sub.status = 'active';
+        sub.state = 'tracking';
+      }
+      if (sub.status !== 'paused') {
+        sub.state_detail =
+          sub.missing_eps > 0
+            ? `追更中 · 缺 ${sub.missing_eps} 集`
+            : this.isOngoingSeries(sub)
+              ? `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+      }
+      const libMatch = this.library.find((l) => l.tmdb_id === sub.tmdb_id && l.media_type === 'tv');
+      if (libMatch && sub.total_eps > 0) {
+        libMatch.total_eps = sub.total_eps;
+      }
+      this.persist();
+      const msg = `已清除《${showLabel}》的 TMDB 剧集组绑定${restoredDetail}`;
+      this.addLog('INFO', '剧集组', msg);
+      return { ok: true, msg, sub };
+    }
+
+    const groupId = extractTmdbEpisodeGroupId(trimmed);
+    if (!groupId) {
+      return {
+        ok: false,
+        msg: '无法识别 TMDB 剧集组 ID：请粘贴完整 TMDB episode_group 链接或 24 位剧集组 ID',
+      };
+    }
+    if (!this.secrets.tmdb_api_key.trim()) {
+      return { ok: false, msg: '未配置 TMDB API Key，无法拉取该剧集组的分季详情' };
+    }
+
+    const eg = await fetchTmdbEpisodeGroupDetail({
+      base: this.cfg.tmdb_base,
+      apiKey: this.secrets.tmdb_api_key,
+      groupId,
+    });
+    if (!eg.ok || !eg.seasonMap || eg.seasonMap.length === 0 || !eg.totalEps) {
+      return { ok: false, msg: eg.error || `拉取 TMDB 剧集组 ${groupId} 失败` };
+    }
+
+    sub.tmdb_episode_group_id = eg.groupId || groupId;
+    sub.tmdb_episode_group_name = eg.groupName || groupId;
+    sub.season_map = eg.seasonMap;
+    sub.total_eps = eg.totalEps;
+    sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
+    if (sub.status === 'done' && sub.missing_eps > 0) {
+      sub.status = 'active';
+      sub.state = 'tracking';
+    }
+    if (sub.status !== 'paused') {
+      sub.state_detail =
+        sub.missing_eps > 0
+          ? `追更中 · 缺 ${sub.missing_eps} 集`
+          : this.isOngoingSeries(sub)
+            ? `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`
+            : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+    }
+    const libMatch = this.library.find((l) => l.tmdb_id === sub.tmdb_id && l.media_type === 'tv');
+    if (libMatch && sub.total_eps > 0) {
+      libMatch.total_eps = sub.total_eps;
+    }
+    this.persist();
+
+    const seasonBrief = eg.seasonMap
+      .filter((s) => s.season_number > 0)
+      .map((s) => `S${String(s.season_number).padStart(2, '0')}:${s.episode_count}集`)
+      .join(' / ');
+    const msg = `已为《${showLabel}》绑定 TMDB 剧集组「${sub.tmdb_episode_group_name}」（${seasonBrief || '默认'}，共 ${sub.total_eps} 集）`;
+    this.addLog('INFO', '剧集组', msg);
+    return { ok: true, msg, sub };
   }
 
   /**
@@ -9536,6 +9728,14 @@ export class CloudSubStore {
           special_eps: Math.max(0, Number(s.special_eps || 0)),
           extra_list: Array.isArray(s.extra_list) ? s.extra_list.map(String).slice(0, 20) : [],
           season_map: sanitizeSeasonMap(s.season_map),
+          tmdb_episode_group_id:
+            typeof s.tmdb_episode_group_id === 'string' && s.tmdb_episode_group_id.trim()
+              ? extractTmdbEpisodeGroupId(s.tmdb_episode_group_id) || undefined
+              : undefined,
+          tmdb_episode_group_name:
+            typeof s.tmdb_episode_group_name === 'string' && s.tmdb_episode_group_name.trim()
+              ? s.tmdb_episode_group_name.trim().slice(0, 120)
+              : undefined,
           tmdb_status: typeof s.tmdb_status === 'string' ? s.tmdb_status.slice(0, 40) : undefined,
           skip_rounds: Math.max(0, Number(s.skip_rounds || 0)),
           miss_rounds: Math.max(0, Number(s.miss_rounds || 0)),

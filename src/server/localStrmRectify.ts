@@ -26,12 +26,15 @@ import {
   type ShareOwnershipSubRef,
 } from './matcher.ts';
 import {
+  collectShowExistingSeasonEps,
   createRectifyShowResolver,
+  evaluateTvFileEpisodeBounds,
   evaluateTvFileSeasonMisalignment,
   formatSeasonMisalignmentReason,
   parseSeasonFolderNumber,
   sortRectifyExecItemsByPhase,
   type LibraryRectifySubCorrection,
+  type TvEpisodeBoundsEval,
 } from './rectifyCore.ts';
 import {
   buildStrmPlayUrl,
@@ -578,6 +581,16 @@ export async function scanLocalStrmAuditReal(params: {
       subCategory: cls.subCategory,
     };
 
+    const showExistingSeasonEps =
+      meta.mediaType === 'tv'
+        ? collectShowExistingSeasonEps(
+            batches.flatMap((b) => {
+              const sn = b.isSeasonSubdir ? parseSeasonFolderNumber(b.folderName) : null;
+              return b.strms.map((fileName) => ({ fileName, folderSeasonNum: sn }));
+            })
+          )
+        : undefined;
+
     for (const batch of batches) {
       const flaggedNames = new Set<string>();
       for (const strmName of batch.strms) {
@@ -756,6 +769,164 @@ export async function scanLocalStrmAuditReal(params: {
         }
       }
 
+      // Check B.2: Exact "(1)" / "（1）" / "副本" duplicate STRMs BEFORE bounds/season checks
+      // so duplicate copies are deleted instead of moved/renamed alongside their original
+      const unflaggedForDup = batch.strms.filter((n) => !flaggedNames.has(n));
+      if (unflaggedForDup.length >= 2) {
+        const stemGroups = new Map<string, string[]>();
+        for (const fn of unflaggedForDup) {
+          const dup = stripFileDuplicateSuffix(fn);
+          if (!dup.canonicalStem) continue;
+          const arr = stemGroups.get(dup.canonicalStem) || [];
+          arr.push(fn);
+          stemGroups.set(dup.canonicalStem, arr);
+        }
+        for (const files of stemGroups.values()) {
+          if (files.length < 2) continue;
+          const ranked = files
+            .map((fn) => ({ fn, dup: stripFileDuplicateSuffix(fn) }))
+            .sort((a, b) => {
+              if (a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
+              if (a.dup.dupIndex !== b.dup.dupIndex) return a.dup.dupIndex - b.dup.dupIndex;
+              return a.fn.length - b.fn.length || a.fn.localeCompare(b.fn);
+            });
+          const keeper = ranked[0];
+          for (const loser of ranked.slice(1)) {
+            if (!loser.dup.isDup && !keeper.dup.isDup) continue;
+            flaggedNames.add(loser.fn);
+            const relFile = `${batch.folderRel}/${loser.fn}`;
+            const epKey =
+              meta.mediaType === 'movie'
+                ? '电影'
+                : extractEpisodeKeyFromMediaName(keeper.fn, batch.folderName)?.key || keeper.dup.canonicalStem;
+            addIssue(
+              {
+                kind: 'duplicate_episode',
+                severity: 'high',
+                title: `${meta.title} ${epKey} 重复副本`,
+                currentPath: `/${relFile}`,
+                targetPath: `保留：${keeper.fn}`,
+                actionLabel: '清理重复 (n) STRM',
+                reason: `同一目录下存在同名 (n)/（n）重复 STRM，保留原文件「${keeper.fn}」（建议同时运行 115 库矫正清理云端副本）`,
+                selectedByDefault: true,
+                fileCount: 1,
+              },
+              { op: 'local_delete_files', relFiles: [relFile] }
+            );
+          }
+        }
+      }
+
+      // Check B.4: TV episode-bounds / foreign out-of-range / preview-in-season detection BEFORE season_misaligned
+      if (meta.mediaType === 'tv') {
+        const currentSeasonNum = batch.isSeasonSubdir ? parseSeasonFolderNumber(batch.folderName) : null;
+        const foreignEntries: Array<{ strmName: string; relFile: string; ev: TvEpisodeBoundsEval }> = [];
+        const overflowEntries: Array<{ strmName: string; relFile: string; ev: TvEpisodeBoundsEval }> = [];
+        const previewEntries: Array<{ strmName: string; relFile: string; ev: TvEpisodeBoundsEval }> = [];
+
+        for (const strmName of batch.strms) {
+          if (flaggedNames.has(strmName)) continue;
+          const bEv = evaluateTvFileEpisodeBounds({
+            meta,
+            fileName: strmName,
+            isSeasonSubdir: batch.isSeasonSubdir,
+            currentSeasonNum,
+            existingSeasonEps: showExistingSeasonEps,
+          });
+          if (!bEv) continue;
+
+          flaggedNames.add(strmName);
+          const relFile = `${batch.folderRel}/${strmName}`;
+          if (bEv.anomaly === 'foreign_episode') {
+            foreignEntries.push({ strmName, relFile, ev: bEv });
+          } else if (bEv.anomaly === 'preview_in_season') {
+            previewEntries.push({ strmName, relFile, ev: bEv });
+          } else {
+            overflowEntries.push({ strmName, relFile, ev: bEv });
+          }
+        }
+
+        const emitLocalBoundsGroup = (
+          entries: Array<{ strmName: string; relFile: string; ev: TvEpisodeBoundsEval }>,
+          isForeign: boolean
+        ) => {
+          if (entries.length === 0) return;
+          if (entries.length <= 3) {
+            for (const entry of entries) {
+              addIssue(
+                {
+                  kind: 'mixed_wrong_video',
+                  severity: entry.ev.severity,
+                  title: entry.strmName,
+                  currentPath: `/${entry.relFile}`,
+                  targetPath: '删除本地超集异常 STRM',
+                  actionLabel: isForeign ? '清理超集错剧 STRM' : '清理超集异常 STRM',
+                  reason: entry.ev.reason,
+                  selectedByDefault: entry.ev.selectedByDefault,
+                  fileCount: 1,
+                  canManualPick: true,
+                },
+                { op: 'local_delete_files', relFiles: [entry.relFile] }
+              );
+            }
+          } else {
+            const eps = entries.map((e) => e.ev.parsedEpisode).filter((n) => n > 0);
+            const minEp = eps.length > 0 ? Math.min(...eps) : 0;
+            const maxEp = eps.length > 0 ? Math.max(...eps) : 0;
+            const epSpan = minEp > 0 ? `E${minEp}${maxEp > minEp ? `~E${maxEp}` : ''}` : `${entries.length} 个文件`;
+            const samples = entries
+              .slice(0, 3)
+              .map((e) => e.strmName)
+              .join('、');
+            const firstEv = entries[0].ev;
+            addIssue(
+              {
+                kind: 'mixed_wrong_video',
+                severity: firstEv.severity,
+                title: isForeign
+                  ? `${meta.title} · 超集疑似错剧 STRM（${entries.length} 个，${epSpan}）`
+                  : `${meta.title} · 超集数异常 STRM（${entries.length} 个，${epSpan}）`,
+                currentPath: `/${batch.folderRel}（含 ${samples} 等 ${entries.length} 个）`,
+                targetPath: `批量删除 ${entries.length} 个本地超集 STRM`,
+                actionLabel: isForeign ? '批量清理超集错剧 STRM' : '批量清理超集异常 STRM',
+                reason: `${firstEv.reason}（同目录共检出 ${entries.length} 个同类越界文件：${epSpan}）`,
+                selectedByDefault: firstEv.selectedByDefault,
+                fileCount: entries.length,
+                canManualPick: false,
+              },
+              { op: 'local_delete_files', relFiles: entries.map((e) => e.relFile) }
+            );
+          }
+        };
+
+        emitLocalBoundsGroup(foreignEntries, true);
+        emitLocalBoundsGroup(overflowEntries, false);
+
+        for (const entry of previewEntries) {
+          const dstStrmAbs = resolveSafeStrmPath(
+            rootResolved,
+            [cls.categoryFolder, cls.subCategory, canonicalShowDir, 'Season 00'],
+            entry.strmName.replace(/\.strm$/i, '.mkv')
+          );
+          const dstRelFile = path.relative(rootResolved, dstStrmAbs).split(path.sep).join('/');
+          addIssue(
+            {
+              kind: 'season_misaligned',
+              severity: 'medium',
+              title: `${meta.title} · 非正片前瞻/预告 → Season 00`,
+              currentPath: `/${entry.relFile}`,
+              targetPath: `/${dstRelFile}`,
+              actionLabel: '移入 Season 00',
+              reason: entry.ev.reason,
+              selectedByDefault: false,
+              fileCount: 1,
+              canManualPick: false,
+            },
+            { op: 'local_move_file', srcRelFile: entry.relFile, dstRelFile }
+          );
+        }
+      }
+
       // Check B.6: TV season misalignment & TMDB absolute-episode-to-season mapping (via shared rectifyCore)
       if (meta.mediaType === 'tv') {
         const currentSeasonNum = batch.isSeasonSubdir ? parseSeasonFolderNumber(batch.folderName) : null;
@@ -881,11 +1052,12 @@ export async function scanLocalStrmAuditReal(params: {
           for (const loser of ranked.slice(1)) {
             const relFile = `${batch.folderRel}/${loser.fn}`;
             const exactStemKeeper = kept.find((k) => k.dup.canonicalStem === loser.dup.canonicalStem);
-            const isExactDup = Boolean(exactStemKeeper) || (loser.dup.isDup && loser.score === winner.score);
+            const isExactDup = Boolean(exactStemKeeper) || (loser.dup.isDup && loser.score <= winner.score);
             if (!isExactDup && loser.score >= winner.score) {
               kept.push(loser);
               continue;
             }
+            flaggedNames.add(loser.fn);
             const displayEp = epKey === '__MOVIE__' ? '电影' : epKey;
             const keepTarget = exactStemKeeper ? exactStemKeeper.fn : winner.fn;
             addIssue(
@@ -899,7 +1071,7 @@ export async function scanLocalStrmAuditReal(params: {
                 targetPath: `保留：${keepTarget}`,
                 actionLabel: isExactDup ? '清理重复 (n) STRM' : '清理本地同集低版 STRM',
                 reason: isExactDup
-                  ? `同一目录下存在同名 (n) 重复 STRM，保留无后缀原文件「${keepTarget}」（建议同时运行 115 库矫正清理云端副本）`
+                  ? `同一目录下存在同名 (n)/（n）重复 STRM，保留原文件「${keepTarget}」（建议同时运行 115 库矫正清理云端副本）`
                   : `同一目录下存在多个 ${displayEp} 的 .strm 文件，保留画质/规格更优版本「${keepTarget}」`,
                 selectedByDefault: isExactDup ? true : Boolean(params.upgradeDeleteOld),
                 fileCount: 1,
@@ -908,6 +1080,35 @@ export async function scanLocalStrmAuditReal(params: {
             );
           }
         }
+      }
+
+      // Check C.5: Orphan solo "(1)" / "（1）" STRM cleanup (when no clean original exists in the same folder)
+      const activeLocalNamesLower = new Set(
+        batch.strms.filter((n) => !flaggedNames.has(n)).map((n) => n.toLowerCase())
+      );
+      for (const strmName of batch.strms) {
+        if (flaggedNames.has(strmName)) continue;
+        const dupInfo = stripFileDuplicateSuffix(strmName);
+        if (!dupInfo.isDup || !dupInfo.cleanFileName || dupInfo.cleanFileName === strmName) continue;
+        if (activeLocalNamesLower.has(dupInfo.cleanFileName.toLowerCase())) continue;
+        activeLocalNamesLower.add(dupInfo.cleanFileName.toLowerCase());
+        flaggedNames.add(strmName);
+        const srcRelFile = `${batch.folderRel}/${strmName}`;
+        const dstRelFile = `${batch.folderRel}/${dupInfo.cleanFileName}`;
+        addIssue(
+          {
+            kind: 'duplicate_episode',
+            severity: 'low',
+            title: `${meta.title} · 去除多余 (${dupInfo.dupIndex}) 后缀`,
+            currentPath: `/${srcRelFile}`,
+            targetPath: `/${dstRelFile}`,
+            actionLabel: '规范去除 (n) 后缀',
+            reason: `该 STRM 是目录内唯一版本但残留重名后缀「(${dupInfo.dupIndex})」，原地改名为规范文件名`,
+            selectedByDefault: true,
+            fileCount: 1,
+          },
+          { op: 'local_move_file', srcRelFile, dstRelFile }
+        );
       }
     }
   };

@@ -18,6 +18,7 @@ import type {
   PanSouItem,
   RankingItem,
   Subscription,
+  TmdbEpisodeGroupSummary,
   WebPlaybackContextPayload,
 } from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
@@ -64,6 +65,9 @@ export function MediaDetailModal({
   const [yearStrict, setYearStrict] = useState(false);
   const [categoryOverride, setCategoryOverride] = useState<MediaCategory | ''>('');
   const [region, setRegion] = useState<MediaRegion>('华语');
+  const [episodeGroupInput, setEpisodeGroupInput] = useState('');
+  const [availableEpGroups, setAvailableEpGroups] = useState<TmdbEpisodeGroupSummary[]>([]);
+  const [loadingEpGroups, setLoadingEpGroups] = useState(false);
 
   useEffect(() => {
     if (!media) return;
@@ -130,6 +134,8 @@ export function MediaDetailModal({
       setYearStrict(Boolean(subscription.year_strict));
       setCategoryOverride(subscription.category_override || '');
       setRegion(subscription.region || '华语');
+      setEpisodeGroupInput(subscription.tmdb_episode_group_id || '');
+      setAvailableEpGroups([]);
     }
   }, [subscription]);
 
@@ -228,25 +234,48 @@ export function MediaDetailModal({
     }
   };
 
+  const handleFetchEpisodeGroups = async () => {
+    if (!media || media.media_type !== 'tv') return;
+    setLoadingEpGroups(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; groups: TmdbEpisodeGroupSummary[]; msg?: string }>(
+        `/api/tmdb/episode_groups?tmdb_id=${media.tmdb_id}`
+      );
+      const groups = Array.isArray(res.groups) ? res.groups : [];
+      setAvailableEpGroups(groups);
+      if (groups.length === 0) {
+        onToast('TMDB 未返回该剧的剧集组，也可直接粘贴 TMDB 剧集组链接');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setLoadingEpGroups(false);
+    }
+  };
+
   const handleSaveRules = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!subscription) return;
     setBusyAction('rules');
     try {
-      await apiRequest('/api/subscriptions/update', {
+      const payload: Record<string, unknown> = {
+        id: subscription.id,
+        alias,
+        include_words: includeWords,
+        exclude_words: excludeWords,
+        year,
+        year_strict: yearStrict,
+        category_override: categoryOverride,
+        region,
+      };
+      if (media.media_type === 'tv' && !isSyntheticId) {
+        payload.tmdb_episode_group_id = episodeGroupInput.trim();
+      }
+      const res = await apiRequest<{ ok: boolean; msg?: string }>('/api/subscriptions/update', {
         method: 'POST',
-        body: JSON.stringify({
-          id: subscription.id,
-          alias,
-          include_words: includeWords,
-          exclude_words: excludeWords,
-          year,
-          year_strict: yearStrict,
-          category_override: categoryOverride,
-          region,
-        }),
+        body: JSON.stringify(payload),
       });
-      onToast('订阅筛选规则与归档分区已保存');
+      onToast(res?.msg || '订阅筛选规则与归档分区已保存');
       await onRefresh();
     } catch (err) {
       onToast((err as Error).message, 'error');
@@ -696,6 +725,93 @@ export function MediaDetailModal({
                     <option value="其他">其他</option>
                   </select>
                 </label>
+
+                {media.media_type === 'tv' && !isSyntheticId && (
+                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 sm:col-span-2 dark:border-slate-800 dark:bg-slate-950/60">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                          TMDB 剧集组分季（覆盖默认分季与总集数）
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          当 TMDB 默认分季与实际播出版不符（如《灵笼》默认 24 集、按剧集组应为 S01 16 集 + S02 12 集 = 28 集）时，可粘贴剧集组链接或一键拉取绑定。
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={loadingEpGroups}
+                          onClick={handleFetchEpisodeGroups}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loadingEpGroups ? 'animate-spin' : ''}`} />
+                          {loadingEpGroups ? '拉取中…' : '拉取剧集组'}
+                        </button>
+                        {(episodeGroupInput.trim() || subscription?.tmdb_episode_group_id) && (
+                          <button
+                            type="button"
+                            onClick={() => setEpisodeGroupInput('')}
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            恢复默认分季
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <input
+                      value={episodeGroupInput}
+                      onChange={(e) => setEpisodeGroupInput(e.target.value)}
+                      placeholder="粘贴 TMDB 剧集组链接或 24 位 ID，如 https://www.themoviedb.org/tv/.../episode_group/613b1e83..."
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+
+                    {availableEpGroups.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {availableEpGroups.map((g) => {
+                          const selected = episodeGroupInput.trim().includes(g.id);
+                          return (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() => setEpisodeGroupInput(g.id)}
+                              className={`rounded-md border px-2.5 py-1 text-left text-xs transition-colors ${
+                                selected
+                                  ? 'border-sky-500 bg-sky-50 text-sky-800 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-200'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <span className="font-medium">{g.name}</span>
+                              <span className="ml-1.5 font-mono text-[11px] opacity-75">
+                                {g.group_count} 组 / {g.episode_count} 集
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {subscription && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+                        <span>
+                          当前生效：
+                          {subscription.tmdb_episode_group_id
+                            ? `剧集组「${subscription.tmdb_episode_group_name || subscription.tmdb_episode_group_id}」`
+                            : 'TMDB 默认分季'}
+                        </span>
+                        {subscription.season_map && subscription.season_map.length > 0 && (
+                          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {subscription.season_map
+                              .filter((s) => s.season_number > 0)
+                              .map((s) => `S${String(s.season_number).padStart(2, '0')}:${s.episode_count}集`)
+                              .join(' · ')}{' '}
+                            （共 {subscription.total_eps} 集）
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <p className="text-xs text-slate-500 dark:text-slate-400">

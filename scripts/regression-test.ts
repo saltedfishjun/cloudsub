@@ -4,11 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { CloudSubDatabase } from '../src/server/db.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
+import {
+  extractTmdbEpisodeGroupId,
+  select115DuplicateEpisodeDeletions,
+} from '../src/server/drivers.ts';
 import { LibraryRectifyService } from '../src/server/libraryRectifyService.ts';
 import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server/localStrmRectify.ts';
 import {
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
+  mapAbsoluteEpisodeToTmdbSeason,
   shouldRemapExplicitSeasonAsAbsolute,
 } from '../src/server/matcher.ts';
 import {
@@ -19,6 +24,8 @@ import {
   sortRectifyExecItemsByPhase,
   type LibraryRectifySubCorrection,
 } from '../src/server/rectifyCore.ts';
+import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/scheduler.ts';
+import { store } from '../src/server/store.ts';
 import type { CategoryDirConfig, Subscription, TmdbSeasonInfo } from '../src/types/cloudsub.ts';
 
 interface TestCase {
@@ -561,6 +568,431 @@ test('splitCloudPathSegments strips virtual 115 root prefixes cleanly and saniti
     { season_number: 2, episode_count: 16, name: 'Season 2' },
     { season_number: 3, episode_count: 15, name: '冬岛篇' },
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Scheduler Non-Blocking Isolation, Error Sync & Stale-Lock Recovery
+// ---------------------------------------------------------------------------
+test('scheduler isolates slow jobs, advances AI with 0 pending, handles throws, and recovers stale locks', async () => {
+  const origPersist = store.persist.bind(store);
+  const origFlush = store.flushPersist.bind(store);
+  const origSyncEmby = store.syncEmbyLibraryReal.bind(store);
+  const origSkipWatch = store.runSkipWatchReal.bind(store);
+  const origInstantClean = store.cleanupExpiredInstantTempReal.bind(store);
+  const origDaily = store.runDailyReport.bind(store);
+  const origCfg = structuredClone(store.cfg);
+  const origSecrets = structuredClone(store.secrets);
+  const origJobs = structuredClone(store.jobs);
+  const origPending = structuredClone(store.pending);
+  const origLogsLen = store.logs.length;
+
+  let releaseSlowEmby!: () => void;
+  const slowEmbyPromise = new Promise<{ items: number; files: number; live: boolean; msg: string }>((resolve) => {
+    releaseSlowEmby = () => resolve({ items: 1, files: 1, live: true, msg: 'slow emby ok' });
+  });
+
+  try {
+    // Prevent test from mutating disk SQLite state
+    store.persist = () => {};
+    store.flushPersist = () => {};
+    resetSchedulerStateForTest();
+
+    store.cfg.jobs_enable = true;
+    store.cfg.emby_server_mode = 'proxy';
+    store.cfg.emby_url = 'http://127.0.0.1:8096';
+    store.secrets.emby_api_key = 'test-key';
+    store.cfg.pansou_url = '';
+    store.secrets.cookie115 = '';
+    store.secrets.ali_refresh_token = '';
+    store.cfg.llm_base = 'http://127.0.0.1:11434/v1';
+    store.cfg.instant_enable = true;
+    store.cfg.daily_report_last_date = '2099-12-31';
+    store.pending = []; // 0 waiting items: AI job must still advance cleanly without calling LLM
+
+    for (const j of store.jobs) {
+      j.last_run_at = 0;
+      j.last_status = 'idle';
+    }
+
+    let skipWatchCalled = 0;
+    let instantCalled = 0;
+    store.syncEmbyLibraryReal = () => slowEmbyPromise;
+    store.runSkipWatchReal = () => {
+      skipWatchCalled += 1;
+      const j = store.jobs.find((x) => x.key === 'skipwatch');
+      if (j) {
+        j.last_run_at = Math.floor(Date.now() / 1000);
+        j.last_status = 'ok';
+        j.last_summary = 'mock skipwatch ok';
+      }
+      return { ok: true, count: 0, msg: 'mock skipwatch ok' };
+    };
+    store.cleanupExpiredInstantTempReal = async () => {
+      instantCalled += 1;
+      return { ok: true, cleanedTasks: 0, removedFiles: 0, msg: 'mock instant ok' };
+    };
+    store.runDailyReport = async () => ({ ok: true, pushed: false, msg: 'ok', report: '' });
+
+    // Tick 1 (non-blocking): launches slow emby_sync + fast skipwatch/instant_cleanup/ai independently
+    const launched = await runScheduledTick({ awaitAll: false });
+    assert.ok(launched.includes('emby_sync'), 'emby_sync should launch');
+    assert.ok(launched.includes('skipwatch'), 'skipwatch should launch alongside slow emby_sync');
+    assert.ok(launched.includes('instant_cleanup'), 'instant_cleanup should launch alongside slow emby_sync');
+    assert.ok(launched.includes('ai'), 'ai should launch even when pending queue is empty');
+
+    // Give fast microtasks a brief tick to finish while emby_sync is still hanging
+    await new Promise((r) => setTimeout(r, 40));
+
+    store.syncJobsWithConfig();
+    const now = Math.floor(Date.now() / 1000);
+    const embyJob = store.jobs.find((j) => j.key === 'emby_sync')!;
+    const skipJob = store.jobs.find((j) => j.key === 'skipwatch')!;
+    const aiJob = store.jobs.find((j) => j.key === 'ai')!;
+    const instantJob = store.jobs.find((j) => j.key === 'instant_cleanup')!;
+
+    assert.equal(embyJob.running, true, 'slow emby_sync must expose running=true');
+    assert.equal(embyJob.next_run_at, undefined, 'running job must not display misleading 1-min countdown');
+    assert.equal(skipWatchCalled, 1, 'skipwatch must complete even while emby_sync is hung');
+    assert.equal(instantCalled, 1, 'instant_cleanup must complete even while emby_sync is hung');
+    assert.ok(skipJob.last_run_at > 0 && (skipJob.next_run_at || 0) > now + 60, 'skipwatch must advance next_run_at');
+    assert.ok(
+      instantJob.last_run_at > 0 && (instantJob.next_run_at || 0) > now + 60,
+      'instant_cleanup must advance next_run_at'
+    );
+    assert.ok(
+      aiJob.last_run_at > 0 && (aiJob.next_run_at || 0) > now + 60,
+      'ai job with 0 pending must advance next_run_at instead of sticking at 1 min'
+    );
+
+    // Release slow emby_sync and verify lock clears cleanly
+    releaseSlowEmby();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(store.isJobRunning('emby_sync'), false, 'emby_sync lock should clear on resolve');
+
+    // Exception path: throwing job MUST still update last_run_at, last_status='warn', and advance next_run_at
+    resetSchedulerStateForTest();
+    embyJob.last_run_at = 0;
+    store.syncEmbyLibraryReal = async () => {
+      throw new Error('simulated upstream timeout');
+    };
+    const launchedErr = await runScheduledTick({ awaitAll: true });
+    assert.ok(launchedErr.includes('emby_sync'));
+    assert.equal(store.isJobRunning('emby_sync'), false);
+    assert.equal(embyJob.last_status, 'warn');
+    assert.ok(embyJob.last_run_at > 0, 'throwing job must still advance last_run_at to avoid 1-min trap');
+    assert.ok((embyJob.next_run_at || 0) > now + 60, 'throwing job must advance next_run_at to next interval');
+
+    // Stale-lock watchdog recovery: simulate a job stuck running for > 20 minutes
+    const staleStart = now - 25 * 60;
+    store.setJobRunning('emby_sync', staleStart);
+    embyJob.last_run_at = staleStart - 3600;
+    await runScheduledTick({ awaitAll: true, nowSecOverride: now });
+    assert.equal(store.isJobRunning('emby_sync'), false, 'stale lock (>20m) must be reclaimed automatically');
+    assert.equal(embyJob.last_run_at, now, 'reclaimed stale job must advance last_run_at');
+    assert.equal(embyJob.last_status, 'warn');
+  } finally {
+    releaseSlowEmby();
+    resetSchedulerStateForTest();
+    store.persist = origPersist;
+    store.flushPersist = origFlush;
+    store.syncEmbyLibraryReal = origSyncEmby;
+    store.runSkipWatchReal = origSkipWatch;
+    store.cleanupExpiredInstantTempReal = origInstantClean;
+    store.runDailyReport = origDaily;
+    store.cfg = origCfg;
+    store.secrets = origSecrets;
+    store.jobs = origJobs;
+    store.pending = origPending;
+    store.logs = store.logs.slice(store.logs.length - origLogsLen);
+    store.syncJobsWithConfig();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. Out-of-range foreign episodes (e.g. 斗破苍穹 E1001~E1010 in a 200-ep show)
+// ---------------------------------------------------------------------------
+test('foreign out-of-range episodes (E1000+ in 200-ep show) flagged as grouped delete, NOT renamed', async () => {
+  const doupoSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 12, name: '第一季' },
+    { season_number: 2, episode_count: 12, name: '第二季' },
+    { season_number: 3, episode_count: 12, name: '第三季' },
+    { season_number: 4, episode_count: 24, name: '第四季' },
+    { season_number: 5, episode_count: 140, name: '年番' },
+  ];
+
+  // Bounded absolute mapper must reject wildly out-of-range E1050 (total=200)
+  assert.equal(mapAbsoluteEpisodeToTmdbSeason('1050', doupoSeasons), null);
+  assert.equal(shouldRemapExplicitSeasonAsAbsolute(5, '1050', doupoSeasons), false);
+  // While still accepting legitimate ongoing episodes near boundary (205 <= 200+12)
+  assert.deepEqual(mapAbsoluteEpisodeToTmdbSeason('205', doupoSeasons), {
+    season: 5,
+    episode: '145',
+    mappedFromAbsolute: 205,
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-foreign-ep-'));
+  try {
+    const s5Dir = path.join(tmpDir, '动漫', '国产动画', '斗破苍穹 (2017) [tmdbid=70515]', 'Season 05');
+    fs.mkdirSync(s5Dir, { recursive: true });
+    // Legitimate S05E01..S05E03
+    for (let i = 1; i <= 3; i++) {
+      fs.writeFileSync(
+        path.join(s5Dir, `斗破苍穹 - S05E${String(i).padStart(2, '0')}.strm`),
+        `http://127.0.0.1:3000/api/strm/play?pc=ok${i}\n`
+      );
+    }
+    // 10 foreign E1001..E1010 files mistakenly ingested from another show
+    for (let i = 1001; i <= 1010; i++) {
+      fs.writeFileSync(
+        path.join(s5Dir, `斗破苍穹 - S05E${i}.strm`),
+        `http://127.0.0.1:3000/api/strm/play?pc=bad${i}\n`
+      );
+    }
+
+    const doupoSub = makeOnePieceSub({
+      id: 705,
+      tmdb_id: 70515,
+      title: '斗破苍穹',
+      official: '斗破苍穹',
+      year: '2017',
+      region: '华语',
+      total_eps: 200,
+      season_map: doupoSeasons,
+      tmdb_status: 'Returning Series',
+    });
+
+    const scan = await scanLocalStrmAuditReal({
+      strmRoot: tmpDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: '',
+      subs: [doupoSub],
+      categoryDirs: DEFAULT_CATEGORY_DIRS,
+    });
+
+    const foreignBatch = scan.items.filter((i) => i.kind === 'mixed_wrong_video');
+    const seasonMisaligned = scan.items.filter((i) => i.kind === 'season_misaligned');
+    assert.equal(seasonMisaligned.length, 0, 'E1001~E1010 must NEVER be renamed via season_misaligned');
+    assert.equal(foreignBatch.length, 1, '10 foreign episodes should collapse into 1 grouped delete item');
+    assert.equal(foreignBatch[0].fileCount, 10);
+    assert.equal(foreignBatch[0].selectedByDefault, true);
+    const plan = scan.plans[foreignBatch[0].id];
+    assert.equal(plan?.op, 'local_delete_files');
+    if (plan?.op === 'local_delete_files') {
+      assert.equal(plan.relFiles.length, 10);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. Complete (1) / （1） / 副本 duplicate detection + solo orphan (1) rename
+// ---------------------------------------------------------------------------
+test('catches all (1)/（1）/副本 duplicate files (even with >5% size diff) and cleans solo orphan (1)', async () => {
+  const mkFile = (fid: string, name: string, size: number) => ({
+    fid,
+    cid: 'folder1',
+    pid: 'folder1',
+    pickCode: `pc_${fid}`,
+    name,
+    isDir: false,
+    size,
+  });
+
+  // 14a. select115DuplicateEpisodeDeletions unit checks
+  const dupes = select115DuplicateEpisodeDeletions(
+    [
+      mkFile('a1', '斗破苍穹 - S05E12.mp4', 1_000_000_000),
+      mkFile('a2', '斗破苍穹 - S05E12(1).mp4', 1_090_000_000), // slightly larger (1) copy!
+      mkFile('b1', '斗破苍穹 - S05E13_4K.mkv', 2_000_000_000),
+      mkFile('b2', '斗破苍穹 - S05E13_4K（1）.mkv', 1_850_000_000), // 7.5% size diff + full-width （1）
+      mkFile('c1', '第14集.mp4', 800_000_000),
+      mkFile('c2', '第14集 - 副本.mp4', 750_000_000),
+      mkFile('d1', '15.mp4', 600_000_000),
+      mkFile('d2', '15(1).mp4', 590_000_000),
+    ],
+    'tv'
+  );
+  const deletedIds = new Set(dupes.map((d) => d.candidate.fid));
+  assert.ok(deletedIds.has('a2'), 'should catch S05E12(1).mp4 even if slightly larger');
+  assert.ok(deletedIds.has('b2'), 'should catch S05E13_4K（1）.mkv with 7.5% size diff');
+  assert.ok(deletedIds.has('c2'), 'should catch 第14集 - 副本.mp4');
+  assert.ok(deletedIds.has('d2'), 'should catch bare 15(1).mp4');
+  assert.equal(dupes.length, 4);
+
+  // 14b. Local STRM rectify: paired (1) -> delete duplicate_file; solo orphan (1) -> clean filename_rename
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-dup-suffix-'));
+  try {
+    const s1Dir = path.join(tmpDir, '动漫', '国产动画', '灵笼 (2019) [tmdbid=91097]', 'Season 01');
+    fs.mkdirSync(s1Dir, { recursive: true });
+    fs.writeFileSync(path.join(s1Dir, '灵笼 - S01E01.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=pc91097000001\n');
+    fs.writeFileSync(path.join(s1Dir, '灵笼 - S01E01（1）.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=pc9109700001d\n');
+    fs.writeFileSync(path.join(s1Dir, '灵笼 - S01E02(1).strm'), 'http://127.0.0.1:3000/api/strm/play?pc=pc91097000002\n');
+
+    const linglongSub = makeOnePieceSub({
+      id: 910,
+      tmdb_id: 91097,
+      title: '灵笼',
+      official: '灵笼',
+      year: '2019',
+      region: '华语',
+      total_eps: 28,
+      season_map: [
+        { season_number: 1, episode_count: 16, name: '第一季' },
+        { season_number: 2, episode_count: 12, name: '第二季' },
+      ],
+    });
+
+    const scan = await scanLocalStrmAuditReal({
+      strmRoot: tmpDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: '',
+      subs: [linglongSub],
+      categoryDirs: DEFAULT_CATEGORY_DIRS,
+    });
+
+    const dupItem = scan.items.find(
+      (i) => i.kind === 'duplicate_episode' && scan.plans[i.id]?.op === 'local_delete_files'
+    );
+    const orphanRename = scan.items.find(
+      (i) => i.kind === 'duplicate_episode' && scan.plans[i.id]?.op === 'local_move_file'
+    );
+    assert.ok(dupItem, 'paired S01E01（1）.strm should be flagged as duplicate_episode deletion');
+    assert.equal(dupItem?.selectedByDefault, true);
+    assert.ok(orphanRename, 'solo orphan S01E02(1).strm should be flagged for clean in-place rename');
+    assert.ok(orphanRename?.targetPath.endsWith('灵笼 - S01E02.strm'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 15. TMDB Episode Group binding + episode overflow + preview-in-season (灵笼)
+// ---------------------------------------------------------------------------
+test('TMDB Episode Group URL parsing, SQLite persistence, episode overflow & preview-in-season (灵笼)', async () => {
+  // 15a. Exact URL format from user
+  const egUrl =
+    'https://www.themoviedb.org/tv/91097-ling-long/episode_group/613b1e8307faa20086bd38a5/group/613b1eabe27260002a94d9dd';
+  assert.equal(extractTmdbEpisodeGroupId(egUrl), '613b1e8307faa20086bd38a5');
+  assert.equal(extractTmdbEpisodeGroupId('613b1e8307faa20086bd38a5'), '613b1e8307faa20086bd38a5');
+  assert.equal(extractTmdbEpisodeGroupId('not-a-group-id'), '');
+
+  // 15b. SQLite persistence roundtrip for tmdb_episode_group_id / tmdb_episode_group_name
+  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-eg-db-'));
+  const strmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-linglong-'));
+  try {
+    const dbPath = path.join(dbDir, 'test.sqlite');
+    const db1 = new CloudSubDatabase(dbPath);
+    const baseSub = makeOnePieceSub({
+      id: 91097,
+      tmdb_id: 91097,
+      title: '灵笼',
+      official: '灵笼',
+      year: '2019',
+      region: '华语',
+      total_eps: 28,
+      tmdb_episode_group_id: '613b1e8307faa20086bd38a5',
+      tmdb_episode_group_name: 'B站播出版',
+      season_map: [
+        { season_number: 1, episode_count: 16, name: '第一季' },
+        { season_number: 2, episode_count: 12, name: '第二季' },
+      ],
+    });
+    db1.saveAll({
+      cfg: {},
+      secrets: {},
+      wordsReplaceText: '',
+      subs: [baseSub],
+      found: [],
+      pending: [],
+      suspects: [],
+      library: [],
+      ingested: [],
+      archiveLedger: [],
+      instantTasks: [],
+      logs: [],
+      jobs: [],
+    });
+
+    const db2 = new CloudSubDatabase(dbPath);
+    const loaded = db2.loadSnapshot();
+    assert.equal(loaded.subs?.[0]?.tmdb_episode_group_id, '613b1e8307faa20086bd38a5');
+    assert.equal(loaded.subs?.[0]?.tmdb_episode_group_name, 'B站播出版');
+    assert.equal(loaded.subs?.[0]?.total_eps, 28);
+
+    // 15c. Build 灵笼 folder with S01(16) + S02(12) + S02 preview ("第二季前瞻") = 29 files
+    const showDir = path.join(strmDir, '动漫', '国产动画', '灵笼 (2019) [tmdbid=91097]');
+    const s1Dir = path.join(showDir, 'Season 01');
+    const s2Dir = path.join(showDir, 'Season 02');
+    fs.mkdirSync(s1Dir, { recursive: true });
+    fs.mkdirSync(s2Dir, { recursive: true });
+    for (let i = 1; i <= 16; i++) {
+      fs.writeFileSync(
+        path.join(s1Dir, `灵笼 - S01E${String(i).padStart(2, '0')}.strm`),
+        `http://127.0.0.1:3000/api/strm/play?pc=pc91097s1e${String(i).padStart(2, '0')}\n`
+      );
+    }
+    for (let i = 1; i <= 12; i++) {
+      fs.writeFileSync(
+        path.join(s2Dir, `灵笼 - S02E${String(i).padStart(2, '0')}.strm`),
+        `http://127.0.0.1:3000/api/strm/play?pc=pc91097s2e${String(i).padStart(2, '0')}\n`
+      );
+    }
+    fs.writeFileSync(
+      path.join(s2Dir, '灵笼 - 第二季前瞻.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pc91097s2pv01\n'
+    );
+
+    // Case A: Under TMDB default (S01=12, S02=12, total=24) -> S01E13..16 overflow + preview_in_season caught!
+    const defaultSub = makeOnePieceSub({
+      id: 911,
+      tmdb_id: 91097,
+      title: '灵笼',
+      official: '灵笼',
+      year: '2019',
+      region: '华语',
+      total_eps: 24,
+      tmdb_status: 'Ended',
+      season_map: [
+        { season_number: 1, episode_count: 12, name: '第一季' },
+        { season_number: 2, episode_count: 12, name: '第二季' },
+      ],
+    });
+    const scanDefault = await scanLocalStrmAuditReal({
+      strmRoot: strmDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: '',
+      subs: [defaultSub],
+      categoryDirs: DEFAULT_CATEGORY_DIRS,
+    });
+    const overflowItems = scanDefault.items.filter((i) => i.kind === 'mixed_wrong_video');
+    const previewItems = scanDefault.items.filter(
+      (i) => i.kind === 'season_misaligned' && i.currentPath.includes('前瞻')
+    );
+    assert.ok(overflowItems.length >= 1, 'S01E13..16 exceeding TMDB default 12 eps must be flagged as overflow');
+    assert.equal(overflowItems[0].fileCount, 4, '4 overflow episodes (S01E13..16) grouped together');
+    assert.ok(overflowItems[0].reason.includes('剧集组'), 'overflow reason should hint about TMDB Episode Group');
+    assert.equal(previewItems.length, 1, '第二季前瞻 in Season 02 should be routed to Season 00');
+    assert.ok(previewItems[0].targetPath.includes('Season 00'));
+
+    // Case B: Under bound TMDB Episode Group (S01=16, S02=12, total=28) -> ZERO overflow, preview STILL caught!
+    const scanEg = await scanLocalStrmAuditReal({
+      strmRoot: strmDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: '',
+      subs: [baseSub],
+      categoryDirs: DEFAULT_CATEGORY_DIRS,
+    });
+    const overflowAfterEg = scanEg.items.filter((i) => i.kind === 'mixed_wrong_video');
+    const previewAfterEg = scanEg.items.filter(
+      (i) => i.kind === 'season_misaligned' && i.currentPath.includes('前瞻')
+    );
+    assert.equal(overflowAfterEg.length, 0, 'with bound Episode Group (16+12=28), all 28 episodes must pass cleanly');
+    assert.equal(previewAfterEg.length, 1, '第二季前瞻 must still be flagged and moved to Season 00');
+  } finally {
+    fs.rmSync(dbDir, { recursive: true, force: true });
+    fs.rmSync(strmDir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

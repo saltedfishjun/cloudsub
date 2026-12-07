@@ -1,8 +1,37 @@
 import { clean115EmptyDirsReal, hasActive115Receive } from './drivers.ts';
 import { store } from './store.ts';
 
-let runningTick = false;
+const SCHEDULER_TICK_MS = 30_000;
+const SCHEDULER_STARTUP_DELAY_MS = 10_000;
+
+/**
+ * Per-job maximum allowed in-flight duration before the stale-lock watchdog
+ * reclaims the lock so a permanently stalled upstream call can never freeze
+ * that job (or any other job) forever.
+ */
+const JOB_MAX_DURATION_SEC: Record<string, number> = {
+  watchdog: 45 * 60,
+  cloud_scan: 45 * 60,
+  strm_sync: 45 * 60,
+  emby_sync: 20 * 60,
+  staging_auto: 20 * 60,
+  ai: 20 * 60,
+  cover_auto: 20 * 60,
+  clean_empty: 10 * 60,
+  skipwatch: 10 * 60,
+  instant_cleanup: 10 * 60,
+  checkin_115: 10 * 60,
+  daily: 10 * 60,
+};
+
+interface ActiveRunMeta {
+  startedAt: number;
+  runId: number;
+}
+
+const activeRuns = new Map<string, ActiveRunMeta>();
 const memLastAttempt: Record<string, number> = {};
+let nextRunSeq = 1;
 let lastLowSpecMaintAt = 0;
 
 function nowSecNow(): number {
@@ -41,25 +70,111 @@ function getShanghaiNow(): { ymd: string; hm: string } {
   return { ymd: iso.slice(0, 10), hm: iso.slice(11, 16) };
 }
 
-async function runStep(stepName: string, fn: () => Promise<void> | void): Promise<void> {
-  try {
-    await fn();
-  } catch (err) {
-    store.addLog('WARN', '后台调度器', `定时任务「${stepName}」执行异常：${(err as Error).message}`);
+/**
+ * Reclaims any in-flight job lock that has exceeded its per-job maximum duration
+ * so a stalled upstream call can never leave a job stuck in "running" for hours.
+ */
+function reclaimStaleRunningJobs(now: number): void {
+  let mutated = false;
+  for (const job of store.jobs) {
+    if (!store.isJobRunning(job.key)) continue;
+    const startedAt = store.getJobRunningSince(job.key) || activeRuns.get(job.key)?.startedAt || 0;
+    const maxDur = JOB_MAX_DURATION_SEC[job.key] || 20 * 60;
+    if (startedAt > 0 && now - startedAt >= maxDur) {
+      activeRuns.delete(job.key);
+      store.setJobRunning(job.key, null);
+      memLastAttempt[job.key] = now;
+      const msg = `定时任务「${job.name}」运行超过 ${Math.round(maxDur / 60)} 分钟未返回，已自动释放调度锁并顺延至下个周期`;
+      store.addLog('WARN', '后台调度器', msg);
+      job.last_run_at = now;
+      job.last_status = 'warn';
+      job.last_summary = msg;
+      mutated = true;
+    }
+  }
+  if (mutated) {
+    store.syncJobsWithConfig();
     try {
       store.persist();
     } catch {
-      // ignore secondary persist error
+      // non-fatal
     }
   }
 }
 
-export async function runScheduledTick(): Promise<void> {
-  const tickStart = nowSecNow();
+/**
+ * Launches a single scheduled job independently (non-blocking relative to all
+ * other jobs) while guaranteeing:
+ * 1. Per-job re-entrancy protection via `store.setJobRunning`.
+ * 2. Both success and exception paths update `job.last_run_at`, `last_status`,
+ *    `last_summary`, `syncJobsWithConfig()`, and `persist()` so `memLastAttempt`
+ *    and `job.last_run_at` never desync.
+ */
+function launchJob(
+  jobKey: string,
+  stepName: string,
+  fn: () => Promise<void> | void
+): Promise<void> {
+  const startedAt = nowSecNow();
+  const runId = nextRunSeq++;
+  activeRuns.set(jobKey, { startedAt, runId });
+  store.setJobRunning(jobKey, startedAt);
+  memLastAttempt[jobKey] = startedAt;
+  store.syncJobsWithConfig();
+
+  const task = (async () => {
+    try {
+      await fn();
+      const doneAt = nowSecNow();
+      memLastAttempt[jobKey] = doneAt;
+      const job = store.jobs.find((j) => j.key === jobKey);
+      if (job && (job.last_run_at || 0) < startedAt) {
+        job.last_run_at = doneAt;
+      }
+    } catch (err) {
+      const failedAt = nowSecNow();
+      const errMsg = (err as Error)?.message || String(err);
+      memLastAttempt[jobKey] = failedAt;
+      store.addLog('WARN', '后台调度器', `定时任务「${stepName}」执行异常：${errMsg}`);
+      const job = store.jobs.find((j) => j.key === jobKey);
+      if (job) {
+        job.last_run_at = failedAt;
+        job.last_status = 'warn';
+        job.last_summary = `后台执行异常：${errMsg}`;
+      }
+    } finally {
+      const cur = activeRuns.get(jobKey);
+      if (cur && cur.runId === runId) {
+        activeRuns.delete(jobKey);
+        store.setJobRunning(jobKey, null);
+      }
+      store.syncJobsWithConfig();
+      try {
+        store.persist();
+      } catch {
+        // ignore secondary persist error
+      }
+    }
+  })();
+
+  // Attach a no-op catch so non-awaited background launches never emit unhandled rejections
+  task.catch(() => {});
+  return task;
+}
+
+export interface ScheduledTickOptions {
+  /** When true, awaits all jobs launched during this tick before resolving (useful for tests). */
+  awaitAll?: boolean;
+  /** Optional clock override (epoch seconds) for deterministic unit tests. */
+  nowSecOverride?: number;
+}
+
+export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<string[]> {
+  const now = opts?.nowSecOverride ?? nowSecNow();
 
   // Always run lightweight hourly low-spec memory & SQLite WAL housekeeping (even when polling jobs are paused)
-  if (tickStart - lastLowSpecMaintAt >= 3600) {
-    lastLowSpecMaintAt = tickStart;
+  if (now - lastLowSpecMaintAt >= 3600) {
+    lastLowSpecMaintAt = now;
     try {
       store.runLowSpecMaintenance();
     } catch {
@@ -67,293 +182,329 @@ export async function runScheduledTick(): Promise<void> {
     }
   }
 
-  if (!store.cfg.jobs_enable || runningTick) return;
-  runningTick = true;
+  // Always check stale running locks even if jobs_enable was toggled or interval hasn't elapsed yet
+  reclaimStaleRunningJobs(now);
 
-  try {
-    // 1. Periodic Emby Library Sync (external Emby in proxy mode; skipped in pure_standalone where cloud_scan is truth)
-    const isPureStandalone = store.cfg.emby_server_mode === 'pure_standalone';
-    const embyInterval = Math.max(5, store.cfg.job_emby_sync_min || 30) * 60;
-    if (
-      !isPureStandalone &&
-      store.cfg.emby_url &&
-      store.secrets.emby_api_key &&
-      nowSecNow() - getEffectiveLastRun('emby_sync') >= embyInterval
-    ) {
-      memLastAttempt.emby_sync = nowSecNow();
-      await runStep('Emby 媒体库定时读取', async () => {
-        const syncRes = await store.syncEmbyLibraryReal();
-        const doneAt = nowSecNow();
-        memLastAttempt.emby_sync = doneAt;
-        const job = store.jobs.find((j) => j.key === 'emby_sync');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = syncRes.live ? 'ok' : 'warn';
-          job.last_summary = syncRes.msg;
-        }
-        store.syncJobsWithConfig();
-        store.persist();
-      });
-    }
+  if (!store.cfg.jobs_enable) return [];
 
-    // 1b. Periodic 115 Cloud Library Scan + Auto Background Batch Enrichment (pure_standalone)
-    const cloudScanInterval = Math.max(1, store.cfg.job_cloud_scan_hours || 6) * 3600;
-    if (
-      isPureStandalone &&
-      store.secrets.cookie115.trim() &&
-      nowSecNow() - getEffectiveLastRun('cloud_scan') >= cloudScanInterval
-    ) {
-      memLastAttempt.cloud_scan = nowSecNow();
-      await runStep('115 云端片库巡检与补刮', async () => {
-        const scanRes = await store.scanStandaloneCloudLibrary({
-          autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich),
-        });
-        const doneAt = nowSecNow();
-        memLastAttempt.cloud_scan = doneAt;
-        const job = store.jobs.find((j) => j.key === 'cloud_scan');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = scanRes.ok ? 'ok' : 'warn';
-          job.last_summary = scanRes.msg;
-        }
-        store.syncJobsWithConfig();
-        store.persist();
-      });
-    }
+  const launchedKeys: string[] = [];
+  const launchedTasks: Promise<void>[] = [];
 
-    // 2. Periodic Active Subscription Polling + Done-Action Long-Cycle Upgrade Polling
-    const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
-    if (store.cfg.pansou_url && nowSecNow() - getEffectiveLastRun('watchdog') >= pollInterval) {
-      memLastAttempt.watchdog = nowSecNow();
-      await runStep('总巡检', async () => {
-        const activeSubs = store.subs.filter((s) => s.status === 'active');
-        for (const sub of activeSubs) {
-          await store.pollSubscriptionReal(sub.id);
-        }
+  const scheduleIfDue = (
+    jobKey: string,
+    stepName: string,
+    isDue: boolean,
+    fn: () => Promise<void> | void
+  ) => {
+    if (!isDue || store.isJobRunning(jobKey)) return;
+    launchedKeys.push(jobKey);
+    launchedTasks.push(launchJob(jobKey, stepName, fn));
+  };
 
-        let donePolled = 0;
-        if (store.cfg.done_action === 'keep') {
-          const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
-          const nowPoll = nowSecNow();
-          const dueDoneSubs = store.subs.filter(
-            (s) => s.status === 'done' && nowPoll - (s.last_poll_at || 0) >= doneIntervalSec
-          );
-          for (const sub of dueDoneSubs.slice(0, 3)) {
-            await store.pollSubscriptionReal(sub.id);
-            donePolled += 1;
-          }
-        }
+  const isPureStandalone = store.cfg.emby_server_mode === 'pure_standalone';
 
-        const doneAt = nowSecNow();
-        memLastAttempt.watchdog = doneAt;
-        const job = store.jobs.find((j) => j.key === 'watchdog');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = 'ok';
-          job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
-            donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
-          }`;
-        }
-        store.syncJobsWithConfig();
-        store.persist();
-      });
-    }
-
-    // 2b. Periodic SkipWatch (疑似误判复核)
-    const skipWatchInterval = Math.max(15, store.cfg.job_skipwatch_min || 60) * 60;
-    if (nowSecNow() - getEffectiveLastRun('skipwatch') >= skipWatchInterval) {
-      memLastAttempt.skipwatch = nowSecNow();
-      await runStep('跳过错漏巡检', () => {
-        store.runSkipWatchReal();
-        memLastAttempt.skipwatch = nowSecNow();
-        store.syncJobsWithConfig();
-      });
-    }
-
-    // 2c. Periodic 115 Staging Auto-Organizer (automatically picks up manually dropped files & async large packs)
-    const stagingCid = String(store.cfg.cdir_cid || '').trim();
-    const libRootCid = String(store.cfg.library_root_cid || '').trim();
-    if (
-      store.secrets.cookie115.trim() &&
-      stagingCid &&
-      stagingCid !== '0' &&
-      stagingCid !== libRootCid &&
-      !hasActive115Receive() &&
-      nowSecNow() - getEffectiveLastRun('staging_auto') >= 600
-    ) {
-      memLastAttempt.staging_auto = nowSecNow();
-      await runStep('中转暂存自动整理', async () => {
-        const stgRes = await store.archiveStaging115(false, { auto: true });
-        const doneAt = nowSecNow();
-        memLastAttempt.staging_auto = doneAt;
-        const job = store.jobs.find((j) => j.key === 'staging_auto');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = stgRes.ok ? 'ok' : 'warn';
-          job.last_summary = stgRes.msg;
-        }
-        store.syncJobsWithConfig();
-        store.persist();
-      });
-    }
-
-    // 3. Periodic 115 Empty Directory, 115 Expired Staging & Aliyun Expired Temp Cleanup
-    const cleanInterval = Math.max(15, store.cfg.job_clean_empty_min || 60) * 60;
-    if (
-      (store.secrets.cookie115.trim() || store.secrets.ali_refresh_token.trim()) &&
-      nowSecNow() - getEffectiveLastRun('clean_empty') >= cleanInterval
-    ) {
-      memLastAttempt.clean_empty = nowSecNow();
-      await runStep('空目录与暂存清理', async () => {
-        const parts: string[] = [];
-        let anyWarn = false;
-
-        if (store.secrets.cookie115.trim()) {
-          const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-          parts.push(cleaned.msg);
-          if (!cleaned.ok) anyWarn = true;
-
-          const expiredClean = await store.clean115ExpiredStagingNow();
-          parts.push(expiredClean.msg);
-          if (!expiredClean.ok) anyWarn = true;
-        }
-        if (store.secrets.ali_refresh_token.trim() && !store.cfg.ali_auth_circuit_open) {
-          const aliClean = await store.cleanAliTempNow();
-          parts.push(aliClean.msg);
-          if (!aliClean.ok) anyWarn = true;
-        }
-
-        const doneAt = nowSecNow();
-        memLastAttempt.clean_empty = doneAt;
-        const summary = parts.join('；') || '空目录与暂存清理完成';
-        const job = store.jobs.find((j) => j.key === 'clean_empty');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = anyWarn ? 'warn' : 'ok';
-          job.last_summary = summary;
-        }
-        store.addLog(anyWarn ? 'WARN' : 'INFO', '定时清理空目录', summary);
-        store.syncJobsWithConfig();
-        store.persist();
-      });
-    }
-
-    const { ymd, hm } = getShanghaiNow();
-
-    // 4. Daily Automatic 115 Check-in (at or after configured HH:MM in Asia/Shanghai)
-    if (store.cfg.checkin_115_enable && store.secrets.cookie115.trim()) {
-      const targetHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(store.cfg.checkin_115_at || '')
-        ? store.cfg.checkin_115_at
-        : '08:30';
-      if (
-        store.cfg.checkin_115_last_date !== ymd &&
-        hm >= targetHm &&
-        nowSecNow() - (memLastAttempt.checkin_115 || 0) >= 3600
-      ) {
-        memLastAttempt.checkin_115 = nowSecNow();
-        await runStep('115 每日自动签到', async () => {
-          await store.checkin115Now();
-          store.syncJobsWithConfig();
-        });
+  // 1. Periodic Emby Library Sync (external Emby in proxy mode; skipped in pure_standalone where cloud_scan is truth)
+  const embyInterval = Math.max(5, store.cfg.job_emby_sync_min || 30) * 60;
+  scheduleIfDue(
+    'emby_sync',
+    'Emby 媒体库定时读取',
+    !isPureStandalone &&
+      Boolean(store.cfg.emby_url.trim() && store.secrets.emby_api_key.trim()) &&
+      now - getEffectiveLastRun('emby_sync') >= embyInterval,
+    async () => {
+      const syncRes = await store.syncEmbyLibraryReal();
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'emby_sync');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = syncRes.live ? 'ok' : 'warn';
+        job.last_summary = syncRes.msg;
       }
     }
+  );
 
-    // 5. Periodic AI Pending Review (when waiting items exist and LLM is configured)
-    const aiInterval = Math.max(30, store.cfg.job_ai_review_min || 180) * 60;
-    if (
-      store.cfg.llm_base.trim() &&
-      store.pending.some((p) => p.state === 'wait') &&
-      nowSecNow() - getEffectiveLastRun('ai') >= aiInterval
-    ) {
-      memLastAttempt.ai = nowSecNow();
-      await runStep('AI 巡检归纳', async () => {
-        await store.runAiPendingReview();
-        memLastAttempt.ai = nowSecNow();
-        store.syncJobsWithConfig();
+  // 1b. Periodic 115 Cloud Library Scan + Auto Background Batch Enrichment (pure_standalone)
+  const cloudScanInterval = Math.max(1, store.cfg.job_cloud_scan_hours || 6) * 3600;
+  scheduleIfDue(
+    'cloud_scan',
+    '115 云端片库巡检与补刮',
+    isPureStandalone &&
+      Boolean(store.secrets.cookie115.trim()) &&
+      now - getEffectiveLastRun('cloud_scan') >= cloudScanInterval,
+    async () => {
+      const scanRes = await store.scanStandaloneCloudLibrary({
+        autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich),
       });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'cloud_scan');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = scanRes.ok ? 'ok' : 'warn';
+        job.last_summary = scanRes.msg;
+      }
     }
+  );
 
-    // 6. Daily Summary Report (once per day at configured HH:MM in Asia/Shanghai)
-    const dailyTargetHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(store.cfg.job_daily_at || '')
-      ? store.cfg.job_daily_at
-      : '09:00';
-    if (
-      store.cfg.daily_report_last_date !== ymd &&
+  // 2. Periodic Active Subscription Polling + Done-Action Long-Cycle Upgrade Polling
+  const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
+  scheduleIfDue(
+    'watchdog',
+    '总巡检',
+    Boolean(store.cfg.pansou_url.trim()) && now - getEffectiveLastRun('watchdog') >= pollInterval,
+    async () => {
+      const activeSubs = store.subs.filter((s) => s.status === 'active');
+      let failedCount = 0;
+      for (const sub of activeSubs) {
+        try {
+          await store.pollSubscriptionReal(sub.id);
+        } catch (err) {
+          failedCount += 1;
+          store.addLog(
+            'WARN',
+            '总巡检',
+            `订阅《${sub.official || sub.title}》(#${sub.id}) 轮询异常：${(err as Error).message}`
+          );
+        }
+      }
+
+      let donePolled = 0;
+      if (store.cfg.done_action === 'keep') {
+        const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
+        const nowPoll = nowSecNow();
+        const dueDoneSubs = store.subs.filter(
+          (s) => s.status === 'done' && nowPoll - (s.last_poll_at || 0) >= doneIntervalSec
+        );
+        for (const sub of dueDoneSubs.slice(0, 3)) {
+          try {
+            await store.pollSubscriptionReal(sub.id);
+            donePolled += 1;
+          } catch (err) {
+            failedCount += 1;
+            store.addLog(
+              'WARN',
+              '总巡检',
+              `完结洗版订阅《${sub.official || sub.title}》(#${sub.id}) 轮询异常：${(err as Error).message}`
+            );
+          }
+        }
+      }
+
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'watchdog');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = failedCount > 0 ? 'warn' : 'ok';
+        job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
+          donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
+        }${failedCount > 0 ? `（${failedCount} 个异常已记录）` : ''}`;
+      }
+    }
+  );
+
+  // 2b. Periodic SkipWatch (疑似误判复核)
+  const skipWatchInterval = Math.max(15, store.cfg.job_skipwatch_min || 60) * 60;
+  scheduleIfDue(
+    'skipwatch',
+    '跳过错漏巡检',
+    now - getEffectiveLastRun('skipwatch') >= skipWatchInterval,
+    () => {
+      store.runSkipWatchReal();
+    }
+  );
+
+  // 2c. Periodic 115 Staging Auto-Organizer (automatically picks up manually dropped files & async large packs)
+  const stagingCid = String(store.cfg.cdir_cid || '').trim();
+  const libRootCid = String(store.cfg.library_root_cid || '').trim();
+  scheduleIfDue(
+    'staging_auto',
+    '中转暂存自动整理',
+    Boolean(store.secrets.cookie115.trim()) &&
+      Boolean(stagingCid && stagingCid !== '0' && stagingCid !== libRootCid) &&
+      !hasActive115Receive() &&
+      now - getEffectiveLastRun('staging_auto') >= 600,
+    async () => {
+      const stgRes = await store.archiveStaging115(false, { auto: true });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'staging_auto');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = stgRes.ok ? 'ok' : 'warn';
+        job.last_summary = stgRes.msg;
+      }
+    }
+  );
+
+  // 3. Periodic 115 Empty Directory, 115 Expired Staging & Aliyun Expired Temp Cleanup
+  const cleanInterval = Math.max(15, store.cfg.job_clean_empty_min || 60) * 60;
+  scheduleIfDue(
+    'clean_empty',
+    '空目录与暂存清理',
+    Boolean(store.secrets.cookie115.trim() || store.secrets.ali_refresh_token.trim()) &&
+      now - getEffectiveLastRun('clean_empty') >= cleanInterval,
+    async () => {
+      const parts: string[] = [];
+      let anyWarn = false;
+
+      if (store.secrets.cookie115.trim()) {
+        const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+        parts.push(cleaned.msg);
+        if (!cleaned.ok) anyWarn = true;
+
+        const expiredClean = await store.clean115ExpiredStagingNow();
+        parts.push(expiredClean.msg);
+        if (!expiredClean.ok) anyWarn = true;
+      }
+      if (store.secrets.ali_refresh_token.trim() && !store.cfg.ali_auth_circuit_open) {
+        const aliClean = await store.cleanAliTempNow();
+        parts.push(aliClean.msg);
+        if (!aliClean.ok) anyWarn = true;
+      }
+
+      const doneAt = nowSecNow();
+      const summary = parts.join('；') || '空目录与暂存清理完成';
+      const job = store.jobs.find((j) => j.key === 'clean_empty');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = anyWarn ? 'warn' : 'ok';
+        job.last_summary = summary;
+      }
+      store.addLog(anyWarn ? 'WARN' : 'INFO', '定时清理空目录', summary);
+    }
+  );
+
+  const { ymd, hm } = getShanghaiNow();
+
+  // 4. Daily Automatic 115 Check-in (at or after configured HH:MM in Asia/Shanghai)
+  const checkinTargetHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(store.cfg.checkin_115_at || '')
+    ? store.cfg.checkin_115_at
+    : '08:30';
+  scheduleIfDue(
+    'checkin_115',
+    '115 每日自动签到',
+    Boolean(store.cfg.checkin_115_enable && store.secrets.cookie115.trim()) &&
+      store.cfg.checkin_115_last_date !== ymd &&
+      hm >= checkinTargetHm &&
+      now - (memLastAttempt.checkin_115 || 0) >= 3600,
+    async () => {
+      await store.checkin115Now();
+    }
+  );
+
+  // 5. Periodic AI Pending Review (runAiPendingReview handles empty waiting queue with 0 LLM cost)
+  const aiInterval = Math.max(30, store.cfg.job_ai_review_min || 180) * 60;
+  scheduleIfDue(
+    'ai',
+    'AI 巡检归纳',
+    Boolean(store.cfg.llm_base.trim()) && now - getEffectiveLastRun('ai') >= aiInterval,
+    async () => {
+      await store.runAiPendingReview();
+    }
+  );
+
+  // 6. Daily Summary Report (once per day at configured HH:MM in Asia/Shanghai)
+  const dailyTargetHm = /^([01]\d|2[0-3]):[0-5]\d$/.test(store.cfg.job_daily_at || '')
+    ? store.cfg.job_daily_at
+    : '09:00';
+  scheduleIfDue(
+    'daily',
+    '每日日报',
+    store.cfg.daily_report_last_date !== ymd &&
       hm >= dailyTargetHm &&
-      nowSecNow() - (memLastAttempt.daily || 0) >= 3600
-    ) {
-      memLastAttempt.daily = nowSecNow();
-      await runStep('每日日报', async () => {
-        await store.runDailyReport();
-        store.syncJobsWithConfig();
-      });
+      now - (memLastAttempt.daily || 0) >= 3600,
+    async () => {
+      await store.runDailyReport();
     }
+  );
 
-    // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (0 115 API calls once indexed; skipped in pure_standalone mode)
-    const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
-    if (
-      !isPureStandalone &&
-      store.cfg.strm_enable &&
-      store.secrets.cookie115.trim() &&
-      nowSecNow() - getEffectiveLastRun('strm_sync') >= strmInterval
-    ) {
-      memLastAttempt.strm_sync = nowSecNow();
-      await runStep('STRM 定时核对补缺', async () => {
-        const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
-        const doneAt = nowSecNow();
-        memLastAttempt.strm_sync = doneAt;
-        const job = store.jobs.find((j) => j.key === 'strm_sync');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
-          job.last_summary = strmRes.msg;
-        }
-        store.syncJobsWithConfig();
-        store.persist();
-      });
+  // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (0 115 API calls once indexed; skipped in pure_standalone mode)
+  const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
+  scheduleIfDue(
+    'strm_sync',
+    'STRM 定时核对补缺',
+    !isPureStandalone &&
+      Boolean(store.cfg.strm_enable && store.secrets.cookie115.trim()) &&
+      now - getEffectiveLastRun('strm_sync') >= strmInterval,
+    async () => {
+      const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'strm_sync');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+        job.last_summary = strmRes.msg;
+      }
     }
+  );
 
-    // 8. Periodic Instant Temp STRM Expiration Cleanup (every 15 minutes)
-    if (store.cfg.instant_enable && nowSecNow() - getEffectiveLastRun('instant_cleanup') >= 900) {
-      memLastAttempt.instant_cleanup = nowSecNow();
-      await runStep('即时点播临时清理', async () => {
-        const cleanRes = await store.cleanupExpiredInstantTempReal();
-        const doneAt = nowSecNow();
-        memLastAttempt.instant_cleanup = doneAt;
-        const job = store.jobs.find((j) => j.key === 'instant_cleanup');
-        if (job) {
-          job.last_run_at = doneAt;
-          job.last_status = cleanRes.ok ? 'ok' : 'warn';
-          job.last_summary = cleanRes.msg;
-        }
-        store.syncJobsWithConfig();
-        store.persist();
-      });
+  // 8. Periodic Instant Temp STRM Expiration Cleanup (every 15 minutes)
+  scheduleIfDue(
+    'instant_cleanup',
+    '即时点播临时清理',
+    Boolean(store.cfg.instant_enable) && now - getEffectiveLastRun('instant_cleanup') >= 900,
+    async () => {
+      const cleanRes = await store.cleanupExpiredInstantTempReal();
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'instant_cleanup');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = cleanRes.ok ? 'ok' : 'warn';
+        job.last_summary = cleanRes.msg;
+      }
     }
+  );
 
-    // 9. Periodic Automatic Emby Library Cover Refresh (when enabled & Emby configured)
-    const coverInterval = Math.max(1, Math.min(720, Number(store.cfg.cover_auto_hours || 24))) * 3600;
-    if (
+  // 9. Periodic Automatic Emby Library Cover Refresh (when enabled & Emby configured)
+  const coverInterval = Math.max(1, Math.min(720, Number(store.cfg.cover_auto_hours || 24))) * 3600;
+  scheduleIfDue(
+    'cover_auto',
+    '封面工坊定时自动更新',
+    Boolean(
       store.cfg.cover_auto_enable &&
-      store.cfg.emby_url.trim() &&
-      store.secrets.emby_api_key.trim() &&
-      nowSecNow() - getEffectiveLastRun('cover_auto') >= coverInterval
-    ) {
-      memLastAttempt.cover_auto = nowSecNow();
-      await runStep('封面工坊定时自动更新', async () => {
-        await store.runAutoCoverUpdateReal();
-        memLastAttempt.cover_auto = nowSecNow();
-      });
+        store.cfg.emby_url.trim() &&
+        store.secrets.emby_api_key.trim()
+    ) && now - getEffectiveLastRun('cover_auto') >= coverInterval,
+    async () => {
+      await store.runAutoCoverUpdateReal();
     }
-  } finally {
-    runningTick = false;
+  );
+
+  if (opts?.awaitAll && launchedTasks.length > 0) {
+    await Promise.allSettled(launchedTasks);
   }
+  return launchedKeys;
+}
+
+export function resetSchedulerStateForTest(): void {
+  activeRuns.clear();
+  for (const k of Object.keys(memLastAttempt)) {
+    delete memLastAttempt[k];
+  }
+  for (const j of store.jobs) {
+    store.setJobRunning(j.key, null);
+  }
+  lastLowSpecMaintAt = 0;
 }
 
 export function startBackgroundScheduler(): () => void {
-  const timer = setInterval(() => {
+  const tickSec = Math.round(SCHEDULER_TICK_MS / 1000);
+  const startupSec = Math.round(SCHEDULER_STARTUP_DELAY_MS / 1000);
+  store.setNextSchedulerTickAt(nowSecNow() + startupSec);
+
+  const startupTimer = setTimeout(() => {
+    store.setNextSchedulerTickAt(nowSecNow() + tickSec);
     void runScheduledTick();
-  }, 60_000);
+  }, SCHEDULER_STARTUP_DELAY_MS);
+  startupTimer.unref?.();
+
+  const timer = setInterval(() => {
+    store.setNextSchedulerTickAt(nowSecNow() + tickSec);
+    void runScheduledTick();
+  }, SCHEDULER_TICK_MS);
   timer.unref?.();
-  return () => clearInterval(timer);
+
+  return () => {
+    clearTimeout(startupTimer);
+    clearInterval(timer);
+    store.setNextSchedulerTickAt(0);
+  };
 }

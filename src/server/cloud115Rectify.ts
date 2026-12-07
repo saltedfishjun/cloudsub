@@ -41,13 +41,16 @@ import {
   type ShareOwnershipSubRef,
 } from './matcher.ts';
 import {
+  collectShowExistingSeasonEps,
   createRectifyShowResolver,
+  evaluateTvFileEpisodeBounds,
   evaluateTvFileSeasonMisalignment,
   formatSeasonMisalignmentReason,
   parseSeasonFolderNumber,
   sortRectifyExecItemsByPhase,
   type LibraryRectifySubCorrection,
   type ResolvedRectifyShowMeta,
+  type TvEpisodeBoundsEval,
 } from './rectifyCore.ts';
 
 export type LibraryRectifyExecPlan =
@@ -474,6 +477,16 @@ export async function scan115LibraryAuditReal(params: {
       counterpartYear: meta.counterpartYear,
     };
 
+    const showExistingSeasonEps =
+      meta.mediaType === 'tv'
+        ? collectShowExistingSeasonEps(
+            folderBatches.flatMap((b) => {
+              const sn = b.isSeasonSubdir ? parseSeasonFolderNumber(b.subDirName) : null;
+              return b.videos.map((v) => ({ fileName: v.name, folderSeasonNum: sn }));
+            })
+          )
+        : undefined;
+
     for (const batch of folderBatches) {
       const flaggedFids = new Set<string>();
 
@@ -686,6 +699,162 @@ export async function scan115LibraryAuditReal(params: {
         }
       }
 
+      // Check 2.2: Exact SHA-1 & "(1)" / "（1）" / "副本" duplicate cleanup BEFORE bounds/season checks
+      // so duplicate copies are ALWAYS flagged for deletion instead of being moved/renamed alongside originals
+      const unflaggedForExactDup = batch.videos.filter((v) => !flaggedFids.has(v.fid));
+      if (unflaggedForExactDup.length >= 2) {
+        const exactDupCandidates = select115DuplicateEpisodeDeletions(unflaggedForExactDup, meta.mediaType, {
+          deleteLowerQuality: false,
+        });
+        for (const dup of exactDupCandidates) {
+          flaggedFids.add(dup.candidate.fid);
+          addIssue(
+            {
+              kind: 'duplicate_episode',
+              severity: 'high',
+              title: `${meta.title} · ${dup.epKey}`,
+              currentPath: `${batch.folderPath}/${dup.candidate.name}`,
+              targetPath: `移入 115 回收站（保留：${dup.best.name}）`,
+              actionLabel: '清理重复副本',
+              reason:
+                dup.reason === 'exact_sha1'
+                  ? `与保留文件 SHA-1 完全一致（同内容重复副本），将移入 115 回收站并同步清理对应 STRM，不影响多画质版本`
+                  : `同目录存在同名 (n)/（n）重复副本，保留原文件「${dup.best.name}」`,
+              selectedByDefault: true,
+            },
+            { op: 'trash_files', fids: [dup.candidate.fid], parentCid: batch.folderCid, primaryFileName: dup.candidate.name }
+          );
+        }
+      }
+
+      // Check 2.4: TV episode-bounds / foreign out-of-range / preview-in-season detection BEFORE season_misaligned
+      // Prevents wildly out-of-range mis-archived files (e.g. E1000+ inside a 200-ep show) from being blindly renamed!
+      if (meta.mediaType === 'tv') {
+        const currentSeasonNum = batch.isSeasonSubdir ? parseSeasonFolderNumber(batch.subDirName) : null;
+        const foreignEntries: Array<{ vid: P115FileEntry; fids: string[]; ev: TvEpisodeBoundsEval }> = [];
+        const overflowEntries: Array<{ vid: P115FileEntry; fids: string[]; ev: TvEpisodeBoundsEval }> = [];
+        const previewEntries: Array<{ vid: P115FileEntry; fids: string[]; ev: TvEpisodeBoundsEval }> = [];
+
+        for (const vid of batch.videos) {
+          if (flaggedFids.has(vid.fid)) continue;
+          const bEv = evaluateTvFileEpisodeBounds({
+            meta: meta as ResolvedRectifyShowMeta,
+            fileName: vid.name,
+            isSeasonSubdir: batch.isSeasonSubdir,
+            currentSeasonNum,
+            existingSeasonEps: showExistingSeasonEps,
+          });
+          if (!bEv) continue;
+
+          flaggedFids.add(vid.fid);
+          const vidStem = vid.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+          const siblingSubs = batch.subtitles.filter((s) => {
+            const { stem } = extractSubtitleLangAndExt(s.name);
+            const low = stem.toLowerCase();
+            return low === vidStem || low.startsWith(`${vidStem}.`);
+          });
+          const fidsToHandle = [vid.fid, ...siblingSubs.map((s) => s.fid)];
+
+          if (bEv.anomaly === 'foreign_episode') {
+            foreignEntries.push({ vid, fids: fidsToHandle, ev: bEv });
+          } else if (bEv.anomaly === 'preview_in_season') {
+            previewEntries.push({ vid, fids: fidsToHandle, ev: bEv });
+          } else {
+            overflowEntries.push({ vid, fids: fidsToHandle, ev: bEv });
+          }
+        }
+
+        const emitBoundsTrashGroup = (
+          entries: Array<{ vid: P115FileEntry; fids: string[]; ev: TvEpisodeBoundsEval }>,
+          isForeign: boolean
+        ) => {
+          if (entries.length === 0) return;
+          if (entries.length <= 3) {
+            for (const entry of entries) {
+              addIssue(
+                {
+                  kind: 'mixed_wrong_video',
+                  severity: entry.ev.severity,
+                  title: entry.vid.name,
+                  currentPath: `${batch.folderPath}/${entry.vid.name}`,
+                  targetPath: '移入 115 回收站（可恢复）',
+                  actionLabel: isForeign ? '移出超集错剧' : '移出超集异常文件',
+                  reason: entry.ev.reason,
+                  selectedByDefault: entry.ev.selectedByDefault,
+                  canManualPick: true,
+                },
+                {
+                  op: 'trash_files',
+                  fids: entry.fids,
+                  parentCid: batch.folderCid,
+                  primaryFileName: entry.vid.name,
+                }
+              );
+            }
+          } else {
+            const eps = entries.map((e) => e.ev.parsedEpisode).filter((n) => n > 0);
+            const minEp = eps.length > 0 ? Math.min(...eps) : 0;
+            const maxEp = eps.length > 0 ? Math.max(...eps) : 0;
+            const epSpan = minEp > 0 ? `E${minEp}${maxEp > minEp ? `~E${maxEp}` : ''}` : `${entries.length} 个文件`;
+            const samples = entries
+              .slice(0, 3)
+              .map((e) => e.vid.name)
+              .join('、');
+            const allFids = [...new Set(entries.flatMap((e) => e.fids))];
+            const firstEv = entries[0].ev;
+            addIssue(
+              {
+                kind: 'mixed_wrong_video',
+                severity: firstEv.severity,
+                title: isForeign
+                  ? `${meta.title} · 超集疑似错剧（${entries.length} 个，${epSpan}）`
+                  : `${meta.title} · 超集数异常（${entries.length} 个，${epSpan}）`,
+                currentPath: `${batch.folderPath}（含 ${samples} 等 ${entries.length} 个文件）`,
+                targetPath: '批量移入 115 回收站（可恢复）',
+                actionLabel: isForeign ? '批量移出超集错剧' : '批量移出超集异常',
+                reason: `${firstEv.reason}（同目录共检出 ${entries.length} 个同类越界文件：${epSpan}）`,
+                selectedByDefault: firstEv.selectedByDefault,
+                fileCount: entries.length,
+                canManualPick: false,
+              },
+              {
+                op: 'trash_files',
+                fids: allFids,
+                parentCid: batch.folderCid,
+                primaryFileName: entries[0].vid.name,
+              }
+            );
+          }
+        };
+
+        emitBoundsTrashGroup(foreignEntries, true);
+        emitBoundsTrashGroup(overflowEntries, false);
+
+        for (const entry of previewEntries) {
+          addIssue(
+            {
+              kind: 'season_misaligned',
+              severity: 'medium',
+              title: `${meta.title} · 非正片前瞻/预告 → Season 00`,
+              currentPath: `${batch.folderPath}/${entry.vid.name}`,
+              targetPath: `/${[...libRootSegs, ...expectedRel, 'Season 00', entry.vid.name].join('/')}`,
+              actionLabel: '移入 Season 00',
+              reason: entry.ev.reason,
+              selectedByDefault: false,
+              fileCount: 1,
+              canManualPick: false,
+            },
+            {
+              op: 'route_video_to_sub',
+              fids: entry.fids,
+              parentCid: batch.folderCid,
+              renames: [],
+              targetSegments: [...expectedRel, 'Season 00'],
+            }
+          );
+        }
+      }
+
       // Check 2.6: TV season misalignment & TMDB absolute-episode-to-season overflow rectification (via shared rectifyCore)
       if (meta.mediaType === 'tv') {
         const currentSeasonNum = batch.isSeasonSubdir ? parseSeasonFolderNumber(batch.subDirName) : null;
@@ -802,13 +971,14 @@ export async function scan115LibraryAuditReal(params: {
         }
       }
 
-      // Check 3: Duplicate episodes (exact SHA-1 / "(n)" duplicates + lower-quality versions) in same folder
+      // Check 3: Remaining lower-quality same-episode duplicates + orphan solo "(1)" / "（1）" suffix cleanup
       const remainingVideos = batch.videos.filter((v) => !flaggedFids.has(v.fid));
       if (remainingVideos.length >= 2) {
         const dupCandidates = select115DuplicateEpisodeDeletions(remainingVideos, meta.mediaType, {
           deleteLowerQuality: true,
         });
         for (const dup of dupCandidates) {
+          flaggedFids.add(dup.candidate.fid);
           const isExact = dup.reason === 'exact_sha1' || dup.reason === 'exact_suffix_copy';
           addIssue(
             {
@@ -822,13 +992,47 @@ export async function scan115LibraryAuditReal(params: {
                 dup.reason === 'exact_sha1'
                   ? `与保留文件 SHA-1 完全一致（同内容重复副本），将移入 115 回收站并同步清理对应 STRM，不影响多画质版本`
                   : dup.reason === 'exact_suffix_copy'
-                    ? `同目录存在同名 (n) 重复副本且体积一致，保留无后缀原文件「${dup.best.name}」`
+                    ? `同目录存在同名 (n)/（n）重复副本，保留原文件「${dup.best.name}」`
                     : `同目录存在更高规格/更大体积版本（规格分 ${dup.bestRank} vs ${dup.candRank}）`,
               selectedByDefault: isExact ? true : Boolean(params.upgradeDeleteOld),
             },
-            { op: 'trash_files', fids: [dup.candidate.fid] }
+            { op: 'trash_files', fids: [dup.candidate.fid], parentCid: batch.folderCid, primaryFileName: dup.candidate.name }
           );
         }
+      }
+
+      // Check 3.5: Orphan solo "(1)" / "（1）" filename suffix cleanup (when no un-suffixed original exists in folder)
+      const allFolderNamesLower = new Set(
+        batch.videos.filter((v) => !flaggedFids.has(v.fid)).map((v) => v.name.toLowerCase())
+      );
+      const batchTargetSegs =
+        batch.isSeasonSubdir && batch.subDirName ? [...expectedRel, batch.subDirName] : expectedRel;
+      for (const vid of batch.videos) {
+        if (flaggedFids.has(vid.fid)) continue;
+        const dupInfo = stripFileDuplicateSuffix(vid.name);
+        if (!dupInfo.isDup || !dupInfo.cleanFileName || dupInfo.cleanFileName === vid.name) continue;
+        if (allFolderNamesLower.has(dupInfo.cleanFileName.toLowerCase())) continue;
+        allFolderNamesLower.add(dupInfo.cleanFileName.toLowerCase());
+        flaggedFids.add(vid.fid);
+        addIssue(
+          {
+            kind: 'duplicate_episode',
+            severity: 'low',
+            title: `${meta.title} · 去除多余 (${dupInfo.dupIndex}) 后缀`,
+            currentPath: `${batch.folderPath}/${vid.name}`,
+            targetPath: `${batch.folderPath}/${dupInfo.cleanFileName}`,
+            actionLabel: '规范去除 (n) 后缀',
+            reason: `该文件是目录内唯一版本但残留 115 重名后缀「(${dupInfo.dupIndex})」，原地改名为规范文件名不影响播放`,
+            selectedByDefault: true,
+          },
+          {
+            op: 'route_video_to_sub',
+            fids: [vid.fid],
+            parentCid: batch.folderCid,
+            renames: [{ fid: vid.fid, newName: dupInfo.cleanFileName }],
+            targetSegments: batchTargetSegs,
+          }
+        );
       }
     }
   };

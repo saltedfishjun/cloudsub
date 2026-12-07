@@ -830,7 +830,21 @@ async function startServer() {
     res.json({ ok: true, item: sub });
   });
 
-  app.post('/api/subscriptions/update', (req, res) => {
+  app.get('/api/tmdb/episode_groups', async (req, res) => {
+    const tmdbId = Number(req.query.tmdb_id || 0);
+    if (!tmdbId || tmdbId <= 0) {
+      res.status(400).json({ ok: false, groups: [], msg: '请提供有效的 TMDB 剧集 ID' });
+      return;
+    }
+    const result = await store.listTmdbEpisodeGroupsReal(tmdbId);
+    if (!result.ok) {
+      res.status(400).json({ ok: false, groups: [], msg: result.error || '拉取 TMDB 剧集组失败' });
+      return;
+    }
+    res.json({ ok: true, groups: result.groups });
+  });
+
+  app.post('/api/subscriptions/update', async (req, res) => {
     const id = Number(req.body?.id || 0);
     const sub = store.subs.find((s) => s.id === id);
     if (!sub) {
@@ -876,10 +890,23 @@ async function startServer() {
         sub.state_detail = sub.missing_eps > 0 ? `追更中 · 缺 ${sub.missing_eps} 集` : '追更中 · 已追平';
       }
     }
+    let epGroupMsg = '';
+    if (typeof req.body.tmdb_episode_group_id === 'string' && sub.media_type === 'tv') {
+      const rawEg = req.body.tmdb_episode_group_id.trim();
+      const prevEg = (sub.tmdb_episode_group_id || '').trim();
+      if (rawEg !== prevEg) {
+        const bindRes = await store.bindSubscriptionEpisodeGroupReal(sub.id, rawEg);
+        if (!bindRes.ok) {
+          res.status(400).json({ ok: false, msg: bindRes.msg, item: sub });
+          return;
+        }
+        epGroupMsg = bindRes.msg;
+      }
+    }
     if (!sub.official && sub.title) sub.official = sub.title;
-    store.addLog('INFO', '更新订阅', `[#${sub.id} ${sub.official || sub.title}] 筛选规则或分区已更新`);
-    store.persist();
-    res.json({ ok: true, item: sub });
+    store.addLog('INFO', '更新订阅', `[#${sub.id} ${sub.official || sub.title}] ${epGroupMsg || '筛选规则或分区已更新'}`);
+    store.persist({ immediate: true });
+    res.json({ ok: true, item: sub, msg: epGroupMsg || undefined });
   });
 
   app.post('/api/subscriptions/delete', (req, res) => {
@@ -3375,83 +3402,115 @@ async function startServer() {
       res.status(404).json({ ok: false, msg: '未知定时任务' });
       return;
     }
-    job.last_status = 'ok';
-    if (key === 'emby_sync') {
-      const sync = await store.syncEmbyLibraryReal();
-      job.last_status = sync.live ? 'ok' : 'warn';
-      job.last_summary = sync.msg;
-    } else if (key === 'watchdog') {
-      const activeSubs = store.subs.filter((s) => s.status === 'active');
-      for (const sub of activeSubs.slice(0, 10)) {
-        await store.pollSubscriptionReal(sub.id);
-      }
-      job.last_summary = `手动巡检完成：已处理 ${Math.min(10, activeSubs.length)}/${activeSubs.length} 个追更中订阅`;
-    } else if (key === 'skipwatch') {
-      const sw = store.runSkipWatchReal();
-      job.last_status = sw.count > 0 ? 'warn' : 'ok';
-      job.last_summary = sw.msg;
-    } else if (key === 'strm_sync') {
-      const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
-      job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
-      job.last_summary = strmRes.msg;
-    } else if (key === 'cloud_scan') {
-      const scanRes = await store.scanStandaloneCloudLibrary({
-        autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich),
-      });
-      job.last_status = scanRes.ok ? 'ok' : 'warn';
-      job.last_summary = scanRes.msg;
-    } else if (key === 'instant_cleanup') {
-      const cleanRes = await store.cleanupExpiredInstantTempReal();
-      job.last_status = cleanRes.ok ? 'ok' : 'warn';
-      job.last_summary = cleanRes.msg;
-    } else if (key === 'clean_empty') {
-      const parts: string[] = [];
-      let anyWarn = false;
-      if (store.secrets.cookie115.trim()) {
-        const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
-        parts.push(cleaned.msg);
-        if (!cleaned.ok) anyWarn = true;
-
-        const expiredClean = await store.clean115ExpiredStagingNow();
-        parts.push(expiredClean.msg);
-        if (!expiredClean.ok) anyWarn = true;
-      }
-      if (store.secrets.ali_refresh_token.trim()) {
-        const aliClean = await store.cleanAliTempNow();
-        parts.push(aliClean.msg);
-        if (!aliClean.ok) anyWarn = true;
-      }
-      job.last_status = anyWarn ? 'warn' : 'ok';
-      job.last_summary = parts.length > 0 ? parts.join('；') : '未登录 115 或阿里云盘，跳过清理';
-      store.addLog(anyWarn ? 'WARN' : 'INFO', `定时任务:${job.name}`, job.last_summary);
-    } else if (key === 'staging_auto') {
-      const stgRes = await store.archiveStaging115(false, { auto: false });
-      job.last_status = stgRes.ok ? 'ok' : 'warn';
-      job.last_summary = stgRes.msg;
-    } else if (key === 'checkin_115') {
-      const ck = await store.checkin115Now();
-      job.last_status = ck.ok ? 'ok' : 'warn';
-      job.last_summary = ck.msg;
-    } else if (key === 'ai') {
-      const aiRes = await store.runAiPendingReview();
-      job.last_status = aiRes.ok ? 'ok' : 'warn';
-      job.last_summary = aiRes.msg;
-    } else if (key === 'cover_auto') {
-      const coverRes = await store.runAutoCoverUpdateReal();
-      job.last_status = coverRes.ok ? 'ok' : 'warn';
-      job.last_summary = coverRes.msg;
-    } else if (key === 'daily') {
-      const rep = await store.runDailyReport();
-      job.last_status = rep.ok ? 'ok' : 'warn';
-      job.last_summary = rep.msg;
-    } else {
-      job.last_summary = `手动触发执行成功（${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）`;
-      store.addLog('INFO', `定时任务:${job.name}`, `手动执行「${job.name}」完成：状态正常`);
+    if (store.isJobRunning(key)) {
+      res.status(409).json({ ok: false, msg: `任务「${job.name}」正在后台执行中，请稍候刷新状态` });
+      return;
     }
-    job.last_run_at = Math.floor(Date.now() / 1000);
+
+    const startedAt = Math.floor(Date.now() / 1000);
+    store.setJobRunning(key, startedAt);
     store.syncJobsWithConfig();
-    store.persist();
-    res.json({ ok: true, job });
+    try {
+      job.last_status = 'ok';
+      if (key === 'emby_sync') {
+        const sync = await store.syncEmbyLibraryReal();
+        job.last_status = sync.live ? 'ok' : 'warn';
+        job.last_summary = sync.msg;
+      } else if (key === 'watchdog') {
+        const activeSubs = store.subs.filter((s) => s.status === 'active');
+        let failed = 0;
+        for (const sub of activeSubs.slice(0, 10)) {
+          try {
+            await store.pollSubscriptionReal(sub.id);
+          } catch (err) {
+            failed += 1;
+            store.addLog(
+              'WARN',
+              '手动巡检',
+              `订阅《${sub.official || sub.title}》(#${sub.id}) 轮询异常：${(err as Error).message}`
+            );
+          }
+        }
+        job.last_status = failed > 0 ? 'warn' : 'ok';
+        job.last_summary = `手动巡检完成：已处理 ${Math.min(10, activeSubs.length)}/${activeSubs.length} 个追更中订阅${
+          failed > 0 ? `（${failed} 个异常）` : ''
+        }`;
+      } else if (key === 'skipwatch') {
+        const sw = store.runSkipWatchReal();
+        job.last_status = sw.count > 0 ? 'warn' : 'ok';
+        job.last_summary = sw.msg;
+      } else if (key === 'strm_sync') {
+        const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
+        job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+        job.last_summary = strmRes.msg;
+      } else if (key === 'cloud_scan') {
+        const scanRes = await store.scanStandaloneCloudLibrary({
+          autoStartEnrich: Boolean(store.cfg.cloud_auto_enrich),
+        });
+        job.last_status = scanRes.ok ? 'ok' : 'warn';
+        job.last_summary = scanRes.msg;
+      } else if (key === 'instant_cleanup') {
+        const cleanRes = await store.cleanupExpiredInstantTempReal();
+        job.last_status = cleanRes.ok ? 'ok' : 'warn';
+        job.last_summary = cleanRes.msg;
+      } else if (key === 'clean_empty') {
+        const parts: string[] = [];
+        let anyWarn = false;
+        if (store.secrets.cookie115.trim()) {
+          const cleaned = await clean115EmptyDirsReal(store.secrets.cookie115, store.cfg.cdir_cid || '0');
+          parts.push(cleaned.msg);
+          if (!cleaned.ok) anyWarn = true;
+
+          const expiredClean = await store.clean115ExpiredStagingNow();
+          parts.push(expiredClean.msg);
+          if (!expiredClean.ok) anyWarn = true;
+        }
+        if (store.secrets.ali_refresh_token.trim()) {
+          const aliClean = await store.cleanAliTempNow();
+          parts.push(aliClean.msg);
+          if (!aliClean.ok) anyWarn = true;
+        }
+        job.last_status = anyWarn ? 'warn' : 'ok';
+        job.last_summary = parts.length > 0 ? parts.join('；') : '未登录 115 或阿里云盘，跳过清理';
+        store.addLog(anyWarn ? 'WARN' : 'INFO', `定时任务:${job.name}`, job.last_summary);
+      } else if (key === 'staging_auto') {
+        const stgRes = await store.archiveStaging115(false, { auto: false });
+        job.last_status = stgRes.ok ? 'ok' : 'warn';
+        job.last_summary = stgRes.msg;
+      } else if (key === 'checkin_115') {
+        const ck = await store.checkin115Now();
+        job.last_status = ck.ok ? 'ok' : 'warn';
+        job.last_summary = ck.msg;
+      } else if (key === 'ai') {
+        const aiRes = await store.runAiPendingReview();
+        job.last_status = aiRes.ok ? 'ok' : 'warn';
+        job.last_summary = aiRes.msg;
+      } else if (key === 'cover_auto') {
+        const coverRes = await store.runAutoCoverUpdateReal();
+        job.last_status = coverRes.ok ? 'ok' : 'warn';
+        job.last_summary = coverRes.msg;
+      } else if (key === 'daily') {
+        const rep = await store.runDailyReport();
+        job.last_status = rep.ok ? 'ok' : 'warn';
+        job.last_summary = rep.msg;
+      } else {
+        job.last_summary = `手动触发执行成功（${new Date().toLocaleTimeString('zh-CN', { hour12: false })}）`;
+        store.addLog('INFO', `定时任务:${job.name}`, `手动执行「${job.name}」完成：状态正常`);
+      }
+      job.last_run_at = Math.floor(Date.now() / 1000);
+      res.json({ ok: true, job });
+    } catch (err) {
+      const errMsg = (err as Error)?.message || String(err);
+      job.last_run_at = Math.floor(Date.now() / 1000);
+      job.last_status = 'warn';
+      job.last_summary = `手动执行异常：${errMsg}`;
+      store.addLog('WARN', `定时任务:${job.name}`, job.last_summary);
+      res.status(500).json({ ok: false, msg: errMsg, job });
+    } finally {
+      store.setJobRunning(key, null);
+      store.syncJobsWithConfig();
+      store.persist();
+    }
   });
 
   app.get('/api/words_replace', (_req, res) => {

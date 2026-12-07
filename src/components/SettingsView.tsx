@@ -328,14 +328,16 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     }
   }, [tab]);
 
+  const hasRunningJob = jobs.some((j) => j.running);
   useEffect(() => {
     if (tab !== 'jobs') return;
+    const intervalMs = hasRunningJob ? 5000 : 15000;
     const timer = window.setInterval(() => {
       setClockTick((t) => t + 1);
       void fetchJobs();
-    }, 30000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [tab]);
+  }, [tab, hasRunningJob]);
 
   useEffect(() => {
     if (tab !== 'emby' || !standaloneSummary?.enrichJob?.running) return;
@@ -2461,6 +2463,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                 )
                 .map((job) => {
                 const activeSchedule = Boolean(cfg.jobs_enable && job.enabled);
+                const isJobActive = Boolean(job.running || runningJob === job.key);
                 return (
                   <div
                     key={job.key}
@@ -2476,11 +2479,16 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                         <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                           {job.interval_label}
                         </span>
-                        {!job.enabled && (
+                        {isJobActive ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                            <RefreshCw className="h-3 w-3 animate-spin" />
+                            正在执行中…
+                          </span>
+                        ) : !job.enabled ? (
                           <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
                             · 未启用
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                         <span>
@@ -2489,7 +2497,14 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                             ? `${formatDateTime(job.last_run_at)} (${formatRelative(job.last_run_at)})`
                             : '尚未运行'}
                         </span>
-                        {activeSchedule && job.next_run_at ? (
+                        {isJobActive ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-sky-600 dark:text-sky-400">
+                              本次开始：{job.running_since ? formatDateTime(job.running_since) : '刚刚'}
+                            </span>
+                          </>
+                        ) : activeSchedule && job.next_run_at ? (
                           <>
                             <span aria-hidden="true">·</span>
                             <span className="text-sky-600 dark:text-sky-400">
@@ -2502,16 +2517,16 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
                     </div>
                     <button
                       type="button"
-                      disabled={runningJob === job.key}
+                      disabled={isJobActive}
                       onClick={() => handleRunJob(job.key)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
-                      {runningJob === job.key ? (
+                      {isJobActive ? (
                         <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <Play className="h-3.5 w-3.5" />
                       )}
-                      立即执行
+                      {isJobActive ? '执行中' : '立即执行'}
                     </button>
                   </div>
                 );

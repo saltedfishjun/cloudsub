@@ -768,6 +768,14 @@ export function mapAbsoluteEpisodeToTmdbSeason(
     return null;
   }
 
+  const totalRegularEps = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
+  // Allow only a modest ongoing-series lag margin past TMDB total (e.g. weekly new episodes not yet on TMDB),
+  // NEVER blindly remap wildly out-of-range foreign episodes (like E1050 inside a 200-ep show) into the last season!
+  const maxOngoingGrace = totalRegularEps >= 100 ? 12 : 2;
+  if (absInt > totalRegularEps + maxOngoingGrace) {
+    return null;
+  }
+
   let offset = 0;
   for (let i = 0; i < regularSeasons.length; i++) {
     const s = regularSeasons[i];
@@ -782,7 +790,7 @@ export function mapAbsoluteEpisodeToTmdbSeason(
     offset += s.episode_count;
   }
 
-  // Ongoing latest season: episode exceeds slightly stale TMDB count -> place in final season
+  // Ongoing latest season within grace: episode slightly exceeds TMDB count -> place in final season
   const last = regularSeasons[regularSeasons.length - 1];
   const prevOffset = offset - last.episode_count;
   const epInLast = Math.max(1, absInt - prevOffset);
@@ -797,7 +805,9 @@ export function mapAbsoluteEpisodeToTmdbSeason(
  * Detects when an explicitly tagged season+episode (e.g. "S01E110" or "Season 01 / E110" or "S02E80")
  * actually carries an absolute episode number that overflows TMDB's season episode count.
  * - Requires >= 2 regular seasons on TMDB.
- * - For Season 1: any episode > S1.episode_count is guaranteed absolute overflow (since S2+ exist).
+ * - Rejects wildly out-of-range episodes beyond TMDB total + ongoing grace so foreign files
+ *   (e.g. E1050 inside a 200-ep show) are caught as out-of-range errors instead of renamed.
+ * - For Season 1: any episode > S1.episode_count (within total + grace) is absolute overflow.
  * - For Season >= 2: only triggers when episode > currentSeason.episode_count AND episode > cumulative
  *   previous-season offset (proving it is an absolute number, never a slightly stale ongoing season count).
  */
@@ -814,6 +824,12 @@ export function shouldRemapExplicitSeasonAsAbsolute(
 
   const epInt = Math.floor(Number(episodeStr));
   if (!Number.isFinite(epInt) || epInt <= 0) return false;
+
+  const totalRegularEps = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
+  const maxOngoingGrace = totalRegularEps >= 100 ? 12 : 2;
+  if (epInt > totalRegularEps + maxOngoingGrace) {
+    return false;
+  }
 
   if (season === regularSeasons[0].season_number) {
     return epInt > regularSeasons[0].episode_count;

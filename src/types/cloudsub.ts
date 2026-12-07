@@ -309,6 +309,8 @@ export interface Subscription {
   missing_eps: number;
   special_eps: number;
   season_map?: TmdbSeasonInfo[];
+  tmdb_episode_group_id?: string;
+  tmdb_episode_group_name?: string;
   tmdb_status?: string;
   skip_rounds?: number;
   miss_rounds?: number;
@@ -318,6 +320,15 @@ export interface Subscription {
   sub_source?: SubSource;
   created_at: number;
   last_poll_at: number;
+}
+
+export interface TmdbEpisodeGroupSummary {
+  id: string;
+  name: string;
+  description?: string;
+  type: number;
+  episode_count: number;
+  group_count: number;
 }
 
 export interface PanSouItem {
@@ -583,6 +594,8 @@ export interface JobStatusItem {
   enabled: boolean;
   last_run_at: number;
   next_run_at?: number;
+  running?: boolean;
+  running_since?: number;
   last_status: 'ok' | 'warn' | 'idle';
   last_summary: string;
 }

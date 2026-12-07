@@ -15,6 +15,7 @@ import type {
   PendingStagedFileRef,
   RankingItem,
   Subscription,
+  TmdbEpisodeGroupSummary,
   TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
 import {
@@ -543,6 +544,148 @@ export async function fetchTmdbDetail(params: {
     if (!res.ok) return { ok: false, error: `TMDB HTTP ${res.status}` };
     const raw = (await res.json()) as Record<string, unknown>;
     return { ok: true, item: mapTmdbItem(raw, params.mediaType) };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+/**
+ * Extracts a 24-character hex TMDB Episode Group ID from either a raw ID or a full TMDB URL such as:
+ * `https://www.themoviedb.org/tv/91097-ling-long/episode_group/613b1e8307faa20086bd38a5/group/...`
+ */
+export function extractTmdbEpisodeGroupId(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const urlMatch = s.match(/episode_group\/([0-9a-f]{16,32})/i);
+  if (urlMatch) return urlMatch[1].toLowerCase();
+  if (/^[0-9a-f]{16,32}$/i.test(s)) return s.toLowerCase();
+  return '';
+}
+
+export async function fetchTmdbEpisodeGroups(params: {
+  base: string;
+  apiKey: string;
+  tmdbId: number;
+}): Promise<{ ok: boolean; groups: TmdbEpisodeGroupSummary[]; error?: string }> {
+  const apiKey = String(params.apiKey || '').trim();
+  if (!apiKey) return { ok: false, groups: [], error: '未配置 TMDB API Key' };
+  const id = Number(params.tmdbId || 0);
+  if (!id || id >= 9000000) return { ok: false, groups: [], error: '无效的 TMDB 剧集 ID' };
+  try {
+    const req = buildTmdbRequest(
+      params.base || 'https://api.themoviedb.org/3',
+      apiKey,
+      `/tv/${id}/episode_groups`,
+      {}
+    );
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
+    if (!res.ok) return { ok: false, groups: [], error: `TMDB HTTP ${res.status}` };
+    const json = (await res.json()) as {
+      results?: Array<{
+        id?: string;
+        name?: string;
+        description?: string;
+        type?: number;
+        episode_count?: number;
+        group_count?: number;
+      }>;
+    };
+    const groups: TmdbEpisodeGroupSummary[] = (json.results || [])
+      .filter((g) => g && typeof g.id === 'string' && g.id.trim())
+      .map((g) => ({
+        id: String(g.id).trim(),
+        name: String(g.name || g.id).trim(),
+        description: typeof g.description === 'string' ? g.description.trim() : undefined,
+        type: Number(g.type || 0),
+        episode_count: Number(g.episode_count || 0),
+        group_count: Number(g.group_count || 0),
+      }));
+    return { ok: true, groups };
+  } catch (err) {
+    return { ok: false, groups: [], error: (err as Error).message };
+  }
+}
+
+export async function fetchTmdbEpisodeGroupDetail(params: {
+  base: string;
+  apiKey: string;
+  groupId: string;
+}): Promise<{
+  ok: boolean;
+  groupId?: string;
+  groupName?: string;
+  seasonMap?: TmdbSeasonInfo[];
+  totalEps?: number;
+  error?: string;
+}> {
+  const apiKey = String(params.apiKey || '').trim();
+  if (!apiKey) return { ok: false, error: '未配置 TMDB API Key' };
+  const cleanId = extractTmdbEpisodeGroupId(params.groupId);
+  if (!cleanId) return { ok: false, error: '无效的 TMDB 剧集组 ID 或链接' };
+  try {
+    const req = buildTmdbRequest(
+      params.base || 'https://api.themoviedb.org/3',
+      apiKey,
+      `/tv/episode_group/${cleanId}`,
+      {}
+    );
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
+    if (!res.ok) return { ok: false, error: `TMDB HTTP ${res.status}` };
+    const json = (await res.json()) as {
+      id?: string;
+      name?: string;
+      groups?: Array<{
+        id?: string;
+        name?: string;
+        order?: number;
+        episodes?: Array<{ air_date?: string }>;
+      }>;
+    };
+    const rawGroups = Array.isArray(json.groups) ? json.groups.slice() : [];
+    rawGroups.sort((a, b) => Number(a.order ?? 999) - Number(b.order ?? 999));
+
+    const seasonMap: TmdbSeasonInfo[] = [];
+    let nextRegularSeason = 1;
+    let totalEps = 0;
+
+    for (const g of rawGroups) {
+      const epList = Array.isArray(g.episodes) ? g.episodes : [];
+      if (epList.length === 0) continue;
+      const gName = String(g.name || '').trim();
+      const orderNum = Number(g.order);
+      const isSpecialGroup =
+        orderNum === 0 ||
+        /^(?:specials?|sp|ova|oad|特别篇|番外|特典|前瞻|预告|花絮)$/i.test(gName);
+      if (isSpecialGroup) {
+        seasonMap.push({
+          season_number: 0,
+          episode_count: epList.length,
+          name: gName || 'Specials',
+          air_date: epList[0]?.air_date,
+        });
+      } else {
+        const sn = nextRegularSeason++;
+        seasonMap.push({
+          season_number: sn,
+          episode_count: epList.length,
+          name: gName || `Season ${sn}`,
+          air_date: epList[0]?.air_date,
+        });
+        totalEps += epList.length;
+      }
+    }
+
+    if (seasonMap.length === 0 || totalEps <= 0) {
+      return { ok: false, error: '该 TMDB 剧集组内未找到有效分季集数' };
+    }
+
+    return {
+      ok: true,
+      groupId: cleanId,
+      groupName: String(json.name || cleanId).trim(),
+      seasonMap,
+      totalEps,
+    };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
@@ -2587,21 +2730,27 @@ export function extractSubtitleLangAndExt(subFileName: string): { stem: string; 
 
 export function extractEpisodeKeyFromFile(name: string, mediaType: MediaType): string | null {
   if (mediaType === 'movie') return 'movie';
-  const m = name.match(/\bS(\d{1,2})E(\d{1,4})\b/i);
-  if (m) return `S${Number(m[1])}E${Number(m[2])}`;
+  const stripped = stripFileDuplicateSuffix(name).canonicalStem;
+  const se = stripped.match(/(?:^|[^a-z0-9])s0*(\d{1,2})\s*[._ -]*e(?:p)?0*(\d{1,4})(?!\d)/i);
+  if (se) return `S${Number(se[1])}E${Number(se[2])}`;
+  const cnEp = stripped.match(/第\s*0*(\d{1,4})\s*[集话話]/);
+  if (cnEp) return `E${Number(cnEp[1])}`;
+  const ep = stripped.match(/(?:^|[\s._\-[（(])e(?:p)?0*(\d{1,4})(?![a-z0-9])/i);
+  if (ep) return `E${Number(ep[1])}`;
   return null;
 }
 
-const FILE_DUP_SUFFIX_RE = /\s*[（(](\d{1,2})[)）]$/;
+const FILE_DUP_SUFFIX_RE = /(?:\s*[（(](\d{1,2})[)）]|\s*[-_ ]*副本(?:\s*(\d{1,2}))?)$/;
 
 const MEDIA_OR_STRM_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb|strm|ass|srt|ssa|sub|sup|vtt)$/i;
 
 /**
- * Parses a video or .strm filename to detect 115/OS auto-appended "(1)", "(2)" duplicate suffixes
- * right before the file extension (without misclassifying 4-digit years like "(2019)").
+ * Parses a video or .strm filename to detect 115/OS auto-appended "(1)", "（1）", "(2)", "- 副本"
+ * duplicate suffixes right before the file extension (without misclassifying 4-digit years like "(2019)").
  */
 export function stripFileDuplicateSuffix(fileName: string): {
   canonicalStem: string;
+  cleanFileName: string;
   ext: string;
   isDup: boolean;
   dupIndex: number;
@@ -2613,11 +2762,12 @@ export function stripFileDuplicateSuffix(fileName: string): {
   let isDup = false;
   let dupIndex = 0;
 
-  // Strip one or more trailing "(1)".."(99)" counters
+  // Strip one or more trailing "(1)".."(99)" / "（1）" / " - 副本" counters
   for (let i = 0; i < 4; i++) {
     const m = stem.match(FILE_DUP_SUFFIX_RE);
     if (!m) break;
-    const idx = Number(m[1]);
+    const rawNum = m[1] || m[2];
+    const idx = rawNum ? Number(rawNum) : 1;
     if (idx < 1 || idx > 99) break;
     const nextStem = stem.slice(0, m.index).trim();
     if (!nextStem) break;
@@ -2628,6 +2778,7 @@ export function stripFileDuplicateSuffix(fileName: string): {
 
   return {
     canonicalStem: stem.toLowerCase(),
+    cleanFileName: `${stem}${ext}`,
     ext: ext.toLowerCase(),
     isDup,
     dupIndex,
@@ -2646,8 +2797,9 @@ export interface DuplicateEpisodeDeletion {
 /**
  * Pure duplicate selector for 115 folder videos:
  * 1) ALWAYS flags exact same-SHA1 duplicates (keeping the clean un-suffixed original filename first).
- * 2) ALWAYS flags "(n)" auto-suffixed exact copies of the same canonical filename & ~identical size.
- * 3) Optionally (when deleteLowerQuality=true) flags strictly lower-quality or <85% size same-episode versions.
+ * 2) ALWAYS flags exact same-canonical-stem "(n)" / "（n）" collision copies (even without SxxExx or with moderate size diff).
+ * 3) ALWAYS flags same-episode "(n)" / "（n）" copies when an equal-or-higher-rank clean file exists.
+ * 4) Optionally (when deleteLowerQuality=true) flags strictly lower-quality or <85% size same-episode versions.
  *    When deleteLowerQuality=false, genuine multi-version files (e.g., 4K + 1080P with different SHA-1) are preserved.
  */
 export function select115DuplicateEpisodeDeletions(
@@ -2708,7 +2860,46 @@ export function select115DuplicateEpisodeDeletions(
     }
   }
 
-  // Pass 2: Episode-grouped duplicates on remaining videos (catches missing-SHA1 "(n)" copies + lower-quality upgrades)
+  // Pass 1.5: Exact same canonical-stem "(1)" / "（1）" / "副本" collision copies in the same folder
+  // (catches ALL 115 filename-collision duplicates even when SxxExx is missing or encode size differs by >2%)
+  const stemGroups = new Map<string, P115FileEntry[]>();
+  for (const v of videos) {
+    if (deletedFids.has(v.fid)) continue;
+    const dup = stripFileDuplicateSuffix(v.name);
+    if (!dup.canonicalStem) continue;
+    const stemKey = `${dup.canonicalStem}|${dup.ext}`;
+    const arr = stemGroups.get(stemKey) || [];
+    arr.push(v);
+    stemGroups.set(stemKey, arr);
+  }
+  for (const list of stemGroups.values()) {
+    if (list.length < 2) continue;
+    const scored = list.map(scoreItem).sort((a, b) => {
+      // Keep clean un-suffixed file unless the (n) copy is significantly larger (>15%)
+      const maxS = Math.max(a.file.size, b.file.size);
+      const sizeClose = maxS === 0 || Math.abs(a.file.size - b.file.size) <= maxS * 0.15;
+      if (sizeClose && a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
+      if (!sizeClose) return b.file.size - a.file.size;
+      return compareSameContent(a, b);
+    });
+    const best = scored[0];
+    const epKey = extractEpisodeKeyFromFile(best.file.name, mediaType) || best.dup.canonicalStem;
+    for (const cand of scored.slice(1)) {
+      if (deletedFids.has(cand.file.fid)) continue;
+      if (!cand.dup.isDup && !best.dup.isDup) continue;
+      deletedFids.add(cand.file.fid);
+      deletions.push({
+        candidate: cand.file,
+        best: best.file,
+        epKey,
+        reason: 'exact_suffix_copy',
+        bestRank: best.rank,
+        candRank: cand.rank,
+      });
+    }
+  }
+
+  // Pass 2: Episode-grouped duplicates on remaining videos (catches cross-name "(n)" copies + lower-quality upgrades)
   const remaining = videos.filter((v) => !deletedFids.has(v.fid));
   const groups = new Map<string, P115FileEntry[]>();
   for (const v of remaining) {
@@ -2725,12 +2916,12 @@ export function select115DuplicateEpisodeDeletions(
     scored.sort((a, b) => {
       if (b.rank !== a.rank) return b.rank - a.rank;
       const maxSize = Math.max(a.file.size, b.file.size);
-      const sizeSimilar = maxSize === 0 || Math.abs(a.file.size - b.file.size) <= maxSize * 0.02;
+      const sizeSimilar = maxSize === 0 || Math.abs(a.file.size - b.file.size) <= maxSize * 0.15;
+      if (sizeSimilar && a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
       if (a.dup.canonicalStem === b.dup.canonicalStem && sizeSimilar) {
         return compareSameContent(a, b);
       }
       if (!sizeSimilar) return b.file.size - a.file.size;
-      if (a.dup.isDup !== b.dup.isDup) return a.dup.isDup ? 1 : -1;
       if (a.dup.dupIndex !== b.dup.dupIndex) return a.dup.dupIndex - b.dup.dupIndex;
       return b.file.size - a.file.size || a.file.name.length - b.file.name.length;
     });
@@ -2741,12 +2932,8 @@ export function select115DuplicateEpisodeDeletions(
     for (const cand of scored.slice(1)) {
       if (deletedFids.has(cand.file.fid)) continue;
 
-      // Exact "(n)" auto-suffixed duplicate of any kept file with same canonical stem & ~identical size
-      const sameStemKeeper = kept.find((k) => {
-        if (k.dup.canonicalStem !== cand.dup.canonicalStem) return false;
-        const maxS = Math.max(k.file.size, cand.file.size);
-        return maxS === 0 || Math.abs(k.file.size - cand.file.size) <= maxS * 0.02;
-      });
+      // Exact "(n)" / "（n）" duplicate of any kept file with same canonical stem (regardless of extension/minor size diff)
+      const sameStemKeeper = kept.find((k) => k.dup.canonicalStem === cand.dup.canonicalStem);
       if (sameStemKeeper && (cand.dup.isDup || !sameStemKeeper.dup.isDup)) {
         deletedFids.add(cand.file.fid);
         deletions.push({
@@ -2760,10 +2947,8 @@ export function select115DuplicateEpisodeDeletions(
         continue;
       }
 
-      // Same-rank "(n)" duplicate with nearly identical size (<= 5% diff)
-      const bestMaxS = Math.max(best.file.size, cand.file.size);
-      const nearSameSize = bestMaxS === 0 || Math.abs(best.file.size - cand.file.size) <= bestMaxS * 0.05;
-      if (cand.dup.isDup && cand.rank === best.rank && nearSameSize) {
+      // Any "(n)" / "（n）" duplicate whose quality rank is <= best (115 collision copy of an already-present episode)
+      if (cand.dup.isDup && cand.rank <= best.rank) {
         deletedFids.add(cand.file.fid);
         deletions.push({
           candidate: cand.file,
