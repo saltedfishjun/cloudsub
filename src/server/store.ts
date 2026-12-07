@@ -89,7 +89,6 @@ import {
   type StandaloneSessionRecord,
 } from './embyStandalone.ts';
 import {
-  apply115LibraryRectifyReal,
   archive115StagingReal,
   archivePendingStagedItem115Real,
   callLlmReal,
@@ -114,7 +113,6 @@ import {
   refreshAliTokenReal,
   registerCloud115IndexBackend,
   runWith115Priority,
-  scan115LibraryAuditReal,
   searchPanSouReal,
   searchTmdb,
   set115AlertHook,
@@ -125,7 +123,6 @@ import {
   validateServiceUrl,
   validateServiceUrlAsync,
   verifyShareLinkAliveReal,
-  type LibraryRectifyExecPlan,
 } from './drivers.ts';
 import {
   buildCompanionTmdbQueries,
@@ -159,7 +156,7 @@ import {
   putFullShareProbeSnapshot,
 } from './shareProbeCache.ts';
 import { sanitizeSeasonMap } from './rectifyCore.ts';
-import { sanitizeSeasonMap } from './rectifyCore.ts';
+import { LibraryRectifyService } from './libraryRectifyService.ts';
 import { embyProxyManager } from './embyProxy.ts';
 import {
   DEFAULT_VIRTUAL_VIEW_KEYS,
@@ -192,15 +189,9 @@ import {
   resolveSafeStrmPath,
   sanitizeFsSegment,
   sync115LibraryToStrmReal,
-  syncLocalStrmForRectifiedPlansReal,
   writeStrmFile,
   type LocalStrmPlayEpisode,
 } from './strm.ts';
-import {
-  applyLocalStrmRectifyReal,
-  scanLocalStrmAuditReal,
-  type LocalStrmRectifyExecPlan,
-} from './localStrmRectify.ts';
 import {
   maskProxyUrlForDisplay,
   setTmdbNetworkConfig,
@@ -404,40 +395,7 @@ export class CloudSubStore {
     ],
   };
 
-  private rectifyScanCache = new Map<
-    string,
-    {
-      createdAt: number;
-      scope: 'cloud_115' | 'local_strm';
-      items: LibraryRectifyItem[];
-      plans: Record<string, LibraryRectifyExecPlan>;
-      localPlans?: Record<string, LocalStrmRectifyExecPlan>;
-      scanResult?: LibraryRectifyScanResult;
-    }
-  >();
-
-  private rectifyTask: LibraryRectifyTaskState = {
-    phase: 'idle',
-    jobId: '',
-    mode: 'full',
-    startedAt: 0,
-    updatedAt: 0,
-    stageLabel: '就绪',
-    currentPath: '',
-    scannedDirs: 0,
-    scannedShows: 0,
-    scannedVideos: 0,
-    foundIssues: 0,
-    appliedDone: 0,
-    appliedTotal: 0,
-    appliedSucceeded: 0,
-    appliedFailed: 0,
-    queueWaitHigh: 0,
-    queueWaitNormal: 0,
-    backoffSec: 0,
-    recentEvents: [],
-  };
-  private rectifyCancelRequested = false;
+  private libraryRectifySvc?: LibraryRectifyService;
   private virtualPlayInFlight = new Map<string, Promise<VirtualPlayOutcome>>();
   private pansouSearchCache = new Map<
     string,
@@ -1738,7 +1696,7 @@ export class CloudSubStore {
       }
       this.syncSequenceCounters();
       this.reconcileAllSubscriptionsRealCounts({ silent: false });
-      this.loadRectifyScanCacheFromDb();
+      this.getLibraryRectifyService().loadScanCacheFromDb();
       if (healedRegions > 0) this.persist();
     } else {
       const cleanStart = String(process.env.CLOUDSUB_CLEAN_START || '').toLowerCase() === 'true';
@@ -2654,17 +2612,7 @@ export class CloudSubStore {
         prunedEntries += 1;
       }
     }
-    let prunedRectifyCache = false;
-    for (const [scanId, cached] of this.rectifyScanCache.entries()) {
-      if (now - cached.createdAt > 12 * 3600 * 1000) {
-        this.rectifyScanCache.delete(scanId);
-        prunedEntries += 1;
-        prunedRectifyCache = true;
-      }
-    }
-    if (prunedRectifyCache) {
-      this.saveRectifyScanCacheToDb();
-    }
+    prunedEntries += this.getLibraryRectifyService().pruneExpiredScanCache(now);
 
     prunedEntries += pruneExpiredStreamCaches();
     prunedEntries += pruneExpiredVirtualCaches();
@@ -8776,292 +8724,37 @@ export class CloudSubStore {
     return res;
   }
 
-  async scanLibraryRectify115(
+  private getLibraryRectifyService(): LibraryRectifyService {
+    if (!this.libraryRectifySvc) {
+      this.libraryRectifySvc = new LibraryRectifyService({
+        db: this.db,
+        getConfig: () => this.cfg,
+        getSecrets: () => this.secrets,
+        getSubs: () => this.subs,
+        getPending: () => this.pending,
+        getWordsReplaceText: () => this.wordsReplaceText,
+        getProtected115Cids: () => collectProtected115Cids(this.getLibraryManageCtx()),
+        applyRectifySubCorrections: (corrs, stage) => this.applyRectifySubCorrections(corrs, stage),
+        reconcileAllSubscriptionsRealCounts: (opts) => this.reconcileAllSubscriptionsRealCounts(opts),
+        addLog: (level, stage, msg) => this.addLog(level, stage, msg),
+        persist: (opts) => this.persist(opts),
+      });
+    }
+    return this.libraryRectifySvc;
+  }
+
+  scanLibraryRectify115(
     targetRoots?: LibraryRectifyTargetRoot[]
   ): Promise<LibraryRectifyScanResult> {
-    const protectedStagingFolders: string[] = [];
-    for (const p of this.pending) {
-      if (p.state === 'wait' && p.from_staging) {
-        if (p.title) protectedStagingFolders.push(p.title);
-        const rawMatch = p.note.match(/【同系列发现】([^（(]+)/);
-        if (rawMatch?.[1]) protectedStagingFolders.push(rawMatch[1].trim());
-      }
-    }
-
-    const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
-    const res = await runWith115Priority('high', () =>
-      scan115LibraryAuditReal({
-        cookie: this.secrets.cookie115,
-        libraryRootCid: this.cfg.library_root_cid || '0',
-        libraryRootPath: this.cfg.library_root_path || '/媒体库',
-        stagingCid: this.cfg.cdir_cid || '',
-        stagingPath: this.cfg.cdir_path || '/中转待整理',
-        targetRoots,
-        subs: this.subs,
-        categoryDirs: this.cfg.category_dirs,
-        tmdbBase: this.cfg.tmdb_base,
-        tmdbApiKey: this.secrets.tmdb_api_key,
-        customReplaceRules: parsedRules.rows,
-        protectedStagingFolders,
-        upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
-        shouldCancel: () => this.rectifyCancelRequested,
-        onProgress: (p) => {
-          const q = get115QueueStats();
-          this.rectifyTask.updatedAt = nowSec();
-          this.rectifyTask.stageLabel = p.stage;
-          this.rectifyTask.currentPath = p.currentPath;
-          this.rectifyTask.scannedDirs = p.scannedDirs;
-          this.rectifyTask.scannedShows = p.scannedShows;
-          this.rectifyTask.scannedVideos = p.scannedVideos;
-          this.rectifyTask.foundIssues = p.foundIssues;
-          this.rectifyTask.queueWaitHigh = q.highQueued;
-          this.rectifyTask.queueWaitNormal = q.normalQueued;
-          this.rectifyTask.backoffSec = q.backoffRemainingSec;
-          if (p.event) {
-            this.rectifyTask.recentEvents = [
-              { ts: nowSec(), text: p.event },
-              ...this.rectifyTask.recentEvents,
-            ].slice(0, 8);
-          }
-        },
-      })
-    );
-
-    const scanId = `scan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const scanResult: LibraryRectifyScanResult = {
-      ok: res.ok,
-      scanId,
-      scope: 'cloud_115',
-      scannedRoots: res.scannedRoots,
-      scannedDirs: res.scannedDirs,
-      scannedShows: res.scannedShows,
-      scannedVideos: res.scannedVideos,
-      rateLimited: res.rateLimited,
-      items: res.items,
-      msg: res.msg,
-    };
-    if (res.ok) {
-      this.applyRectifySubCorrections(res.subCorrections || [], '扫描矫正');
-
-      this.rectifyScanCache.set(scanId, {
-        createdAt: Date.now(),
-        scope: 'cloud_115',
-        items: res.items,
-        plans: res.plans,
-        scanResult,
-      });
-      this.pruneAndPersistRectifyScanCache();
-    }
-
-    this.addLog(res.ok ? 'INFO' : 'WARN', '媒体库扫描矫正', res.msg);
-    this.persist();
-    return scanResult;
+    return this.getLibraryRectifyService().scanLibraryRectify115(targetRoots);
   }
 
-  async scanLibraryRectifyLocalStrm(): Promise<LibraryRectifyScanResult> {
-    const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
-    const skipDirs = ['_temp'];
-    const customTemp = (this.cfg.instant_temp_subdir || '').trim();
-    if (customTemp && !skipDirs.includes(customTemp)) skipDirs.push(customTemp);
-
-    const res = await scanLocalStrmAuditReal({
-      strmRoot: this.cfg.strm_dir,
-      strmBaseUrl: this.cfg.strm_base_url,
-      strmSecret: this.secrets.strm_secret,
-      skipTopDirs: skipDirs,
-      subs: this.subs,
-      categoryDirs: this.cfg.category_dirs,
-      tmdbBase: this.cfg.tmdb_base,
-      tmdbApiKey: this.secrets.tmdb_api_key,
-      customReplaceRules: parsedRules.rows,
-      upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
-      shouldCancel: () => this.rectifyCancelRequested,
-      onProgress: (p) => {
-        this.rectifyTask.updatedAt = nowSec();
-        this.rectifyTask.stageLabel = p.stage;
-        this.rectifyTask.currentPath = p.currentPath;
-        this.rectifyTask.scannedDirs = p.scannedDirs;
-        this.rectifyTask.scannedShows = p.scannedShows;
-        this.rectifyTask.scannedVideos = p.scannedVideos;
-        this.rectifyTask.foundIssues = p.foundIssues;
-        if (p.event) {
-          this.rectifyTask.recentEvents = [
-            { ts: nowSec(), text: p.event },
-            ...this.rectifyTask.recentEvents,
-          ].slice(0, 8);
-        }
-      },
-    });
-
-    const scanId = `lscan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const scanResult: LibraryRectifyScanResult = {
-      ok: res.ok,
-      scanId,
-      scope: 'local_strm',
-      scannedRoots: res.scannedRoots,
-      scannedDirs: res.scannedDirs,
-      scannedShows: res.scannedShows,
-      scannedVideos: res.scannedVideos,
-      items: res.items,
-      msg: res.msg,
-    };
-    if (res.ok) {
-      this.applyRectifySubCorrections(res.subCorrections || [], '本地 STRM 核验');
-
-      this.rectifyScanCache.set(scanId, {
-        createdAt: Date.now(),
-        scope: 'local_strm',
-        items: res.items,
-        plans: {},
-        localPlans: res.plans,
-        scanResult,
-      });
-      this.pruneAndPersistRectifyScanCache();
-    }
-
-    this.addLog(res.ok ? 'INFO' : 'WARN', '本地 STRM 核验', res.msg);
-    this.persist();
-    return scanResult;
-  }
-
-  private pruneAndPersistRectifyScanCache(): void {
-    while (this.rectifyScanCache.size > 3) {
-      const oldestKey = [...this.rectifyScanCache.entries()].sort(
-        (a, b) => a[1].createdAt - b[1].createdAt
-      )[0]?.[0];
-      if (!oldestKey) break;
-      this.rectifyScanCache.delete(oldestKey);
-    }
-    this.saveRectifyScanCacheToDb();
-  }
-
-  private saveRectifyScanCacheToDb(): void {
-    try {
-      const now = Date.now();
-      const ttlMs = 12 * 3600 * 1000;
-      const entries = [...this.rectifyScanCache.entries()]
-        .filter(([, v]) => now - v.createdAt <= ttlMs)
-        .sort((a, b) => b[1].createdAt - a[1].createdAt)
-        .slice(0, 2)
-        .map(([scanId, v]) => ({
-          scanId,
-          createdAt: v.createdAt,
-          scope: v.scope,
-          items: v.items,
-          plans: v.plans,
-          localPlans: v.localPlans,
-          scanResult: v.scanResult
-            ? { ...v.scanResult, items: v.items }
-            : undefined,
-        }));
-      // Guard against oversized payloads (cap at ~4MB serialized JSON)
-      let payload = entries;
-      if (payload.length > 0 && JSON.stringify(payload).length > 4 * 1024 * 1024) {
-        payload = payload.slice(0, 1);
-      }
-      if (payload.length > 0 && JSON.stringify(payload).length > 4 * 1024 * 1024) {
-        return;
-      }
-      this.db.setKv('rectify_scan_cache_v1', payload);
-    } catch {
-      // non-fatal cache persistence failure
-    }
-  }
-
-  private loadRectifyScanCacheFromDb(): void {
-    try {
-      const saved = this.db.getKv<
-        Array<{
-          scanId: string;
-          createdAt: number;
-          scope: 'cloud_115' | 'local_strm';
-          items: LibraryRectifyItem[];
-          plans: Record<string, LibraryRectifyExecPlan>;
-          localPlans?: Record<string, LocalStrmRectifyExecPlan>;
-          scanResult?: LibraryRectifyScanResult;
-        }>
-      >('rectify_scan_cache_v1');
-      if (!Array.isArray(saved) || saved.length === 0) return;
-
-      const now = Date.now();
-      const ttlMs = 12 * 3600 * 1000;
-      let droppedExpired = false;
-      let newest: (typeof saved)[number] | null = null;
-
-      for (const entry of saved) {
-        if (!entry || typeof entry.scanId !== 'string' || !Array.isArray(entry.items)) {
-          droppedExpired = true;
-          continue;
-        }
-        if (now - Number(entry.createdAt || 0) > ttlMs) {
-          droppedExpired = true;
-          continue;
-        }
-        this.rectifyScanCache.set(entry.scanId, {
-          createdAt: entry.createdAt,
-          scope: entry.scope === 'local_strm' ? 'local_strm' : 'cloud_115',
-          items: entry.items,
-          plans: entry.plans || {},
-          localPlans: entry.localPlans,
-          scanResult: entry.scanResult,
-        });
-        if (!newest || entry.createdAt > newest.createdAt) {
-          newest = entry;
-        }
-      }
-
-      if (newest && this.rectifyTask.phase === 'idle') {
-        const restoredScanResult: LibraryRectifyScanResult = newest.scanResult
-          ? { ...newest.scanResult, items: newest.items }
-          : {
-              ok: true,
-              scanId: newest.scanId,
-              scope: newest.scope,
-              scannedRoots: [],
-              scannedDirs: 0,
-              scannedShows: newest.items.length,
-              scannedVideos: 0,
-              items: newest.items,
-              msg: `已恢复上次扫描结果（共 ${newest.items.length} 项待矫正）`,
-            };
-        const tsSec = Math.floor(newest.createdAt / 1000);
-        this.rectifyTask = {
-          ...this.rectifyTask,
-          phase: 'done',
-          mode: newest.scope === 'local_strm' ? 'local_strm' : 'full',
-          startedAt: tsSec,
-          updatedAt: tsSec,
-          stageLabel: '已恢复上次扫描结果（重启保留）',
-          scannedDirs: restoredScanResult.scannedDirs,
-          scannedShows: restoredScanResult.scannedShows,
-          scannedVideos: restoredScanResult.scannedVideos,
-          foundIssues: restoredScanResult.items.length,
-          scanResult: restoredScanResult,
-          recentEvents: [
-            {
-              ts: nowSec(),
-              text: `服务重启后已自动恢复最近一次扫描缓存（${restoredScanResult.items.length} 项，12 小时内有效）`,
-            },
-          ],
-        };
-      }
-
-      if (droppedExpired) {
-        this.saveRectifyScanCacheToDb();
-      }
-    } catch {
-      // non-fatal cache load failure
-    }
+  scanLibraryRectifyLocalStrm(): Promise<LibraryRectifyScanResult> {
+    return this.getLibraryRectifyService().scanLibraryRectifyLocalStrm();
   }
 
   getLibraryRectifyTaskState(): LibraryRectifyTaskState {
-    const q = get115QueueStats();
-    return {
-      ...this.rectifyTask,
-      queueWaitHigh: q.highQueued,
-      queueWaitNormal: q.normalQueued,
-      backoffSec: q.backoffRemainingSec,
-    };
+    return this.getLibraryRectifyService().getTaskState();
   }
 
   private buildRectifyCandidatePrediction(params: {
@@ -9073,329 +8766,19 @@ export class CloudSubStore {
     genres?: string[];
     region?: MediaRegion;
     overview?: string;
-    categoryOverride?: MediaCategory | '';
-  }): {
-    predictedCategory: MediaCategory;
-    predictedCategoryFolder: string;
-    predictedSubCategory: string;
-    canonicalShowDir: string;
-    resolvedRegion: MediaRegion;
-  } {
-    const resolvedRegion = inferSmartRegion({
-      region: params.region || '其他',
-      title: params.title,
-      alias: params.originalTitle || '',
-      overview: params.overview || '',
-    });
-    const cls = classifyMediaCategory({
-      mediaType: params.mediaType,
-      genres: params.genres || [],
-      region: resolvedRegion,
-      categoryDirs: this.cfg.category_dirs,
-      categoryOverride: params.categoryOverride,
-      title: params.title,
-      alias: params.originalTitle || '',
-      overview: params.overview || '',
-    });
-    const hasRealId = params.tmdbId > 0 && params.tmdbId < 9000000;
-    const canonicalShowDir = sanitizeFsSegment(
-      `${params.title}${params.year ? ` (${params.year})` : ''}${hasRealId ? ` {tmdb-${params.tmdbId}}` : ''}`.trim()
-    );
-    return {
-      predictedCategory: cls.category,
-      predictedCategoryFolder: cls.categoryFolder,
-      predictedSubCategory: cls.subCategory,
-      canonicalShowDir,
-      resolvedRegion,
-    };
+    categoryOverride?: MediaCategory | "";
+  }) {
+    return this.getLibraryRectifyService().buildCandidatePrediction(params);
   }
 
-  async searchRectifyMediaCandidates(
+  searchRectifyMediaCandidates(
     rawQuery: string,
-    kind: 'multi' | 'tv' | 'movie' = 'multi'
+    kind: "multi" | "tv" | "movie" = "multi"
   ): Promise<{ ok: boolean; items: RectifyMediaCandidate[]; msg?: string }> {
-    const q = String(rawQuery || '').trim();
-    const out: RectifyMediaCandidate[] = [];
-    const seen = new Set<string>();
-
-    const pushCandidate = (c: RectifyMediaCandidate) => {
-      const key = `${c.media_type}:${c.tmdb_id}:${normalizeText(c.title)}:${c.year}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push(c);
-    };
-
-    // 1. Local Subscriptions first (instant, zero API cost; if empty query, return top subscriptions)
-    const normQ = normalizeText(q);
-    const idMatch = q.match(/^(?:#|tmdb[-:=]?)?(?:(tv|movie)[:/])?(\d{1,8})$/i);
-    const directId = idMatch ? Number(idMatch[2]) : 0;
-    const directTypeHint = idMatch?.[1]?.toLowerCase() as MediaType | undefined;
-
-    for (const sub of this.subs) {
-      if (kind !== 'multi' && sub.media_type !== kind) continue;
-      const displayTitle = sub.official || sub.title;
-      const hay = `${displayTitle} ${sub.title} ${sub.alias || ''} ${sub.year || ''} ${sub.tmdb_id}`.toLowerCase();
-      const matched =
-        !q ||
-        (directId > 0 && sub.tmdb_id === directId) ||
-        hay.includes(q.toLowerCase()) ||
-        (normQ.length >= 2 && normalizeText(hay).includes(normQ));
-      if (!matched) continue;
-      const pred = this.buildRectifyCandidatePrediction({
-        tmdbId: sub.tmdb_id,
-        mediaType: sub.media_type,
-        title: displayTitle,
-        originalTitle: sub.alias,
-        year: sub.year || '',
-        genres: sub.genres,
-        region: sub.region,
-        overview: sub.overview,
-        categoryOverride: sub.category_override,
-      });
-      pushCandidate({
-        tmdb_id: sub.tmdb_id,
-        media_type: sub.media_type,
-        title: displayTitle,
-        original_title: sub.alias || undefined,
-        year: sub.year || '',
-        poster: sub.poster ? wrapPosterForWebProxy(sub.poster) : '',
-        overview: sub.overview || '',
-        genres: sub.genres || [],
-        region: pred.resolvedRegion,
-        source: 'sub',
-        subId: sub.id,
-        predictedCategory: pred.predictedCategory,
-        predictedCategoryFolder: pred.predictedCategoryFolder,
-        predictedSubCategory: pred.predictedSubCategory,
-        canonicalShowDir: pred.canonicalShowDir,
-      });
-      if (!q && out.length >= 16) break;
-    }
-
-    if (!q) {
-      return { ok: true, items: out };
-    }
-
-    const hasTmdb = Boolean(this.secrets.tmdb_api_key.trim());
-
-    // 2. Direct TMDB ID lookup (e.g. user types "37854" or "#37854" or "tv:37854")
-    if (directId > 0 && hasTmdb) {
-      const typesToCheck: MediaType[] =
-        directTypeHint
-          ? [directTypeHint]
-          : kind === 'multi'
-            ? ['tv', 'movie']
-            : [kind];
-      const details = await Promise.all(
-        typesToCheck.map((mt) =>
-          fetchTmdbDetail({
-            base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
-            apiKey: this.secrets.tmdb_api_key,
-            mediaType: mt,
-            tmdbId: directId,
-          })
-        )
-      );
-      for (const dRes of details) {
-        if (!dRes.ok || !dRes.item) continue;
-        const d = dRes.item;
-        const pred = this.buildRectifyCandidatePrediction({
-          tmdbId: d.tmdb_id,
-          mediaType: d.media_type,
-          title: d.title,
-          originalTitle: d.original_title,
-          year: d.year,
-          genres: d.genres,
-          region: d.region,
-          overview: d.overview,
-        });
-        pushCandidate({
-          tmdb_id: d.tmdb_id,
-          media_type: d.media_type,
-          title: d.title,
-          original_title: d.original_title,
-          year: d.year,
-          poster: d.poster ? wrapPosterForWebProxy(d.poster) : '',
-          overview: d.overview,
-          genres: d.genres || [],
-          region: pred.resolvedRegion,
-          vote: d.vote,
-          source: 'tmdb',
-          predictedCategory: pred.predictedCategory,
-          predictedCategoryFolder: pred.predictedCategoryFolder,
-          predictedSubCategory: pred.predictedSubCategory,
-          canonicalShowDir: pred.canonicalShowDir,
-        });
-      }
-    }
-
-    // 3. Live TMDB search (authoritative IDs, genres & regions)
-    if (hasTmdb && !directId) {
-      const tmdbRes = await searchTmdb({
-        base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
-        apiKey: this.secrets.tmdb_api_key,
-        kw: q,
-        kind,
-      });
-      if (tmdbRes.ok) {
-        for (const it of tmdbRes.items.slice(0, 15)) {
-          const pred = this.buildRectifyCandidatePrediction({
-            tmdbId: it.tmdb_id,
-            mediaType: it.media_type,
-            title: it.title,
-            originalTitle: it.original_title,
-            year: it.year,
-            genres: it.genres,
-            region: it.region,
-            overview: it.overview,
-          });
-          pushCandidate({
-            tmdb_id: it.tmdb_id,
-            media_type: it.media_type,
-            title: it.title,
-            original_title: it.original_title,
-            year: it.year,
-            poster: it.poster ? wrapPosterForWebProxy(it.poster) : '',
-            overview: it.overview,
-            genres: it.genres || [],
-            region: pred.resolvedRegion,
-            vote: it.vote,
-            source: 'tmdb',
-            predictedCategory: pred.predictedCategory,
-            predictedCategoryFolder: pred.predictedCategoryFolder,
-            predictedSubCategory: pred.predictedSubCategory,
-            canonicalShowDir: pred.canonicalShowDir,
-          });
-        }
-      }
-    }
-
-    // 4. Zero-key Domestic fallback (Douban / Bangumi) when TMDB key isn't configured or returned nothing
-    if (!directId && (!hasTmdb || out.length < 3)) {
-      const dom = await searchDomesticExternal({ kw: q, kind });
-      if (dom.ok) {
-        for (const it of dom.items.slice(0, 10)) {
-          const pred = this.buildRectifyCandidatePrediction({
-            tmdbId: it.tmdb_id,
-            mediaType: it.media_type,
-            title: it.title,
-            originalTitle: it.original_title,
-            year: it.year,
-            genres: it.genres,
-            region: it.region,
-            overview: it.overview,
-          });
-          pushCandidate({
-            tmdb_id: it.tmdb_id,
-            media_type: it.media_type,
-            title: it.title,
-            original_title: it.original_title,
-            year: it.year,
-            poster: it.poster ? wrapPosterForWebProxy(it.poster) : '',
-            overview: it.overview,
-            genres: it.genres || [],
-            region: pred.resolvedRegion,
-            vote: it.vote,
-            source: 'domestic',
-            predictedCategory: pred.predictedCategory,
-            predictedCategoryFolder: pred.predictedCategoryFolder,
-            predictedSubCategory: pred.predictedSubCategory,
-            canonicalShowDir: pred.canonicalShowDir,
-          });
-        }
-      }
-    }
-
-    return { ok: true, items: out.slice(0, 24) };
+    return this.getLibraryRectifyService().searchMediaCandidates(rawQuery, kind);
   }
 
-  private async resolveAuthoritativeManualMedia(params: {
-    tmdbId: number;
-    mediaType: MediaType;
-    title?: string;
-    originalTitle?: string;
-    year?: string;
-    genres?: string[];
-    region?: MediaRegion;
-    poster?: string;
-    overview?: string;
-  }): Promise<{
-    tmdbId: number;
-    mediaType: MediaType;
-    title: string;
-    originalTitle: string;
-    year: string;
-    genres: string[];
-    region: MediaRegion;
-    poster: string;
-    overview: string;
-    categoryOverride?: MediaCategory | '';
-    seasonMap?: Subscription['season_map'];
-    sourceLabel: string;
-  }> {
-    const mediaType: MediaType = params.mediaType === 'movie' ? 'movie' : 'tv';
-    const tmdbId = Number(params.tmdbId || 0);
-    const matchingSub =
-      tmdbId > 0
-        ? this.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType)
-        : undefined;
-
-    let title = String(params.title || matchingSub?.official || matchingSub?.title || '').trim();
-    let originalTitle = String(params.originalTitle || matchingSub?.alias || '').trim();
-    let year = String(params.year || matchingSub?.year || '').trim();
-    let genres =
-      Array.isArray(params.genres) && params.genres.length > 0
-        ? params.genres
-        : matchingSub?.genres || [];
-    let region: MediaRegion = params.region || matchingSub?.region || '其他';
-    let poster = String(params.poster || matchingSub?.poster || '').trim();
-    let overview = String(params.overview || matchingSub?.overview || '').trim();
-    let seasonMap = matchingSub?.season_map;
-    let sourceLabel = matchingSub
-      ? `手动选片（订阅 #${matchingSub.id}）`
-      : tmdbId > 0 && tmdbId < 9000000
-        ? `手动选片（TMDB #${tmdbId}）`
-        : '手动选片';
-
-    if (tmdbId > 0 && tmdbId < 9000000 && this.secrets.tmdb_api_key.trim()) {
-      const dRes = await fetchTmdbDetail({
-        base: this.cfg.tmdb_base || 'https://api.themoviedb.org/3',
-        apiKey: this.secrets.tmdb_api_key,
-        mediaType,
-        tmdbId,
-      });
-      if (dRes.ok && dRes.item) {
-        const d = dRes.item;
-        title = d.title || title;
-        originalTitle = d.original_title || originalTitle;
-        year = d.year || year;
-        if (d.genres && d.genres.length > 0) genres = d.genres;
-        if (d.region && d.region !== '其他') region = d.region;
-        poster = d.poster || poster;
-        overview = d.overview || overview;
-        if (d.season_map && d.season_map.length > 0) seasonMap = d.season_map;
-        sourceLabel = `手动选片（TMDB ${mediaType === 'movie' ? '电影' : '剧集'} #${tmdbId}）`;
-      }
-    }
-
-    region = inferSmartRegion({ region, title, alias: originalTitle, overview });
-    return {
-      tmdbId,
-      mediaType,
-      title,
-      originalTitle,
-      year,
-      genres,
-      region,
-      poster,
-      overview,
-      categoryOverride: matchingSub?.category_override,
-      seasonMap,
-      sourceLabel,
-    };
-  }
-
-  async overrideLibraryRectifyItem(params: {
+  overrideLibraryRectifyItem(params: {
     scanId: string;
     itemId: string;
     tmdbId: number;
@@ -9414,295 +8797,11 @@ export class CloudSubStore {
     scanResult?: LibraryRectifyScanResult;
     msg: string;
   }> {
-    const scanId = String(params.scanId || '').trim();
-    const itemId = String(params.itemId || '').trim();
-    const cached = this.rectifyScanCache.get(scanId);
-    if (!cached) {
-      return { ok: false, msg: '当前扫描缓存已过期，请重新扫描后再手动选片' };
-    }
-    const idx = cached.items.findIndex((x) => x.id === itemId);
-    if (idx < 0) {
-      return { ok: false, msg: '未找到对应的待矫正条目' };
-    }
-
-    const item = cached.items[idx];
-    const meta = await this.resolveAuthoritativeManualMedia(params);
-    if (!meta.title) {
-      return { ok: false, msg: '未能确定目标片名，请重新选择有效影片' };
-    }
-
-    const pred = this.buildRectifyCandidatePrediction({
-      tmdbId: meta.tmdbId,
-      mediaType: meta.mediaType,
-      title: meta.title,
-      originalTitle: meta.originalTitle,
-      year: meta.year,
-      genres: meta.genres,
-      region: meta.region,
-      overview: meta.overview,
-      categoryOverride: meta.categoryOverride,
-    });
-    const seasonOverride =
-      typeof params.seasonNumber === 'number' &&
-      Number.isInteger(params.seasonNumber) &&
-      params.seasonNumber >= 0 &&
-      params.seasonNumber <= 99
-        ? params.seasonNumber
-        : undefined;
-
-    const customReplaceRules = parseWordsReplaceText(this.wordsReplaceText).rows;
-    const libRootSegs = splitCloudPathSegments(this.cfg.library_root_path || '/媒体库');
-
-    const applySeasonOverrideToNaming = (
-      ev: ReturnType<typeof evaluateMatchAndNaming>
-    ): { seasonDir: string | null; formattedFile: string } => {
-      let seasonDir = ev.season_dir;
-      let formattedFile = ev.formatted_file;
-      if (meta.mediaType === 'tv' && seasonOverride !== undefined) {
-        const sPad = String(seasonOverride).padStart(2, '0');
-        seasonDir = `Season ${sPad}`;
-        if (/S\d{1,2}E\d{1,4}/i.test(formattedFile)) {
-          formattedFile = formattedFile.replace(/S\d{1,2}(E\d{1,4})/i, `S${sPad}$1`);
-        }
-      }
-      return { seasonDir, formattedFile };
-    };
-
-    const overrideBadge = {
-      tmdbId: meta.tmdbId,
-      mediaType: meta.mediaType,
-      title: meta.title,
-      originalTitle: meta.originalTitle || undefined,
-      year: meta.year,
-      category: pred.predictedCategory,
-      subCategory: pred.predictedSubCategory,
-      poster: meta.poster ? wrapPosterForWebProxy(meta.poster) : undefined,
-      seasonNumber: seasonOverride,
-    };
-
-    if (cached.scope === 'local_strm') {
-      const plan = cached.localPlans?.[itemId];
-      if (!plan) return { ok: false, msg: '该条目没有可修改的本地执行计划' };
-      const targetShowRel = [
-        sanitizeFsSegment(pred.predictedCategoryFolder),
-        sanitizeFsSegment(pred.predictedSubCategory),
-        pred.canonicalShowDir,
-      ].join('/');
-
-      if (plan.op === 'local_move_dir' || plan.op === 'local_merge_dir') {
-        cached.localPlans![itemId] = {
-          op: 'local_move_dir',
-          srcRelDir: plan.srcRelDir,
-          dstRelDir: targetShowRel,
-        };
-        const updated: LibraryRectifyItem = {
-          ...item,
-          kind: 'misclassified_dir',
-          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
-          targetPath: `/${targetShowRel}`,
-          actionLabel: '手动指定迁移',
-          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
-          selectedByDefault: true,
-          canManualPick: true,
-          manualOverride: overrideBadge,
-        };
-        cached.items[idx] = updated;
-      } else if (
-        plan.op === 'local_move_file' ||
-        (plan.op === 'local_delete_files' && plan.relFiles.length === 1)
-      ) {
-        const srcRelFile = plan.op === 'local_move_file' ? plan.srcRelFile : plan.relFiles[0];
-        const baseName = path.posix.basename(srcRelFile);
-        const pseudoVideo = baseName.replace(/\.strm$/i, '.mkv');
-        const ev = evaluateMatchAndNaming({
-          subTitle: meta.title,
-          alias: meta.originalTitle,
-          subYear: meta.year,
-          tmdbId: meta.tmdbId,
-          mediaType: meta.mediaType,
-          genres: meta.genres,
-          region: meta.region,
-          categoryOverride: meta.categoryOverride,
-          overview: meta.overview,
-          categoryDirs: this.cfg.category_dirs,
-          note: pseudoVideo,
-          fileNameOnly: pseudoVideo,
-          seasonMap: meta.seasonMap,
-          ext: 'mkv',
-          customReplaceRules,
-        });
-        const { seasonDir, formattedFile } = applySeasonOverrideToNaming(ev);
-        const dstSegs = [
-          sanitizeFsSegment(pred.predictedCategoryFolder),
-          sanitizeFsSegment(pred.predictedSubCategory),
-          pred.canonicalShowDir,
-        ];
-        if (seasonDir) dstSegs.push(seasonDir);
-        const rootResolved = path.resolve(this.cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
-        const dstStrmAbs = resolveSafeStrmPath(rootResolved, dstSegs, formattedFile);
-        const dstRelFile = path.relative(rootResolved, dstStrmAbs).split(path.sep).join('/');
-        cached.localPlans![itemId] = {
-          op: 'local_move_file',
-          srcRelFile,
-          dstRelFile,
-        };
-        const updated: LibraryRectifyItem = {
-          ...item,
-          title: baseName,
-          targetPath: `/${dstRelFile}`,
-          actionLabel: '手动指定归档 STRM',
-          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}），将迁移并规范命名`,
-          selectedByDefault: true,
-          canManualPick: true,
-          manualOverride: overrideBadge,
-        };
-        cached.items[idx] = updated;
-      } else {
-        return { ok: false, msg: '该类型条目不支持手动选片重定向' };
-      }
-    } else {
-      const plan = cached.plans[itemId];
-      if (!plan) return { ok: false, msg: '该条目没有可修改的 115 执行计划' };
-
-      if (plan.op === 'move_or_merge_dir') {
-        cached.plans[itemId] = {
-          ...plan,
-          targetSubCatSegments: [pred.predictedCategoryFolder, pred.predictedSubCategory],
-          canonicalShowDir: pred.canonicalShowDir,
-        };
-        const targetPath = `/${[...libRootSegs, pred.predictedCategoryFolder, pred.predictedSubCategory, pred.canonicalShowDir].join('/')}`;
-        cached.items[idx] = {
-          ...item,
-          kind: 'misclassified_dir',
-          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
-          targetPath,
-          actionLabel: '手动指定归档',
-          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
-          selectedByDefault: true,
-          canManualPick: true,
-          manualOverride: overrideBadge,
-        };
-      } else if (plan.op === 'merge_dup_dir') {
-        cached.plans[itemId] = {
-          op: 'move_or_merge_dir',
-          fid: plan.srcCid,
-          parentCid: plan.parentCid,
-          currentName: item.title,
-          targetSubCatSegments: [pred.predictedCategoryFolder, pred.predictedSubCategory],
-          canonicalShowDir: pred.canonicalShowDir,
-        };
-        const targetPath = `/${[...libRootSegs, pred.predictedCategoryFolder, pred.predictedSubCategory, pred.canonicalShowDir].join('/')}`;
-        cached.items[idx] = {
-          ...item,
-          kind: 'misclassified_dir',
-          title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
-          targetPath,
-          actionLabel: '手动指定归档',
-          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
-          selectedByDefault: true,
-          canManualPick: true,
-          manualOverride: overrideBadge,
-        };
-      } else if (
-        plan.op === 'route_video_to_sub' ||
-        (plan.op === 'trash_files' && item.kind === 'mixed_wrong_video' && plan.parentCid)
-      ) {
-        const primaryFid = plan.fids[0];
-        const parentCid = plan.op === 'route_video_to_sub' ? plan.parentCid : plan.parentCid!;
-        const origFileName =
-          plan.op === 'trash_files' && plan.primaryFileName
-            ? plan.primaryFileName
-            : path.posix.basename(item.currentPath) || item.title;
-        const ext = origFileName.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
-        const ev = evaluateMatchAndNaming({
-          subTitle: meta.title,
-          alias: meta.originalTitle,
-          subYear: meta.year,
-          tmdbId: meta.tmdbId,
-          mediaType: meta.mediaType,
-          genres: meta.genres,
-          region: meta.region,
-          categoryOverride: meta.categoryOverride,
-          overview: meta.overview,
-          categoryDirs: this.cfg.category_dirs,
-          note: origFileName,
-          fileNameOnly: origFileName,
-          seasonMap: meta.seasonMap,
-          ext: ext.replace(/^\./, ''),
-          customReplaceRules,
-        });
-        const { seasonDir, formattedFile } = applySeasonOverrideToNaming(ev);
-        const targetSegments = [
-          pred.predictedCategoryFolder,
-          pred.predictedSubCategory,
-          pred.canonicalShowDir,
-        ];
-        if (seasonDir) targetSegments.push(seasonDir);
-
-        const renames: Array<{ fid: string; newName: string }> = [];
-        if (primaryFid && formattedFile !== origFileName) {
-          renames.push({ fid: primaryFid, newName: formattedFile });
-        }
-        // Preserve any sibling subtitle renames when updating an existing route plan
-        if (plan.op === 'route_video_to_sub' && plan.renames.length > 0) {
-          const newStem = formattedFile.replace(/\.[A-Za-z0-9]{2,5}$/, '');
-          for (const oldR of plan.renames) {
-            if (oldR.fid === primaryFid) continue;
-            const subExtMatch = oldR.newName.match(/(\.[^.]+(?:\.(?:ass|srt|ssa|sub|sup|vtt))|\.(?:ass|srt|ssa|sub|sup|vtt))$/i);
-            if (subExtMatch) {
-              renames.push({ fid: oldR.fid, newName: `${newStem}${subExtMatch[1]}` });
-            }
-          }
-        }
-
-        cached.plans[itemId] = {
-          op: 'route_video_to_sub',
-          fids: plan.fids,
-          parentCid,
-          renames,
-          targetSegments,
-        };
-        const targetPath = `/${[...libRootSegs, ...targetSegments, formattedFile].join('/')}`;
-        cached.items[idx] = {
-          ...item,
-          title: origFileName,
-          targetPath,
-          actionLabel: '手动指定归档',
-          reason: `已由人工指定归属「${meta.title}${meta.year ? ` (${meta.year})` : ''}」（${meta.sourceLabel}），将规范重命名并迁移`,
-          selectedByDefault: true,
-          canManualPick: true,
-          manualOverride: overrideBadge,
-        };
-      } else {
-        return { ok: false, msg: '该类型条目不支持手动选片重定向' };
-      }
-    }
-
-    if (this.rectifyTask.scanResult && this.rectifyTask.scanResult.scanId === scanId) {
-      this.rectifyTask.scanResult = {
-        ...this.rectifyTask.scanResult,
-        items: [...cached.items],
-      };
-      cached.scanResult = this.rectifyTask.scanResult;
-    }
-    this.saveRectifyScanCacheToDb();
-
-    const updatedItem = cached.items[idx];
-    this.addLog(
-      'INFO',
-      '手动选片矫正',
-      `已将「${item.currentPath}」的目标手动指定为《${meta.title}${meta.year ? ` (${meta.year})` : ''}》→ ${updatedItem.targetPath}`
-    );
-    return {
-      ok: true,
-      item: updatedItem,
-      scanResult: this.rectifyTask.scanResult,
-      msg: `已将目标指定为《${meta.title}${meta.year ? ` (${meta.year})` : ''}》`,
-    };
+    return this.getLibraryRectifyService().overrideItem(params);
   }
 
-  async addManualLibraryRectifyItem(params: {
-    scope: 'cloud_115' | 'local_strm';
+  addManualLibraryRectifyItem(params: {
+    scope: "cloud_115" | "local_strm";
     scanId?: string;
     folderCid?: string;
     parentCid?: string;
@@ -9723,330 +8822,23 @@ export class CloudSubStore {
     scanResult?: LibraryRectifyScanResult;
     msg: string;
   }> {
-    const scope: 'cloud_115' | 'local_strm' = params.scope === 'local_strm' ? 'local_strm' : 'cloud_115';
-    const rawFolderPath = String(params.folderPath || '').trim();
-    if (!rawFolderPath) {
-      return { ok: false, msg: '请先选择需要手动矫正的目录' };
-    }
-
-    const meta = await this.resolveAuthoritativeManualMedia(params);
-    if (!meta.title) {
-      return { ok: false, msg: '请选择有效的目标影片' };
-    }
-
-    const pred = this.buildRectifyCandidatePrediction({
-      tmdbId: meta.tmdbId,
-      mediaType: meta.mediaType,
-      title: meta.title,
-      originalTitle: meta.originalTitle,
-      year: meta.year,
-      genres: meta.genres,
-      region: meta.region,
-      overview: meta.overview,
-      categoryOverride: meta.categoryOverride,
-    });
-
-    const overrideBadge = {
-      tmdbId: meta.tmdbId,
-      mediaType: meta.mediaType,
-      title: meta.title,
-      originalTitle: meta.originalTitle || undefined,
-      year: meta.year,
-      category: pred.predictedCategory,
-      subCategory: pred.predictedSubCategory,
-      poster: meta.poster ? wrapPosterForWebProxy(meta.poster) : undefined,
-    };
-
-    const libRootSegs = splitCloudPathSegments(this.cfg.library_root_path || '/媒体库');
-    let itemId = `mrect_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-    let newItem: LibraryRectifyItem;
-    let cloudPlan: LibraryRectifyExecPlan | undefined;
-    let localPlan: LocalStrmRectifyExecPlan | undefined;
-
-    if (scope === 'cloud_115') {
-      const folderCid = String(params.folderCid || '').trim();
-      const parentCid = String(params.parentCid || '0').trim() || '0';
-      if (!folderCid || folderCid === '0') {
-        return { ok: false, msg: '不能直接移动 115 根目录，请选择具体的影视目录' };
-      }
-      const protectedCids = collectProtected115Cids(this.getLibraryManageCtx());
-      if (protectedCids.has(folderCid)) {
-        return { ok: false, msg: '安全保护：所选目录为媒体库根目录或系统分类目录，禁止直接移动' };
-      }
-      const segs = splitCloudPathSegments(rawFolderPath);
-      const currentName = segs[segs.length - 1] || rawFolderPath;
-      const currentPath = segs.length > 0 ? `/${segs.join('/')}` : rawFolderPath;
-      const targetPath = `/${[...libRootSegs, pred.predictedCategoryFolder, pred.predictedSubCategory, pred.canonicalShowDir].join('/')}`;
-      cloudPlan = {
-        op: 'move_or_merge_dir',
-        fid: folderCid,
-        parentCid,
-        currentName,
-        targetSubCatSegments: [pred.predictedCategoryFolder, pred.predictedSubCategory],
-        canonicalShowDir: pred.canonicalShowDir,
-      };
-      newItem = {
-        id: itemId,
-        kind: 'misclassified_dir',
-        severity: 'high',
-        title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
-        currentPath,
-        targetPath,
-        actionLabel: '手动指定归档',
-        reason: `人工手动指定目录「${currentName}」归属《${meta.title}${meta.year ? ` (${meta.year})` : ''}》（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
-        selectedByDefault: true,
-        canManualPick: true,
-        isManualAdded: true,
-        manualOverride: overrideBadge,
-      };
-    } else {
-      const rootResolved = path.resolve(this.cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
-      const cleanRel = rawFolderPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
-      if (!cleanRel || cleanRel.includes('..')) {
-        return { ok: false, msg: '本地 STRM 目录路径非法或存在越界风险' };
-      }
-      const relParts = cleanRel.split('/').filter(Boolean);
-      if (relParts.length < 2) {
-        return { ok: false, msg: '安全保护：不能移动 STRM 根目录或一级分类目录，请填写具体影片目录（如 动漫/日本动漫/海贼王）' };
-      }
-      const absDir = path.resolve(rootResolved, cleanRel);
-      if (!absDir.startsWith(rootResolved + path.sep)) {
-        return { ok: false, msg: '安全保护：路径越界，已拦截' };
-      }
-      if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
-        return { ok: false, msg: `本地 STRM 目录不存在：/${cleanRel}` };
-      }
-      const targetRelDir = [
-        sanitizeFsSegment(pred.predictedCategoryFolder),
-        sanitizeFsSegment(pred.predictedSubCategory),
-        pred.canonicalShowDir,
-      ].join('/');
-      localPlan = {
-        op: 'local_move_dir',
-        srcRelDir: cleanRel,
-        dstRelDir: targetRelDir,
-      };
-      newItem = {
-        id: itemId,
-        kind: 'misclassified_dir',
-        severity: 'high',
-        title: `${meta.title}${meta.year ? ` (${meta.year})` : ''}`,
-        currentPath: `/${cleanRel}`,
-        targetPath: `/${targetRelDir}`,
-        actionLabel: '手动指定迁移',
-        reason: `人工手动指定本地目录「${relParts[relParts.length - 1]}」归属《${meta.title}${meta.year ? ` (${meta.year})` : ''}》（${meta.sourceLabel}）→「${pred.predictedCategoryFolder}/${pred.predictedSubCategory}」`,
-        selectedByDefault: true,
-        canManualPick: true,
-        isManualAdded: true,
-        manualOverride: overrideBadge,
-      };
-    }
-
-    let targetScanId = String(params.scanId || '').trim();
-    let cached = targetScanId ? this.rectifyScanCache.get(targetScanId) : undefined;
-    if (!cached || cached.scope !== scope) {
-      targetScanId = `mscan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-      cached = {
-        createdAt: Date.now(),
-        scope,
-        items: [],
-        plans: {},
-        localPlans: scope === 'local_strm' ? {} : undefined,
-      };
-      this.rectifyScanCache.set(targetScanId, cached);
-    }
-
-    // Deduplicate if user manually added the exact same currentPath before
-    const dupIdx = cached.items.findIndex(
-      (x) => x.currentPath.toLowerCase() === newItem.currentPath.toLowerCase()
-    );
-    if (dupIdx >= 0) {
-      const existingId = cached.items[dupIdx].id;
-      itemId = existingId;
-      newItem.id = existingId;
-      cached.items[dupIdx] = newItem;
-    } else {
-      cached.items.unshift(newItem);
-    }
-
-    if (scope === 'cloud_115' && cloudPlan) {
-      cached.plans[itemId] = cloudPlan;
-    } else if (scope === 'local_strm' && localPlan) {
-      if (!cached.localPlans) cached.localPlans = {};
-      cached.localPlans[itemId] = localPlan;
-    }
-
-    const baseScanResult: LibraryRectifyScanResult =
-      this.rectifyTask.scanResult && this.rectifyTask.scanResult.scanId === targetScanId
-        ? {
-            ...this.rectifyTask.scanResult,
-            items: [...cached.items],
-          }
-        : {
-            ok: true,
-            scanId: targetScanId,
-            scope,
-            scannedRoots: [
-              {
-                cid: scope === 'cloud_115' ? String(params.folderCid || '0') : 'local_strm',
-                path: newItem.currentPath,
-              },
-            ],
-            scannedDirs: 1,
-            scannedShows: cached.items.length,
-            scannedVideos: 0,
-            items: [...cached.items],
-            msg: `已手动加入 ${cached.items.length} 项待矫正条目，请核对目标路径后执行矫正`,
-          };
-
-    cached.scanResult = baseScanResult;
-    cached.scanResult = baseScanResult;
-    this.rectifyTask.scanResult = baseScanResult;
-    this.rectifyTask.foundIssues = cached.items.length;
-    this.rectifyTask.updatedAt = nowSec();
-    if (this.rectifyTask.phase === 'idle') {
-      this.rectifyTask.phase = 'done';
-      this.rectifyTask.stageLabel = '已就绪（手动选片）';
-    }
-    this.pruneAndPersistRectifyScanCache();
-    this.pruneAndPersistRectifyScanCache();
-
-    this.addLog(
-      'INFO',
-      '手动选片矫正',
-      `已手动添加目录矫正：「${newItem.currentPath}」→「${newItem.targetPath}」`
-    );
-    return {
-      ok: true,
-      scanId: targetScanId,
-      item: newItem,
-      scanResult: baseScanResult,
-      msg: `已加入矫正列表：将迁移至《${meta.title}${meta.year ? ` (${meta.year})` : ''}》`,
-    };
+    return this.getLibraryRectifyService().addManualItem(params);
   }
 
   cancelLibraryRectifyTask(): { ok: boolean; msg: string; task: LibraryRectifyTaskState } {
-    if (this.rectifyTask.phase !== 'scanning') {
-      return { ok: false, msg: '当前没有正在进行的扫描任务', task: this.getLibraryRectifyTaskState() };
-    }
-    this.rectifyCancelRequested = true;
-    this.rectifyTask.stageLabel = '正在安全停止扫描并保留已检出结果…';
-    this.rectifyTask.updatedAt = nowSec();
-    this.rectifyTask.recentEvents = [
-      { ts: nowSec(), text: '用户请求停止扫描，等待当前目录读取完成后收敛' },
-      ...this.rectifyTask.recentEvents,
-    ].slice(0, 8);
-    return { ok: true, msg: '已发送停止信号，正在保留已检出的条目…', task: this.getLibraryRectifyTaskState() };
+    return this.getLibraryRectifyService().cancelTask();
   }
 
   startLibraryRectifyScan(
     targetRoots?: LibraryRectifyTargetRoot[],
-    scope: 'cloud_115' | 'local_strm' = 'cloud_115'
+    scope: "cloud_115" | "local_strm" = "cloud_115"
   ): {
     ok: boolean;
     started: boolean;
     msg: string;
     task: LibraryRectifyTaskState;
   } {
-    if (this.rectifyTask.phase === 'scanning' || this.rectifyTask.phase === 'applying') {
-      return {
-        ok: true,
-        started: false,
-        msg: '已有高优先级扫描/矫正任务正在执行，已为你同步实时进度',
-        task: this.getLibraryRectifyTaskState(),
-      };
-    }
-    const now = nowSec();
-    const jobId = `rjob_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-    const isLocal = scope === 'local_strm';
-    const mode: 'full' | 'multi' | 'local_strm' = isLocal
-      ? 'local_strm'
-      : targetRoots && targetRoots.length > 0
-        ? 'multi'
-        : 'full';
-    const q = get115QueueStats();
-    this.rectifyCancelRequested = false;
-    this.rectifyTask = {
-      phase: 'scanning',
-      jobId,
-      mode,
-      startedAt: now,
-      updatedAt: now,
-      stageLabel: isLocal
-        ? '正在扫描本地 STRM 磁盘目录…'
-        : q.backoffRemainingSec > 0
-          ? `115 风控冷却中（剩余 ${q.backoffRemainingSec}s）`
-          : '高优先级插队就绪 · 正在连接 115',
-      currentPath: isLocal
-        ? this.cfg.strm_dir || '/data/strm'
-        : targetRoots?.[0]?.path || this.cfg.library_root_path || '/媒体库',
-      scannedDirs: 0,
-      scannedShows: 0,
-      scannedVideos: 0,
-      foundIssues: 0,
-      appliedDone: 0,
-      appliedTotal: 0,
-      appliedSucceeded: 0,
-      appliedFailed: 0,
-      queueWaitHigh: q.highQueued,
-      queueWaitNormal: q.normalQueued,
-      backoffSec: isLocal ? 0 : q.backoffRemainingSec,
-      recentEvents: [
-        {
-          ts: now,
-          text: isLocal
-            ? `已启动本地 STRM 只读核验（零 115 接口消耗，扫描目录：${this.cfg.strm_dir || 'data/strm'}）`
-            : mode === 'multi'
-              ? `已受理高优先级多路径扫描（${targetRoots!.length} 个路径），优先于后台轮询执行`
-              : '已受理高优先级全库只读扫描，优先于后台轮询执行',
-        },
-      ],
-      scanResult: undefined,
-      applyResult: undefined,
-      errorMsg: undefined,
-    };
-
-    const runPromise = isLocal
-      ? this.scanLibraryRectifyLocalStrm()
-      : this.scanLibraryRectify115(targetRoots);
-
-    void runPromise
-      .then((scanResult) => {
-        const doneAt = nowSec();
-        this.rectifyTask.updatedAt = doneAt;
-        this.rectifyTask.scanResult = scanResult;
-        this.rectifyTask.scannedDirs = scanResult.scannedDirs;
-        this.rectifyTask.scannedShows = scanResult.scannedShows;
-        this.rectifyTask.scannedVideos = scanResult.scannedVideos;
-        this.rectifyTask.foundIssues = scanResult.items.length;
-        this.rectifyTask.phase = this.rectifyCancelRequested
-          ? 'cancelled'
-          : scanResult.ok
-            ? 'done'
-            : 'error';
-        this.rectifyTask.stageLabel = scanResult.ok ? '扫描完成' : '扫描失败';
-        this.rectifyTask.errorMsg = scanResult.ok ? undefined : scanResult.msg;
-        this.rectifyTask.recentEvents = [
-          { ts: doneAt, text: scanResult.msg },
-          ...this.rectifyTask.recentEvents,
-        ].slice(0, 8);
-      })
-      .catch((err) => {
-        const doneAt = nowSec();
-        this.rectifyTask.phase = 'error';
-        this.rectifyTask.updatedAt = doneAt;
-        this.rectifyTask.stageLabel = '扫描异常';
-        this.rectifyTask.errorMsg = (err as Error).message || '未知扫描错误';
-      });
-
-    return {
-      ok: true,
-      started: true,
-      msg: isLocal
-        ? '已启动本地 STRM 磁盘核验，正在逐目录检查…'
-        : '已受理高优先级扫描任务，正在实时读取 115 目录…',
-      task: this.getLibraryRectifyTaskState(),
-    };
+    return this.getLibraryRectifyService().startScan(targetRoots, scope);
   }
 
   startLibraryRectifyApply(
@@ -10058,312 +8850,14 @@ export class CloudSubStore {
     msg: string;
     task: LibraryRectifyTaskState;
   } {
-    if (this.rectifyTask.phase === 'scanning' || this.rectifyTask.phase === 'applying') {
-      return {
-        ok: false,
-        started: false,
-        msg: '已有扫描或矫正任务正在执行，请等待当前任务完成',
-        task: this.getLibraryRectifyTaskState(),
-      };
-    }
-    const cached = this.rectifyScanCache.get(scanId);
-    if (!cached) {
-      return {
-        ok: false,
-        started: false,
-        msg: '本次扫描缓存已过期，请重新扫描',
-        task: this.getLibraryRectifyTaskState(),
-      };
-    }
-    const uniqIds = [...new Set((itemIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
-    if (uniqIds.length === 0) {
-      return {
-        ok: false,
-        started: false,
-        msg: '未勾选任何可执行的矫正条目',
-        task: this.getLibraryRectifyTaskState(),
-      };
-    }
-
-    const now = nowSec();
-    const isLocal = cached.scope === 'local_strm';
-    this.rectifyTask = {
-      ...this.rectifyTask,
-      phase: 'applying',
-      jobId: `ra_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-      startedAt: now,
-      updatedAt: now,
-      stageLabel: isLocal
-        ? `正在执行本地 STRM 矫正 (0/${uniqIds.length})`
-        : `高优先级执行矫正 (0/${uniqIds.length})`,
-      currentPath: `准备执行 ${uniqIds.length} 项矫正`,
-      appliedDone: 0,
-      appliedTotal: uniqIds.length,
-      appliedSucceeded: 0,
-      appliedFailed: 0,
-      applyResult: undefined,
-      errorMsg: undefined,
-      recentEvents: [
-        {
-          ts: now,
-          text: isLocal
-            ? `已受理本地 STRM 矫正执行（共 ${uniqIds.length} 项，纯本地磁盘操作）`
-            : `已受理高优先级矫正执行（共 ${uniqIds.length} 项）`,
-        },
-        ...this.rectifyTask.recentEvents,
-      ].slice(0, 8),
-    };
-
-    void this.applyLibraryRectify115(scanId, uniqIds)
-      .then((applyResult) => {
-        const doneAt = nowSec();
-        this.rectifyTask.updatedAt = doneAt;
-        this.rectifyTask.applyResult = applyResult;
-        this.rectifyTask.appliedDone = applyResult.totalSelected;
-        this.rectifyTask.appliedTotal = applyResult.totalSelected;
-        this.rectifyTask.appliedSucceeded = applyResult.succeeded;
-        this.rectifyTask.appliedFailed = applyResult.failed;
-        this.rectifyTask.phase = applyResult.ok || applyResult.succeeded > 0 ? 'done' : 'error';
-        this.rectifyTask.stageLabel = '矫正执行完成';
-        this.rectifyTask.errorMsg = applyResult.ok ? undefined : applyResult.msg;
-        this.rectifyTask.recentEvents = [
-          { ts: doneAt, text: applyResult.msg },
-          ...this.rectifyTask.recentEvents,
-        ].slice(0, 8);
-      })
-      .catch((err) => {
-        const doneAt = nowSec();
-        this.rectifyTask.phase = 'error';
-        this.rectifyTask.updatedAt = doneAt;
-        this.rectifyTask.stageLabel = '矫正异常';
-        this.rectifyTask.errorMsg = (err as Error).message || '执行矫正时出错';
-      });
-
-    return {
-      ok: true,
-      started: true,
-      msg: isLocal
-        ? `已启动本地 STRM 矫正任务（${uniqIds.length} 项）…`
-        : `已受理高优先级矫正任务（${uniqIds.length} 项），正在实时执行…`,
-      task: this.getLibraryRectifyTaskState(),
-    };
+    return this.getLibraryRectifyService().startApply(scanId, itemIds);
   }
 
-  async applyLibraryRectify115(
+  applyLibraryRectify115(
     scanId: string,
     itemIds: string[]
   ): Promise<LibraryRectifyApplyResult> {
-    const cached = this.rectifyScanCache.get(scanId);
-    if (!cached) {
-      return {
-        ok: false,
-        totalSelected: 0,
-        succeeded: 0,
-        failed: 0,
-        strmSynced: false,
-        embyRefreshed: false,
-        results: [],
-        msg: '本次扫描缓存已过期或不存在，请先重新执行一次扫描',
-      };
-    }
-
-    const uniqIds = [...new Set((itemIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
-
-    // Branch A: Local STRM Rectification (pure local disk operations, zero 115 API calls)
-    if (cached.scope === 'local_strm') {
-      const selectedLocal: Array<{ id: string; title: string; plan: LocalStrmRectifyExecPlan }> = [];
-      for (const id of uniqIds) {
-        const plan = cached.localPlans?.[id];
-        const meta = cached.items.find((x) => x.id === id);
-        if (plan && meta) {
-          selectedLocal.push({ id, title: meta.title, plan });
-        }
-      }
-      if (selectedLocal.length === 0) {
-        return {
-          ok: false,
-          totalSelected: 0,
-          succeeded: 0,
-          failed: 0,
-          strmSynced: false,
-          embyRefreshed: false,
-          results: [],
-          msg: '未勾选任何可执行的本地 STRM 矫正条目',
-        };
-      }
-
-      const localExec = await applyLocalStrmRectifyReal({
-        strmRoot: this.cfg.strm_dir,
-        strmBaseUrl: this.cfg.strm_base_url,
-        strmSecret: this.secrets.strm_secret,
-        selectedItems: selectedLocal,
-        onProgress: (p) => {
-          this.rectifyTask.updatedAt = nowSec();
-          this.rectifyTask.stageLabel = p.stage;
-          this.rectifyTask.currentPath = p.currentPath;
-          this.rectifyTask.appliedDone = p.done;
-          this.rectifyTask.appliedTotal = p.total;
-          this.rectifyTask.appliedSucceeded = p.succeeded;
-          this.rectifyTask.appliedFailed = p.failed;
-          if (p.event) {
-            this.rectifyTask.recentEvents = [
-              { ts: nowSec(), text: p.event },
-              ...this.rectifyTask.recentEvents,
-            ].slice(0, 8);
-          }
-        },
-      });
-
-      const doneIds = new Set(localExec.results.filter((r) => r.ok).map((r) => r.id));
-      for (const id of doneIds) {
-        if (cached.localPlans) delete cached.localPlans[id];
-      }
-
-      let embyRefreshed = false;
-      if (localExec.succeeded > 0) {
-        this.reconcileAllSubscriptionsRealCounts({ silent: true });
-        if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
-          this.rectifyTask.stageLabel = '正在通知 Emby 刷新媒体库…';
-          this.rectifyTask.updatedAt = nowSec();
-          const embyRes = await triggerEmbyRefreshReal({
-            embyUrl: this.cfg.emby_url,
-            apiKey: this.secrets.emby_api_key,
-          });
-          embyRefreshed = Boolean(embyRes.ok);
-        }
-      }
-
-      const finalMsg = embyRefreshed ? `${localExec.msg}（已触发 Emby 刷新）` : localExec.msg;
-      this.addLog(localExec.ok ? 'INFO' : 'WARN', '本地 STRM 矫正执行', finalMsg);
-      this.persist();
-      return {
-        ...localExec,
-        embyRefreshed,
-        msg: finalMsg,
-      };
-    }
-
-    // Branch B: 115 Cloud Library Rectification + Targeted Single/Affected-Item STRM Sync
-    const selectedItems: Array<{
-      id: string;
-      title: string;
-      kind: string;
-      currentPath: string;
-      targetPath: string;
-      plan: LibraryRectifyExecPlan;
-    }> = [];
-    for (const id of uniqIds) {
-      const plan = cached.plans[id];
-      const meta = cached.items.find((x) => x.id === id);
-      if (plan && meta) {
-        selectedItems.push({
-          id,
-          title: meta.title,
-          kind: meta.kind,
-          currentPath: meta.currentPath,
-          targetPath: meta.targetPath,
-          plan,
-        });
-      }
-    }
-
-    if (selectedItems.length === 0) {
-      return {
-        ok: false,
-        totalSelected: 0,
-        succeeded: 0,
-        failed: 0,
-        strmSynced: false,
-        embyRefreshed: false,
-        results: [],
-        msg: '未勾选任何可执行的矫正条目',
-      };
-    }
-
-    const execRes = await runWith115Priority('high', () =>
-      apply115LibraryRectifyReal({
-        cookie: this.secrets.cookie115,
-        libraryRootCid: this.cfg.library_root_cid || '0',
-        selectedItems: selectedItems.map((s) => ({ id: s.id, title: s.title, plan: s.plan })),
-        onProgress: (p) => {
-          const q = get115QueueStats();
-          this.rectifyTask.updatedAt = nowSec();
-          this.rectifyTask.stageLabel = p.stage;
-          this.rectifyTask.currentPath = p.currentPath;
-          this.rectifyTask.appliedDone = p.done;
-          this.rectifyTask.appliedTotal = p.total;
-          this.rectifyTask.appliedSucceeded = p.succeeded;
-          this.rectifyTask.appliedFailed = p.failed;
-          this.rectifyTask.queueWaitHigh = q.highQueued;
-          this.rectifyTask.queueWaitNormal = q.normalQueued;
-          this.rectifyTask.backoffSec = q.backoffRemainingSec;
-          if (p.event) {
-            this.rectifyTask.recentEvents = [
-              { ts: nowSec(), text: p.event },
-              ...this.rectifyTask.recentEvents,
-            ].slice(0, 8);
-          }
-        },
-      })
-    );
-
-    // Remove succeeded items from cache so they cannot be double-executed
-    const doneIds = new Set(execRes.results.filter((r) => r.ok).map((r) => r.id));
-    for (const id of doneIds) {
-      delete cached.plans[id];
-    }
-
-    let strmSynced = false;
-    let strmSyncNote = '';
-    let embyRefreshed = false;
-    if (execRes.succeeded > 0) {
-      if (this.cfg.strm_enable) {
-        this.rectifyTask.stageLabel = '正在定向同步已矫正项的本地 STRM…';
-        this.rectifyTask.updatedAt = nowSec();
-        const executedSucceeded = selectedItems.filter((s) => doneIds.has(s.id));
-        const targetedRes = await runWith115Priority('high', () =>
-          syncLocalStrmForRectifiedPlansReal({
-            strmRoot: this.cfg.strm_dir,
-            baseUrl: this.cfg.strm_base_url,
-            secret: this.secrets.strm_secret,
-            cookie: this.secrets.cookie115,
-            libraryRootCid: this.cfg.library_root_cid || '0',
-            libraryRootPath: this.cfg.library_root_path || '/媒体库',
-            executed: executedSucceeded,
-          })
-        );
-        strmSynced = Boolean(targetedRes.ok);
-        strmSyncNote = targetedRes.msg;
-        this.reconcileAllSubscriptionsRealCounts({ silent: true });
-      }
-      if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
-        this.rectifyTask.stageLabel = '正在通知 Emby 刷新媒体库…';
-        this.rectifyTask.updatedAt = nowSec();
-        const embyRes = await triggerEmbyRefreshReal({
-          embyUrl: this.cfg.emby_url,
-          apiKey: this.secrets.emby_api_key,
-        });
-        embyRefreshed = Boolean(embyRes.ok);
-      }
-    }
-
-    const extras: string[] = [];
-    if (strmSynced) extras.push(strmSyncNote || '已定向同步本地 STRM');
-    if (embyRefreshed) extras.push('已触发 Emby 刷新');
-    const finalMsg = extras.length > 0 ? `${execRes.msg}（${extras.join('，')}）` : execRes.msg;
-
-    this.addLog(execRes.ok ? 'INFO' : 'WARN', '媒体库矫正执行', finalMsg);
-    this.persist();
-    return {
-      ok: execRes.ok,
-      totalSelected: execRes.totalSelected,
-      succeeded: execRes.succeeded,
-      failed: execRes.failed,
-      strmSynced,
-      embyRefreshed,
-      results: execRes.results,
-      msg: finalMsg,
-    };
+    return this.getLibraryRectifyService().applyRectify(scanId, itemIds);
   }
 
   async cleanAliTempNow(): Promise<{ ok: boolean; removed: number; msg: string }> {
@@ -10743,7 +9237,12 @@ export class CloudSubStore {
         strm_delete_cloud_on_missing: false,
         category_dirs: { ...this.cfg.category_dirs },
       },
-      subs: this.subs.map((s) => ({ ...s, genres: [...s.genres], extra_list: [...s.extra_list] })),
+      subs: this.subs.map((s) => ({
+        ...s,
+        genres: [...s.genres],
+        extra_list: [...s.extra_list],
+        season_map: s.season_map ? s.season_map.map((m) => ({ ...m })) : undefined,
+      })),
       wordsReplaceText: this.wordsReplaceText,
     };
   }

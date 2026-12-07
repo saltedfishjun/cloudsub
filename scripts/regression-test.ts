@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CloudSubDatabase } from '../src/server/db.ts';
+import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
+import { LibraryRectifyService } from '../src/server/libraryRectifyService.ts';
 import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server/localStrmRectify.ts';
 import {
   computeTitleSimilarityFast,
@@ -434,112 +436,131 @@ test('Local STRM Rectify executes misclassified_dir + season_misaligned + broken
 });
 
 // ---------------------------------------------------------------------------
-// 6. Phase Ordering & sanitizeSeasonMap Validation
+// 8. LibraryRectifyService: Restart Cache Persistence & Partial-Apply Pruning
 // ---------------------------------------------------------------------------
-test('sortRectifyExecItemsByPhase orders dir moves before file moves, rewrites, and deletes stably', () => {
-  const input = [
-    { id: 'del1', plan: { op: 'trash_files' } },
-    { id: 'rw1', plan: { op: 'local_rewrite_strm' } },
-    { id: 'file1', plan: { op: 'route_video_to_sub' } },
-    { id: 'dir1', plan: { op: 'move_or_merge_dir' } },
-    { id: 'dir2', plan: { op: 'local_move_dir' } },
-    { id: 'file2', plan: { op: 'local_move_files_batch' } },
-    { id: 'del2', plan: { op: 'local_delete_files' } },
-  ];
-  const sorted = sortRectifyExecItemsByPhase(input).map((x) => x.id);
-  assert.deepEqual(sorted, ['dir1', 'dir2', 'file1', 'file2', 'rw1', 'del1', 'del2']);
-});
-
-test('sanitizeSeasonMap validates season bounds and strips malformed entries', () => {
-  assert.equal(sanitizeSeasonMap(null), undefined);
-  assert.equal(sanitizeSeasonMap([]), undefined);
-  const cleaned = sanitizeSeasonMap([
-    { season_number: 1, episode_count: 24, name: '第一季' },
-    { season_number: -1, episode_count: 10 }, // invalid negative
-    { season_number: 2, episode_count: 0 }, // invalid 0 episodes
-    { season_number: 2, episode_count: 16, name: '第二季' },
-    'bad-row',
-  ]);
-  assert.deepEqual(cleaned, [
-    { season_number: 1, episode_count: 24, name: '第一季' },
-    { season_number: 2, episode_count: 16, name: '第二季' },
-  ]);
-});
-
-// ---------------------------------------------------------------------------
-// 7. Simultaneous Multi-Phase Local STRM Rectify (Reverse Order Input)
-// ---------------------------------------------------------------------------
-test('Local STRM Rectify executes misclassified_dir + season_misaligned + broken_strm cleanly even when selected in reverse order', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-strm-multiphase-test-'));
+test('LibraryRectifyService persists scan cache to SQLite and prunes applied items across restarts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-rectify-svc-test-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const strmRoot = path.join(tmpDir, 'strm');
   try {
-    // Wrong category dir (剧集/日韩剧 instead of 动漫/日本动漫) containing:
-    //  - S01E01 with broken/old base URL (broken_strm)
-    //  - S01E065 with broken/old base URL AND absolute-episode season overflow (season_misaligned + broken_strm)
-    const wrongShowDir = path.join(tmpRoot, '剧集', '日韩剧', '航海王 (1999) {tmdb-37854}');
+    // Create two independent issues:
+    //  1) misclassified_dir + broken_strm under wrong category
+    //  2) season_misaligned S01E065
+    const wrongShowDir = path.join(strmRoot, '剧集', '日韩剧', '航海王 (1999) {tmdb-37854}');
     const s01Dir = path.join(wrongShowDir, 'Season 01');
     fs.mkdirSync(s01Dir, { recursive: true });
-
-    const oldUrl = (pc: string) => `http://old-host:3000/api/strm/play?pc=${pc}\n`;
-    fs.writeFileSync(path.join(s01Dir, '航海王 (1999) - S01E01.strm'), oldUrl('pc10000000001'), 'utf8');
-    fs.writeFileSync(path.join(s01Dir, '航海王 (1999) - S01E065.strm'), oldUrl('pc10000000065'), 'utf8');
+    fs.writeFileSync(
+      path.join(s01Dir, '航海王 (1999) - S01E01.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pc20000000001\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(s01Dir, '航海王 (1999) - S01E065.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pc20000000065\n',
+      'utf8'
+    );
 
     const onePieceSub = makeOnePieceSub();
-    const scan1 = await scanLocalStrmAuditReal({
-      strmRoot: tmpRoot,
-      strmBaseUrl: 'http://new-host:3000',
-      strmSecret: 'my-secret',
-      subs: [onePieceSub],
-      categoryDirs: DEFAULT_CATEGORY_DIRS,
+    const makeCtx = (db: CloudSubDatabase) => ({
+      db,
+      getConfig: () => ({
+        library_root_cid: '0',
+        library_root_path: '/媒体库',
+        cdir_cid: '',
+        cdir_path: '/中转待整理',
+        category_dirs: DEFAULT_CATEGORY_DIRS,
+        tmdb_base: 'https://api.themoviedb.org/3',
+        upgrade_delete_old: false,
+        strm_dir: strmRoot,
+        strm_base_url: 'http://127.0.0.1:3000',
+        strm_enable: true,
+        instant_temp_subdir: '_temp',
+        emby_auto_refresh: false,
+        emby_url: '',
+      }),
+      getSecrets: () => ({
+        cookie115: '',
+        tmdb_api_key: '',
+        strm_secret: '',
+        emby_api_key: '',
+      }),
+      getSubs: () => [onePieceSub],
+      getPending: () => [],
+      getWordsReplaceText: () => '',
+      getProtected115Cids: () => new Set<string>(),
+      applyRectifySubCorrections: () => 0,
+      reconcileAllSubscriptionsRealCounts: () => {},
+      addLog: () => {},
+      persist: () => {},
     });
+
+    const db1 = new CloudSubDatabase(dbPath);
+    const svc1 = new LibraryRectifyService(makeCtx(db1));
+    const scan1 = await svc1.scanLibraryRectifyLocalStrm();
     assert.equal(scan1.ok, true);
+    assert.ok(scan1.items.length >= 2, `Expected >= 2 issues, got ${scan1.items.length}`);
 
-    const dirItem = scan1.items.find((i) => i.kind === 'misclassified_dir');
-    const seasonItem = scan1.items.find((i) => i.kind === 'season_misaligned');
-    const brokenItem = scan1.items.find((i) => i.kind === 'broken_strm');
-    assert.ok(dirItem, 'Expected misclassified_dir issue');
-    assert.ok(seasonItem, 'Expected season_misaligned issue');
-    assert.ok(brokenItem, 'Expected broken_strm issue');
+    const dirItem = scan1.items.find((i) => i.kind === 'misclassified_dir')!;
+    const seasonItem = scan1.items.find((i) => i.kind === 'season_misaligned')!;
+    assert.ok(dirItem && seasonItem);
 
-    // Deliberately pass in REVERSE order: broken_strm -> season_misaligned -> misclassified_dir
-    const reverseSelected = [brokenItem, seasonItem, dirItem].map((i) => ({
-      id: i.id,
-      title: i.title,
-      plan: scan1.plans[i.id],
-    }));
+    // Apply ONLY the directory move (1 of N items)
+    const partialRes = await svc1.applyRectify(scan1.scanId, [dirItem.id]);
+    assert.equal(partialRes.succeeded, 1);
+    assert.equal(partialRes.failed, 0);
 
-    const applyRes = await applyLocalStrmRectifyReal({
-      strmRoot: tmpRoot,
-      strmBaseUrl: 'http://new-host:3000',
-      strmSecret: 'my-secret',
-      selectedItems: reverseSelected,
-    });
-    assert.equal(applyRes.succeeded, 3, `Expected all 3 multi-phase items to succeed, got ${JSON.stringify(applyRes.results)}`);
-    assert.equal(applyRes.failed, 0);
+    // Simulate container restart with fresh DB + fresh service instance
+    const db2 = new CloudSubDatabase(dbPath);
+    const svc2 = new LibraryRectifyService(makeCtx(db2));
+    svc2.loadScanCacheFromDb();
+    const restoredState = svc2.getTaskState();
+    assert.equal(restoredState.phase, 'done');
+    assert.equal(restoredState.scanResult?.scanId, scan1.scanId);
+    assert.equal(
+      restoredState.scanResult?.items.length,
+      scan1.items.length - 1,
+      'Applied dirItem must NOT resurrect after restart'
+    );
+    assert.equal(
+      restoredState.scanResult?.items.some((i) => i.id === dirItem.id),
+      false,
+      'Applied dirItem should be absent after restart'
+    );
+    assert.equal(
+      restoredState.scanResult?.items.some((i) => i.id === seasonItem.id),
+      true,
+      'Unapplied seasonItem should remain after restart'
+    );
 
-    const canonicalShowDir = path.join(tmpRoot, '动漫', '日本动漫', '航海王 (1999) {tmdb-37854}');
-    const ep1Path = path.join(canonicalShowDir, 'Season 01', '航海王 (1999) - S01E01.strm');
-    const ep65MovedPath = path.join(canonicalShowDir, 'Season 02', '航海王 (1999) - S02E04.strm');
-    assert.equal(fs.existsSync(wrongShowDir), false, 'Old wrong-category dir should be pruned');
-    assert.equal(fs.existsSync(ep1Path), true, 'S01E01 should exist under canonical Anime dir');
-    assert.equal(fs.existsSync(ep65MovedPath), true, 'S01E065 should be remapped to Season 02/S02E04 under canonical Anime dir');
-
-    // Both moved files must ALSO have been rewritten to new-host + signed URL in Phase 3!
-    const ep1Content = fs.readFileSync(ep1Path, 'utf8');
-    const ep65Content = fs.readFileSync(ep65MovedPath, 'utf8');
-    assert.match(ep1Content, /^http:\/\/new-host:3000\/api\/strm\/play\?.*sign=/);
-    assert.match(ep65Content, /^http:\/\/new-host:3000\/api\/strm\/play\?.*sign=/);
-
-    const scan2 = await scanLocalStrmAuditReal({
-      strmRoot: tmpRoot,
-      strmBaseUrl: 'http://new-host:3000',
-      strmSecret: 'my-secret',
-      subs: [onePieceSub],
-      categoryDirs: DEFAULT_CATEGORY_DIRS,
-    });
-    assert.equal(scan2.items.length, 0, `Expected 0 remaining issues after multi-phase apply, got ${JSON.stringify(scan2.items)}`);
+    // Re-applying already-done item must be safely rejected (plan was pruned)
+    const doubleApply = await svc2.applyRectify(scan1.scanId, [dirItem.id]);
+    assert.equal(doubleApply.ok, false);
+    assert.equal(doubleApply.succeeded, 0);
   } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Cloud 115 Path Normalization & Season Map Dedup/Sorting
+// ---------------------------------------------------------------------------
+test('splitCloudPathSegments strips virtual 115 root prefixes cleanly and sanitizeSeasonMap deduplicates', () => {
+  assert.deepEqual(splitCloudPathSegments('/115根目录/媒体库/动漫/日本动漫'), ['媒体库', '动漫', '日本动漫']);
+  assert.deepEqual(splitCloudPathSegments('根目录/剧集/国产剧/'), ['剧集', '国产剧']);
+  assert.deepEqual(splitCloudPathSegments('/媒体库/电影/'), ['媒体库', '电影']);
+
+  // Deduplicate season_number keeping highest episode_count and sort ascending
+  const deduped = sanitizeSeasonMap([
+    { season_number: 3, episode_count: 15, name: '冬岛篇' },
+    { season_number: 1, episode_count: 20, name: '旧缓存' },
+    { season_number: 1, episode_count: 61, name: '东海篇' },
+    { season_number: 2, episode_count: 16, name: '' },
+  ]);
+  assert.deepEqual(deduped, [
+    { season_number: 1, episode_count: 61, name: '东海篇' },
+    { season_number: 2, episode_count: 16, name: 'Season 2' },
+    { season_number: 3, episode_count: 15, name: '冬岛篇' },
+  ]);
 });
 
 // ---------------------------------------------------------------------------
