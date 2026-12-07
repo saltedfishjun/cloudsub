@@ -1750,15 +1750,16 @@ export function computeSimpleQualityRank(fileName: string): number {
   else if (/720p/i.test(s)) score += 100;
 
   if (/remux/i.test(s)) score += 180;
-  else if (/blu-?ray|bdrip|bdmv/i.test(s)) score += 140;
+  else if (/blu-?ray|bdrip|bdmv|bd25|bd50|蓝光|原盘/i.test(s)) score += 140;
   else if (/web-?dl/i.test(s)) score += 90;
   else if (/webrip/i.test(s)) score += 70;
   else if (/hdtv/i.test(s)) score += 40;
 
   if (/dv|dovi|dolby\.?vision|杜比视界/i.test(s)) score += 40;
   if (/hdr10\+|hdr10|hdr|hlg/i.test(s)) score += 25;
-  if (/atmos|truehd|dts-?hd|ma\.?7\.1|dts-?x/i.test(s)) score += 20;
+  if (/atmos|truehd|dts-?hd|ma\.?7\.1|dts-?x|全景声/i.test(s)) score += 20;
   if (/60fps|120fps|高帧率/i.test(s)) score += 15;
+  if (/高码|hq/i.test(s)) score += 10;
   return score;
 }
 

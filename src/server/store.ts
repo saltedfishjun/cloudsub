@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ArchivedWorkReceipt,
   ArchiveLedgerEntry,
   AuditFinding,
   CategoryDirConfig,
@@ -175,11 +176,13 @@ import {
 import { prunePosterHotMemCache } from './posterCache.ts';
 import {
   cleanupTempStrmSubdir,
+  computeSimpleQualityRank,
   countLocalArchivedEpisodesForShow,
   countStrmFiles,
   deleteLocalStrmRelPaths,
   extractEpisodeKeyFromMediaName,
   findLocalPickCodeForShowEpisode,
+  listExistingLocalEpisodeRanks,
   listLocalStrmEpisodesForMedia,
   pruneExpiredStreamCaches,
   reconcileStrmFromCloud115DbReal,
@@ -441,6 +444,8 @@ export class CloudSubStore {
   private tmdbAliasRefreshAt = new Map<number, number>();
   private manualAliasEditedSubIds = new Set<number>();
   private promotingVirtualKeys = new Set<string>();
+  private embyPostRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private embyPostRefreshInFlight = false;
   private standaloneServerIdCache = '';
   private standaloneCloudTitlesCache: CloudMediaTitle[] | null = null;
   private standaloneWatchStatesCache: Record<string, StandaloneWatchState> | null = null;
@@ -3744,9 +3749,14 @@ export class CloudSubStore {
    * Registers newly discovered companion/franchise/theatrical series found inside a share
    * into the Pending queue (sub_id: null) with optional TMDB lookup + WeCom prompt.
    */
-  async handleDiscoveredCompanionSeries(discovered: DiscoveredSeriesCandidate[]): Promise<number> {
+  async handleDiscoveredCompanionSeries(
+    discovered: DiscoveredSeriesCandidate[],
+    opts?: { allowExistingSubs?: boolean }
+  ): Promise<number> {
     if (!discovered.length) return 0;
     let added = 0;
+    const allowExistingSubs = Boolean(opts?.allowExistingSubs);
+    const allowUpgradeDoneSubs = this.cfg.done_action === 'keep';
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
     const linkCheckCache = new Map<
       string,
@@ -3868,8 +3878,8 @@ export class CloudSubStore {
       const normSource = normalizeText(cand.sourceSubTitle || '');
       const needsFranchisePrefix = queryPlan.needsFranchisePrefix;
 
-      const matchesExistingSub = (normName: string, tmdbId?: number) =>
-        this.subs.some((s) => {
+      const findMatchingExistingSub = (normName: string, tmdbId?: number): Subscription | undefined =>
+        this.subs.find((s) => {
           if (tmdbId && s.tmdb_id === tmdbId) return true;
           const normSub = normalizeText(s.official || s.title);
           if (normSub === normName) return true;
@@ -3884,12 +3894,76 @@ export class CloudSubStore {
           return normalizeText(s.alias).includes(normName);
         });
 
-      if (matchesExistingSub(normClean)) continue;
+      const canRouteExistingSubForSplit = (
+        sub: Subscription,
+        candFiles?: PendingStagedFileRef[]
+      ): { allow: boolean; isWashUpgrade: boolean } => {
+        if (!allowExistingSubs) return { allow: false, isWashUpgrade: false };
+        if (sub.status === 'active') return { allow: true, isWashUpgrade: false };
+        if (sub.status === 'done' && allowUpgradeDoneSubs) {
+          const sampleTexts = [
+            cand.rawFolderName,
+            cand.relationReason,
+            ...(candFiles || []).map((f) => `${f.parentHint || ''} ${f.name}`),
+          ];
+          let incomingRank = 0;
+          for (const txt of sampleTexts) {
+            const r = computeSimpleQualityRank(txt);
+            if (r > incomingRank) incomingRank = r;
+          }
+          let existingRank: number | undefined;
+          if (this.cfg.strm_enable && this.cfg.strm_dir) {
+            const subCls = classifyMediaCategory({
+              mediaType: sub.media_type,
+              genres: sub.genres,
+              region: sub.region,
+              categoryDirs: this.cfg.category_dirs,
+              categoryOverride: sub.category_override,
+              title: sub.official || sub.title,
+              alias: sub.alias,
+              overview: sub.overview,
+            });
+            const showDir = `${sub.official || sub.title}${sub.year ? ` (${sub.year})` : ''}${sub.tmdb_id ? ` {tmdb-${sub.tmdb_id}}` : ''}`;
+            const localRanks = listExistingLocalEpisodeRanks(
+              this.cfg.strm_dir,
+              [subCls.categoryFolder, subCls.subCategory, showDir],
+              sub.media_type
+            );
+            if (sub.media_type === 'movie') {
+              const mr = localRanks.get('__MOVIE__');
+              if (mr !== undefined) existingRank = mr;
+            } else if (localRanks.size > 0) {
+              existingRank = Math.min(...Array.from(localRanks.values()));
+            }
+          }
+          if (existingRank === undefined) {
+            const lib = this.library.find(
+              (l) => l.tmdb_id === sub.tmdb_id && l.media_type === sub.media_type
+            );
+            if (lib?.quality) {
+              const lr = computeSimpleQualityRank(lib.quality);
+              if (lr > 0) existingRank = lr;
+            }
+          }
+          if (existingRank !== undefined && existingRank >= incomingRank) {
+            return { allow: false, isWashUpgrade: false };
+          }
+          return { allow: true, isWashUpgrade: true };
+        }
+        return { allow: false, isWashUpgrade: false };
+      };
+
+      let matchedExistingSub = findMatchingExistingSub(normClean);
+      let matchedRouteCheck = matchedExistingSub
+        ? canRouteExistingSubForSplit(matchedExistingSub, cand.stagingFiles)
+        : { allow: true, isWashUpgrade: false };
+      if (matchedExistingSub && !matchedRouteCheck.allow) continue;
 
       const existingPendingPre = this.pending.find(
         (p) =>
           p.state === 'wait' &&
-          (normalizeText(p.title) === normClean ||
+          ((matchedExistingSub && p.sub_id === matchedExistingSub.id && p.url === cand.shareUrl) ||
+            normalizeText(p.title) === normClean ||
             (p.sub_id === null && p.note.includes(cand.rawFolderName)))
       );
       if (existingPendingPre) {
@@ -3897,14 +3971,14 @@ export class CloudSubStore {
         continue;
       }
 
-      let resolvedTitle = cand.cleanedTitle;
-      let resolvedYear = cand.year || '';
-      let resolvedPoster = '';
-      let resolvedTmdbId: number | undefined;
-      let resolvedMediaType = cand.mediaTypeGuess;
-      let tmdbMatched = false;
+      let resolvedTitle = matchedExistingSub ? matchedExistingSub.official || matchedExistingSub.title : cand.cleanedTitle;
+      let resolvedYear = matchedExistingSub?.year || cand.year || '';
+      let resolvedPoster = matchedExistingSub?.poster || '';
+      let resolvedTmdbId: number | undefined = matchedExistingSub?.tmdb_id || undefined;
+      let resolvedMediaType = matchedExistingSub?.media_type || cand.mediaTypeGuess;
+      let tmdbMatched = Boolean(matchedExistingSub && matchedExistingSub.tmdb_id > 0);
 
-      if (this.secrets.tmdb_api_key.trim()) {
+      if (!tmdbMatched && this.secrets.tmdb_api_key.trim()) {
         const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
         const seenTmdb = new Set<string>();
         let bestHit: RankingItem | null = null;
@@ -3983,11 +4057,24 @@ export class CloudSubStore {
 
       // Post-TMDB dedup check: merge staging_files when two variants (e.g. 黄金岛大冒险 & 黄金岛冒险) resolve to the same TMDB movie
       const normResolved = normalizeText(resolvedTitle);
-      if (matchesExistingSub(normResolved, resolvedTmdbId)) continue;
+      if (!matchedExistingSub) {
+        matchedExistingSub = findMatchingExistingSub(normResolved, resolvedTmdbId);
+        if (matchedExistingSub) {
+          matchedRouteCheck = canRouteExistingSubForSplit(matchedExistingSub, cand.stagingFiles);
+          if (!matchedRouteCheck.allow) continue;
+          resolvedTitle = matchedExistingSub.official || matchedExistingSub.title;
+          resolvedYear = matchedExistingSub.year || resolvedYear;
+          resolvedPoster = matchedExistingSub.poster || resolvedPoster;
+          resolvedTmdbId = matchedExistingSub.tmdb_id || resolvedTmdbId;
+          resolvedMediaType = matchedExistingSub.media_type;
+          tmdbMatched = Boolean(resolvedTmdbId);
+        }
+      }
       const existingPendingPost = this.pending.find(
         (p) =>
           p.state === 'wait' &&
-          ((resolvedTmdbId && p.tmdb_id === resolvedTmdbId) ||
+          ((matchedExistingSub && p.sub_id === matchedExistingSub.id && p.url === cand.shareUrl) ||
+            (resolvedTmdbId && p.tmdb_id === resolvedTmdbId && p.url === cand.shareUrl) ||
             normalizeText(p.title) === normResolved)
       );
       if (existingPendingPost) {
@@ -3995,9 +4082,11 @@ export class CloudSubStore {
         continue;
       }
 
+      const isBoundExisting = Boolean(matchedExistingSub);
+      const isWashUpgrade = isBoundExisting && matchedRouteCheck.isWashUpgrade;
       const item: PendingItem = {
         id: ++this.nextPendingId,
-        sub_id: null,
+        sub_id: matchedExistingSub ? matchedExistingSub.id : null,
         tmdb_id: resolvedTmdbId,
         media_type: resolvedMediaType,
         title: resolvedTitle,
@@ -4008,18 +4097,26 @@ export class CloudSubStore {
         pw: cand.sharePw,
         note: `【同系列发现】${cand.rawFolderName}（共 ${cand.fileCount} 个视频，来自《${cand.sourceSubTitle}》分享包）`,
         score: tmdbMatched ? 0.88 : 0.72,
-        reason: cand.relationReason,
-        ai_verdict: cand.fromStaging
-          ? tmdbMatched
-            ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
-            : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
-          : cand.stagingFiles && cand.stagingFiles.length > 0
-            ? tmdbMatched
-              ? '已记录阿里分享文件清单（含 SHA1），确认后免扫目录直接秒传入库'
-              : '已记录阿里分享文件清单（TMDB 未高置信匹配，请人工核对原目录名后决定）'
-            : tmdbMatched
-              ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
-              : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
+        reason: isWashUpgrade
+          ? `${cand.relationReason} · 命中已完成订阅（洗版升级候选）`
+          : isBoundExisting
+            ? `${cand.relationReason} · 命中已有追更订阅`
+            : cand.relationReason,
+        ai_verdict: isWashUpgrade
+          ? '已绑定已完成订阅，确认后将按洗版策略比对画质并升级入库'
+          : isBoundExisting
+            ? '已绑定现有订阅并记录包内文件清单，确认后直接归档入库'
+            : cand.fromStaging
+              ? tmdbMatched
+                ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
+                : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+              : cand.stagingFiles && cand.stagingFiles.length > 0
+                ? tmdbMatched
+                  ? '已记录阿里分享文件清单（含 SHA1），确认后免扫目录直接秒传入库'
+                  : '已记录阿里分享文件清单（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+                : tmdbMatched
+                  ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
+                  : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
         state: 'wait',
         from_staging: cand.fromStaging,
         source_sub_title: cand.sourceSubTitle,
@@ -4036,8 +4133,12 @@ export class CloudSubStore {
 
       this.addLog(
         'INFO',
-        '发现同系列剧',
-        `在《${cand.sourceSubTitle}》资源包中发现未订阅的同系列/剧场版「${cand.rawFolderName}」→ 识别为《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》，已加入待确认队列`
+        isWashUpgrade ? '合集拆分洗版' : '发现同系列剧',
+        isWashUpgrade
+          ? `从《${cand.sourceSubTitle}》资源包拆分出已完成订阅《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》的洗版候选，已加入待确认队列`
+          : isBoundExisting
+            ? `从《${cand.sourceSubTitle}》资源包拆分出已有订阅《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》，已加入待确认队列`
+            : `在《${cand.sourceSubTitle}》资源包中发现未订阅的同系列/剧场版「${cand.rawFolderName}」→ 识别为《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》，已加入待确认队列`
       );
 
       if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
@@ -4086,13 +4187,35 @@ export class CloudSubStore {
     score?: number;
     archivedEpisodeCount?: number;
     archivedEpisodeLabel?: string;
+    tmdbIdOverride?: number;
+    mediaTypeOverride?: MediaType;
+    yearOverride?: string;
+    categoryOverride?: MediaCategory;
+    subCategoryOverride?: string;
+    actualArchivePath?: string;
+    actualShowFolderPath?: string;
+    actualRenamedName?: string;
+    actualOriginalName?: string;
+    specialRoutedOverride?: boolean;
+    actualSizeBytes?: number;
   }): FoundRecord {
     const t = nowSec();
-    const sub = this.subs.find((s) => s.id === params.subId);
+    const sub =
+      (params.subId ? this.subs.find((s) => s.id === params.subId) : undefined) ||
+      (params.tmdbIdOverride
+        ? this.subs.find(
+            (s) =>
+              s.tmdb_id === params.tmdbIdOverride &&
+              (!params.mediaTypeOverride || s.media_type === params.mediaTypeOverride)
+          )
+        : undefined);
     const rank = this.rankings.find(
-      (r) => (sub && r.tmdb_id === sub.tmdb_id) || r.title === params.subTitle
+      (r) =>
+        (params.tmdbIdOverride && r.tmdb_id === params.tmdbIdOverride) ||
+        (sub && r.tmdb_id === sub.tmdb_id) ||
+        r.title === params.subTitle
     );
-    const mediaType = sub?.media_type || rank?.media_type || 'tv';
+    const mediaType = params.mediaTypeOverride || sub?.media_type || rank?.media_type || 'tv';
     const genres = sub?.genres || rank?.genres || [];
     const region = inferSmartRegion({
       region: sub?.region || rank?.region,
@@ -4100,8 +4223,8 @@ export class CloudSubStore {
       alias: sub?.alias,
       overview: sub?.overview || rank?.overview,
     });
-    const tmdbId = sub?.tmdb_id || rank?.tmdb_id || 9000000 + this.nextFoundId;
-    const year = sub?.year || rank?.year || '2025';
+    const tmdbId = params.tmdbIdOverride || sub?.tmdb_id || rank?.tmdb_id || 9000000 + this.nextFoundId;
+    const year = params.yearOverride || sub?.year || rank?.year || '2025';
     const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
 
     const evalRes = evaluateMatchAndNaming({
@@ -4111,26 +4234,41 @@ export class CloudSubStore {
       mediaType,
       genres,
       region,
-      categoryOverride: sub?.category_override,
+      categoryOverride: params.categoryOverride || sub?.category_override,
       alias: sub?.alias,
       overview: sub?.overview || rank?.overview,
       libraryRootPath: this.cfg.library_root_path,
       categoryDirs: this.cfg.category_dirs,
-      note: params.note,
+      note: params.actualRenamedName || params.note,
       seasonMap: sub?.season_map,
       customReplaceRules: parsedRules.rows,
     });
 
-    const parentArchiveDir = evalRes.archive_path.slice(0, evalRes.archive_path.lastIndexOf('/'));
+    const libRoot = this.cfg.library_root_path.replace(/\/+$/, '');
+    const joinLibPath = (rel: string) => {
+      const cleaned = rel.trim();
+      if (!cleaned) return '';
+      if (cleaned.startsWith('/')) return cleaned;
+      return libRoot ? `${libRoot}/${cleaned.replace(/^\/+/, '')}` : cleaned;
+    };
+
+    const effCategory: MediaCategory = params.categoryOverride || evalRes.category;
+    const effSubCategory: string = params.subCategoryOverride || evalRes.sub_category;
+    const effRenamedName = params.actualRenamedName || evalRes.formatted_file;
+    const effOriginalName = (params.actualOriginalName || params.note).slice(0, 76);
+    const effSpecialRouted = params.specialRoutedOverride ?? evalRes.is_special;
+    const parentArchiveDir = params.actualArchivePath
+      ? joinLibPath(params.actualArchivePath)
+      : evalRes.archive_path.slice(0, evalRes.archive_path.lastIndexOf('/'));
     const refreshStatus = this.cfg.emby_auto_refresh ? '自动刷新成功' : '等待下次扫描';
     const msg =
       params.cloud === '115'
-        ? `115 转存 → 规范改名 → 归档至「${evalRes.category}/${evalRes.sub_category}」→ Emby ${refreshStatus}`
-        : `阿里秒传 → 规范改名 → 归档至「${evalRes.category}/${evalRes.sub_category}」→ Emby ${refreshStatus}`;
+        ? `115 转存 → 规范改名 → 归档至「${effCategory}/${effSubCategory}」→ Emby ${refreshStatus}`
+        : `阿里秒传 → 规范改名 → 归档至「${effCategory}/${effSubCategory}」→ Emby ${refreshStatus}`;
 
     const rec: FoundRecord = {
       id: ++this.nextFoundId,
-      sub_id: params.subId,
+      sub_id: sub?.id ?? params.subId,
       sub_title: params.subTitle,
       cloud: params.cloud,
       url: params.url,
@@ -4168,7 +4306,7 @@ export class CloudSubStore {
           sub.have_eps = effTotal > 0 ? Math.min(effTotal, nextHave) : nextHave;
           sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - sub.have_eps) : 0;
         }
-        if (evalRes.is_special) sub.special_eps += 1;
+        if (effSpecialRouted) sub.special_eps += 1;
       }
       sub.skip_rounds = 0;
       sub.miss_rounds = 0;
@@ -4180,45 +4318,64 @@ export class CloudSubStore {
     // Record in Archive Ledger
     this.archiveLedger.unshift({
       id: ++this.nextLedgerId,
-      sub_id: params.subId,
+      sub_id: sub?.id ?? params.subId,
       sub_title: params.subTitle,
-      original_name: params.note.slice(0, 76),
-      renamed_name: evalRes.formatted_file,
-      category: evalRes.category,
-      sub_category: evalRes.sub_category,
+      original_name: effOriginalName,
+      renamed_name: effRenamedName,
+      category: effCategory,
+      sub_category: effSubCategory,
       archive_path: parentArchiveDir,
-      special_routed: evalRes.is_special,
+      special_routed: effSpecialRouted,
       emby_refreshed: this.cfg.emby_auto_refresh,
       ts: t,
     });
 
     // Upsert Emby Media Library inventory
     const qualityLabel = evalRes.tag_string ? evalRes.tag_string.split('.').slice(0, 3).join(' · ') : '4K · HEVC';
-    const existingLib = this.library.find((l) => l.tmdb_id === tmdbId);
-    const libFolder = [
-      this.cfg.library_root_path.replace(/\/+$/, ''),
-      classifyMediaCategory({
-        mediaType,
-        genres,
-        region,
-        categoryOverride: sub?.category_override,
-        title: params.subTitle,
-        alias: sub?.alias,
-        note: params.note,
-        overview: sub?.overview || rank?.overview,
-        categoryDirs: this.cfg.category_dirs,
-      }).categoryFolder,
-      evalRes.sub_category,
-      evalRes.formatted_dir,
-    ].join('/');
+    const existingLib = this.library.find((l) => l.tmdb_id === tmdbId && l.media_type === mediaType);
+    const libFolder = params.actualShowFolderPath
+      ? joinLibPath(params.actualShowFolderPath)
+      : params.actualArchivePath
+        ? joinLibPath(params.actualArchivePath)
+        : [
+            libRoot,
+            classifyMediaCategory({
+              mediaType,
+              genres,
+              region,
+              categoryOverride: params.categoryOverride || sub?.category_override,
+              title: params.subTitle,
+              alias: sub?.alias,
+              note: params.note,
+              overview: sub?.overview || rank?.overview,
+              categoryDirs: this.cfg.category_dirs,
+            }).categoryFolder,
+            effSubCategory,
+            evalRes.formatted_dir,
+          ].join('/');
+
+    const realSizeGb =
+      params.actualSizeBytes && params.actualSizeBytes > 0
+        ? Math.round((params.actualSizeBytes / (1024 * 1024 * 1024)) * 10) / 10
+        : null;
 
     if (existingLib) {
       existingLib.have_eps = sub
         ? sub.have_eps
         : Math.min(existingLib.total_eps || existingLib.have_eps + deltaEps, existingLib.have_eps + deltaEps);
-      if (evalRes.is_special) existingLib.special_eps += 1;
-      existingLib.file_count += deltaEps;
-      existingLib.size_gb = Math.round((existingLib.size_gb + 4.2 * deltaEps) * 10) / 10;
+      if (effSpecialRouted) existingLib.special_eps += 1;
+      existingLib.file_count = Math.max(existingLib.file_count, existingLib.have_eps || deltaEps);
+      if (realSizeGb !== null) {
+        existingLib.size_gb =
+          mediaType === 'movie'
+            ? realSizeGb
+            : Math.round((existingLib.size_gb + realSizeGb) * 10) / 10;
+      } else {
+        existingLib.size_gb = Math.round((existingLib.size_gb + 4.2 * deltaEps) * 10) / 10;
+      }
+      if (params.actualShowFolderPath || params.actualArchivePath) {
+        existingLib.library_path = libFolder;
+      }
       existingLib.quality = qualityLabel;
       existingLib.updated_at = t;
     } else {
@@ -4229,16 +4386,16 @@ export class CloudSubStore {
         title: params.subTitle,
         year,
         media_type: mediaType,
-        category: evalRes.category,
-        sub_category: evalRes.sub_category,
+        category: effCategory,
+        sub_category: effSubCategory,
         poster: sub?.poster || rank?.poster || '',
         library_path: libFolder,
         quality: qualityLabel,
-        have_eps: Math.min(totalEps, deltaEps),
+        have_eps: sub ? sub.have_eps : Math.min(totalEps, deltaEps),
         total_eps: totalEps,
-        special_eps: mediaType === 'tv' && evalRes.is_special ? 1 : 0,
+        special_eps: mediaType === 'tv' && effSpecialRouted ? 1 : 0,
         file_count: deltaEps,
-        size_gb: mediaType === 'movie' ? 28.4 : Math.round(4.6 * deltaEps * 10) / 10,
+        size_gb: realSizeGb !== null ? realSizeGb : mediaType === 'movie' ? 28.4 : Math.round(4.6 * deltaEps * 10) / 10,
         emby_item_id: `emby_${88200 + this.library.length}`,
         updated_at: t,
       });
@@ -4256,8 +4413,8 @@ export class CloudSubStore {
       tmdb_id: tmdbId,
       title: params.subTitle,
       media_type: mediaType,
-      category: evalRes.category,
-      sub_category: evalRes.sub_category,
+      category: effCategory,
+      sub_category: effSubCategory,
       archive_path: parentArchiveDir,
       quality: qualityLabel,
       episode_label: epLabel,
@@ -4265,9 +4422,45 @@ export class CloudSubStore {
       ts: t,
     });
 
-    this.addLog('INFO', '自动归档入库', `[#${params.subId} ${params.subTitle}] ${msg}`);
+    this.addLog('INFO', '自动归档入库', `[#${sub?.id ?? params.subId} ${params.subTitle}] ${msg}`);
     this.persist();
     return rec;
+  }
+
+  /**
+   * Schedules a debounced, single-flight Emby library re-sync right after an archive triggers
+   * Emby refresh so CloudSub's local `library` table picks up the newly indexed item within seconds
+   * instead of waiting for the 30-minute periodic `emby_sync` cron.
+   */
+  private schedulePostTransferEmbySync(label: string) {
+    if (this.cfg.emby_server_mode !== 'pure_standalone' && !(this.cfg.emby_url && this.secrets.emby_api_key)) {
+      return;
+    }
+    if (this.embyPostRefreshTimer) {
+      clearTimeout(this.embyPostRefreshTimer);
+      this.embyPostRefreshTimer = null;
+    }
+    this.embyPostRefreshTimer = setTimeout(() => {
+      this.embyPostRefreshTimer = null;
+      if (this.embyPostRefreshInFlight) return;
+      this.embyPostRefreshInFlight = true;
+      void this.syncEmbyLibraryReal()
+        .then((res) => {
+          if (res.live) {
+            this.addLog('INFO', 'Emby库即时对账', `[${label}] 归档后已自动同步 Emby 片库（${res.items} 部 / ${res.files} 文件）`);
+            this.persist();
+          }
+        })
+        .catch(() => {
+          // Non-fatal: periodic emby_sync job will retry
+        })
+        .finally(() => {
+          this.embyPostRefreshInFlight = false;
+        });
+    }, 4500);
+    if (typeof this.embyPostRefreshTimer.unref === 'function') {
+      this.embyPostRefreshTimer.unref();
+    }
   }
 
   /**
@@ -4359,10 +4552,12 @@ export class CloudSubStore {
 
     // Track real transfer outputs for accurate episode counts & rich WeCom notifications
     let transferredFiles: Array<{ oldName: string; newName: string }> = [];
+    let archivedWorks: ArchivedWorkReceipt[] = [];
     let strmGenerated = 0;
     let upgradedCleaned = 0;
     let routedOtherCount = 0;
     let excludedCount = 0;
+    const allowUpgradeDoneSubs = this.cfg.done_action === 'keep';
 
     // If real 115 cookie is present, execute real 115 API transfer/rename/archive + STRM!
     if (this.secrets.cookie115.trim()) {
@@ -4389,6 +4584,7 @@ export class CloudSubStore {
           customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
           upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+          allowUpgradeDoneSubs,
           hasCrossFormatCounterpart: crossConflict.hasConflict,
           counterpartYear: crossConflict.conflictYear,
           strmConfig: {
@@ -4442,6 +4638,7 @@ export class CloudSubStore {
           return { ok: false, msg: realRes.msg };
         }
         transferredFiles = realRes.renamedFiles || [];
+        archivedWorks = realRes.archivedWorks || [];
         strmGenerated = realRes.strmGenerated || 0;
         upgradedCleaned = realRes.upgradedCleaned || 0;
         routedOtherCount = realRes.routedOtherCount || 0;
@@ -4503,6 +4700,7 @@ export class CloudSubStore {
           customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
           upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+          allowUpgradeDoneSubs,
           hasCrossFormatCounterpart: crossConflict.hasConflict,
           counterpartYear: crossConflict.conflictYear,
           strmConfig: {
@@ -4523,6 +4721,7 @@ export class CloudSubStore {
           return { ok: false, msg: rapid.msg };
         }
         transferredFiles = rapid.renamedFiles || [];
+        archivedWorks = rapid.archivedWorks || [];
         strmGenerated = rapid.strmGenerated || 0;
         upgradedCleaned = rapid.upgradedCleaned || 0;
         routedOtherCount = rapid.routedOtherCount || 0;
@@ -4542,38 +4741,129 @@ export class CloudSubStore {
       }
     }
 
+    // Record transfer(s), archive ledger, library update, and ingest record per ACTUAL archived work.
+    // When files were cross-routed to other subscriptions (e.g. a movie bundle confirmed from a TV sub),
+    // credit ONLY the subscriptions whose files actually landed — never inflate the target sub or write phantom paths!
+    let rec: FoundRecord;
+    let notifyTitle = params.subTitle;
+    let notifyYear = year;
+    let notifyTmdbId = tmdbId;
+    let notifyMediaType: MediaType = mediaType;
+    let notifySub: Subscription | undefined = sub;
+    let notifyCategory: MediaCategory = transferCls.category;
+    let notifySubCategory = transferCls.subCategory;
+    let notifyEvalNote = transferredFiles[0]?.newName || params.note;
+    let epSummary: ReturnType<typeof summarizeArchivedEpisodes>;
+
+    if (archivedWorks.length > 0) {
+      const recorded: Array<{ work: ArchivedWorkReceipt; workSub?: Subscription; rec: FoundRecord; epSummary: ReturnType<typeof summarizeArchivedEpisodes> }> = [];
+      for (const work of archivedWorks) {
+        const workSub =
+          (work.subId ? this.subs.find((s) => s.id === work.subId) : undefined) ||
+          (work.tmdbId
+            ? this.subs.find((s) => s.tmdb_id === work.tmdbId && s.media_type === work.mediaType)
+            : undefined);
+        const workTitle = workSub?.official || workSub?.title || work.title;
+        const workTmdbId = workSub?.tmdb_id || work.tmdbId;
+        const workYear = workSub?.year || work.year;
+        const workEpSummary = summarizeArchivedEpisodes({
+          mediaType: work.mediaType,
+          renamedFiles: work.renamedFiles,
+          fallbackNote: work.renamedFiles[0]?.newName || params.note,
+        });
+        const workRec = this.recordTransfer({
+          ...params,
+          subId: workSub?.id ?? work.subId,
+          subTitle: workTitle,
+          note: work.renamedFiles[0]?.newName || params.note,
+          archivedEpisodeCount: workEpSummary.count,
+          archivedEpisodeLabel: workEpSummary.shortLabel,
+          tmdbIdOverride: workTmdbId,
+          mediaTypeOverride: work.mediaType,
+          yearOverride: workYear,
+          categoryOverride: work.category,
+          subCategoryOverride: work.subCategory,
+          actualArchivePath: work.archivePath,
+          actualShowFolderPath: work.showFolderPath,
+          actualRenamedName: work.renamedFiles[0]?.newName,
+          actualOriginalName: work.renamedFiles[0]?.oldName || params.note,
+          specialRoutedOverride: work.specialRouted,
+          actualSizeBytes: work.sizeBytes,
+        });
+        recorded.push({ work, workSub, rec: workRec, epSummary: workEpSummary });
+      }
+      const primary = recorded[0];
+      rec = primary.rec;
+      notifyTitle =
+        recorded.length > 1
+          ? `${primary.work.title} 等 ${recorded.length} 部作品`
+          : primary.workSub?.official || primary.workSub?.title || primary.work.title;
+      notifyYear = recorded.length > 1 ? '' : primary.workSub?.year || primary.work.year;
+      notifyTmdbId = primary.workSub?.tmdb_id || primary.work.tmdbId;
+      notifyMediaType = primary.work.mediaType;
+      notifySub = primary.workSub;
+      notifyCategory = primary.work.category;
+      notifySubCategory = primary.work.subCategory;
+      notifyEvalNote = primary.work.renamedFiles[0]?.newName || params.note;
+      epSummary =
+        recorded.length > 1
+          ? {
+              count: recorded.reduce((acc, r) => acc + r.epSummary.count, 0),
+              shortLabel: `共 ${recorded.length} 部`,
+              summary: recorded.map((r) => `${r.work.title}（${r.epSummary.shortLabel}）`).slice(0, 4).join('、'),
+              items: recorded.flatMap((r) => r.epSummary.items).slice(0, 10),
+            }
+          : primary.epSummary;
+    } else {
+      const previewEval = evaluateMatchAndNaming({
+        subTitle: params.subTitle,
+        subYear: year,
+        tmdbId,
+        mediaType,
+        genres,
+        region,
+        categoryOverride: sub?.category_override,
+        alias: sub?.alias,
+        overview: sub?.overview || rank?.overview,
+        libraryRootPath: this.cfg.library_root_path,
+        categoryDirs: this.cfg.category_dirs,
+        note: transferredFiles[0]?.newName || params.note,
+        seasonMap: sub?.season_map,
+        customReplaceRules: customRules,
+      });
+      epSummary = summarizeArchivedEpisodes({
+        mediaType,
+        renamedFiles: transferredFiles,
+        fallbackNote: params.note,
+        fallbackSeason: previewEval.season,
+        fallbackEpisode: previewEval.episode,
+      });
+      rec = this.recordTransfer({
+        ...params,
+        archivedEpisodeCount: epSummary.count,
+        archivedEpisodeLabel: epSummary.shortLabel,
+      });
+    }
+
     const previewEval = evaluateMatchAndNaming({
-      subTitle: params.subTitle,
-      subYear: year,
-      tmdbId,
-      mediaType,
-      genres,
-      region,
-      categoryOverride: sub?.category_override,
-      alias: sub?.alias,
-      overview: sub?.overview || rank?.overview,
+      subTitle: notifyTitle,
+      subYear: notifyYear,
+      tmdbId: notifyTmdbId,
+      mediaType: notifyMediaType,
+      genres: notifySub?.genres || genres,
+      region: notifySub?.region || region,
+      categoryOverride: notifyCategory,
+      alias: notifySub?.alias,
+      overview: notifySub?.overview || rank?.overview,
       libraryRootPath: this.cfg.library_root_path,
       categoryDirs: this.cfg.category_dirs,
-      note: transferredFiles[0]?.newName || params.note,
-      seasonMap: sub?.season_map,
+      note: notifyEvalNote,
+      seasonMap: notifySub?.season_map,
       customReplaceRules: customRules,
     });
-    const epSummary = summarizeArchivedEpisodes({
-      mediaType,
-      renamedFiles: transferredFiles,
-      fallbackNote: params.note,
-      fallbackSeason: previewEval.season,
-      fallbackEpisode: previewEval.episode,
-    });
 
-    // Record transfer, archive ledger, library update, and ingest record
-    const rec = this.recordTransfer({
-      ...params,
-      archivedEpisodeCount: epSummary.count,
-      archivedEpisodeLabel: epSummary.shortLabel,
-    });
-
-    // Trigger real Emby library refresh if Emby is configured
+    // Trigger real Emby library refresh if Emby is configured, then schedule a short debounced sync
+    // so CloudSub's library index picks up Emby's real item ID without waiting 30 minutes.
     let embyStatusText = this.cfg.emby_auto_refresh ? '等待 Emby 配置' : '未开启自动刷新';
     if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
       const ref = await triggerEmbyRefreshReal({
@@ -4581,10 +4871,13 @@ export class CloudSubStore {
         apiKey: this.secrets.emby_api_key,
       });
       if (!ref.skipped) {
-        this.addLog(ref.ok ? 'INFO' : 'WARN', 'Emby自动刷新', `[${params.subTitle}] ${ref.msg}`);
+        this.addLog(ref.ok ? 'INFO' : 'WARN', 'Emby自动刷新', `[${notifyTitle}] ${ref.msg}`);
         embyStatusText = ref.ok ? 'Emby 已触发自动刷新' : `刷新异常（${ref.msg}）`;
       } else {
         embyStatusText = 'Emby 刚刚已刷新（防抖跳过）';
+      }
+      if (ref.ok || ref.skipped) {
+        this.schedulePostTransferEmbySync(notifyTitle);
       }
     }
 
@@ -4599,33 +4892,35 @@ export class CloudSubStore {
       if (routedOtherCount > 0) sourceParts.push(`分流其他订阅 ${routedOtherCount} 个`);
       if (excludedCount > 0) sourceParts.push(`过滤异类 ${excludedCount} 个`);
 
-      const latestLib = this.library.find((l) => l.tmdb_id === tmdbId);
-      const haveEps = sub?.have_eps ?? latestLib?.have_eps ?? epSummary.count;
-      const totalEps = sub?.total_eps ?? latestLib?.total_eps ?? 0;
+      const latestLib = this.library.find((l) => l.tmdb_id === notifyTmdbId && l.media_type === notifyMediaType);
+      const haveEps = notifySub?.have_eps ?? latestLib?.have_eps ?? epSummary.count;
+      const totalEps = notifySub?.total_eps ?? latestLib?.total_eps ?? 0;
       const jumpUrl =
         this.cfg.emby_url ||
         this.cfg.public_url ||
-        (tmdbId ? `https://www.themoviedb.org/${mediaType}/${tmdbId}` : '');
+        (notifyTmdbId ? `https://www.themoviedb.org/${notifyMediaType}/${notifyTmdbId}` : '');
 
       await this.sendWecomNotice({
         kind: 'archive',
-        badge: upgradedCleaned > 0 ? '洗版升级' : '已入库',
-        title: `${params.subTitle}${year ? ` (${year})` : ''}`,
+        badge: upgradedCleaned > 0 || archivedWorks.some((w) => w.routedDoneUpgrade) ? '洗版升级' : '已入库',
+        title: `${notifyTitle}${notifyYear ? ` (${notifyYear})` : ''}`,
         subtitle: `本次归档：${epSummary.summary}`,
-        posterUrl: sub?.poster || rank?.poster || latestLib?.poster || '',
+        posterUrl: notifySub?.poster || rank?.poster || latestLib?.poster || '',
         jumpUrl,
         btnText: this.cfg.emby_url ? '打开Emby' : '查看详情',
         fields: [
           { label: '画质规格', value: qualityText, icon: '🎞️', highlight: true },
-          { label: '归档分类', value: `${transferCls.category} / ${transferCls.subCategory}`, icon: '📁' },
+          { label: '归档分类', value: `${notifyCategory} / ${notifySubCategory}`, icon: '📁' },
           { label: '来源通道', value: sourceParts.join(' · '), icon: '☁️' },
           { label: '媒体库', value: embyStatusText, icon: '🔄' },
           { label: '归档路径', value: rec.archive_path || '', icon: '📂' },
         ],
         progress:
-          mediaType === 'tv' ? { have: haveEps, total: totalEps, label: '追更进度' } : undefined,
+          notifyMediaType === 'tv' && archivedWorks.length <= 1
+            ? { have: haveEps, total: totalEps, label: '追更进度' }
+            : undefined,
         detailItems: epSummary.items,
-        overview: sub?.overview || rank?.overview || '',
+        overview: notifySub?.overview || rank?.overview || '',
         footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · 云影订阅 CloudSub`,
       });
     }
@@ -7548,7 +7843,7 @@ export class CloudSubStore {
           stagingFiles: bucketIsSampled ? undefined : groupFiles.slice(0, 200),
         };
       });
-      splitCount = await this.handleDiscoveredCompanionSeries(discovered);
+      splitCount = await this.handleDiscoveredCompanionSeries(discovered, { allowExistingSubs: true });
       if (splitCount > 0) {
         item.state = 'done';
         item.staging_files = undefined;
@@ -7562,10 +7857,12 @@ export class CloudSubStore {
 
     const msg =
       splitCount > 0
-        ? `已将「${inspected.shareTitle || item.title}」拆分为 ${splitCount} 个独立作品条目进入待确认队列（均已完成 TMDB 识别与文件清单记录）`
-        : inspected.isMultiWorkBundle
-          ? `已扫描包内目录：发现 ${inspected.buckets.length} 部独立作品（${hasSampledDirs ? '已抽样 ' : '共 '}${inspected.files.length} 个视频），可点击「拆分包内作品」逐部确认`
-          : `已扫描包内目录：${hasSampledDirs ? '已抽样 ' : '共 '}${inspected.files.length} 个视频`;
+        ? `已将「${inspected.shareTitle || item.title}」拆分为 ${splitCount} 个独立作品条目进入待确认队列（含已有订阅与洗版候选，均已完成 TMDB 识别与文件清单记录）`
+        : opts?.splitCompanions && inspected.buckets.length >= 2
+          ? `包内共检出 ${inspected.buckets.length} 部作品，但均已在订阅库中且现有画质不低于当前分享源（或已暂停洗版），无需重复入队`
+          : inspected.isMultiWorkBundle
+            ? `已扫描包内目录：发现 ${inspected.buckets.length} 部独立作品（${hasSampledDirs ? '已抽样 ' : '共 '}${inspected.files.length} 个视频），可点击「拆分包内作品」逐部确认`
+            : `已扫描包内目录：${hasSampledDirs ? '已抽样 ' : '共 '}${inspected.files.length} 个视频`;
     this.addLog('INFO', '待确认扫包', `[#${item.id} ${item.title}] ${msg}`);
     this.persist();
     return {

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type {
+  ArchivedWorkReceipt,
   DiscoveredSeriesCandidate,
   MediaCategory,
   MediaRegion,
@@ -1965,6 +1966,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   customReplaceRules?: Array<[string, string]>;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
+  allowUpgradeDoneSubs?: boolean;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
   strmConfig?: {
@@ -1989,6 +1991,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   missedCount: number;
   strmGenerated: number;
   renamedFiles?: Array<{ oldName: string; newName: string }>;
+  archivedWorks?: ArchivedWorkReceipt[];
   upgradedCleaned?: number;
   excludedCount?: number;
   routedOtherCount?: number;
@@ -2208,6 +2211,7 @@ export async function aliShareRapidTransferTo115Real(params: {
         }),
         customReplaceRules: params.customReplaceRules,
         shareNote: params.shareNote,
+        allowUpgradeDoneSubs: params.allowUpgradeDoneSubs ?? true,
       });
 
   const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => {
@@ -2256,6 +2260,7 @@ export async function aliShareRapidTransferTo115Real(params: {
   let consecutiveDlFailures = 0;
   let lastError = '';
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
+  const workReceiptsMap = new Map<string, ArchivedWorkReceipt>();
   const localDirRankCache = new Map<string, Map<string, number>>();
   const cloud115DestCache = new Map<string, P115FileEntry[]>();
   const touchedDestFolders = new Map<string, { mediaType: MediaType; targetSegments: string[] }>();
@@ -2296,7 +2301,11 @@ export async function aliShareRapidTransferTo115Real(params: {
 
       const decision = ownership.decisions.get(srcFile.fileId) || { action: 'keep_target' as const };
       if (decision.action === 'exclude_unrelated') {
-        excludedCount += 1;
+        if (decision.excludeReason === 'matched_other_done_sub') {
+          skippedExistingCount += 1;
+        } else {
+          excludedCount += 1;
+        }
         continue;
       }
       if (decision.action === 'discover_companion') {
@@ -2401,7 +2410,9 @@ export async function aliShareRapidTransferTo115Real(params: {
             : extractEpisodeKeyFromMediaName(evaluated.formatted_file, evaluated.season_dir || '')?.key ||
               `RAW:${evaluated.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '').toLowerCase()}`;
         const existingRank = existingRanks.get(candKey);
-        const candRank = computeSimpleQualityRank(`${evaluated.formatted_file} ${srcFile.name}`);
+        const candRank = computeSimpleQualityRank(
+          `${evaluated.formatted_file} ${srcFile.name} ${cleanParentHint}`
+        );
         if (existingRank !== undefined && existingRank >= candRank) {
           skippedExistingCount += 1;
           continue;
@@ -2621,6 +2632,7 @@ export async function aliShareRapidTransferTo115Real(params: {
         } else {
           renamedFiles.push({ oldName: srcFile.name, newName: evaluated.formatted_file });
         }
+        let wroteStrm = false;
         if (params.strmConfig?.enable && rapid.pickCode) {
           const wr = writeStrmFile({
             strmRoot: params.strmConfig.dir,
@@ -2631,6 +2643,7 @@ export async function aliShareRapidTransferTo115Real(params: {
             pickCode: rapid.pickCode,
           });
           if (wr.ok) {
+            wroteStrm = true;
             strmGenerated += 1;
             if (wr.strmPath) {
               if (params.trialMode) {
@@ -2648,6 +2661,39 @@ export async function aliShareRapidTransferTo115Real(params: {
                 });
               }
             }
+          }
+        }
+        if (!params.trialMode) {
+          const effSubId = routedSub ? routedSub.id : params.sourceSubId || 0;
+          const showFolderPath = [effCls.categoryFolder, effCls.subCategory, effShowDir].join('/');
+          const archivePath = targetSegments.join('/');
+          const receiptKey = `${effSubId}:${effTmdbId || 0}:${effMediaType}:${archivePath}`;
+          const prevReceipt = workReceiptsMap.get(receiptKey);
+          const isRoutedDone = Boolean(decision.action === 'route_other_sub' && decision.routedDoneSub);
+          if (prevReceipt) {
+            prevReceipt.renamedFiles.push({ oldName: srcFile.name, newName: evaluated.formatted_file });
+            prevReceipt.specialRouted = prevReceipt.specialRouted || Boolean(evaluated.is_special);
+            prevReceipt.routedDoneUpgrade = prevReceipt.routedDoneUpgrade || isRoutedDone;
+            prevReceipt.strmCount += wroteStrm ? 1 : 0;
+            prevReceipt.sizeBytes += fileSize || 0;
+          } else {
+            workReceiptsMap.set(receiptKey, {
+              subId: effSubId,
+              tmdbId: effTmdbId,
+              mediaType: effMediaType,
+              title: effTitle,
+              year: effYear,
+              category: effCls.category,
+              subCategory: effCls.subCategory,
+              archivePath,
+              showFolderPath,
+              renamedFiles: [{ oldName: srcFile.name, newName: evaluated.formatted_file }],
+              specialRouted: Boolean(evaluated.is_special),
+              isTargetSub: !routedSub,
+              routedDoneUpgrade: isRoutedDone,
+              strmCount: wroteStrm ? 1 : 0,
+              sizeBytes: fileSize || 0,
+            });
           }
         }
         if (rapid.pickCode && params.onFileRapidReady && !routedSub) {
@@ -2737,10 +2783,23 @@ export async function aliShareRapidTransferTo115Real(params: {
     };
   }
 
+  const archivedWorks = Array.from(workReceiptsMap.values());
+  const destPaths = [...new Set(archivedWorks.map((w) => w.archivePath).filter(Boolean))];
+  const destLabel =
+    destPaths.length === 1
+      ? `「${destPaths[0]}」`
+      : destPaths.length > 1
+        ? `${destPaths
+            .slice(0, 3)
+            .map((p) => `「${p}」`)
+            .join('、')}${destPaths.length > 3 ? ` 等 ${destPaths.length} 个目录` : ''}`
+        : `「${catRootName}/${cls.subCategory}/${showDirName}」`;
+
   const extras: string[] = [];
   if (usedDirectFileList) extras.push('免扫目录直秒传');
   if (skippedExistingCount > 0) extras.push(`跳过已归档 ${skippedExistingCount} 集`);
   if (routedOtherCount > 0) extras.push(`分流其他订阅 ${routedOtherCount} 个`);
+  if (upgradedCleaned > 0) extras.push(`洗版清理旧版 ${upgradedCleaned} 个`);
   if (excludedCount > 0) extras.push(`剔除无关剧 ${excludedCount} 个`);
   if (discoveredSeries.length > 0) {
     extras.push(`发现同系列作品 ${discoveredSeries.map((d) => `《${d.cleanedTitle}》`).join('、')}`);
@@ -2761,6 +2820,7 @@ export async function aliShareRapidTransferTo115Real(params: {
     missedCount,
     strmGenerated,
     renamedFiles,
+    archivedWorks,
     upgradedCleaned,
     excludedCount,
     routedOtherCount,
@@ -2770,6 +2830,6 @@ export async function aliShareRapidTransferTo115Real(params: {
     tempDirRel: trialTempDirRel,
     msg: params.trialMode
       ? `阿里云盘 → 115 试看秒传完成（${rapidCount} 个视频，暂存未入正式库），${cleanupNote}`
-      : `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${shareFiles.length} 个视频并直达「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}，${cleanupNote}`,
+      : `阿里云盘 → 115 SHA1 秒传完成：新增命中 ${rapidCount}/${shareFiles.length} 个视频并直达${destLabel}${extraStr}，${cleanupNote}`,
   };
 }

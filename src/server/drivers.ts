@@ -4,6 +4,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
 import type {
+  ArchivedWorkReceipt,
   CloudDirItem,
   DiscoveredSeriesCandidate,
   LibraryItem,
@@ -3101,6 +3102,7 @@ export async function receiveAndArchive115Real(params: {
   shareNote?: string;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
+  allowUpgradeDoneSubs?: boolean;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
   strmConfig?: {
@@ -3125,6 +3127,7 @@ export async function receiveAndArchive115Real(params: {
   ok: boolean;
   receivedCount: number;
   renamedFiles: Array<{ oldName: string; newName: string }>;
+  archivedWorks?: ArchivedWorkReceipt[];
   strmGenerated: number;
   upgradedCleaned?: number;
   skippedExistingCount?: number;
@@ -3386,6 +3389,7 @@ export async function receiveAndArchive115Real(params: {
       }),
       customReplaceRules: params.customReplaceRules,
       shareNote: params.shareNote,
+      allowUpgradeDoneSubs: params.allowUpgradeDoneSubs ?? true,
     });
 
     const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => {
@@ -3464,6 +3468,16 @@ export async function receiveAndArchive115Real(params: {
       targetSegments: string[];
       parentCid: string;
       mediaType: MediaType;
+      effSubId: number;
+      effTmdbId: number;
+      effTitle: string;
+      effYear: string;
+      effCategory: MediaCategory;
+      effSubCategory: string;
+      showFolderPath: string;
+      isTargetSub: boolean;
+      specialRouted: boolean;
+      routedDoneUpgrade: boolean;
       items: PlannedItem[];
     }
     const groupMap = new Map<string, PlannedGroup>();
@@ -3478,6 +3492,8 @@ export async function receiveAndArchive115Real(params: {
     const videoRefs: VideoPlanRef[] = [];
     const excludedVideoFids: string[] = [];
     const excludedParentCids = new Set<string>();
+    let excludedUnrelatedCount = 0;
+    let skippedDoneSubCount = 0;
     let archivedVideoCount = 0;
     let routedOtherCount = 0;
 
@@ -3490,6 +3506,11 @@ export async function receiveAndArchive115Real(params: {
       if (decision.action === 'exclude_unrelated') {
         excludedVideoFids.push(f.fid);
         excludedParentCids.add(parentCid);
+        if (decision.excludeReason === 'matched_other_done_sub') {
+          skippedDoneSubCount += 1;
+        } else {
+          excludedUnrelatedCount += 1;
+        }
         continue;
       }
 
@@ -3565,11 +3586,31 @@ export async function receiveAndArchive115Real(params: {
 
       const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
       if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);
+      const showFolderPath = [effCls.categoryFolder, effCls.subCategory, effShowDir].join('/');
       const key = `${parentCid}::${targetSegments.join('/')}`;
       let grp = groupMap.get(key);
       if (!grp) {
-        grp = { targetSegments, parentCid, mediaType: effMediaType, items: [] };
+        grp = {
+          targetSegments,
+          parentCid,
+          mediaType: effMediaType,
+          effSubId: routedSub ? routedSub.id : params.sourceSubId || 0,
+          effTmdbId,
+          effTitle,
+          effYear,
+          effCategory: effCls.category,
+          effSubCategory: effCls.subCategory,
+          showFolderPath,
+          isTargetSub: !routedSub,
+          specialRouted: Boolean(evaluated.is_special),
+          routedDoneUpgrade: Boolean(decision.action === 'route_other_sub' && decision.routedDoneSub),
+          items: [],
+        };
         groupMap.set(key, grp);
+      } else {
+        grp.specialRouted = grp.specialRouted || Boolean(evaluated.is_special);
+        grp.routedDoneUpgrade =
+          grp.routedDoneUpgrade || Boolean(decision.action === 'route_other_sub' && decision.routedDoneSub);
       }
       grp.items.push({ file: f, finalName: evaluated.formatted_file, isVideo: true });
       archivedVideoCount += 1;
@@ -3675,8 +3716,9 @@ export async function receiveAndArchive115Real(params: {
       };
     }
 
-    let skippedExistingCount = 0;
+    let skippedExistingCount = skippedDoneSubCount;
     let exactDedupCleaned = 0;
+    const workReceiptsMap = new Map<string, ArchivedWorkReceipt>();
     const willWipeRxFolder = Boolean(rxCid && discoveredSeries.length === 0 && !rateLimitAborted && !hitVideoCap);
 
     for (const grp of groupMap.values()) {
@@ -3793,8 +3835,13 @@ export async function receiveAndArchive115Real(params: {
       }
 
       // 7. Automatically write .strm files + manifest entries pointing to CloudSub 302 accelerator
-      for (const { file: f, isVideo } of keepItems) {
-        if (isVideo && f.fid && !removedFidSet.has(f.fid)) archivedFids.push(f.fid);
+      let grpStrmCount = 0;
+      const survivingVideos: Array<{ oldName: string; newName: string; sizeBytes: number }> = [];
+      for (const { file: f, finalName, isVideo } of keepItems) {
+        if (isVideo && f.fid && !removedFidSet.has(f.fid)) {
+          archivedFids.push(f.fid);
+          survivingVideos.push({ oldName: f.name, newName: finalName, sizeBytes: Number(f.size || 0) });
+        }
       }
       if (params.strmConfig?.enable) {
         const rootResolved = path.resolve(params.strmConfig.dir);
@@ -3810,6 +3857,7 @@ export async function receiveAndArchive115Real(params: {
           });
           if (wr.ok) {
             strmGenerated += 1;
+            grpStrmCount += 1;
             if (wr.strmPath) {
               if (wr.strmPath.startsWith(rootResolved + path.sep)) {
                 formalStrmRelPaths.push(path.relative(rootResolved, wr.strmPath).split(path.sep).join('/'));
@@ -3823,6 +3871,39 @@ export async function receiveAndArchive115Real(params: {
               });
             }
           }
+        }
+      }
+      if (survivingVideos.length > 0) {
+        const archivePath = grp.targetSegments.join('/');
+        const receiptKey = `${grp.effSubId}:${grp.effTmdbId || 0}:${grp.mediaType}:${archivePath}`;
+        const addedBytes = survivingVideos.reduce((acc, v) => acc + v.sizeBytes, 0);
+        const prevReceipt = workReceiptsMap.get(receiptKey);
+        if (prevReceipt) {
+          for (const v of survivingVideos) {
+            prevReceipt.renamedFiles.push({ oldName: v.oldName, newName: v.newName });
+          }
+          prevReceipt.specialRouted = prevReceipt.specialRouted || grp.specialRouted;
+          prevReceipt.routedDoneUpgrade = prevReceipt.routedDoneUpgrade || grp.routedDoneUpgrade;
+          prevReceipt.strmCount += grpStrmCount;
+          prevReceipt.sizeBytes += addedBytes;
+        } else {
+          workReceiptsMap.set(receiptKey, {
+            subId: grp.effSubId,
+            tmdbId: grp.effTmdbId,
+            mediaType: grp.mediaType,
+            title: grp.effTitle,
+            year: grp.effYear,
+            category: grp.effCategory,
+            subCategory: grp.effSubCategory,
+            archivePath,
+            showFolderPath: grp.showFolderPath,
+            renamedFiles: survivingVideos.map((v) => ({ oldName: v.oldName, newName: v.newName })),
+            specialRouted: grp.specialRouted,
+            isTargetSub: grp.isTargetSub,
+            routedDoneUpgrade: grp.routedDoneUpgrade,
+            strmCount: grpStrmCount,
+            sizeBytes: addedBytes,
+          });
         }
       }
     }
@@ -3866,14 +3947,26 @@ export async function receiveAndArchive115Real(params: {
       }
     }
 
+    const archivedWorks = Array.from(workReceiptsMap.values());
+    const destPaths = [...new Set(archivedWorks.map((w) => w.archivePath).filter(Boolean))];
+    const destLabel =
+      destPaths.length === 1
+        ? `「${destPaths[0]}」`
+        : destPaths.length > 1
+          ? `${destPaths
+              .slice(0, 3)
+              .map((p) => `「${p}」`)
+              .join('、')}${destPaths.length > 3 ? ` 等 ${destPaths.length} 个目录` : ''}`
+          : `「${catRootName}/${cls.subCategory}/${showDirName}」`;
+
     const extras: string[] = [];
     if (subtitleCount > 0) extras.push(`附带字幕 ${subtitleCount} 个`);
     if (routedOtherCount > 0) extras.push(`分流至其他已订阅剧集 ${routedOtherCount} 个`);
     if (skippedExistingCount > 0) extras.push(`库内已有跳过重复 ${skippedExistingCount} 个`);
     if (exactDedupCleaned > 0) extras.push(`清理同内容重复 ${exactDedupCleaned} 个`);
-    if (excludedVideoFids.length > 0) {
+    if (excludedUnrelatedCount > 0) {
       extras.push(
-        `剔除非订阅无关剧 ${excludedVideoFids.length} 个${ownership.excludedFolders.length ? `（${ownership.excludedFolders.slice(0, 3).join('、')}）` : ''}`
+        `剔除非订阅无关剧 ${excludedUnrelatedCount} 个${ownership.excludedFolders.length ? `（${ownership.excludedFolders.slice(0, 3).join('、')}）` : ''}`
       );
     }
     if (discoveredSeries.length > 0) {
@@ -3886,19 +3979,20 @@ export async function receiveAndArchive115Real(params: {
     if (upgradedCleaned > 0) extras.push(`洗版移入回收站旧版 ${upgradedCleaned} 个`);
     const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
 
-    if (archivedVideoCount === 0 && excludedVideoFids.length > 0 && discoveredSeries.length === 0 && skippedExistingCount === 0) {
+    if (archivedVideoCount === 0 && excludedUnrelatedCount > 0 && discoveredSeries.length === 0 && skippedExistingCount === 0) {
       return {
         ok: false,
         receivedCount: 0,
         renamedFiles,
+        archivedWorks: [],
         strmGenerated: 0,
         upgradedCleaned: 0,
         skippedExistingCount: 0,
         junkCleaned,
-        excludedCount: excludedVideoFids.length,
+        excludedCount: excludedUnrelatedCount,
         routedOtherCount: 0,
         discoveredSeries,
-        msg: `分享内 ${excludedVideoFids.length} 个视频归属校验未通过：${ownership.excludeReasonSummary || '疑似无关片源'}，已自动移入 115 回收站防止错入库`,
+        msg: `分享内 ${excludedUnrelatedCount} 个视频归属校验未通过：${ownership.excludeReasonSummary || '疑似无关片源'}，已自动移入 115 回收站防止错入库`,
       };
     }
 
@@ -3907,11 +4001,12 @@ export async function receiveAndArchive115Real(params: {
         ok: true,
         receivedCount: 0,
         renamedFiles: [],
+        archivedWorks: [],
         strmGenerated: 0,
         upgradedCleaned,
         skippedExistingCount,
         junkCleaned,
-        excludedCount: excludedVideoFids.length,
+        excludedCount: excludedUnrelatedCount,
         routedOtherCount,
         discoveredSeries,
         finalCid: lastDestCid,
@@ -3926,18 +4021,19 @@ export async function receiveAndArchive115Real(params: {
       ok: true,
       receivedCount: archivedVideoCount,
       renamedFiles,
+      archivedWorks,
       strmGenerated,
       upgradedCleaned,
       skippedExistingCount,
       junkCleaned,
-      excludedCount: excludedVideoFids.length,
+      excludedCount: excludedUnrelatedCount,
       routedOtherCount,
       discoveredSeries,
       finalCid: lastDestCid,
-      archivePath: formalArchivePath,
+      archivePath: archivedWorks[0]?.archivePath || formalArchivePath,
       archivedFids,
       formalStrmRelPaths,
-      msg: `115 真实转存完成：解包并批量归档 ${archivedVideoCount} 个视频（规范改名 ${renamedFiles.length} 个）至「${catRootName}/${cls.subCategory}/${showDirName}」${extraStr}`,
+      msg: `115 真实转存完成：解包并批量归档 ${archivedVideoCount} 个视频（规范改名 ${renamedFiles.length} 个）至${destLabel}${extraStr}`,
     };
   } finally {
     active115ReceiveCount = Math.max(0, active115ReceiveCount - 1);

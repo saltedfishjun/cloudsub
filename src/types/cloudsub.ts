@@ -1144,6 +1144,26 @@ export interface LibraryRectifyTaskState {
   errorMsg?: string;
 }
 
+export interface ArchivedWorkReceipt {
+  subId: number;
+  tmdbId: number;
+  mediaType: MediaType;
+  title: string;
+  year: string;
+  category: MediaCategory;
+  subCategory: string;
+  /** Relative archive directory without libraryRootPath, e.g. "电影/动画电影/海贼王：冬季绽放的奇迹之樱 (2008) {tmdb-44731}" or ".../Season 01" */
+  archivePath: string;
+  /** Relative show/movie folder without Season XX */
+  showFolderPath: string;
+  renamedFiles: Array<{ oldName: string; newName: string }>;
+  specialRouted: boolean;
+  isTargetSub: boolean;
+  routedDoneUpgrade?: boolean;
+  strmCount: number;
+  sizeBytes: number;
+}
+
 export interface AppStatePayload {
   cfg: SafeConfig;
   subs: Subscription[];

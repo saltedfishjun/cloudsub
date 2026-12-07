@@ -2317,7 +2317,7 @@ export type ShareExcludeReason =
 
 export type ShareVideoDecision =
   | { action: 'keep_target' }
-  | { action: 'route_other_sub'; matchedSubId: number; matchedTitle: string }
+  | { action: 'route_other_sub'; matchedSubId: number; matchedTitle: string; routedDoneSub?: boolean }
   | {
       action: 'discover_companion';
       rawFolderName: string;
@@ -2661,8 +2661,18 @@ export function analyzeShareVideoOwnership(params: {
   customReplaceRules?: Array<[string, string]>;
   shareNote?: string;
   shareName?: string;
+  /** When true, videos matching another `status === 'done'` subscription are routed to it so quality upgrade (洗版) checks can run. */
+  allowUpgradeDoneSubs?: boolean;
 }): ShareOwnershipAnalysis {
-  const { entries, targetSub, allSubs, customReplaceRules = [], shareNote = '', shareName = '' } = params;
+  const {
+    entries,
+    targetSub,
+    allSubs,
+    customReplaceRules = [],
+    shareNote = '',
+    shareName = '',
+    allowUpgradeDoneSubs = true,
+  } = params;
   const decisions = new Map<string, ShareVideoDecision>();
   if (entries.length === 0) {
     return { decisions, excludedFolders: [], excludeReasonSummary: '', discoveredGroups: [] };
@@ -3021,7 +3031,8 @@ export function analyzeShareVideoOwnership(params: {
         let altSub: ShareOwnershipSubRef | null = null;
         let altSim = 0;
         for (const os of otherSubs) {
-          if (os.status !== 'active') continue;
+          const eligible = os.status === 'active' || (allowUpgradeDoneSubs && os.status === 'done');
+          if (!eligible) continue;
           const sim = scoreOtherSubForEntry(fullPathText, os, customReplaceRules);
           if (sim > altSim) {
             altSim = sim;
@@ -3033,6 +3044,7 @@ export function analyzeShareVideoOwnership(params: {
             action: 'route_other_sub',
             matchedSubId: altSub.id,
             matchedTitle: altSub.title,
+            routedDoneSub: altSub.status === 'done',
           });
         } else {
           const label = bucket.rawFolder || e.fileName;
@@ -3092,16 +3104,20 @@ export function analyzeShareVideoOwnership(params: {
       bucket.bestOtherSim >= 0.78 &&
       (bucket.bestOtherSim >= bucket.targetSim + 0.14 || bucket.isCompanionMovieSubfolder || bucketFormatConflict)
     ) {
-      if (bucket.bestOtherSub.status === 'active') {
+      const canRouteOther =
+        bucket.bestOtherSub.status === 'active' ||
+        (allowUpgradeDoneSubs && bucket.bestOtherSub.status === 'done');
+      if (canRouteOther) {
         for (const e of bucket.entries) {
           decisions.set(e.id, {
             action: 'route_other_sub',
             matchedSubId: bucket.bestOtherSub.id,
             matchedTitle: bucket.bestOtherSub.title,
+            routedDoneSub: bucket.bestOtherSub.status === 'done',
           });
         }
       } else {
-        excludedFoldersSet.add(bucket.rawFolder);
+        // Already-archived / paused subscription — NOT an unrelated show, so do NOT add to excludedFoldersSet
         for (const e of bucket.entries) {
           decisions.set(e.id, {
             action: 'exclude_unrelated',
