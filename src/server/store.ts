@@ -7056,6 +7056,7 @@ export class CloudSubStore {
     files: PendingStagedFileRef[];
     buckets: ReturnType<typeof extractShareWorkBuckets>['buckets'];
     isMultiWorkBundle: boolean;
+    truncatedFolderIds?: string[];
     reusedProbe?: 'full' | 'shallow';
     error?: string;
   }> {
@@ -7072,6 +7073,7 @@ export class CloudSubStore {
             files: cached.files,
             buckets: cached.buckets,
             isMultiWorkBundle: Boolean(cached.isMultiWorkBundle),
+            truncatedFolderIds: cached.truncatedFolderIds,
             reusedProbe: 'full',
           };
         }
@@ -7113,6 +7115,7 @@ export class CloudSubStore {
         sharePw: params.pw,
         maxFiles: 2000,
         maxDepth: 4,
+        maxPagesPerDir: 1,
       });
       if (!aliRes.ok) {
         return {
@@ -7151,6 +7154,7 @@ export class CloudSubStore {
         files: stagedFiles,
         buckets: grouped.buckets,
         isMultiWorkBundle: grouped.isMultiWorkBundle,
+        truncatedFolderIds: aliRes.truncatedFolderIds,
       });
       return {
         ok: true,
@@ -7158,6 +7162,7 @@ export class CloudSubStore {
         files: stagedFiles,
         buckets: grouped.buckets,
         isMultiWorkBundle: grouped.isMultiWorkBundle,
+        truncatedFolderIds: aliRes.truncatedFolderIds,
       };
     }
 
@@ -7447,12 +7452,46 @@ export class CloudSubStore {
       };
     }
 
-    const inspected = await this.inspectShareContentsReal({
-      cloud: item.cloud,
-      url: item.url,
-      pw: item.pw,
-      note: item.note,
-    });
+    // Zero-API-call split reuse: when splitting a bundle that ALREADY persisted its complete (<300, unsampled)
+    // staging_files from an earlier scan, split directly without hitting Aliyun/115 again!
+    const hasCompleteSavedFiles = Boolean(
+      opts?.splitCompanions &&
+        item.staging_files &&
+        item.staging_files.length > 0 &&
+        item.staging_files.length < 300 &&
+        !String(item.link_check_msg || '').includes('抽样')
+    );
+
+    let inspected: Awaited<ReturnType<CloudSubStore['inspectShareContentsReal']>>;
+    if (hasCompleteSavedFiles && item.staging_files) {
+      const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const savedFiles = item.staging_files;
+      const grouped = extractShareWorkBuckets({
+        entries: savedFiles.map((f) => ({
+          id: f.fid,
+          relFolders: f.relFolders || [],
+          fileName: f.name,
+        })),
+        shareTitle: item.share_title || item.title,
+        shareNote: item.note,
+        customReplaceRules: customRules,
+      });
+      inspected = {
+        ok: true,
+        shareTitle: item.share_title || item.title,
+        files: savedFiles,
+        buckets: grouped.buckets,
+        isMultiWorkBundle: grouped.isMultiWorkBundle,
+      };
+    } else {
+      inspected = await this.inspectShareContentsReal({
+        cloud: item.cloud,
+        url: item.url,
+        pw: item.pw,
+        note: item.note,
+      });
+    }
+
     if (!inspected.ok) {
       return {
         ok: false,
@@ -7465,6 +7504,9 @@ export class CloudSubStore {
       };
     }
 
+    const truncatedSet = new Set(inspected.truncatedFolderIds || []);
+    const hasSampledDirs = truncatedSet.size > 0;
+
     item.share_title = inspected.shareTitle || item.share_title;
     item.staging_files = inspected.files.slice(0, 300);
     item.detected_works = inspected.buckets.map((b) =>
@@ -7472,8 +7514,12 @@ export class CloudSubStore {
     );
     item.link_status = 'ok';
     item.link_check_msg = inspected.isMultiWorkBundle
-      ? `分享有效 · 包内含 ${inspected.buckets.length} 部作品 / ${inspected.files.length} 个视频`
-      : `分享有效 · 共 ${inspected.files.length} 个视频`;
+      ? hasSampledDirs
+        ? `分享有效 · 包内含 ${inspected.buckets.length} 部作品 / 已抽样 ${inspected.files.length} 个视频（转存时自动拉全集）`
+        : `分享有效 · 包内含 ${inspected.buckets.length} 部作品 / ${inspected.files.length} 个视频`
+      : hasSampledDirs
+        ? `分享有效 · 已抽样 ${inspected.files.length} 个视频（转存时自动拉全集）`
+        : `分享有效 · 共 ${inspected.files.length} 个视频`;
     item.link_checked_at = nowSec();
 
     let splitCount = 0;
@@ -7483,6 +7529,9 @@ export class CloudSubStore {
         const groupFiles = b.entryIds
           .map((fid) => fileById.get(fid))
           .filter((f): f is PendingStagedFileRef => Boolean(f));
+        // If this bucket came from a sampled mega-folder (e.g. 1-1100), omit prelisted stagingFiles so confirming
+        // transfer crawls the complete episode set instead of stopping at the 100-item preview sample!
+        const bucketIsSampled = groupFiles.some((f) => Boolean(f.cid && truncatedSet.has(f.cid)));
         return {
           rawFolderName: b.rawFolderName,
           cleanedTitle: b.cleanedTitle,
@@ -7496,7 +7545,7 @@ export class CloudSubStore {
           shareUrl: item.url,
           sharePw: item.pw,
           fromStaging: false,
-          stagingFiles: groupFiles.slice(0, 200),
+          stagingFiles: bucketIsSampled ? undefined : groupFiles.slice(0, 200),
         };
       });
       splitCount = await this.handleDiscoveredCompanionSeries(discovered);
@@ -7515,8 +7564,8 @@ export class CloudSubStore {
       splitCount > 0
         ? `已将「${inspected.shareTitle || item.title}」拆分为 ${splitCount} 个独立作品条目进入待确认队列（均已完成 TMDB 识别与文件清单记录）`
         : inspected.isMultiWorkBundle
-          ? `已扫描包内目录：发现 ${inspected.buckets.length} 部独立作品（共 ${inspected.files.length} 个视频），可点击「拆分包内作品」逐部确认`
-          : `已扫描包内目录：共 ${inspected.files.length} 个视频`;
+          ? `已扫描包内目录：发现 ${inspected.buckets.length} 部独立作品（${hasSampledDirs ? '已抽样 ' : '共 '}${inspected.files.length} 个视频），可点击「拆分包内作品」逐部确认`
+          : `已扫描包内目录：${hasSampledDirs ? '已抽样 ' : '共 '}${inspected.files.length} 个视频`;
     this.addLog('INFO', '待确认扫包', `[#${item.id} ${item.title}] ${msg}`);
     this.persist();
     return {

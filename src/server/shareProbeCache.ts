@@ -27,6 +27,8 @@ export interface ShareProbeSnapshot {
   /** Extracted work buckets (present on full snapshots or flat single-layer shallow snapshots) */
   buckets?: ShareWorkBucket[];
   isMultiWorkBundle?: boolean;
+  /** Folder IDs that hit per-folder page sampling cap during read-only inspection */
+  truncatedFolderIds?: string[];
   createdAt: number;
   expiresAt: number;
 }
@@ -171,6 +173,7 @@ export function putFullShareProbeSnapshot(params: {
   files: PendingStagedFileRef[];
   buckets: ShareWorkBucket[];
   isMultiWorkBundle: boolean;
+  truncatedFolderIds?: string[];
   ttlMs?: number;
 }): ShareProbeSnapshot {
   ensureShareProbeSweeper();
@@ -187,10 +190,11 @@ export function putFullShareProbeSnapshot(params: {
     depth: 'full',
     topEntries: existing?.topEntries || [],
     hasSubdirs: existing?.hasSubdirs ?? params.files.some((f) => (f.relFolders?.length || 0) > 0),
-    truncated: false,
+    truncated: Boolean(params.truncatedFolderIds && params.truncatedFolderIds.length > 0),
     files: params.files,
     buckets: params.buckets,
     isMultiWorkBundle: params.isMultiWorkBundle,
+    truncatedFolderIds: params.truncatedFolderIds,
     createdAt: now,
     expiresAt: now + (params.ttlMs || SHARE_PROBE_TTL_MS),
   };

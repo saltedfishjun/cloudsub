@@ -7327,10 +7327,12 @@ export async function checkin115Real(
 // ============================================================================
 const ALI_MIN_GAP_MS = 450;
 const ALI_JITTER_MS = 180;
+const ALI_SHARE_SCAN_COOLDOWN_SEC = 5;
 let aliQueueChain: Promise<void> = Promise.resolve();
 let aliLastReqAt = 0;
 let aliBackoffUntil = 0;
 let aliRiskHits = 0;
+let aliShareScanBackoffUntil = 0;
 
 const ALI_RISK_CODES = new Set([
   'TooManyRequests',
@@ -7369,12 +7371,23 @@ export function resetAliRateLimitState(): void {
   aliLastReqAt = 0;
   aliBackoffUntil = 0;
   aliRiskHits = 0;
+  aliShareScanBackoffUntil = 0;
 }
 
 function triggerAliRiskBackoff(
   reason: string,
-  retryAfterSec?: number
+  retryAfterSec?: number,
+  scope: 'transfer' | 'share_scan' = 'transfer'
 ): { ok: false; rateLimited: true; error: string } {
+  if (scope === 'share_scan') {
+    aliShareScanBackoffUntil = Date.now() + ALI_SHARE_SCAN_COOLDOWN_SEC * 1000;
+    const msg = `阿里云盘扫分享触发限流（${reason}），已短暂停顿 ${ALI_SHARE_SCAN_COOLDOWN_SEC} 秒后重试（不影响秒传通道）`;
+    return {
+      ok: false,
+      rateLimited: true,
+      error: msg,
+    };
+  }
   aliRiskHits = Math.min(4, aliRiskHits + 1);
   const baseSec = aliRiskHits === 1 ? 60 : aliRiskHits === 2 ? 180 : 600;
   const headerSec =
@@ -7395,15 +7408,22 @@ function triggerAliRiskBackoff(
 export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
   url: string,
   init: RequestInit,
-  opts?: { minGapMs?: number }
+  opts?: { minGapMs?: number; scope?: 'transfer' | 'share_scan' }
 ): Promise<{ ok: true; status: number; json: T | null } | { ok: false; rateLimited?: boolean; error: string }> {
+  const scope = opts?.scope || 'transfer';
+  const getScopeBackoffUntil = () => (scope === 'share_scan' ? aliShareScanBackoffUntil : aliBackoffUntil);
+
   const nowCheck = Date.now();
-  if (nowCheck < aliBackoffUntil) {
-    const remSec = Math.max(1, Math.ceil((aliBackoffUntil - nowCheck) / 1000));
+  const activeBackoff = getScopeBackoffUntil();
+  if (nowCheck < activeBackoff) {
+    const remSec = Math.max(1, Math.ceil((activeBackoff - nowCheck) / 1000));
     return {
       ok: false,
       rateLimited: true,
-      error: `阿里云盘频率保护冷却中（剩余 ${remSec} 秒），已跳过本次请求以防触发限流`,
+      error:
+        scope === 'share_scan'
+          ? `阿里云盘扫分享冷却中（剩余 ${remSec} 秒），稍后自动恢复`
+          : `阿里云盘频率保护冷却中（剩余 ${remSec} 秒），已跳过本次请求以防触发限流`,
     };
   }
 
@@ -7421,12 +7441,16 @@ export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
   await waitSlot;
 
   // Re-check backoff after waiting in queue in case an earlier queued call tripped risk control
-  if (Date.now() < aliBackoffUntil) {
-    const remSec = Math.max(1, Math.ceil((aliBackoffUntil - Date.now()) / 1000));
+  const queuedBackoff = getScopeBackoffUntil();
+  if (Date.now() < queuedBackoff) {
+    const remSec = Math.max(1, Math.ceil((queuedBackoff - Date.now()) / 1000));
     return {
       ok: false,
       rateLimited: true,
-      error: `阿里云盘频率保护冷却中（剩余 ${remSec} 秒），已自动中止后续请求`,
+      error:
+        scope === 'share_scan'
+          ? `阿里云盘扫分享冷却中（剩余 ${remSec} 秒），稍后自动恢复`
+          : `阿里云盘频率保护冷却中（剩余 ${remSec} 秒），已自动中止后续请求`,
     };
   }
 
@@ -7435,7 +7459,11 @@ export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
     if (res.status === 429 || res.status === 405 || res.status === 503) {
       const retryAfterRaw = res.headers.get('retry-after');
       const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : NaN;
-      return triggerAliRiskBackoff(`HTTP ${res.status}`, Number.isFinite(retryAfterNum) ? retryAfterNum : undefined);
+      return triggerAliRiskBackoff(
+        `HTTP ${res.status}`,
+        Number.isFinite(retryAfterNum) ? retryAfterNum : undefined,
+        scope
+      );
     }
 
     const json = res.status === 204 ? null : ((await res.json().catch(() => null)) as T | null);
@@ -7443,11 +7471,11 @@ export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
       const code = String(json.code ?? '');
       const message = String(json.message ?? json.error ?? '');
       if (ALI_RISK_CODES.has(code) || ALI_RISK_MSG_RE.test(code) || ALI_RISK_MSG_RE.test(message)) {
-        return triggerAliRiskBackoff(message || code || `HTTP ${res.status}`);
+        return triggerAliRiskBackoff(message || code || `HTTP ${res.status}`, undefined, scope);
       }
     }
 
-    if (res.ok || res.status === 204 || res.status === 202) {
+    if ((res.ok || res.status === 204 || res.status === 202) && scope === 'transfer') {
       aliRiskHits = 0;
     }
     return { ok: true, status: res.status, json };
