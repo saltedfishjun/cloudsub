@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   FolderSearch,
   Layers,
@@ -8,6 +9,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  ScanSearch,
   Search,
   Send,
   SlidersHorizontal,
@@ -18,9 +20,13 @@ import type { ManualShareInspectResult, RankingItem, Subscription } from '../typ
 import { PosterArtwork } from './PosterArtwork';
 
 interface SubscriptionsViewProps {
-  mode: 'active' | 'done';
+  mode?: 'active' | 'done' | 'all';
+  anomalyJumpNonce?: number;
   subs: Subscription[];
+  suspectSubIds?: Set<number>;
   onSelectSub: (sub: Subscription) => void;
+  onSelectSubRules?: (sub: Subscription) => void;
+  onRectifySub?: (sub: Subscription) => Promise<void> | void;
   onPlaySub?: (sub: Subscription) => void;
   onPollSub: (id: number) => Promise<void>;
   onTogglePause: (sub: Subscription) => Promise<void>;
@@ -52,9 +58,13 @@ function parseSharePaste(raw: string): {
 }
 
 export function SubscriptionsView({
-  mode,
+  mode = 'active',
+  anomalyJumpNonce = 0,
   subs,
+  suspectSubIds,
   onSelectSub,
+  onSelectSubRules,
+  onRectifySub,
   onPlaySub,
   onPollSub,
   onTogglePause,
@@ -63,11 +73,21 @@ export function SubscriptionsView({
   onRefresh,
   onToast,
 }: SubscriptionsViewProps) {
+  const [statusTab, setStatusTab] = useState<'active' | 'done' | 'all'>(mode);
   const [kw, setKw] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'panel' | 'emby_favorite' | 'emby_watch' | 'emby_no_source'>('all');
+  const [onlyAnomaly, setOnlyAnomaly] = useState(false);
   const [sortBy, setSortBy] = useState<'time_desc' | 'missing_desc' | 'title_asc'>('time_desc');
   const [pollingId, setPollingId] = useState<number | null>(null);
+  const [rectifyingId, setRectifyingId] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
+
+  useEffect(() => {
+    if (anomalyJumpNonce > 0) {
+      setStatusTab('all');
+      setOnlyAnomaly(true);
+    }
+  }, [anomalyJumpNonce]);
 
   // Manual share-link feed modal state
   const [feedOpen, setFeedOpen] = useState(false);
@@ -230,9 +250,29 @@ export function SubscriptionsView({
     }
   };
 
+  const activeCount = useMemo(() => subs.filter((s) => s.status === 'active').length, [subs]);
+  const doneCount = useMemo(() => subs.filter((s) => s.status !== 'active').length, [subs]);
+
+  const isSubAnomaly = (s: Subscription): boolean => {
+    const isOverflow = s.media_type === 'tv' && s.total_eps > 0 && s.have_eps > s.total_eps;
+    const isSuspect = Boolean(suspectSubIds?.has(s.id));
+    const hasAnomalyState = /整改|无源|异常|疑似误判|超集/.test(s.state_detail || '');
+    return isOverflow || isSuspect || hasAnomalyState;
+  };
+
+  const anomalyCount = useMemo(() => {
+    return subs.filter((s) => {
+      if (statusTab === 'active' && s.status !== 'active') return false;
+      if (statusTab === 'done' && s.status === 'active') return false;
+      return isSubAnomaly(s);
+    }).length;
+  }, [subs, statusTab, suspectSubIds]);
+
   const filtered = useMemo(() => {
     const base = subs.filter((s) => {
-      if (mode === 'active' ? s.status !== 'active' : s.status === 'active') return false;
+      if (statusTab === 'active' && s.status !== 'active') return false;
+      if (statusTab === 'done' && s.status === 'active') return false;
+      if (onlyAnomaly && !isSubAnomaly(s)) return false;
       const src = s.sub_source || 'manual';
       if (sourceFilter === 'panel') return src === 'manual' || src === 'instant';
       if (sourceFilter !== 'all') return src === sourceFilter;
@@ -258,7 +298,18 @@ export function SubscriptionsView({
       }
       return b.created_at - a.created_at;
     });
-  }, [subs, mode, kw, sourceFilter, sortBy]);
+  }, [subs, statusTab, kw, sourceFilter, onlyAnomaly, sortBy, suspectSubIds]);
+
+  const handleRectify = async (e: React.MouseEvent, sub: Subscription) => {
+    e.stopPropagation();
+    if (!onRectifySub) return;
+    setRectifyingId(sub.id);
+    try {
+      await onRectifySub(sub);
+    } finally {
+      setRectifyingId(null);
+    }
+  };
 
   const handlePoll = async (e: React.MouseEvent, id: number) => {
     e.stopPropagation();
@@ -280,41 +331,30 @@ export function SubscriptionsView({
   };
 
   return (
-    <div className="min-w-0 space-y-6">
-      {/* Toolbar */}
+    <div className="min-w-0 space-y-5">
+      {/* Status Segmented Tabs (Active / Done-Paused / All) */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
-          <div className="relative min-w-0 flex-1 sm:max-w-sm">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-            <input
-              value={kw}
-              onChange={(e) => setKw(e.target.value)}
-              placeholder="按片名、别名、年份或 TMDB ID 筛选…"
-              className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
-            />
-          </div>
-          <select
-            value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value as typeof sourceFilter)}
-            aria-label="订阅来源筛选"
-            className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
-          >
-            <option value="all">全部来源</option>
-            <option value="panel">面板直接订阅</option>
-            <option value="emby_favorite">Emby ❤️ 收藏</option>
-            <option value="emby_watch">Emby 试看转正</option>
-            <option value="emby_no_source">Emby 无源点播</option>
-          </select>
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-            aria-label="排序方式"
-            className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
-          >
-            <option value="time_desc">最近加入</option>
-            <option value="missing_desc">缺集优先</option>
-            <option value="title_asc">片名 A-Z</option>
-          </select>
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+          {(
+            [
+              { key: 'active', label: `追更中 (${activeCount})` },
+              { key: 'done', label: `已完结 / 暂停 (${doneCount})` },
+              { key: 'all', label: `全部 (${subs.length})` },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setStatusTab(item.key)}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                statusTab === item.key
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -338,29 +378,93 @@ export function SubscriptionsView({
         </div>
       </div>
 
+      {/* Filter & Search Toolbar */}
+      <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
+        <div className="relative min-w-0 flex-1 sm:max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            value={kw}
+            onChange={(e) => setKw(e.target.value)}
+            placeholder="按片名、别名、年份或 TMDB ID 筛选…"
+            className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+          />
+        </div>
+        <select
+          value={sourceFilter}
+          onChange={(e) => setSourceFilter(e.target.value as typeof sourceFilter)}
+          aria-label="订阅来源筛选"
+          className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+        >
+          <option value="all">全部来源</option>
+          <option value="panel">面板直接订阅</option>
+          <option value="emby_favorite">Emby ❤️ 收藏</option>
+          <option value="emby_watch">Emby 试看转正</option>
+          <option value="emby_no_source">Emby 无源点播</option>
+        </select>
+        <select
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+          aria-label="排序方式"
+          className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+        >
+          <option value="time_desc">最近加入</option>
+          <option value="missing_desc">缺集优先</option>
+          <option value="title_asc">片名 A-Z</option>
+        </select>
+        <button
+          type="button"
+          onClick={() => setOnlyAnomaly((v) => !v)}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            onlyAnomaly
+              ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-500/60 dark:bg-amber-500/15 dark:text-amber-200'
+              : anomalyCount > 0
+                ? 'border-amber-200 bg-white text-amber-700 hover:bg-amber-50/70 dark:border-amber-500/30 dark:bg-slate-900 dark:text-amber-300 dark:hover:bg-amber-500/10'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+          }`}
+          title="筛选超集异常、待整改、疑似误判或无源的订阅"
+        >
+          <AlertTriangle className="h-3.5 w-3.5" />
+          仅看异常{anomalyCount > 0 ? ` (${anomalyCount})` : ''}
+        </button>
+      </div>
+
       {/* Content */}
       {filtered.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
           <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-            {kw
+            {kw || onlyAnomaly
               ? '没有匹配的订阅条目'
-              : mode === 'active'
+              : statusTab === 'active'
                 ? '当前没有追更中的订阅'
-                : '暂无已完结或暂停的订阅'}
+                : statusTab === 'done'
+                  ? '暂无已完结或暂停的订阅'
+                  : '暂无任何订阅'}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {mode === 'active'
-              ? '前往热门榜单或检索 TMDB 一键添加订阅。'
-              : '当剧集全部入库齐集后会自动归入此处，并按长周期洗版检索。'}
+            {onlyAnomaly
+              ? '当前分组下没有检测到超集、待整改或疑似误判的异常订阅。'
+              : statusTab === 'done'
+                ? '当剧集全部入库齐集后会自动归入此处，并按长周期洗版检索。'
+                : '前往热门榜单或检索 TMDB 一键添加订阅。'}
           </p>
-          {mode === 'active' && !kw && (
+          {onlyAnomaly ? (
             <button
               type="button"
-              onClick={onGoToRankings}
-              className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+              onClick={() => setOnlyAnomaly(false)}
+              className="mt-4 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
-              前往热门榜单
+              显示全部订阅
             </button>
+          ) : (
+            statusTab !== 'done' && !kw && (
+              <button
+                type="button"
+                onClick={onGoToRankings}
+                className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+              >
+                前往热门榜单
+              </button>
+            )
           )}
         </div>
       ) : (
@@ -369,7 +473,8 @@ export function SubscriptionsView({
             {filtered.map((sub) => {
               const displayTitle = (sub.official || sub.title || '').trim() || `TMDB #${sub.tmdb_id}`;
               const pct = sub.total_eps > 0 ? Math.min(100, Math.round((sub.have_eps / sub.total_eps) * 100)) : 0;
-              const needsFix = (sub.state_detail || '').includes('整改');
+              const isOverflow = sub.media_type === 'tv' && sub.total_eps > 0 && sub.have_eps > sub.total_eps;
+              const needsFix = (sub.state_detail || '').includes('整改') || isOverflow;
               return (
                 <div
                   key={sub.id}
@@ -386,7 +491,7 @@ export function SubscriptionsView({
                   />
 
                   <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
                       <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         {displayTitle}
                       </h3>
@@ -418,6 +523,29 @@ export function SubscriptionsView({
                       >
                         {sub.state_detail}
                       </span>
+                      {sub.tmdb_episode_group_id && (
+                        <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                          已绑剧集组
+                        </span>
+                      )}
+                      {isOverflow && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (onSelectSubRules) {
+                              onSelectSubRules(sub);
+                            } else {
+                              onSelectSub(sub);
+                            }
+                          }}
+                          title="库内集数超过 TMDB 标准季集数，点击前往规则页绑定 TMDB 剧集组或排查多出集数"
+                          className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+                        >
+                          <AlertTriangle className="h-3 w-3" />
+                          超集 {sub.have_eps}/{sub.total_eps} · 绑剧集组
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
@@ -483,6 +611,22 @@ export function SubscriptionsView({
                       <RefreshCw className={`h-3.5 w-3.5 ${pollingId === sub.id ? 'animate-spin' : ''}`} />
                       轮询
                     </button>
+                    {onRectifySub && (
+                      <button
+                        type="button"
+                        disabled={rectifyingId === sub.id}
+                        onClick={(e) => void handleRectify(e, sub)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                        title="单剧一键纠错扫描（自动定位目录并检测错集、重复集、季错位）"
+                      >
+                        {rectifyingId === sub.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ScanSearch className="h-3.5 w-3.5" />
+                        )}
+                        纠错
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {

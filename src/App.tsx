@@ -1,13 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Archive,
   CheckCircle2,
   ClipboardCheck,
   Database,
   Film,
   Flame,
-  History,
   Lock,
   LogOut,
   Menu,
@@ -17,7 +15,6 @@ import {
   ScrollText,
   Search,
   Settings,
-  Sliders,
   Sun,
   Tv,
   X,
@@ -30,9 +27,6 @@ import { apiRequest, setAuthToken } from './lib/api';
 const InstantIngestView = lazy(() =>
   import('./components/InstantIngestView').then((m) => ({ default: m.InstantIngestView }))
 );
-const MatcherSandboxView = lazy(() =>
-  import('./components/MatcherSandboxView').then((m) => ({ default: m.MatcherSandboxView }))
-);
 const MediaDetailModal = lazy(() =>
   import('./components/MediaDetailModal').then((m) => ({ default: m.MediaDetailModal }))
 );
@@ -42,17 +36,11 @@ const EmbyLibraryView = lazy(() =>
 const IngestAndRectifyView = lazy(() =>
   import('./components/RecordsAndLogsViews').then((m) => ({ default: m.IngestAndRectifyView }))
 );
-const FoundView = lazy(() =>
-  import('./components/RecordsAndLogsViews').then((m) => ({ default: m.FoundView }))
-);
 const LogsView = lazy(() =>
   import('./components/RecordsAndLogsViews').then((m) => ({ default: m.LogsView }))
 );
-const PendingView = lazy(() =>
-  import('./components/ReviewQueueViews').then((m) => ({ default: m.PendingView }))
-);
-const SuspectView = lazy(() =>
-  import('./components/ReviewQueueViews').then((m) => ({ default: m.SuspectView }))
+const ReviewCenterView = lazy(() =>
+  import('./components/ReviewQueueViews').then((m) => ({ default: m.ReviewCenterView }))
 );
 const SettingsView = lazy(() =>
   import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
@@ -77,15 +65,11 @@ type TabKey =
   | 'rank'
   | 'instant'
   | 'subs'
-  | 'done'
-  | 'pending'
-  | 'suspect'
-  | 'found'
+  | 'review'
   | 'emby'
   | 'ingest_rectify'
-  | 'sandbox'
-  | 'logs'
-  | 'settings';
+  | 'settings'
+  | 'logs';
 
 interface ToastItem {
   id: number;
@@ -97,62 +81,42 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
   rank: {
     group: '发现与追更',
     title: '热门榜单',
-    subtitle: '默认接入豆瓣与 Bangumi 实时热播榜单（无需 TMDB Key），支持全分类分页无限加载、一键切换 TMDB 全库并直连订阅。',
+    subtitle: '接入豆瓣、Bangumi 与 TMDB 实时热播榜单，支持一键直连订阅或立即试看。',
   },
   instant: {
     group: '发现与追更',
     title: 'Emby 虚拟点播',
-    subtitle: '在 Emby 反代端口同步展示豆瓣 / 番剧 / TMDB 虚拟片库并注入搜索，先临时试看、看满阈值自动转正订阅，支持 ❤️ 收藏防误删保护。',
+    subtitle: '在 Emby 反代端口展示豆瓣 / 番剧 / TMDB 虚拟片库并注入搜索，先临时试看、看满阈值自动转正订阅。',
   },
   subs: {
     group: '发现与追更',
-    title: '追更订阅',
-    subtitle: '自动执行 PanSou 检索 → Emby 查重预洗版 → 转存 → 规范改名 → 自动分类归档并刷新 Emby。',
+    title: '订阅管理',
+    subtitle: '统一管理追更中与已完结/暂停订阅，支持异常筛选、单剧纠错、手动喂链与自动洗版。',
   },
-  done: {
-    group: '发现与追更',
-    title: '已完结 / 已暂停',
-    subtitle: '正片已齐集的条目归档于此，按长周期检索高规格洗版并在 Emby 库缺失时自动回补。',
-  },
-  pending: {
-    group: '审核与流转',
-    title: '待确认队列',
-    subtitle: '仅收录分数擦边、9B 核验存疑或发现独立续作的高价值候选，确认后直接转存并自动分类归档。',
-  },
-  suspect: {
-    group: '审核与流转',
-    title: '疑似误判复核',
-    subtitle: '汇总连续 ≥2 轮被必含词/排除词跳过或未解析到集号的订阅，支持快速放宽规则。',
-  },
-  found: {
-    group: '审核与流转',
-    title: '转存记录',
-    subtitle: '追溯每条候选的匹配得分、闸口放行/拦截原因、115/阿里转存与分类归档结果。',
+  review: {
+    group: '审核与维护',
+    title: '待审中心',
+    subtitle: '集中处理高价值待确认候选与疑似误判订阅，减少漏更与错存风险。',
   },
   emby: {
-    group: '审核与流转',
+    group: '审核与维护',
     title: '媒体库',
-    subtitle: '浏览并管理媒体库作品，支持查看明细、精准清理与批量维护。',
+    subtitle: '浏览并管理媒体库作品，支持查看明细、单剧纠错、封面工坊与批量维护。',
   },
   ingest_rectify: {
-    group: '审核与流转',
+    group: '审核与维护',
     title: '入库与矫正',
-    subtitle: '独立汇总归档入库时间线与媒体库矫正核验，快速发现并修复错放目录、重复集与异常项。',
-  },
-  sandbox: {
-    group: '运维与系统',
-    title: '匹配与分类沙盒',
-    subtitle: '端到端演练 6 步一体化流水线：规格标签提取、标题纠偏、Season 0 路由与四大分类归档路径。',
-  },
-  logs: {
-    group: '运维与系统',
-    title: '运行日志',
-    subtitle: '全链路分级结构化日志（DEBUG / INFO / WARN / ERROR），支持按阶段与关键字过滤。',
+    subtitle: '汇总归档入库时间线、媒体库纠错核验与转存命中历史。',
   },
   settings: {
-    group: '运维与系统',
+    group: '系统设置',
     title: '系统设置',
-    subtitle: '配置 115 媒体库根目录、Emby 与 STRM 加速、封面工坊（支持定时自动更新）以及后台定时巡检。',
+    subtitle: '配置 115 媒体库、匹配与纠偏规则、规则测试台、Emby/STRM、封面工坊与定时巡检。',
+  },
+  logs: {
+    group: '系统设置',
+    title: '运行日志',
+    subtitle: '全链路分级结构化日志（DEBUG / INFO / WARN / ERROR），支持按阶段与关键字过滤。',
   },
 };
 
@@ -188,6 +152,12 @@ export default function App() {
     poster?: string;
     overview?: string;
   } | null>(null);
+  const [detailInitialPanel, setDetailInitialPanel] = useState<'resources' | 'rules'>('resources');
+  const [ingestInitialSubTab, setIngestInitialSubTab] = useState<'ingested' | 'rectify' | 'found'>('ingested');
+  const [rectifyTriggerNonce, setRectifyTriggerNonce] = useState(0);
+  const [reviewInitialSubTab, setReviewInitialSubTab] = useState<'pending' | 'suspect'>('pending');
+  const [reviewTabNonce, setReviewTabNonce] = useState(0);
+  const [subAnomalyNonce, setSubAnomalyNonce] = useState(0);
   const [playTarget, setPlayTarget] = useState<WebPlayTarget | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -309,6 +279,25 @@ export default function App() {
     [state]
   );
 
+  const suspectSubIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const item of suspectItems) {
+      if (item.sub_id > 0) ids.add(item.sub_id);
+    }
+    return ids;
+  }, [suspectItems]);
+
+  const anomalySubsCount = useMemo(() => {
+    return subs.filter((s) => {
+      const isOverflow = s.media_type === 'tv' && s.total_eps > 0 && s.have_eps > s.total_eps;
+      const isSuspect = suspectSubIds.has(s.id);
+      const hasAnomalyState = /整改|无源|异常|疑似误判|超集/.test(s.state_detail || '');
+      return isOverflow || isSuspect || hasAnomalyState;
+    }).length;
+  }, [subs, suspectSubIds]);
+
+  const reviewTodoCount = pendingItems.length + suspectItems.length;
+
   const selectedSubscription = useMemo(() => {
     if (!detailTarget) return undefined;
     const direct = subs.find(
@@ -411,6 +400,7 @@ export default function App() {
   const handleOpenSubById = (subId: number) => {
     const target = subs.find((s) => s.id === subId);
     if (target) {
+      setDetailInitialPanel('resources');
       setDetailTarget({
         tmdb_id: target.tmdb_id,
         media_type: target.media_type,
@@ -422,38 +412,72 @@ export default function App() {
     }
   };
 
+  const handleRectifyShow = async (target: {
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    year?: string;
+  }) => {
+    try {
+      const res = await apiRequest<{ ok: boolean; started?: boolean; msg: string }>(
+        '/api/library/rectify/scan-show',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            tmdbId: target.tmdb_id,
+            mediaType: target.media_type,
+            title: target.title,
+            year: target.year || '',
+          }),
+        }
+      );
+      pushToast(res.msg || `已启动《${target.title}》单剧纠错扫描`);
+      setDetailTarget(null);
+      setIngestInitialSubTab('rectify');
+      setRectifyTriggerNonce((n) => n + 1);
+      setTab('ingest_rectify');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    }
+  };
+
   const isPureStandalone = state?.cfg?.emby_server_mode === 'pure_standalone';
 
   const navGroups: Array<{
     label: string;
-    items: Array<{ key: TabKey; label: string; icon: React.ComponentType<{ className?: string }>; count?: number }>;
+    items: Array<{
+      key: TabKey;
+      label: string;
+      icon: React.ComponentType<{ className?: string }>;
+      count?: number;
+      alert?: boolean;
+    }>;
   }> = [
     {
       label: '发现与追更',
       items: [
         { key: 'rank', label: '热门榜单', icon: Flame },
         { key: 'instant', label: isPureStandalone ? '云端虚拟点播' : 'Emby 点播', icon: Search },
-        { key: 'subs', label: '追更订阅', icon: Tv, count: activeSubsCount },
-        { key: 'done', label: '已完结', icon: Archive, count: doneSubsCount },
+        { key: 'subs', label: '订阅管理', icon: Tv, count: activeSubsCount },
       ],
     },
     {
-      label: '审核与流转',
+      label: '审核与维护',
       items: [
-        { key: 'pending', label: '待确认队列', icon: ClipboardCheck, count: pendingItems.length },
-        { key: 'suspect', label: '疑似误判', icon: AlertTriangle, count: suspectItems.length },
-        { key: 'found', label: '转存记录', icon: History, count: state?.found.length },
+        {
+          key: 'review',
+          label: '待审中心',
+          icon: ClipboardCheck,
+          count: reviewTodoCount,
+          alert: reviewTodoCount > 0,
+        },
         { key: 'emby', label: '媒体库', icon: Database },
         { key: 'ingest_rectify', label: '入库与矫正', icon: ScanSearch, count: ingestedItems.length },
       ],
     },
     {
-      label: '运维与系统',
-      items: [
-        { key: 'sandbox', label: '匹配与分类沙盒', icon: Sliders },
-        { key: 'logs', label: '运行日志', icon: ScrollText },
-        { key: 'settings', label: '系统设置', icon: Settings },
-      ],
+      label: '配置',
+      items: [{ key: 'settings', label: '系统设置', icon: Settings }],
     },
   ];
 
@@ -541,7 +565,11 @@ export default function App() {
                   {item.count !== undefined && item.count > 0 && (
                     <span
                       className={`font-mono text-[11px] tabular-nums ${
-                        active ? 'text-white/80' : 'text-slate-400 dark:text-slate-500'
+                        active
+                          ? 'text-white/80'
+                          : item.alert
+                            ? 'rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                            : 'text-slate-400 dark:text-slate-500'
                       }`}
                     >
                       {item.count}
@@ -554,45 +582,60 @@ export default function App() {
         ))}
       </nav>
 
-      <div className="border-t border-slate-200 px-5 py-3.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+      <div className="border-t border-slate-200 px-3 py-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
         <button
           type="button"
           onClick={() => {
-            setSettingsInitialTab('emby');
-            setTab('settings');
+            setTab('logs');
             setMobileNavOpen(false);
           }}
-          className="flex w-full items-center justify-between text-left transition-colors hover:text-slate-900 dark:hover:text-slate-100"
-          title="点击前往切换或配置运行模式"
+          className={`mb-2.5 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+            tab === 'logs'
+              ? 'bg-slate-900 text-white dark:bg-slate-800 dark:text-slate-50'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
+          }`}
         >
-          <span>运行模式</span>
-          <span
-            className={`font-medium ${
-              isPureStandalone
-                ? 'text-violet-600 dark:text-violet-400'
-                : 'text-sky-600 dark:text-sky-400'
-            }`}
-          >
-            {isPureStandalone ? '纯独立模式' : 'Emby 反代'}
+          <span className="flex items-center gap-2">
+            <ScrollText className="h-3.5 w-3.5 opacity-80" />
+            运行日志
           </span>
+          <span className="font-mono text-[10px] opacity-60">LIVE</span>
         </button>
-        <div className="mt-1.5 flex items-center justify-between">
-          <span>{isPureStandalone ? '115 片库文件' : 'Emby 库文件'}</span>
-          <span className="font-mono font-medium tabular-nums text-slate-900 dark:text-slate-200">
-            {(state?.library_count || 0).toLocaleString()}
-          </span>
-        </div>
-        <div className="mt-1 flex items-center justify-between">
-          <span>直连归档</span>
-          <span
-            className={
-              state?.cfg.auto_transfer
-                ? 'font-medium text-emerald-600 dark:text-emerald-400'
-                : 'text-slate-400'
-            }
+
+        <div className="space-y-1.5 px-2">
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsInitialTab('emby');
+              setTab('settings');
+              setMobileNavOpen(false);
+            }}
+            className="flex w-full items-center justify-between text-left transition-colors hover:text-slate-900 dark:hover:text-slate-100"
+            title="点击前往切换或配置运行模式"
           >
-            {state?.cfg.auto_transfer ? '自动分类入库' : '仅记录'}
-          </span>
+            <span>运行模式</span>
+            <span
+              className={`font-medium ${
+                isPureStandalone
+                  ? 'text-violet-600 dark:text-violet-400'
+                  : 'text-sky-600 dark:text-sky-400'
+              }`}
+            >
+              {isPureStandalone ? '纯独立模式' : 'Emby 反代'}
+            </span>
+          </button>
+          <div className="flex items-center justify-between">
+            <span>直连归档</span>
+            <span
+              className={
+                state?.cfg.auto_transfer
+                  ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-400'
+              }
+            >
+              {state?.cfg.auto_transfer ? '自动分类入库' : '仅记录'}
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -735,61 +778,145 @@ export default function App() {
           </div>
         </header>
 
-        <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 space-y-6 px-3.5 py-5 sm:px-8 sm:py-6">
-          <div className="space-y-4">
-            <p className="text-sm text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
+        <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 space-y-5 px-3.5 py-4 sm:px-8 sm:py-5">
+          {/* Compact Top System Health & Actionable Todo Strip */}
+          {(() => {
+            const cfg = state?.cfg;
+            const missingSetup: string[] = [];
+            if (cfg && !cfg.has_115cookie) missingSetup.push('115 登录');
+            if (cfg && !isPureStandalone && (!cfg.emby_url || !cfg.has_emby_key)) missingSetup.push('Emby');
+            const hasTodos =
+              pendingItems.length > 0 ||
+              suspectItems.length > 0 ||
+              anomalySubsCount > 0 ||
+              missingSetup.length > 0;
 
-            <div className="grid grid-cols-2 divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white sm:grid-cols-4 sm:divide-x sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-              <button
-                type="button"
-                onClick={() => setTab('subs')}
-                className="px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:px-5 sm:py-3.5 dark:hover:bg-slate-800/50"
-              >
-                <div className="text-xs text-slate-500 dark:text-slate-400">追更中订阅</div>
-                <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-                  {activeSubsCount}
+            return (
+              <div className="flex flex-col gap-2.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between sm:px-4 dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-slate-600 dark:text-slate-300">
+                  {missingSetup.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsInitialTab(missingSetup.includes('115 登录') ? 'cloud' : 'emby');
+                        setTab('settings');
+                      }}
+                      className="inline-flex items-center gap-1.5 font-medium text-amber-700 hover:underline dark:text-amber-300"
+                    >
+                      <span className="h-2 w-2 rounded-full bg-amber-500" />
+                      待配置：{missingSetup.join(' / ')}
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      {isPureStandalone ? '115 独立库就绪' : '115 / Emby 就绪'}
+                    </span>
+                  )}
+
+                  <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                    |
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => setTab('subs')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100"
+                  >
+                    <span>追更</span>
+                    <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {activeSubsCount}
+                    </span>
+                    <span className="text-slate-400">· 完结 {doneSubsCount}</span>
+                  </button>
+
+                  <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                    ·
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => setTab('emby')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100"
+                  >
+                    <span>{isPureStandalone ? '115 片库' : 'Emby 片库'}</span>
+                    <span className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {(state?.library_count || 0).toLocaleString()}
+                    </span>
+                    <span className="text-slate-400">文件</span>
+                  </button>
+
+                  <span className="hidden text-slate-300 md:inline dark:text-slate-700" aria-hidden="true">
+                    ·
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIngestInitialSubTab('found');
+                      setTab('ingest_rectify');
+                    }}
+                    className="hidden items-center gap-1 hover:text-slate-900 md:inline-flex dark:hover:text-slate-100"
+                  >
+                    <span>累计入库</span>
+                    <span className="font-mono font-semibold tabular-nums text-sky-600 dark:text-sky-400">
+                      {transferredCount}
+                    </span>
+                  </button>
                 </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab('pending')}
-                className="border-l border-slate-200 px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:border-l-0 sm:px-5 sm:py-3.5 dark:border-slate-800 dark:hover:bg-slate-800/50"
-              >
-                <div className="text-xs text-slate-500 dark:text-slate-400">待确认候选</div>
-                <div
-                  className={`mt-1 font-mono text-xl font-semibold tabular-nums ${
-                    pendingItems.length > 0
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-slate-900 dark:text-slate-50'
-                  }`}
-                >
-                  {pendingItems.length}
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {pendingItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewInitialSubTab('pending');
+                        setReviewTabNonce((n) => n + 1);
+                        setTab('review');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+                    >
+                      <ClipboardCheck className="h-3 w-3" />
+                      待确认 {pendingItems.length}
+                    </button>
+                  )}
+                  {suspectItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewInitialSubTab('suspect');
+                        setReviewTabNonce((n) => n + 1);
+                        setTab('review');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 transition-colors hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200 dark:hover:bg-rose-500/25"
+                    >
+                      <AlertTriangle className="h-3 w-3" />
+                      疑似误判 {suspectItems.length}
+                    </button>
+                  )}
+                  {anomalySubsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubAnomalyNonce((n) => n + 1);
+                        setTab('subs');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+                    >
+                      <AlertTriangle className="h-3 w-3" />
+                      异常订阅 {anomalySubsCount}
+                    </button>
+                  )}
+                  {!hasTodos && (
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      暂无待处理异常
+                    </span>
+                  )}
                 </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab('emby')}
-                className="px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:px-5 sm:py-3.5 dark:hover:bg-slate-800/50"
-              >
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {isPureStandalone ? '115 片库文件' : 'Emby 库文件'}
-                </div>
-                <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                  {(state?.library_count || 0).toLocaleString()}
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab('found')}
-                className="border-l border-slate-200 px-3.5 py-3 text-left transition-colors hover:bg-slate-50 sm:border-l-0 sm:px-5 sm:py-3.5 dark:border-slate-800 dark:hover:bg-slate-800/50"
-              >
-                <div className="text-xs text-slate-500 dark:text-slate-400">自动归档入库</div>
-                <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-sky-600 dark:text-sky-400">
-                  {transferredCount}
-                </div>
-              </button>
-            </div>
-          </div>
+              </div>
+            );
+          })()}
+
+          <p className="text-xs text-slate-500 dark:text-slate-400">{meta.subtitle}</p>
 
           {tab === 'rank' && (
             <RankingsView
@@ -828,11 +955,14 @@ export default function App() {
               />
             )}
 
-            {(tab === 'subs' || tab === 'done') && (
+            {tab === 'subs' && (
               <SubscriptionsView
-                mode={tab === 'subs' ? 'active' : 'done'}
+                mode="active"
+                anomalyJumpNonce={subAnomalyNonce}
                 subs={subs}
-                onSelectSub={(sub) =>
+                suspectSubIds={suspectSubIds}
+                onSelectSub={(sub) => {
+                  setDetailInitialPanel('resources');
                   setDetailTarget({
                     tmdb_id: sub.tmdb_id,
                     media_type: sub.media_type,
@@ -840,6 +970,25 @@ export default function App() {
                     year: sub.year,
                     poster: sub.poster,
                     overview: sub.overview,
+                  });
+                }}
+                onSelectSubRules={(sub) => {
+                  setDetailInitialPanel('rules');
+                  setDetailTarget({
+                    tmdb_id: sub.tmdb_id,
+                    media_type: sub.media_type,
+                    title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                    year: sub.year,
+                    poster: sub.poster,
+                    overview: sub.overview,
+                  });
+                }}
+                onRectifySub={(sub) =>
+                  handleRectifyShow({
+                    tmdb_id: sub.tmdb_id,
+                    media_type: sub.media_type,
+                    title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                    year: sub.year,
                   })
                 }
                 onPlaySub={(sub) =>
@@ -860,26 +1009,17 @@ export default function App() {
               />
             )}
 
-            {tab === 'pending' && (
-              <PendingView
-                items={pendingItems}
-                history={pendingHistory}
-                onRefresh={refreshAll}
-                onToast={pushToast}
-              />
-            )}
-
-            {tab === 'suspect' && (
-              <SuspectView
-                items={suspectItems}
+            {tab === 'review' && (
+              <ReviewCenterView
+                pendingItems={pendingItems}
+                pendingHistory={pendingHistory}
+                suspectItems={suspectItems}
+                initialSubTab={reviewInitialSubTab}
+                subTabNonce={reviewTabNonce}
                 onRefresh={refreshAll}
                 onOpenSubById={handleOpenSubById}
                 onToast={pushToast}
               />
-            )}
-
-            {tab === 'found' && (
-              <FoundView subs={subs} initialItems={state?.found || []} />
             )}
 
             {tab === 'emby' && (
@@ -887,7 +1027,15 @@ export default function App() {
                 subs={subs}
                 has115Cookie={Boolean(state?.cfg?.has_115cookie)}
                 initialServerMode={state?.cfg?.emby_server_mode || 'proxy'}
-                onOpenDetail={(media) => setDetailTarget(media)}
+                onOpenDetail={(media) => {
+                  setDetailInitialPanel('resources');
+                  setDetailTarget(media);
+                }}
+                onOpenRules={(media) => {
+                  setDetailInitialPanel('rules');
+                  setDetailTarget(media);
+                }}
+                onRectifyMedia={handleRectifyShow}
                 onPlayMedia={(item) => setPlayTarget(item)}
                 onSyncLibrary={handleSyncLibrary}
                 onRefreshEmby={handleRefreshEmby}
@@ -899,7 +1047,10 @@ export default function App() {
                   setSettingsInitialTab('covers');
                   setTab('settings');
                 }}
-                onOpenIngestRectify={() => setTab('ingest_rectify')}
+                onOpenIngestRectify={() => {
+                  setIngestInitialSubTab('rectify');
+                  setTab('ingest_rectify');
+                }}
                 onRefresh={refreshAll}
                 onToast={pushToast}
               />
@@ -908,17 +1059,13 @@ export default function App() {
             {tab === 'ingest_rectify' && (
               <IngestAndRectifyView
                 ingestedItems={ingestedItems}
-                serverMode={state?.cfg?.emby_server_mode || 'proxy'}
-                onRefresh={refreshAll}
-                onToast={pushToast}
-              />
-            )}
-
-            {tab === 'sandbox' && (
-              <MatcherSandboxView
                 subs={subs}
-                onToast={pushToast}
+                foundItems={state?.found || []}
+                serverMode={state?.cfg?.emby_server_mode || 'proxy'}
+                initialSubTab={ingestInitialSubTab}
+                rectifyTriggerNonce={rectifyTriggerNonce}
                 onRefresh={refreshAll}
+                onToast={pushToast}
               />
             )}
 
@@ -927,6 +1074,7 @@ export default function App() {
             {tab === 'settings' && state?.cfg && (
               <SettingsView
                 cfg={state.cfg}
+                subs={subs}
                 initialTab={settingsInitialTab}
                 onOpenInstant={() => setTab('instant')}
                 onRefresh={refreshAll}
@@ -942,11 +1090,13 @@ export default function App() {
           <MediaDetailModal
             media={detailTarget}
             subscription={selectedSubscription}
+            initialPanel={detailInitialPanel}
             onClose={() => setDetailTarget(null)}
             onPlayMedia={(target) => {
               setDetailTarget(null);
               setPlayTarget(target);
             }}
+            onRectifyMedia={handleRectifyShow}
             onRefresh={refreshAll}
             onToast={pushToast}
           />

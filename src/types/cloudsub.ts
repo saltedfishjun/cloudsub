@@ -1128,6 +1128,12 @@ export interface LibraryRectifyApplyResult {
   succeeded: number;
   failed: number;
   strmSynced: boolean;
+  strmSyncStats?: {
+    moved: number;
+    createdOrUpdated: number;
+    removed: number;
+    summary: string;
+  };
   embyRefreshed: boolean;
   results: Array<{ id: string; ok: boolean; msg: string }>;
   msg: string;

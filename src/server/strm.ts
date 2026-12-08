@@ -2823,22 +2823,70 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
       }
     } else if (plan.op === 'trash_files') {
       const removedPaths = new Set<string>();
+      const unlinkStrmAndCompanionSubs = (strmAbs: string) => {
+        if (!strmAbs.startsWith(rootResolved + path.sep) || removedPaths.has(strmAbs)) return;
+        const dir = path.dirname(strmAbs);
+        const stemLower = path.basename(strmAbs, '.strm').toLowerCase();
+        if (fs.existsSync(strmAbs)) {
+          try {
+            fs.unlinkSync(strmAbs);
+            removed += 1;
+            removedPaths.add(strmAbs);
+          } catch {
+            // ignore
+          }
+        }
+        const rel = toRel(strmAbs);
+        if (manifest[rel]) {
+          delete manifest[rel];
+          manifestDirty = true;
+        }
+        // Also remove companion local subtitles matching the deleted video stem
+        if (stemLower && fs.existsSync(dir)) {
+          try {
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!ent.isFile() || !SUBTITLE_EXT_RE.test(ent.name)) continue;
+              const low = ent.name.toLowerCase();
+              if (low.startsWith(`${stemLower}.`) || low === `${stemLower}${path.extname(low)}`) {
+                const subAbs = path.join(dir, ent.name);
+                if (subAbs.startsWith(rootResolved + path.sep)) {
+                  try {
+                    fs.unlinkSync(subAbs);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        pruneEmptyAncestorDirs(dir, rootResolved);
+      };
+
       for (const fid of plan.fids) {
         for (const [rel, entry] of Object.entries(manifest)) {
           if (entry.fid === fid) {
             const abs = path.resolve(rootResolved, rel);
-            if (abs.startsWith(rootResolved + path.sep) && fs.existsSync(abs)) {
-              try {
-                fs.unlinkSync(abs);
-                removed += 1;
-                removedPaths.add(abs);
-                pruneEmptyAncestorDirs(path.dirname(abs), rootResolved);
-              } catch {
-                // ignore
-              }
+            unlinkStrmAndCompanionSubs(abs);
+          }
+        }
+      }
+
+      // Direct folderPath + fileNames fallback: ensures batch deletions (e.g. 91 foreign episodes or (1) dupes)
+      // ALWAYS remove their local STRMs even when manifest lacks an old fid entry!
+      if (plan.folderPath && Array.isArray(plan.fileNames) && plan.fileNames.length > 0) {
+        const folderSegs = cloudPathToLocalStrmRelSegments(plan.folderPath, params.libraryRootPath);
+        if (folderSegs && folderSegs.length > 0) {
+          for (const fn of plan.fileNames) {
+            if (!VIDEO_EXT_RE.test(fn)) continue;
+            try {
+              const strmAbs = resolveSafeStrmPath(rootResolved, folderSegs, fn);
+              unlinkStrmAndCompanionSubs(strmAbs);
+            } catch {
+              // ignore
             }
-            delete manifest[rel];
-            manifestDirty = true;
           }
         }
       }
@@ -2849,16 +2897,7 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
         if (VIDEO_EXT_RE.test(last)) {
           try {
             const strmAbs = resolveSafeStrmPath(rootResolved, curSegs.slice(0, -1), last);
-            if (!removedPaths.has(strmAbs) && fs.existsSync(strmAbs)) {
-              fs.unlinkSync(strmAbs);
-              removed += 1;
-              const rel = toRel(strmAbs);
-              if (manifest[rel]) {
-                delete manifest[rel];
-                manifestDirty = true;
-              }
-              pruneEmptyAncestorDirs(path.dirname(strmAbs), rootResolved);
-            }
+            unlinkStrmAndCompanionSubs(strmAbs);
           } catch {
             // ignore
           }

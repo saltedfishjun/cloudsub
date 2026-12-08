@@ -255,6 +255,20 @@ interface EmbyLibraryViewProps {
   onOpenModeSettings?: () => void;
   onOpenCoverStudio?: () => void;
   onOpenIngestRectify?: () => void;
+  onOpenRules?: (media: {
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    year: string;
+    poster?: string;
+    overview?: string;
+  }) => void;
+  onRectifyMedia?: (target: {
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    year?: string;
+  }) => Promise<void> | void;
   onRefresh?: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -272,6 +286,8 @@ export function EmbyLibraryView({
   onOpenModeSettings,
   onOpenCoverStudio,
   onOpenIngestRectify,
+  onOpenRules,
+  onRectifyMedia,
   onRefresh,
   onToast,
 }: EmbyLibraryViewProps) {
@@ -306,6 +322,23 @@ export function EmbyLibraryView({
   const [batchDelRecord, setBatchDelRecord] = useState(true);
   const [batchRefreshEmby, setBatchRefreshEmby] = useState(!isStandalone);
   const [batchBusy, setBatchBusy] = useState<null | 'delete' | 'regen'>(null);
+  const [rectifyingItemId, setRectifyingItemId] = useState<string | null>(null);
+
+  const handleRectifyItem = async (e: React.MouseEvent, item: LibraryItem) => {
+    e.stopPropagation();
+    if (!onRectifyMedia) return;
+    setRectifyingItemId(item.id);
+    try {
+      await onRectifyMedia({
+        tmdb_id: item.tmdb_id,
+        media_type: item.media_type,
+        title: item.title,
+        year: item.year,
+      });
+    } finally {
+      setRectifyingItemId(null);
+    }
+  };
 
   useEffect(() => {
     setEmbyServerMode(initialServerMode);
@@ -1018,6 +1051,7 @@ export function EmbyLibraryView({
             {displayedItems.map((item) => {
               const linkedSub = item.tmdb_id ? subByTmdb.get(item.tmdb_id) : undefined;
               const missing = Math.max(0, item.total_eps - item.have_eps);
+              const overflow = item.media_type === 'tv' && item.total_eps > 0 && item.have_eps > item.total_eps;
               const isSelected = selectedIds.has(item.id);
               const compactQuality = /4K|2160/i.test(item.quality)
                 ? /Dolby|DV/i.test(item.quality)
@@ -1126,7 +1160,11 @@ export function EmbyLibraryView({
                     <div className="pointer-events-none absolute inset-x-2.5 bottom-2 flex items-end justify-between gap-2 text-[11px] leading-tight">
                       <span
                         className={`font-mono font-medium tabular-nums ${
-                          missing > 0 ? 'text-amber-300' : 'text-emerald-300'
+                          overflow
+                            ? 'text-amber-300'
+                            : missing > 0
+                              ? 'text-amber-300'
+                              : 'text-emerald-300'
                         }`}
                       >
                         {item.media_type === 'movie'
@@ -1153,6 +1191,20 @@ export function EmbyLibraryView({
                       </h3>
                       {!batchMode && (
                         <div className="flex items-center gap-0.5 shrink-0">
+                          {onRectifyMedia && (
+                            <button
+                              type="button"
+                              disabled={rectifyingItemId === item.id}
+                              onClick={(e) => void handleRectifyItem(e, item)}
+                              aria-label={`纠错扫描 ${item.title}`}
+                              title="单剧纠错扫描（查错集/重集/分类）"
+                              className="rounded p-1 text-slate-400 transition-colors hover:bg-amber-50 hover:text-amber-600 disabled:opacity-50 dark:hover:bg-amber-950/60 dark:hover:text-amber-400"
+                            >
+                              <ScanSearch
+                                className={`h-3.5 w-3.5 ${rectifyingItemId === item.id ? 'animate-pulse text-amber-500' : ''}`}
+                              />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1205,7 +1257,28 @@ export function EmbyLibraryView({
                       )}
                     </div>
                     <div className="truncate text-[11px]">
-                      {missing > 0 ? (
+                      {overflow ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (linkedSub && onOpenRules) {
+                              onOpenRules({
+                                tmdb_id: item.tmdb_id,
+                                media_type: item.media_type,
+                                title: item.title,
+                                year: item.year,
+                                poster: item.poster,
+                              });
+                            } else if (onRectifyMedia) {
+                              void handleRectifyItem(e, item);
+                            }
+                          }}
+                          className="font-medium text-amber-600 hover:underline dark:text-amber-400"
+                        >
+                          超集异常 ({item.have_eps}/{item.total_eps}) · {linkedSub ? '绑剧集组' : '纠错'}
+                        </button>
+                      ) : missing > 0 ? (
                         <span className="font-medium text-amber-600 dark:text-amber-400">
                           缺 {missing} 集{linkedSub ? ' · 追更中' : ''}
                         </span>
@@ -1278,6 +1351,7 @@ export function EmbyLibraryView({
                 displayedItems.map((item) => {
                   const linkedSub = subByTmdb.get(item.tmdb_id);
                   const missing = Math.max(0, item.total_eps - item.have_eps);
+                  const overflow = item.media_type === 'tv' && item.total_eps > 0 && item.have_eps > item.total_eps;
                   const isSelected = selectedIds.has(item.id);
                   return (
                     <tr
@@ -1350,15 +1424,22 @@ export function EmbyLibraryView({
                       <td className="px-4 py-3 font-mono text-xs tabular-nums whitespace-nowrap">
                         <span
                           className={
-                            missing > 0
-                              ? 'font-medium text-amber-600 dark:text-amber-400'
-                              : 'text-emerald-600 dark:text-emerald-400'
+                            overflow
+                              ? 'font-semibold text-amber-600 dark:text-amber-400'
+                              : missing > 0
+                                ? 'font-medium text-amber-600 dark:text-amber-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
                           }
                         >
                           {item.media_type === 'movie'
                             ? '正片已入库'
                             : `${item.have_eps}/${item.total_eps} 集`}
                         </span>
+                        {overflow && (
+                          <span className="ml-1.5 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+                            超集
+                          </span>
+                        )}
                         {item.special_eps > 0 ? (
                           <span className="ml-1 text-[11px] text-slate-400">
                             +S0({item.special_eps})
@@ -1388,6 +1469,17 @@ export function EmbyLibraryView({
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1.5">
+                          {onRectifyMedia && (
+                            <button
+                              type="button"
+                              disabled={rectifyingItemId === item.id}
+                              onClick={(e) => void handleRectifyItem(e, item)}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-1 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                            >
+                              <ScanSearch className="h-3 w-3" />
+                              纠错
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1463,23 +1555,39 @@ export function EmbyLibraryView({
 
 interface IngestAndRectifyViewProps {
   ingestedItems: IngestedItem[];
+  subs?: Subscription[];
+  foundItems?: FoundRecord[];
   serverMode?: EmbyServerMode;
+  initialSubTab?: 'ingested' | 'rectify' | 'found';
+  rectifyTriggerNonce?: number;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
 export function IngestAndRectifyView({
   ingestedItems,
+  subs = [],
+  foundItems = [],
   serverMode = 'proxy',
+  initialSubTab = 'ingested',
+  rectifyTriggerNonce = 0,
   onRefresh,
   onToast,
 }: IngestAndRectifyViewProps) {
   const isStandalone = serverMode === 'pure_standalone';
-  const [subTab, setSubTab] = useState<'ingested' | 'rectify'>('ingested');
+  const [subTab, setSubTab] = useState<'ingested' | 'rectify' | 'found'>(initialSubTab);
   const [category, setCategory] = useState<'all' | MediaCategory>('all');
   const [kw, setKw] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [busyId, setBusyId] = useState<number | 'all' | null>(null);
+
+  useEffect(() => {
+    if (rectifyTriggerNonce > 0) {
+      setSubTab('rectify');
+    } else if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab, rectifyTriggerNonce]);
 
   const filteredIngested = useMemo(() => {
     const q = kw.trim().toLowerCase();
@@ -1556,15 +1664,28 @@ export function IngestAndRectifyView({
               <ScanSearch className="h-3.5 w-3.5" />
               库矫正与核验
             </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('found')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                subTab === 'found'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              转存命中历史 ({foundItems.length})
+            </button>
           </div>
           <span className="text-xs text-slate-500 dark:text-slate-400">
             {subTab === 'ingested'
               ? isStandalone
                 ? '追踪每一次 115 自动分类归档与独立片库同步结果'
                 : '追踪每一次自动归档入库与 Emby 刷新结果'
-              : isStandalone
-                ? '纯独立模式 · 扫描并修复 115 云端错位目录、混放错集、重复集与空目录'
-                : '外部 Emby 反代模式 · 扫描并修复 115 媒体库错位目录、混放错集、重复集与失效 STRM'}
+              : subTab === 'found'
+                ? '追溯每条候选的匹配得分、闸口放行/拦截原因及 115/阿里转存结果'
+                : isStandalone
+                  ? '纯独立模式 · 扫描并修复 115 云端错位目录、混放错集、重复集与空目录'
+                  : '外部 Emby 反代模式 · 扫描并修复 115 媒体库错位目录、混放错集、重复集与失效 STRM'}
           </span>
         </div>
 
@@ -1604,7 +1725,14 @@ export function IngestAndRectifyView({
       </div>
 
       {subTab === 'rectify' ? (
-        <LibraryRectifyPanel serverMode={serverMode} onToast={onToast} onRefresh={onRefresh} />
+        <LibraryRectifyPanel
+          serverMode={serverMode}
+          externalTriggerNonce={rectifyTriggerNonce}
+          onToast={onToast}
+          onRefresh={onRefresh}
+        />
+      ) : subTab === 'found' ? (
+        <FoundView subs={subs} initialItems={foundItems} />
       ) : (
         <div className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

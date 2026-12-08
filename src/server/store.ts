@@ -9033,6 +9033,16 @@ export class CloudSubStore {
     return this.getLibraryRectifyService().startScan(targetRoots, scope);
   }
 
+  startShowRectifyScan(params: {
+    tmdbId: number;
+    mediaType: MediaType;
+    title: string;
+    year?: string;
+    scope?: 'cloud_115' | 'local_strm';
+  }) {
+    return this.getLibraryRectifyService().startShowRectifyScan(params);
+  }
+
   startLibraryRectifyApply(
     scanId: string,
     itemIds: string[]

@@ -1365,3 +1365,88 @@ export function SuspectView({
     </div>
   );
 }
+
+interface ReviewCenterViewProps {
+  pendingItems: PendingItem[];
+  pendingHistory?: PendingItem[];
+  suspectItems: SuspectItem[];
+  initialSubTab?: 'pending' | 'suspect';
+  subTabNonce?: number;
+  onRefresh: () => Promise<void>;
+  onOpenSubById: (subId: number) => void;
+  onToast: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+export function ReviewCenterView({
+  pendingItems,
+  pendingHistory = [],
+  suspectItems,
+  initialSubTab = 'pending',
+  subTabNonce = 0,
+  onRefresh,
+  onOpenSubById,
+  onToast,
+}: ReviewCenterViewProps) {
+  const [subTab, setSubTab] = useState<'pending' | 'suspect'>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab, subTabNonce]);
+
+  return (
+    <div className="min-w-0 space-y-5">
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between sm:p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setSubTab('pending')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                subTab === 'pending'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              待确认候选 ({pendingItems.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('suspect')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                subTab === 'suspect'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              疑似误判复核 ({suspectItems.length})
+            </button>
+          </div>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            {subTab === 'pending'
+              ? '分数擦边、AI 存疑或发现独立续作的高价值候选，确认后自动转存归档'
+              : '连续多轮被必含/排除词跳过或未解析到集号的订阅，可一键放宽规则或强制转存'}
+          </span>
+        </div>
+      </div>
+
+      {subTab === 'pending' ? (
+        <PendingView
+          items={pendingItems}
+          history={pendingHistory}
+          onRefresh={onRefresh}
+          onToast={onToast}
+        />
+      ) : (
+        <SuspectView
+          items={suspectItems}
+          onRefresh={onRefresh}
+          onOpenSubById={onOpenSubById}
+          onToast={onToast}
+        />
+      )}
+    </div>
+  );
+}
+

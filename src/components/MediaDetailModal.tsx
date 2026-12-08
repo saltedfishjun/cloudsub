@@ -5,6 +5,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  ScanSearch,
   Search,
   SlidersHorizontal,
   Trash2,
@@ -34,8 +35,15 @@ interface MediaDetailModalProps {
     overview?: string;
   } | null;
   subscription?: Subscription;
+  initialPanel?: 'resources' | 'rules';
   onClose: () => void;
   onPlayMedia?: (target: WebPlayTarget) => void;
+  onRectifyMedia?: (target: {
+    tmdb_id: number;
+    media_type: MediaType;
+    title: string;
+    year?: string;
+  }) => Promise<void> | void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -43,8 +51,10 @@ interface MediaDetailModalProps {
 export function MediaDetailModal({
   media,
   subscription,
+  initialPanel = 'resources',
   onClose,
   onPlayMedia,
+  onRectifyMedia,
   onRefresh,
   onToast,
 }: MediaDetailModalProps) {
@@ -55,7 +65,7 @@ export function MediaDetailModal({
   const [loadingPs, setLoadingPs] = useState(false);
   const [showAllPs, setShowAllPs] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [activePanel, setActivePanel] = useState<'resources' | 'rules'>('resources');
+  const [activePanel, setActivePanel] = useState<'resources' | 'rules'>(initialPanel);
 
   // Filter form state for existing subscription
   const [alias, setAlias] = useState('');
@@ -71,7 +81,7 @@ export function MediaDetailModal({
 
   useEffect(() => {
     if (!media) return;
-    setActivePanel('resources');
+    setActivePanel(initialPanel || 'resources');
     setDetail(null);
     setPlayCtx(null);
     apiRequest<{ item: RankingItem }>(`/api/tmdb?type=${media.media_type}&id=${media.tmdb_id}`)
@@ -86,7 +96,7 @@ export function MediaDetailModal({
     apiRequest<WebPlaybackContextPayload>(`/api/web-play/context?${qs.toString()}`)
       .then((res) => setPlayCtx(res))
       .catch(() => setPlayCtx(null));
-  }, [media]);
+  }, [media, initialPanel]);
 
   const effectivePanSouKw =
     detail?.title || subscription?.official || subscription?.title || media?.title || '';
@@ -400,8 +410,29 @@ export function MediaDetailModal({
                   </div>
                   <div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">库中已有 / 应有</div>
-                    <div className="mt-0.5 font-mono text-sm font-medium tabular-nums text-slate-900 dark:text-slate-100">
-                      {subscription.have_eps} / {subscription.total_eps} 集
+                    <div
+                      className={`mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-sm font-medium tabular-nums ${
+                        subscription.media_type === 'tv' &&
+                        subscription.total_eps > 0 &&
+                        subscription.have_eps > subscription.total_eps
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      <span>
+                        {subscription.have_eps} / {subscription.total_eps} 集
+                      </span>
+                      {subscription.media_type === 'tv' &&
+                        subscription.total_eps > 0 &&
+                        subscription.have_eps > subscription.total_eps && (
+                          <button
+                            type="button"
+                            onClick={() => setActivePanel('rules')}
+                            className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200"
+                          >
+                            超集 · 去绑剧集组
+                          </button>
+                        )}
                     </div>
                   </div>
                   <div>
@@ -504,6 +535,29 @@ export function MediaDetailModal({
                       移除订阅
                     </button>
                   </>
+                )}
+                {onRectifyMedia && (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'rectify'}
+                    onClick={async () => {
+                      setBusyAction('rectify');
+                      try {
+                        await onRectifyMedia({
+                          tmdb_id: media.tmdb_id,
+                          media_type: media.media_type,
+                          title,
+                          year: detail?.year || media.year,
+                        });
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                  >
+                    <ScanSearch className="h-3.5 w-3.5" />
+                    {busyAction === 'rectify' ? '正在定位目录…' : '单剧纠错扫描'}
+                  </button>
                 )}
               </div>
             </div>

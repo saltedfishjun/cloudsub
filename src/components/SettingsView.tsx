@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -17,6 +18,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Send,
@@ -41,6 +43,7 @@ import type {
   MediaCategory,
   SafeConfig,
   StandaloneSessionInfo,
+  Subscription,
 } from '../types/cloudsub';
 import { CloudQrLoginPanel } from './CloudQrLoginPanel';
 import { FunctionalAuditPanel } from './FunctionalAuditPanel';
@@ -48,16 +51,20 @@ import { FunctionalAuditPanel } from './FunctionalAuditPanel';
 const EmbyCoverStudioView = lazy(() =>
   import('./EmbyCoverStudioView').then((m) => ({ default: m.EmbyCoverStudioView }))
 );
+const MatcherSandboxView = lazy(() =>
+  import('./MatcherSandboxView').then((m) => ({ default: m.MatcherSandboxView }))
+);
 
 interface SettingsViewProps {
   cfg: SafeConfig;
+  subs?: Subscription[];
   initialTab?: SettingsTab;
   onOpenInstant?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-export type SettingsTab = 'cloud' | 'match' | 'replace' | 'emby' | 'covers' | 'jobs' | 'ai' | 'diag' | 'ext';
+export type SettingsTab = 'cloud' | 'match' | 'sandbox' | 'emby' | 'covers' | 'jobs' | 'ai' | 'diag' | 'ext';
 
 interface SettingsSectionProps {
   title: string;
@@ -124,6 +131,7 @@ const DEFAULT_OPEN_SECTIONS: Record<string, boolean> = {
   cloud_maintenance: false,
   match_core: true,
   match_words: false,
+  match_replace: false,
   emby_mode: true,
   emby_source: true,
   emby_sessions: false,
@@ -138,7 +146,14 @@ const DEFAULT_OPEN_SECTIONS: Record<string, boolean> = {
   ext_examples: false,
 };
 
-export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToast }: SettingsViewProps) {
+export function SettingsView({
+  cfg,
+  subs = [],
+  initialTab,
+  onOpenInstant,
+  onRefresh,
+  onToast,
+}: SettingsViewProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab || 'cloud');
   const [form, setForm] = useState<SafeConfig>(cfg);
   const [saving, setSaving] = useState(false);
@@ -159,6 +174,8 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
 
   // words_replace state
   const [wrText, setWrText] = useState('');
+  const [wrSavedText, setWrSavedText] = useState('');
+  const [wrLoaded, setWrLoaded] = useState(false);
   const [wrBuiltinCount, setWrBuiltinCount] = useState(0);
 
   // jobs state
@@ -229,7 +246,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           'cloud_maintenance',
         ];
       case 'match':
-        return ['match_core', 'match_words'];
+        return ['match_core', 'match_words', 'match_replace'];
       case 'emby':
         return form.emby_server_mode === 'pure_standalone'
           ? ['emby_mode', 'emby_source', 'emby_sessions', 'emby_poster']
@@ -309,11 +326,14 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   };
 
   useEffect(() => {
-    if (tab === 'replace') {
+    if (tab === 'match' && !wrLoaded) {
       apiRequest<{ text: string; builtin: Array<[string, string]> }>('/api/words_replace')
         .then((res) => {
-          setWrText(res.text || '');
+          const text = res.text || '';
+          setWrText(text);
+          setWrSavedText(text);
           setWrBuiltinCount((res.builtin || []).length);
+          setWrLoaded(true);
         })
         .catch(() => {});
     }
@@ -326,7 +346,61 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
         .then((res) => setStandaloneSessions(res.items || []))
         .catch(() => {});
     }
-  }, [tab]);
+  }, [tab, wrLoaded]);
+
+  const formDirty = useMemo(() => {
+    const hasSecretEdits = Boolean(
+      tmdbKey.trim() ||
+        embyKey.trim() ||
+        embyStandalonePassword.trim() ||
+        llmKey.trim() ||
+        llmSearchKey.trim() ||
+        wecomSecret.trim() ||
+        extTokens.trim()
+    );
+    if (hasSecretEdits) return true;
+    try {
+      return JSON.stringify(form) !== JSON.stringify(cfg);
+    } catch {
+      return false;
+    }
+  }, [
+    form,
+    cfg,
+    tmdbKey,
+    embyKey,
+    embyStandalonePassword,
+    llmKey,
+    llmSearchKey,
+    wecomSecret,
+    extTokens,
+  ]);
+
+  const wrDirty = wrLoaded && wrText !== wrSavedText;
+  const hasUnsavedChanges = formDirty || wrDirty;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedChanges]);
+
+  const handleDiscardChanges = () => {
+    setForm(cfg);
+    setTmdbKey('');
+    setEmbyKey('');
+    setEmbyStandalonePassword('');
+    setLlmKey('');
+    setLlmSearchKey('');
+    setWecomSecret('');
+    setExtTokens('');
+    if (wrLoaded) setWrText(wrSavedText);
+    onToast('已恢复为当前已保存的配置');
+  };
 
   const hasRunningJob = jobs.some((j) => j.running);
   useEffect(() => {
@@ -350,26 +424,35 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
   const handleSaveSettings = async () => {
     setSaving(true);
     try {
-      await apiRequest('/api/settings', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...form,
-          tmdb_api_key: tmdbKey || undefined,
-          emby_api_key: embyKey || undefined,
-          emby_standalone_password: embyStandalonePassword || undefined,
-          llm_api_key: llmKey || undefined,
-          llm_search_api_key: llmSearchKey || undefined,
-          wecom_secret: wecomSecret || undefined,
-          ext_tokens: extTokens || undefined,
-        }),
-      });
-      setTmdbKey('');
-      setEmbyKey('');
-      setEmbyStandalonePassword('');
-      setLlmKey('');
-      setLlmSearchKey('');
-      setWecomSecret('');
-      setExtTokens('');
+      if (formDirty || !wrDirty) {
+        await apiRequest('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...form,
+            tmdb_api_key: tmdbKey || undefined,
+            emby_api_key: embyKey || undefined,
+            emby_standalone_password: embyStandalonePassword || undefined,
+            llm_api_key: llmKey || undefined,
+            llm_search_api_key: llmSearchKey || undefined,
+            wecom_secret: wecomSecret || undefined,
+            ext_tokens: extTokens || undefined,
+          }),
+        });
+        setTmdbKey('');
+        setEmbyKey('');
+        setEmbyStandalonePassword('');
+        setLlmKey('');
+        setLlmSearchKey('');
+        setWecomSecret('');
+        setExtTokens('');
+      }
+      if (wrDirty) {
+        await apiRequest('/api/words_replace', {
+          method: 'POST',
+          body: JSON.stringify({ text: wrText }),
+        });
+        setWrSavedText(wrText);
+      }
       onToast('系统设置已保存并立即生效');
       await onRefresh();
       if (tab === 'jobs') {
@@ -662,6 +745,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
         method: 'POST',
         body: JSON.stringify({ text: wrText }),
       });
+      setWrSavedText(wrText);
       onToast(
         res.invalid.length > 0
           ? `已保存 ${res.saved} 条规则，忽略 ${res.invalid.length} 条格式无效行`
@@ -844,9 +928,9 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     (form.emby_server_mode || 'proxy') !== (cfg.emby_server_mode || 'proxy');
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
-    { id: 'cloud', label: '网盘与分类路径' },
-    { id: 'match', label: '匹配与清洗' },
-    { id: 'replace', label: '标题纠偏表' },
+    { id: 'cloud', label: '网盘与路径' },
+    { id: 'match', label: '匹配与纠偏' },
+    { id: 'sandbox', label: '规则测试台' },
     { id: 'emby', label: isPureStandaloneMode ? '独立片库服务' : 'Emby 反代与 STRM' },
     ...(!isPureStandaloneMode ? [{ id: 'covers' as SettingsTab, label: '封面工坊' }] : []),
     { id: 'jobs', label: '定时巡检' },
@@ -854,6 +938,60 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     { id: 'diag', label: '诊断与自检' },
     { id: 'ext', label: '对外 API' },
   ];
+
+  const readinessItems = useMemo(() => {
+    const isStandalone = (cfg.emby_server_mode || 'proxy') === 'pure_standalone';
+    const has115 = Boolean(cfg.has_115cookie);
+    const hasLibRoot = Boolean((cfg.library_root_cid || '').trim());
+    const hasEmby = isStandalone
+      ? Boolean(cfg.emby_proxy_status?.listening)
+      : Boolean((cfg.emby_url || '').trim() && cfg.has_emby_key);
+    const hasTmdb = Boolean(cfg.has_tmdb_key);
+    const hasAiOrNotify = Boolean(cfg.has_llm_key || cfg.has_wecom_secret);
+    return [
+      {
+        key: '115',
+        label: has115 ? (hasLibRoot ? '115 已登录' : '115 缺根目录') : '115 未登录',
+        ready: has115 && hasLibRoot,
+        required: true,
+        targetTab: 'cloud' as SettingsTab,
+        openKey: has115 ? 'cloud_paths' : 'cloud_login',
+      },
+      {
+        key: 'emby',
+        label: isStandalone
+          ? hasEmby
+            ? '独立 Emby 运行中'
+            : '独立端口未开'
+          : hasEmby
+            ? 'Emby 已对接'
+            : 'Emby 未配置',
+        ready: hasEmby,
+        required: true,
+        targetTab: 'emby' as SettingsTab,
+        openKey: isStandalone ? 'emby_mode' : 'emby_source',
+      },
+      {
+        key: 'tmdb',
+        label: hasTmdb ? 'TMDB 已就绪' : 'TMDB 未填 Key',
+        ready: hasTmdb,
+        required: true,
+        targetTab: 'cloud' as SettingsTab,
+        openKey: 'cloud_upstream',
+      },
+      {
+        key: 'ai',
+        label: hasAiOrNotify ? 'AI / 通知已配' : 'AI / 通知可选',
+        ready: hasAiOrNotify,
+        required: false,
+        targetTab: 'ai' as SettingsTab,
+        openKey: 'ai_llm',
+      },
+    ];
+  }, [cfg]);
+
+  const coreReadyCount = readinessItems.filter((x) => x.required && x.ready).length;
+  const coreTotalCount = readinessItems.filter((x) => x.required).length;
 
   const excludeWordCount = (form.exclude_words || '')
     .split(/[,，\n]/)
@@ -863,9 +1001,59 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
     .split(/[,，\n]/)
     .map((s) => s.trim())
     .filter(Boolean).length;
+  const customReplaceCount = wrText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#')).length;
 
   return (
     <div className="min-w-0 space-y-4">
+      {/* Compact Configuration Readiness Checklist Bar */}
+      <div className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className={`font-semibold ${
+              coreReadyCount === coreTotalCount
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            核心配置就绪 {coreReadyCount}/{coreTotalCount}
+          </span>
+          <span className="hidden text-slate-300 sm:inline dark:text-slate-700">|</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {readinessItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => {
+                setTab(item.targetTab);
+                setOpenSections((prev) => ({ ...prev, [item.openKey]: true }));
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                item.ready
+                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300'
+                  : item.required
+                    ? 'border-amber-200 bg-amber-50/80 text-amber-800 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200'
+                    : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-400'
+              }`}
+            >
+              {item.ready ? (
+                <CheckCircle2 className="h-3 w-3 shrink-0" />
+              ) : (
+                <span
+                  className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                    item.required ? 'bg-amber-500' : 'bg-slate-400'
+                  }`}
+                />
+              )}
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
           {tabs.map((t) => (
@@ -894,19 +1082,55 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               {allTabSectionsOpen ? '全部收起' : '全部展开'}
             </button>
           )}
-          {tab !== 'replace' && tab !== 'covers' && tab !== 'diag' && (
+          {tab !== 'sandbox' && tab !== 'covers' && tab !== 'diag' && (
             <button
               type="button"
               disabled={saving}
               onClick={handleSaveSettings}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 dark:bg-sky-600 dark:hover:bg-sky-500"
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-white transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                hasUnsavedChanges
+                  ? 'bg-amber-600 hover:bg-amber-500'
+                  : 'bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500'
+              }`}
             >
               <Save className="h-3.5 w-3.5" />
-              {saving ? '保存中…' : '保存全部设置'}
+              {saving ? '保存中…' : hasUnsavedChanges ? '保存改动' : '保存全部设置'}
             </button>
           )}
         </div>
       </div>
+
+      {/* Sticky Unsaved Changes Warning Banner */}
+      {hasUnsavedChanges && (
+        <div className="sticky top-[68px] z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/95 px-4 py-2.5 text-xs text-amber-900 shadow-xs backdrop-blur-xs dark:border-amber-500/40 dark:bg-amber-950/90 dark:text-amber-100">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              检测到未保存的配置改动{wrDirty ? '（含标题纠偏表）' : ''}，离开页面将丢失修改。
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleDiscardChanges}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-600/40 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-slate-800"
+            >
+              <RotateCcw className="h-3 w-3" />
+              放弃修改
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleSaveSettings}
+              className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+            >
+              <Save className="h-3 w-3" />
+              {saving ? '保存中…' : '立即保存'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {tab === 'cloud' && (
         <div className="space-y-3">
@@ -1286,11 +1510,85 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
       {tab === 'match' && (
         <div className="space-y-3">
           <SettingsSection
-            title="匹配阈值、轮询与洗版去重"
-            summary={`每 ${form.poll_interval_min} 分钟 · 阈值 ${form.min_score} · 去重${form.upgrade_delete_old ? '开' : '关'}`}
+            title="匹配策略预设与核心参数"
+            summary={`每 ${form.poll_interval_min} 分钟 · 阈值 ${form.min_score} · 洗版删旧${form.upgrade_delete_old ? '开' : '关'}`}
             open={Boolean(openSections.match_core)}
             onToggle={() => toggleSection('match_core')}
           >
+            {/* 1-Click Strategy Presets */}
+            <div className="mb-4 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3.5 dark:border-slate-800/80">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                快捷策略预设：
+              </span>
+              {(
+                [
+                  {
+                    id: 'balanced',
+                    label: '均衡推荐',
+                    desc: '阈值 0.72 · 15分轮询 · 自动洗版删旧',
+                    patch: {
+                      poll_interval_min: 15,
+                      min_score: 0.72,
+                      done_action: 'keep' as SafeConfig['done_action'],
+                      upgrade_delete_old: true,
+                    },
+                  },
+                  {
+                    id: 'strict_4k',
+                    label: '严谨防误存',
+                    desc: '阈值 0.78 · 15分轮询 · 洗版删低画质',
+                    patch: {
+                      poll_interval_min: 15,
+                      min_score: 0.78,
+                      done_action: 'keep' as SafeConfig['done_action'],
+                      upgrade_delete_old: true,
+                    },
+                  },
+                  {
+                    id: 'fast_catch',
+                    label: '追更防漏集',
+                    desc: '阈值 0.65 · 10分轮询 · 保留新旧版本',
+                    patch: {
+                      poll_interval_min: 10,
+                      min_score: 0.65,
+                      done_action: 'keep' as SafeConfig['done_action'],
+                      upgrade_delete_old: false,
+                    },
+                  },
+                ] as const
+              ).map((preset) => {
+                const isActive =
+                  form.poll_interval_min === preset.patch.poll_interval_min &&
+                  Math.abs(form.min_score - preset.patch.min_score) < 0.005 &&
+                  form.done_action === preset.patch.done_action &&
+                  form.upgrade_delete_old === preset.patch.upgrade_delete_old;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, ...preset.patch }))}
+                    title={preset.desc}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isActive
+                        ? 'border-sky-500 bg-sky-50 text-sky-700 dark:border-sky-500/60 dark:bg-sky-500/15 dark:text-sky-300'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Sparkles className="h-3 w-3 opacity-75" />
+                    {preset.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setTab('sandbox')}
+                className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-sky-600 hover:underline dark:text-sky-400"
+              >
+                去规则测试台演练
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">订阅轮询间隔（分钟）</span>
@@ -1339,7 +1637,7 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           </SettingsSection>
 
           <SettingsSection
-            title="排除词与噪声拦截词库"
+            title="高级：排除词与噪声拦截词库"
             summary={`排除词 ${excludeWordCount} 个 · 噪声词 ${noiseWordCount} 个`}
             open={Boolean(openSections.match_words)}
             onToggle={() => toggleSection('match_words')}
@@ -1363,37 +1661,49 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
               </label>
             </div>
           </SettingsSection>
-        </div>
-      )}
 
-      {tab === 'replace' && (
-        <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                标题纠偏表（data/words_replace.txt）
-              </h3>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                内置 <span className="font-mono tabular-nums">{wrBuiltinCount}</span> 条规则；自定义格式{' '}
-                <code className="font-mono">正则 =&gt; 替换结果</code>。
-              </p>
+          <SettingsSection
+            title="高级：标题纠偏表（words_replace.txt）"
+            summary={`内置 ${wrBuiltinCount} 条 · 自定义 ${customReplaceCount} 条${wrDirty ? ' · 未保存' : ''}`}
+            open={Boolean(openSections.match_replace)}
+            onToggle={() => toggleSection('match_replace')}
+            headerRight={
+              wrDirty ? (
+                <button
+                  type="button"
+                  onClick={handleSaveWordsReplace}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 whitespace-nowrap"
+                >
+                  <Save className="h-3 w-3" />
+                  仅存纠偏表
+                </button>
+              ) : undefined
+            }
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  在匹配与重命名前对资源名进行正则纠偏；每行一条，格式{' '}
+                  <code className="font-mono">正则 =&gt; 替换结果</code>（以 <code className="font-mono">#</code> 开头为注释）。
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSaveWordsReplace}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  保存纠偏表
+                </button>
+              </div>
+              <textarea
+                rows={9}
+                value={wrText}
+                onChange={(e) => setWrText(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs leading-relaxed text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100"
+              />
             </div>
-            <button
-              type="button"
-              onClick={handleSaveWordsReplace}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
-            >
-              <Save className="h-3.5 w-3.5" />
-              保存纠偏表
-            </button>
-          </div>
-          <textarea
-            rows={10}
-            value={wrText}
-            onChange={(e) => setWrText(e.target.value)}
-            className="mt-3.5 w-full rounded-lg border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs leading-relaxed text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-100"
-          />
-        </section>
+          </SettingsSection>
+        </div>
       )}
 
       {tab === 'emby' && (() => {
@@ -2233,6 +2543,19 @@ export function SettingsView({ cfg, initialTab, onOpenInstant, onRefresh, onToas
           </div>
         );
       })()}
+
+      {tab === 'sandbox' && (
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center rounded-xl border border-slate-200 bg-white py-14 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              <RefreshCw className="mr-2 h-3.5 w-3.5 animate-spin" />
+              正在加载规则测试台…
+            </div>
+          }
+        >
+          <MatcherSandboxView subs={subs} onToast={onToast} onRefresh={onRefresh} />
+        </Suspense>
+      )}
 
       {tab === 'covers' &&
         (isPureStandaloneMode ? (

@@ -28,6 +28,7 @@ import {
   extractReleaseTags,
   hasShareEntryFormatOrYearConflict,
   inferSmartRegion,
+  isWildlyOutOfRangeEpisodeForSeries,
   isAdPollutedFileName,
   normalizeText,
   stripAdPromoSegments,
@@ -3766,6 +3767,25 @@ export async function receiveAndArchive115Real(params: {
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),
       });
+
+      // Pre-ingest safety guard: reject wildly out-of-range TV episodes (e.g. E1000+ inside a 200-ep show)
+      // so mis-bundled foreign episodes never pollute the media library.
+      if (effMediaType === 'tv' && !evaluated.is_special) {
+        const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
+        if (
+          isWildlyOutOfRangeEpisodeForSeries(
+            evaluated.season,
+            evaluated.episode,
+            effSeasonMap,
+            effSourceSub?.total_eps
+          )
+        ) {
+          excludedVideoFids.push(f.fid);
+          excludedParentCids.add(parentCid);
+          excludedUnrelatedCount += 1;
+          continue;
+        }
+      }
 
       const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
       if (evaluated.season_dir) targetSegments.push(evaluated.season_dir);

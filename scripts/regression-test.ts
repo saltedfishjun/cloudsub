@@ -13,6 +13,7 @@ import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server
 import {
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
+  isWildlyOutOfRangeEpisodeForSeries,
   mapAbsoluteEpisodeToTmdbSeason,
   shouldRemapExplicitSeasonAsAbsolute,
 } from '../src/server/matcher.ts';
@@ -26,6 +27,7 @@ import {
 } from '../src/server/rectifyCore.ts';
 import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/scheduler.ts';
 import { store } from '../src/server/store.ts';
+import { syncLocalStrmForRectifiedPlansReal } from '../src/server/strm.ts';
 import type { CategoryDirConfig, Subscription, TmdbSeasonInfo } from '../src/types/cloudsub.ts';
 
 interface TestCase {
@@ -991,6 +993,178 @@ test('TMDB Episode Group URL parsing, SQLite persistence, episode overflow & pre
     assert.equal(previewAfterEg.length, 1, '第二季前瞻 must still be flagged and moved to Season 00');
   } finally {
     fs.rmSync(dbDir, { recursive: true, force: true });
+    fs.rmSync(strmDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. Pre-ingest strengthening: preview/前瞻 -> Season 00 & E1000+ bounds guard
+// ---------------------------------------------------------------------------
+test('pre-ingest routes previews/前瞻 to Season 00 and rejects wildly out-of-range foreign episodes', () => {
+  const linglongSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 16, name: '第一季' },
+    { season_number: 2, episode_count: 12, name: '第二季' },
+  ];
+  const pvEval = evaluateMatchAndNaming({
+    subTitle: '灵笼',
+    tmdbId: 91097,
+    mediaType: 'tv',
+    subYear: '2019',
+    region: '华语',
+    genres: ['动画'],
+    note: '灵笼 - 第二季前瞻.mkv',
+    fileNameOnly: '灵笼 - 第二季前瞻.mkv',
+    seasonMap: linglongSeasons,
+    ext: 'mkv',
+  });
+  assert.equal(pvEval.is_special, true, '前瞻 video should be flagged as special before ingest');
+  assert.ok(
+    pvEval.archive_path.includes('Season 00/'),
+    `前瞻 video should archive directly into Season 00, got: ${pvEval.archive_path}`
+  );
+
+  // Regular episode must NOT be forced to Season 00
+  const regularEval = evaluateMatchAndNaming({
+    subTitle: '灵笼',
+    tmdbId: 91097,
+    mediaType: 'tv',
+    subYear: '2019',
+    region: '华语',
+    genres: ['动画'],
+    note: '灵笼.S02E05.2160p.WEB-DL.mkv',
+    fileNameOnly: '灵笼.S02E05.2160p.WEB-DL.mkv',
+    seasonMap: linglongSeasons,
+    ext: 'mkv',
+  });
+  assert.equal(regularEval.is_special, false);
+  assert.ok(regularEval.archive_path.includes('Season 02/'));
+
+  const doupoSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 12 },
+    { season_number: 2, episode_count: 12 },
+    { season_number: 3, episode_count: 12 },
+    { season_number: 4, episode_count: 24 },
+    { season_number: 5, episode_count: 140 },
+  ];
+  assert.equal(
+    isWildlyOutOfRangeEpisodeForSeries(5, '1050', doupoSeasons, 200),
+    true,
+    'S05E1050 in a 200-ep show must be rejected pre-ingest'
+  );
+  assert.equal(
+    isWildlyOutOfRangeEpisodeForSeries(5, '140', doupoSeasons, 200),
+    false,
+    'legitimate S05E140 must be allowed'
+  );
+  assert.equal(
+    isWildlyOutOfRangeEpisodeForSeries(5, '148', doupoSeasons, 200),
+    false,
+    'ongoing near-boundary episode S05E148 must be allowed'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 17. 115 batch trash_files -> local STRM + subtitle cleanup & single-show scan
+// ---------------------------------------------------------------------------
+test('115 batch trash_files unlinks non-manifest local STRMs + companion subtitles, and single-show audit isolates target show', async () => {
+  const strmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-strm-sync-'));
+  try {
+    const doupoS5 = path.join(strmDir, '动漫', '国产动画', '斗破苍穹 (2017) [tmdbid=70515]', 'Season 05');
+    const siblingS1 = path.join(strmDir, '动漫', '国产动画', '灵笼 (2019) [tmdbid=91097]', 'Season 01');
+    fs.mkdirSync(doupoS5, { recursive: true });
+    fs.mkdirSync(siblingS1, { recursive: true });
+
+    // Create legitimate S05E01 plus 5 foreign E1001..E1005 STRMs + companion subtitle (NOT in manifest)
+    fs.writeFileSync(path.join(doupoS5, '斗破苍穹 - S05E01.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=ok1\n');
+    const badNames: string[] = [];
+    for (let i = 1001; i <= 1005; i++) {
+      const videoName = `斗破苍穹 - S05E${i}.mp4`;
+      badNames.push(videoName);
+      fs.writeFileSync(
+        path.join(doupoS5, `斗破苍穹 - S05E${i}.strm`),
+        `http://127.0.0.1:3000/api/strm/play?pc=bad${i}\n`
+      );
+    }
+    fs.writeFileSync(path.join(doupoS5, '斗破苍穹 - S05E1001.zh.ass'), '[Script Info]\n');
+
+    // Sibling show has an intentional preview inside Season 01 to test single-show isolation
+    fs.writeFileSync(path.join(siblingS1, '灵笼 - S01E01.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=ll1\n');
+    fs.writeFileSync(path.join(siblingS1, '灵笼 - 第二季前瞻.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=llpv\n');
+
+    // 1) Test single-show isolation: scanning only 斗破苍穹 must NOT surface 灵笼's issue
+    const doupoSub = makeOnePieceSub({
+      id: 705,
+      tmdb_id: 70515,
+      title: '斗破苍穹',
+      official: '斗破苍穹',
+      year: '2017',
+      region: '华语',
+      total_eps: 200,
+      season_map: [{ season_number: 5, episode_count: 140 }],
+    });
+    const linglongSub = makeOnePieceSub({
+      id: 910,
+      tmdb_id: 91097,
+      title: '灵笼',
+      official: '灵笼',
+      year: '2019',
+      region: '华语',
+      total_eps: 24,
+      season_map: [{ season_number: 1, episode_count: 12 }],
+    });
+    const singleScan = await scanLocalStrmAuditReal({
+      strmRoot: strmDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: '',
+      subs: [doupoSub, linglongSub],
+      categoryDirs: DEFAULT_CATEGORY_DIRS,
+      onlyShowRelDirs: ['动漫/国产动画/斗破苍穹 (2017) [tmdbid=70515]'],
+    });
+    assert.equal(singleScan.scannedShows, 1, 'single-show scan should inspect only 1 show');
+    assert.ok(
+      singleScan.items.every((it) => it.currentPath.includes('斗破苍穹')),
+      'single-show scan must not leak sibling show items'
+    );
+
+    // 2) Test 115 batch trash_files -> local STRM sync fallback (by folderPath + fileNames)
+    const syncRes = await syncLocalStrmForRectifiedPlansReal({
+      strmRoot: strmDir,
+      baseUrl: 'http://127.0.0.1:3000',
+      secret: '',
+      libraryRootPath: '/媒体库',
+      executed: [
+        {
+          id: 'rect_batch_1',
+          kind: 'mixed_wrong_video',
+          currentPath: '/媒体库/动漫/国产动画/斗破苍穹 (2017) [tmdbid=70515]/Season 05 (5 个超范围异常集)',
+          targetPath: '移入 115 回收站（清理 5 个疑似错剧/超集文件）',
+          plan: {
+            op: 'trash_files',
+            fids: ['f1001', 'f1002', 'f1003', 'f1004', 'f1005'],
+            folderPath: '/媒体库/动漫/国产动画/斗破苍穹 (2017) [tmdbid=70515]/Season 05',
+            fileNames: badNames,
+          },
+        },
+      ],
+    });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.removed, 5, 'all 5 batch-trashed STRMs must be removed locally');
+    assert.equal(
+      fs.existsSync(path.join(doupoS5, '斗破苍穹 - S05E01.strm')),
+      true,
+      'legitimate S05E01 STRM must remain untouched'
+    );
+    assert.equal(
+      fs.existsSync(path.join(doupoS5, '斗破苍穹 - S05E1001.strm')),
+      false,
+      'foreign E1001 STRM must be deleted'
+    );
+    assert.equal(
+      fs.existsSync(path.join(doupoS5, '斗破苍穹 - S05E1001.zh.ass')),
+      false,
+      'companion subtitle for deleted E1001 must also be cleaned up'
+    );
+  } finally {
     fs.rmSync(strmDir, { recursive: true, force: true });
   }
 });

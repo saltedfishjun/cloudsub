@@ -3690,6 +3690,30 @@ async function startServer() {
     res.json(started);
   });
 
+  app.post('/api/library/rectify/scan-show', async (req, res) => {
+    const tmdbId = Number(req.body?.tmdbId ?? req.body?.tmdb_id ?? 0);
+    const rawType = req.body?.mediaType ?? req.body?.media_type;
+    const mediaType: 'movie' | 'tv' = rawType === 'movie' ? 'movie' : 'tv';
+    const title = String(req.body?.title || '').trim();
+    const year = String(req.body?.year || '').trim();
+    const scope =
+      req.body?.scope === 'local_strm' || req.body?.scope === 'cloud_115'
+        ? req.body.scope
+        : undefined;
+    if (!title && (!tmdbId || tmdbId <= 0)) {
+      res.status(400).json({ ok: false, started: false, msg: '请提供有效的作品名称或 TMDB 编号' });
+      return;
+    }
+    const result = await store.startShowRectifyScan({
+      tmdbId,
+      mediaType,
+      title,
+      year,
+      scope,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   app.post('/api/library/rectify/apply/start', (req, res) => {
     const scanId = String(req.body?.scanId || '').trim();
     const itemIds = Array.isArray(req.body?.itemIds)

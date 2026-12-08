@@ -81,6 +81,8 @@ export type LibraryRectifyExecPlan =
       fids: string[];
       parentCid?: string;
       primaryFileName?: string;
+      folderPath?: string;
+      fileNames?: string[];
     };
 
 const SEASON_FOLDER_RE = /^(season\s*\d+|specials?|sp|ova|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+)$/i;
@@ -722,7 +724,14 @@ export async function scan115LibraryAuditReal(params: {
                   : `同目录存在同名 (n)/（n）重复副本，保留原文件「${dup.best.name}」`,
               selectedByDefault: true,
             },
-            { op: 'trash_files', fids: [dup.candidate.fid], parentCid: batch.folderCid, primaryFileName: dup.candidate.name }
+            {
+              op: 'trash_files',
+              fids: [dup.candidate.fid],
+              parentCid: batch.folderCid,
+              primaryFileName: dup.candidate.name,
+              folderPath: batch.folderPath,
+              fileNames: [dup.candidate.name],
+            }
           );
         }
       }
@@ -788,6 +797,8 @@ export async function scan115LibraryAuditReal(params: {
                   fids: entry.fids,
                   parentCid: batch.folderCid,
                   primaryFileName: entry.vid.name,
+                  folderPath: batch.folderPath,
+                  fileNames: [entry.vid.name],
                 }
               );
             }
@@ -801,6 +812,7 @@ export async function scan115LibraryAuditReal(params: {
               .map((e) => e.vid.name)
               .join('、');
             const allFids = [...new Set(entries.flatMap((e) => e.fids))];
+            const allNames = entries.map((e) => e.vid.name);
             const firstEv = entries[0].ev;
             addIssue(
               {
@@ -822,6 +834,8 @@ export async function scan115LibraryAuditReal(params: {
                 fids: allFids,
                 parentCid: batch.folderCid,
                 primaryFileName: entries[0].vid.name,
+                folderPath: batch.folderPath,
+                fileNames: allNames,
               }
             );
           }
@@ -996,7 +1010,14 @@ export async function scan115LibraryAuditReal(params: {
                     : `同目录存在更高规格/更大体积版本（规格分 ${dup.bestRank} vs ${dup.candRank}）`,
               selectedByDefault: isExact ? true : Boolean(params.upgradeDeleteOld),
             },
-            { op: 'trash_files', fids: [dup.candidate.fid], parentCid: batch.folderCid, primaryFileName: dup.candidate.name }
+            {
+              op: 'trash_files',
+              fids: [dup.candidate.fid],
+              parentCid: batch.folderCid,
+              primaryFileName: dup.candidate.name,
+              folderPath: batch.folderPath,
+              fileNames: [dup.candidate.name],
+            }
           );
         }
       }

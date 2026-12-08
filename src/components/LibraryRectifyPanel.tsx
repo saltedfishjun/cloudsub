@@ -40,6 +40,7 @@ import type {
 
 interface LibraryRectifyPanelProps {
   serverMode?: EmbyServerMode;
+  externalTriggerNonce?: number;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
   onRefresh?: () => Promise<void>;
 }
@@ -100,6 +101,7 @@ function formatElapsed(startedAtSec: number, nowMs: number): string {
 
 export function LibraryRectifyPanel({
   serverMode = 'proxy',
+  externalTriggerNonce = 0,
   onToast,
   onRefresh,
 }: LibraryRectifyPanelProps) {
@@ -131,6 +133,8 @@ export function LibraryRectifyPanel({
   const [kindFilter, setKindFilter] = useState<'all' | LibraryRectifyKind>('all');
   const [kwFilter, setKwFilter] = useState('');
   const [applyMap, setApplyMap] = useState<Record<string, { ok: boolean; msg: string }>>({});
+  const [receiptDismissed, setReceiptDismissed] = useState(false);
+  const [receiptDetailsOpen, setReceiptDetailsOpen] = useState(false);
   const [manualModal, setManualModal] = useState<
     | null
     | { mode: 'override'; item: LibraryRectifyItem }
@@ -183,6 +187,8 @@ export function LibraryRectifyPanel({
           return next;
         });
         if (notifyCompletion && prevPhase === 'applying') {
+          setReceiptDismissed(false);
+          setReceiptDetailsOpen(applyRes.failed > 0);
           onToast(
             applyRes.msg,
             applyRes.failed > 0 && applyRes.succeeded === 0 ? 'error' : 'info'
@@ -196,7 +202,7 @@ export function LibraryRectifyPanel({
     [onRefresh, onToast]
   );
 
-  // Hydrate live task or last scan result on mount (survives tab switches)
+  // Hydrate live task or last scan result on mount and whenever an external single-show rectify trigger fires
   useEffect(() => {
     let active = true;
     apiRequest<{ ok: boolean; task: LibraryRectifyTaskState }>('/api/library/rectify/status')
@@ -211,7 +217,7 @@ export function LibraryRectifyPanel({
     return () => {
       active = false;
     };
-  }, [hydrateFromTask]);
+  }, [hydrateFromTask, externalTriggerNonce]);
 
   // Poll live progress every 900ms while scanning or applying
   useEffect(() => {
@@ -818,6 +824,88 @@ export function LibraryRectifyPanel({
           </div>
         )}
       </div>
+
+      {/* Execution Receipt Summary Card (after batch apply completes) */}
+      {taskState?.applyResult && !applying && !receiptDismissed && (
+        <div
+          className={`rounded-xl border p-4 text-xs ${
+            taskState.applyResult.failed > 0 && taskState.applyResult.succeeded === 0
+              ? 'border-rose-200 bg-rose-50/70 dark:border-rose-500/30 dark:bg-rose-500/10'
+              : taskState.applyResult.failed > 0
+                ? 'border-amber-200 bg-amber-50/70 dark:border-amber-500/30 dark:bg-amber-500/10'
+                : 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-500/30 dark:bg-emerald-500/10'
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
+                {taskState.applyResult.failed > 0 && taskState.applyResult.succeeded === 0 ? (
+                  <XCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                )}
+                <span>矫正执行回执</span>
+                <span className="font-mono text-[11px] font-medium tabular-nums text-emerald-700 dark:text-emerald-300">
+                  成功 {taskState.applyResult.succeeded}
+                </span>
+                {taskState.applyResult.failed > 0 && (
+                  <span className="font-mono text-[11px] font-medium tabular-nums text-rose-600 dark:text-rose-400">
+                    失败 {taskState.applyResult.failed}
+                  </span>
+                )}
+                {taskState.applyResult.embyRefreshed && (
+                  <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                    Emby 已触发刷新
+                  </span>
+                )}
+              </div>
+              <p className="text-slate-700 dark:text-slate-200">{taskState.applyResult.msg}</p>
+              {taskState.applyResult.strmSyncStats && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                  <span className="inline-flex items-center gap-1 font-sans font-medium text-slate-700 dark:text-slate-200">
+                    <HardDrive className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    本地 STRM 联动：
+                  </span>
+                  <span>迁移 {taskState.applyResult.strmSyncStats.moved}</span>
+                  <span>重建/更新 {taskState.applyResult.strmSyncStats.createdOrUpdated}</span>
+                  <span>清理删除 {taskState.applyResult.strmSyncStats.removed}</span>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {taskState.applyResult.results.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setReceiptDetailsOpen((v) => !v)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  {receiptDetailsOpen ? '收起明细' : `查看明细 (${taskState.applyResult.results.length})`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setReceiptDismissed(true)}
+                aria-label="关闭执行回执"
+                className="rounded-md p-1 text-slate-400 hover:bg-white/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {receiptDetailsOpen && taskState.applyResult.results.length > 0 && (
+            <div className="mt-3 max-h-48 divide-y divide-slate-200/70 overflow-y-auto rounded-lg border border-slate-200/80 bg-white/90 dark:divide-slate-800 dark:border-slate-700/80 dark:bg-slate-900/80">
+              {taskState.applyResult.results.map((r) => (
+                <div key={r.id} className="flex items-start justify-between gap-3 px-3 py-1.5 text-[11px]">
+                  <span className={r.ok ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}>
+                    {r.ok ? '✓' : '✕'} {r.msg}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Scan Summary & Human Verification Workbench */}
       {scanResult && (

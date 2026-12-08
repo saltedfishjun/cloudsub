@@ -243,6 +243,7 @@ export async function scanLocalStrmAuditReal(params: {
   strmBaseUrl: string;
   strmSecret: string;
   skipTopDirs?: string[];
+  onlyShowRelDirs?: string[];
   subs: Subscription[];
   categoryDirs: CategoryDirConfig;
   tmdbBase?: string;
@@ -1242,7 +1243,29 @@ export async function scanLocalStrmAuditReal(params: {
     }
   };
 
-  await scanDir(rootResolved, [], 0);
+  const targetedRelDirs = (params.onlyShowRelDirs || [])
+    .map((d) => String(d || '').replace(/^\/+|\/+$/g, '').trim())
+    .filter(Boolean);
+
+  if (targetedRelDirs.length > 0) {
+    scannedRoots.length = 0;
+    for (const relDir of targetedRelDirs) {
+      const segs = relDir.split('/').filter(Boolean);
+      const absDir = path.resolve(rootResolved, ...segs);
+      if (!absDir.startsWith(rootResolved + path.sep) || !fs.existsSync(absDir)) continue;
+      scannedRoots.push({ cid: 'local_strm', path: `/${segs.join('/')}` });
+      scannedDirs += 1;
+      let ents: fs.Dirent[];
+      try {
+        ents = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      await inspectShowDir(segs, absDir, ents);
+    }
+  } else {
+    await scanDir(rootResolved, [], 0);
+  }
 
   const msg = cancelled
     ? `已停止本地 STRM 核验（已扫 ${scannedDirs} 个目录 / ${scannedShows} 部作品，保留已检出的 ${items.length} 项）`

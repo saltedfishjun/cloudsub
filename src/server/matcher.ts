@@ -200,6 +200,8 @@ const QUAL_STRIP_RE =
 const SPECIAL_STRONG_RE =
   /(特别篇|番外篇?|总集篇|(?<![A-Za-z0-9])(?:OVA|OAD)(?:\s*\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])SP(?:\s*\d{1,2})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])E\d{1,4}\.5(?![\d])|第\s*\d{1,4}\.5\s*[集话])/i;
 const SPECIAL_SOFT_RE = /(中章|终章|前传|剧场版)/i;
+const PREVIEW_SPECIAL_RE =
+  /(前瞻|先导片?|超前(?:看|点映|预告)|预告片?|花絮|特辑|彩蛋|幕后|访谈|宣传片|定档|概念片|(?<![A-Za-z0-9])(?:PV|CM|NCOP|NCED|Trailer|Teaser|Preview|Making)(?:\s*\d{0,2})(?![A-Za-z0-9]))/i;
 
 const CN_NUM: Record<string, number> = {
   一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
@@ -914,10 +916,12 @@ function parseSeasonAndEpisode(
   const hasHalfEpisode = Boolean(episode && episode.endsWith('.5'));
   const hitStrongSpecial = SPECIAL_STRONG_RE.test(specialCheckText);
   const hitSoftSpecial = SPECIAL_SOFT_RE.test(specialCheckText);
+  const hitPreviewSpecial = PREVIEW_SPECIAL_RE.test(specialCheckText);
 
   const isSpecial =
     hasExplicitSeasonZero ||
     hasHalfEpisode ||
+    (hitPreviewSpecial && !hasExplicitRegularSE) ||
     (hitStrongSpecial && !hasExplicitRegularSE) ||
     (hitSoftSpecial && !hasExplicitSeason && !hasExplicitRegularSE);
 
@@ -952,6 +956,38 @@ function parseSeasonAndEpisode(
   }
 
   return { season, episode, isSpecial, hasExplicitSeason, mappedFromAbsolute };
+}
+
+/**
+ * Pre-ingest safety guard: returns true when a TV file's parsed season/episode wildly exceeds
+ * the series' known TMDB total episode count (e.g. E1050 inside a 200-ep show like《斗破苍穹》),
+ * preventing mis-bundled foreign videos from being archived into the media library.
+ */
+export function isWildlyOutOfRangeEpisodeForSeries(
+  season: number,
+  episodeStr: string | null | undefined,
+  seasonMap?: TmdbSeasonInfo[],
+  totalEpsHint?: number
+): boolean {
+  if (season === 0) return false;
+  const epInt = parseInt(String(episodeStr || '').replace(/\.5$/, ''), 10);
+  if (!Number.isFinite(epInt) || epInt <= 0) return false;
+
+  const regularSeasons = (seasonMap || [])
+    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+    .sort((a, b) => a.season_number - b.season_number);
+  const totalFromMap = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
+  const totalRegularEps = totalFromMap > 0 ? totalFromMap : (totalEpsHint || 0);
+  if (totalRegularEps <= 0) return false;
+
+  const maxSeasonNum =
+    regularSeasons.length > 0 ? regularSeasons[regularSeasons.length - 1].season_number : 1;
+  const severeThreshold = totalRegularEps + Math.max(30, Math.ceil(totalRegularEps * 0.5));
+  return (
+    epInt > severeThreshold ||
+    (epInt >= 500 && epInt > totalRegularEps * 2) ||
+    (regularSeasons.length > 0 && season > maxSeasonNum + 2)
+  );
 }
 
 export function evaluateMatchAndNaming(params: {

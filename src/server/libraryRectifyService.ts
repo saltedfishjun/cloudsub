@@ -26,6 +26,7 @@ import {
 import {
   fetchTmdbDetail,
   get115QueueStats,
+  list115AllFilesReal,
   runWith115Priority,
   searchTmdb,
   triggerEmbyRefreshReal,
@@ -386,7 +387,9 @@ export class LibraryRectifyService {
     return scanResult;
   }
 
-  async scanLibraryRectifyLocalStrm(): Promise<LibraryRectifyScanResult> {
+  async scanLibraryRectifyLocalStrm(
+    onlyShowRelDirs?: string[]
+  ): Promise<LibraryRectifyScanResult> {
     const cfg = this.ctx.getConfig();
     const secrets = this.ctx.getSecrets();
     const parsedRules = parseWordsReplaceText(this.ctx.getWordsReplaceText());
@@ -399,6 +402,7 @@ export class LibraryRectifyService {
       strmBaseUrl: cfg.strm_base_url,
       strmSecret: secrets.strm_secret,
       skipTopDirs: skipDirs,
+      onlyShowRelDirs,
       subs: this.ctx.getSubs(),
       categoryDirs: cfg.category_dirs,
       tmdbBase: cfg.tmdb_base,
@@ -1345,7 +1349,8 @@ export class LibraryRectifyService {
 
   startScan(
     targetRoots?: LibraryRectifyTargetRoot[],
-    scope: 'cloud_115' | 'local_strm' = 'cloud_115'
+    scope: 'cloud_115' | 'local_strm' = 'cloud_115',
+    onlyLocalRelDirs?: string[]
   ): {
     ok: boolean;
     started: boolean;
@@ -1378,12 +1383,16 @@ export class LibraryRectifyService {
       startedAt: now,
       updatedAt: now,
       stageLabel: isLocal
-        ? '正在扫描本地 STRM 磁盘目录…'
+        ? onlyLocalRelDirs && onlyLocalRelDirs.length > 0
+          ? '正在扫描单剧本地 STRM 目录…'
+          : '正在扫描本地 STRM 磁盘目录…'
         : q.backoffRemainingSec > 0
           ? `115 风控冷却中（剩余 ${q.backoffRemainingSec}s）`
           : '高优先级插队就绪 · 正在连接 115',
       currentPath: isLocal
-        ? cfg.strm_dir || '/data/strm'
+        ? onlyLocalRelDirs?.[0]
+          ? `/${onlyLocalRelDirs[0]}`
+          : cfg.strm_dir || '/data/strm'
         : targetRoots?.[0]?.path || cfg.library_root_path || '/媒体库',
       scannedDirs: 0,
       scannedShows: 0,
@@ -1400,9 +1409,11 @@ export class LibraryRectifyService {
         {
           ts: now,
           text: isLocal
-            ? `已启动本地 STRM 只读核验（零 115 接口消耗，扫描目录：${cfg.strm_dir || 'data/strm'}）`
+            ? onlyLocalRelDirs && onlyLocalRelDirs.length > 0
+              ? `已启动单剧本地 STRM 核验（${onlyLocalRelDirs.map((d) => `/${d}`).join('、')}）`
+              : `已启动本地 STRM 只读核验（零 115 接口消耗，扫描目录：${cfg.strm_dir || 'data/strm'}）`
             : mode === 'multi'
-              ? `已受理高优先级多路径扫描（${targetRoots!.length} 个路径），优先于后台轮询执行`
+              ? `已受理高优先级定向扫描（${targetRoots!.length} 个路径），优先于后台轮询执行`
               : '已受理高优先级全库只读扫描，优先于后台轮询执行',
         },
       ],
@@ -1412,7 +1423,7 @@ export class LibraryRectifyService {
     };
 
     const runPromise = isLocal
-      ? this.scanLibraryRectifyLocalStrm()
+      ? this.scanLibraryRectifyLocalStrm(onlyLocalRelDirs)
       : this.scanLibraryRectify115(targetRoots);
 
     void runPromise
@@ -1451,6 +1462,242 @@ export class LibraryRectifyService {
         ? '已启动本地 STRM 磁盘核验，正在逐目录检查…'
         : '已受理高优先级扫描任务，正在实时读取 115 目录…',
       task: this.getTaskState(),
+    };
+  }
+
+  /**
+   * One-click single-show rectification scan triggered directly from a Subscription card,
+   * Media Library item, or Detail Modal — auto-locates the show's folder(s) without manual browsing.
+   */
+  async startShowRectifyScan(params: {
+    tmdbId: number;
+    mediaType: MediaType;
+    title: string;
+    year?: string;
+    scope?: 'cloud_115' | 'local_strm';
+  }): Promise<{
+    ok: boolean;
+    started: boolean;
+    scope: 'cloud_115' | 'local_strm';
+    matchedPaths: string[];
+    msg: string;
+    task: LibraryRectifyTaskState;
+  }> {
+    if (this.task.phase === 'scanning' || this.task.phase === 'applying') {
+      return {
+        ok: true,
+        started: false,
+        scope: this.task.mode === 'local_strm' ? 'local_strm' : 'cloud_115',
+        matchedPaths: [],
+        msg: '已有扫描或矫正任务正在执行，已切换查看实时进度',
+        task: this.getTaskState(),
+      };
+    }
+
+    const cfg = this.ctx.getConfig();
+    const secrets = this.ctx.getSecrets();
+    const sub = this.ctx
+      .getSubs()
+      .find(
+        (s) =>
+          (params.tmdbId > 0 && s.tmdb_id === params.tmdbId && s.media_type === params.mediaType) ||
+          (params.title &&
+            normalizeText(s.official || s.title) === normalizeText(params.title) &&
+            s.media_type === params.mediaType)
+      );
+    const title = (sub?.official || sub?.title || params.title || '').trim();
+    const normTitle = normalizeText(title);
+    const aliasNorms = (sub?.alias || '')
+      .split(/[,，/|]+/)
+      .map((a) => normalizeText(a))
+      .filter((a) => a.length >= 2);
+    const tmdbId = params.tmdbId || sub?.tmdb_id || 0;
+
+    const folderMatchesShow = (dirName: string): boolean => {
+      if (tmdbId > 0 && tmdbId < 9000000) {
+        const m = dirName.match(/[\[{]tmdb(?:id)?[-=](\d+)[\]}]/i);
+        if (m && Number(m[1]) === tmdbId) return true;
+      }
+      const stripped = dirName
+        .replace(/[\[{]tmdb(?:id)?[-=]\d+[\]}]/gi, '')
+        .replace(/[（(](19[5-9]\d|20[0-3]\d)[)）]/g, '')
+        .replace(/(?:\s*[（(]\d{1,2}[)）])+$/g, '')
+        .trim();
+      const nf = normalizeText(stripped);
+      if (!nf) return false;
+      if (normTitle && (nf === normTitle || (normTitle.length >= 2 && nf.startsWith(normTitle)))) {
+        return true;
+      }
+      return aliasNorms.some((a) => nf === a);
+    };
+
+    const hasCookie = Boolean(secrets.cookie115.trim());
+    const effectiveScope: 'cloud_115' | 'local_strm' =
+      params.scope === 'local_strm' || !hasCookie ? 'local_strm' : 'cloud_115';
+
+    // Branch 1: Local STRM single-show lookup
+    if (effectiveScope === 'local_strm') {
+      const rootResolved = path.resolve(cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
+      const matchedRelDirs: string[] = [];
+      if (fs.existsSync(rootResolved)) {
+        const walkFind = (absDir: string, relSegs: string[], depth: number) => {
+          if (depth > 3 || matchedRelDirs.length >= 8) return;
+          let ents: fs.Dirent[];
+          try {
+            ents = fs.readdirSync(absDir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const ent of ents) {
+            if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+            const nextRel = [...relSegs, ent.name];
+            if (depth >= 1 && folderMatchesShow(ent.name)) {
+              matchedRelDirs.push(nextRel.join('/'));
+              continue;
+            }
+            if (depth < 3) {
+              walkFind(path.join(absDir, ent.name), nextRel, depth + 1);
+            }
+          }
+        };
+        walkFind(rootResolved, [], 0);
+      }
+
+      if (matchedRelDirs.length === 0) {
+        return {
+          ok: false,
+          started: false,
+          scope: 'local_strm',
+          matchedPaths: [],
+          msg: `在本地 STRM 目录中未找到《${title || `TMDB #${tmdbId}`}》的对应文件夹`,
+          task: this.getTaskState(),
+        };
+      }
+      const started = this.startScan(undefined, 'local_strm', matchedRelDirs);
+      return {
+        ok: started.ok,
+        started: started.started,
+        scope: 'local_strm',
+        matchedPaths: matchedRelDirs.map((d) => `/${d}`),
+        msg: `已定位《${title}》本地目录（${matchedRelDirs.length} 处）并启动单剧纠错扫描`,
+        task: started.task,
+      };
+    }
+
+    // Branch 2: 115 Cloud single-show lookup (checks predicted partition first, then remaining partitions)
+    const libRootCid = cfg.library_root_cid || '0';
+    const libRootSegs = splitCloudPathSegments(cfg.library_root_path || '/媒体库');
+    const matchedRoots: LibraryRectifyTargetRoot[] = [];
+    const seenCids = new Set<string>();
+
+    const pred = this.buildCandidatePrediction({
+      tmdbId,
+      mediaType: params.mediaType,
+      title: title || `TMDB #${tmdbId}`,
+      originalTitle: sub?.alias,
+      year: sub?.year || params.year || '',
+      genres: sub?.genres,
+      region: sub?.region,
+      overview: sub?.overview,
+      categoryOverride: sub?.category_override,
+    });
+
+    const addMatch = (cid: string, segs: string[]) => {
+      if (seenCids.has(cid)) return;
+      seenCids.add(cid);
+      matchedRoots.push({ cid, path: '/' + [...libRootSegs, ...segs].join('/') });
+    };
+
+    const topList = await runWith115Priority('high', () =>
+      list115AllFilesReal(secrets.cookie115, libRootCid, 200)
+    );
+    if (!topList.ok) {
+      return {
+        ok: false,
+        started: false,
+        scope: 'cloud_115',
+        matchedPaths: [],
+        msg: `读取 115 媒体库根目录失败：${topList.error || '请检查登录态'}`,
+        task: this.getTaskState(),
+      };
+    }
+
+    const catDirs = topList.items
+      .filter((x) => x.isDir)
+      .sort((a, b) => {
+        const aHit = a.name.toLowerCase() === pred.predictedCategoryFolder.toLowerCase() ? 0 : 1;
+        const bHit = b.name.toLowerCase() === pred.predictedCategoryFolder.toLowerCase() ? 0 : 1;
+        return aHit - bHit;
+      });
+
+    for (const cat of catDirs) {
+      if (folderMatchesShow(cat.name)) {
+        addMatch(cat.fid, [cat.name]);
+        continue;
+      }
+      const subList = await runWith115Priority('high', () =>
+        list115AllFilesReal(secrets.cookie115, cat.fid, 300)
+      );
+      if (!subList.ok) continue;
+
+      const subDirs = subList.items
+        .filter((x) => x.isDir)
+        .sort((a, b) => {
+          const aHit = a.name.toLowerCase() === pred.predictedSubCategory.toLowerCase() ? 0 : 1;
+          const bHit = b.name.toLowerCase() === pred.predictedSubCategory.toLowerCase() ? 0 : 1;
+          return aHit - bHit;
+        });
+
+      for (const sd of subDirs) {
+        if (folderMatchesShow(sd.name)) {
+          addMatch(sd.fid, [cat.name, sd.name]);
+          continue;
+        }
+        const showList = await runWith115Priority('high', () =>
+          list115AllFilesReal(secrets.cookie115, sd.fid, 1000)
+        );
+        if (!showList.ok) continue;
+        for (const sh of showList.items) {
+          if (sh.isDir && folderMatchesShow(sh.name)) {
+            addMatch(sh.fid, [cat.name, sd.name, sh.name]);
+          }
+        }
+        // Fast path: once we found the show in its predicted category/subCategory, stop scanning other subcats
+        if (
+          matchedRoots.length > 0 &&
+          cat.name.toLowerCase() === pred.predictedCategoryFolder.toLowerCase() &&
+          sd.name.toLowerCase() === pred.predictedSubCategory.toLowerCase()
+        ) {
+          break;
+        }
+      }
+      if (
+        matchedRoots.length > 0 &&
+        cat.name.toLowerCase() === pred.predictedCategoryFolder.toLowerCase()
+      ) {
+        break;
+      }
+    }
+
+    if (matchedRoots.length === 0) {
+      return {
+        ok: false,
+        started: false,
+        scope: 'cloud_115',
+        matchedPaths: [],
+        msg: `在 115 媒体库中未找到《${title || `TMDB #${tmdbId}`}》的对应目录（可能尚未入库或目录名不一致，可前往库矫正手动选择目录）`,
+        task: this.getTaskState(),
+      };
+    }
+
+    const started = this.startScan(matchedRoots, 'cloud_115');
+    return {
+      ok: started.ok,
+      started: started.started,
+      scope: 'cloud_115',
+      matchedPaths: matchedRoots.map((r) => r.path),
+      msg: `已自动定位《${title}》（${matchedRoots.map((r) => r.path).join('、')}）并启动单剧纠错扫描`,
+      task: started.task,
     };
   }
 
@@ -1717,10 +1964,12 @@ export class LibraryRectifyService {
 
     let strmSynced = false;
     let strmSyncNote = '';
+    let strmSyncStats: LibraryRectifyApplyResult['strmSyncStats'];
     let embyRefreshed = false;
     if (execRes.succeeded > 0) {
-      if (cfg.strm_enable) {
-        this.task.stageLabel = '正在定向同步已矫正项的本地 STRM…';
+      const hasLocalStrmDir = Boolean(cfg.strm_dir && fs.existsSync(cfg.strm_dir));
+      if (cfg.strm_enable || hasLocalStrmDir) {
+        this.task.stageLabel = '正在自动联动同步本地 STRM…';
         this.task.updatedAt = nowSec();
         const executedSucceeded = selectedItems.filter((s) => doneIds.has(s.id));
         const targetedRes = await runWith115Priority('high', () =>
@@ -1736,6 +1985,12 @@ export class LibraryRectifyService {
         );
         strmSynced = Boolean(targetedRes.ok);
         strmSyncNote = targetedRes.msg;
+        strmSyncStats = {
+          moved: targetedRes.moved,
+          createdOrUpdated: targetedRes.createdOrUpdated,
+          removed: targetedRes.removed,
+          summary: targetedRes.msg,
+        };
         this.ctx.reconcileAllSubscriptionsRealCounts({ silent: true });
       }
       if (cfg.emby_auto_refresh && cfg.emby_url && secrets.emby_api_key) {
@@ -1762,6 +2017,7 @@ export class LibraryRectifyService {
       succeeded: execRes.succeeded,
       failed: execRes.failed,
       strmSynced,
+      strmSyncStats,
       embyRefreshed,
       results: execRes.results,
       msg: finalMsg,
