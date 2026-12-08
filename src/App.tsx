@@ -991,6 +991,32 @@ export default function App() {
                     year: sub.year,
                   })
                 }
+                onScrapeStrmSub={
+                  state?.cfg?.emby_server_mode !== 'pure_standalone' && state?.cfg?.strm_enable
+                    ? async (sub) => {
+                        try {
+                          const res = await apiRequest<{ ok: boolean; msg: string }>(
+                            '/api/strm/nfo/scrape-show',
+                            {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                sub_id: sub.id,
+                                tmdb_id: sub.tmdb_id,
+                                media_type: sub.media_type,
+                                title: sub.official || sub.title,
+                                year: sub.year,
+                                force: true,
+                                refresh_emby: true,
+                              }),
+                            }
+                          );
+                          pushToast(res.msg, res.ok ? 'info' : 'error');
+                        } catch (err) {
+                          pushToast((err as Error).message, 'error');
+                        }
+                      }
+                    : undefined
+                }
                 onPlaySub={(sub) =>
                   setPlayTarget({
                     tmdbId: sub.tmdb_id,
@@ -1091,6 +1117,9 @@ export default function App() {
             media={detailTarget}
             subscription={selectedSubscription}
             initialPanel={detailInitialPanel}
+            showStrmScrape={
+              state?.cfg?.emby_server_mode !== 'pure_standalone' && Boolean(state?.cfg?.strm_enable)
+            }
             onClose={() => setDetailTarget(null)}
             onPlayMedia={(target) => {
               setDetailTarget(null);

@@ -2683,6 +2683,71 @@ async function startServer() {
     });
   });
 
+  app.get('/api/strm/nfo/status', (_req, res) => {
+    res.json({
+      ok: true,
+      ...store.getStrmNfoSummary(),
+    });
+  });
+
+  app.post('/api/strm/nfo/scrape-all', (req, res) => {
+    const body = (req.body || {}) as {
+      action?: 'start' | 'pause' | 'resume';
+      scope?: 'episode_group_only' | 'all';
+      force?: boolean;
+    };
+    const action = body.action || 'start';
+    let job;
+    if (action === 'pause') {
+      job = store.pauseStrmNfoScrapeBackground();
+    } else if (action === 'resume') {
+      job = store.resumeStrmNfoScrapeBackground();
+    } else {
+      const scope =
+        body.scope === 'all' || body.scope === 'episode_group_only'
+          ? body.scope
+          : store.cfg.strm_nfo_mode === 'all'
+            ? 'all'
+            : 'episode_group_only';
+      job = store.startStrmNfoScrapeBackground({
+        scope,
+        force: typeof body.force === 'boolean' ? body.force : undefined,
+      });
+    }
+    res.json({
+      ok: true,
+      job,
+      msg: job.lastSummary || '本地 STRM 刮削任务已更新',
+      summary: store.getStrmNfoSummary(),
+    });
+  });
+
+  app.post('/api/strm/nfo/scrape-show', async (req, res) => {
+    const body = (req.body || {}) as {
+      sub_id?: number;
+      tmdb_id?: number;
+      media_type?: 'movie' | 'tv';
+      title?: string;
+      year?: string;
+      rel_dir?: string;
+      episode_group_id?: string;
+      force?: boolean;
+      refresh_emby?: boolean;
+    };
+    const r = await store.scrapeSingleStrmShowReal({
+      subId: body.sub_id ? Number(body.sub_id) : undefined,
+      tmdbId: body.tmdb_id ? Number(body.tmdb_id) : undefined,
+      mediaType: body.media_type === 'movie' || body.media_type === 'tv' ? body.media_type : undefined,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      year: typeof body.year === 'string' ? body.year : undefined,
+      relDir: typeof body.rel_dir === 'string' ? body.rel_dir : undefined,
+      episodeGroupId: typeof body.episode_group_id === 'string' ? body.episode_group_id : undefined,
+      force: body.force !== false,
+      refreshEmby: body.refresh_emby !== false,
+    });
+    res.json(r);
+  });
+
   app.get('/api/emby/standalone/sessions', (_req, res) => {
     res.json({
       ok: true,
@@ -4099,6 +4164,9 @@ async function startServer() {
       'strm_prune_orphans',
       'strm_sync_subtitles',
       'strm_delete_cloud_on_missing',
+      'strm_nfo_download_images',
+      'strm_nfo_lockdata',
+      'strm_nfo_overwrite',
       'cloud_auto_enrich',
       'cloud_scan_read_nfo',
       'upgrade_delete_old',
@@ -4165,6 +4233,13 @@ async function startServer() {
     }
     if (body.poster_delivery_mode === 'smart_302' || body.poster_delivery_mode === 'proxy_cache') {
       store.cfg.poster_delivery_mode = body.poster_delivery_mode;
+    }
+    if (
+      body.strm_nfo_mode === 'off' ||
+      body.strm_nfo_mode === 'episode_group_only' ||
+      body.strm_nfo_mode === 'all'
+    ) {
+      store.cfg.strm_nfo_mode = body.strm_nfo_mode;
     }
     if (typeof body.emby_standalone_server_name === 'string' && body.emby_standalone_server_name.trim()) {
       store.cfg.emby_standalone_server_name = body.emby_standalone_server_name.trim().slice(0, 60);

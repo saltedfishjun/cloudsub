@@ -43,6 +43,8 @@ import type {
   MediaCategory,
   SafeConfig,
   StandaloneSessionInfo,
+  StrmNfoJobState,
+  StrmNfoMode,
   Subscription,
 } from '../types/cloudsub';
 import { CloudQrLoginPanel } from './CloudQrLoginPanel';
@@ -136,6 +138,7 @@ const DEFAULT_OPEN_SECTIONS: Record<string, boolean> = {
   emby_source: true,
   emby_sessions: false,
   emby_strm: false,
+  emby_strm_nfo: true,
   emby_poster: false,
   jobs_config: false,
   ai_llm: true,
@@ -185,6 +188,14 @@ export function SettingsView({
   const [testingEmby, setTestingEmby] = useState(false);
   const [testingTmdb, setTestingTmdb] = useState(false);
   const [syncingStrmMode, setSyncingStrmMode] = useState<null | 'auto' | 'cloud'>(null);
+  const [scrapingStrmNfo, setScrapingStrmNfo] = useState(false);
+  const [strmNfoSummary, setStrmNfoSummary] = useState<{
+    mode: StrmNfoMode;
+    strmDir: string;
+    totalShows: number;
+    episodeGroupShows: number;
+    job: StrmNfoJobState;
+  } | null>(null);
   const [scanning115Cloud, setScanning115Cloud] = useState(false);
   const [enrichingCloud, setEnrichingCloud] = useState(false);
   const [standaloneSessions, setStandaloneSessions] = useState<StandaloneSessionInfo[]>([]);
@@ -250,7 +261,7 @@ export function SettingsView({
       case 'emby':
         return form.emby_server_mode === 'pure_standalone'
           ? ['emby_mode', 'emby_source', 'emby_sessions', 'emby_poster']
-          : ['emby_mode', 'emby_source', 'emby_strm', 'emby_poster'];
+          : ['emby_mode', 'emby_source', 'emby_strm', 'emby_strm_nfo', 'emby_poster'];
       case 'jobs':
         return ['jobs_config'];
       case 'ai':
@@ -325,6 +336,30 @@ export function SettingsView({
     }
   };
 
+  const fetchStrmNfoStatus = async () => {
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        mode: StrmNfoMode;
+        strmDir: string;
+        totalShows: number;
+        episodeGroupShows: number;
+        job: StrmNfoJobState;
+      }>('/api/strm/nfo/status');
+      if (res.ok) {
+        setStrmNfoSummary({
+          mode: res.mode,
+          strmDir: res.strmDir,
+          totalShows: res.totalShows,
+          episodeGroupShows: res.episodeGroupShows,
+          job: res.job,
+        });
+      }
+    } catch {
+      // Ignore transient failure
+    }
+  };
+
   useEffect(() => {
     if (tab === 'match' && !wrLoaded) {
       apiRequest<{ text: string; builtin: Array<[string, string]> }>('/api/words_replace')
@@ -342,6 +377,7 @@ export function SettingsView({
     }
     if (tab === 'emby') {
       void fetchStandaloneStatus();
+      void fetchStrmNfoStatus();
       apiRequest<{ items: StandaloneSessionInfo[] }>('/api/emby/standalone/sessions')
         .then((res) => setStandaloneSessions(res.items || []))
         .catch(() => {});
@@ -420,6 +456,14 @@ export function SettingsView({
     }, 2000);
     return () => window.clearInterval(timer);
   }, [tab, standaloneSummary?.enrichJob?.running]);
+
+  useEffect(() => {
+    if (tab !== 'emby' || !strmNfoSummary?.job?.running) return;
+    const timer = window.setInterval(() => {
+      void fetchStrmNfoStatus();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [tab, strmNfoSummary?.job?.running]);
 
   const handleSaveSettings = async () => {
     setSaving(true);
@@ -522,6 +566,36 @@ export function SettingsView({
       onToast((err as Error).message, 'error');
     } finally {
       setEnrichingCloud(false);
+    }
+  };
+
+  const handleStrmNfoAction = async (
+    action: 'start' | 'pause' | 'resume',
+    scope?: 'episode_group_only' | 'all',
+    force?: boolean
+  ) => {
+    setScrapingStrmNfo(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        msg: string;
+        summary?: {
+          mode: StrmNfoMode;
+          strmDir: string;
+          totalShows: number;
+          episodeGroupShows: number;
+          job: StrmNfoJobState;
+        };
+      }>('/api/strm/nfo/scrape-all', {
+        method: 'POST',
+        body: JSON.stringify({ action, scope, force }),
+      });
+      if (res.summary) setStrmNfoSummary(res.summary);
+      onToast(res.msg, res.ok ? 'info' : 'error');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setScrapingStrmNfo(false);
     }
   };
 
@@ -2462,6 +2536,161 @@ export function SettingsView({
                       已启用熔断保护：单次缺失超 20 个或 30% 时自动中止，删除文件移入 115 回收站。
                     </div>
                   )}
+                </div>
+              </SettingsSection>
+            )}
+
+            {form.emby_server_mode !== 'pure_standalone' && (
+              <SettingsSection
+                title="本地 STRM 旁路刮削（NFO + TMDB 剧集组）"
+                icon={<Sparkles className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />}
+                summary={`${
+                  form.strm_nfo_mode === 'all'
+                    ? '全库接管'
+                    : form.strm_nfo_mode === 'off'
+                      ? '仅手动单部'
+                      : '仅剧集组生效'
+                } · 本地 ${strmNfoSummary?.totalShows ?? 0} 部（剧集组 ${strmNfoSummary?.episodeGroupShows ?? 0} 部）`}
+                open={Boolean(openSections.emby_strm_nfo)}
+                onToggle={() => toggleSection('emby_strm_nfo')}
+                headerRight={
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {strmNfoSummary?.job?.running ? (
+                      <button
+                        type="button"
+                        disabled={scrapingStrmNfo}
+                        onClick={() => void handleStrmNfoAction('pause')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200"
+                      >
+                        <Pause className="h-3.5 w-3.5" />
+                        暂停刮削
+                      </button>
+                    ) : strmNfoSummary?.job?.paused ? (
+                      <button
+                        type="button"
+                        disabled={scrapingStrmNfo}
+                        onClick={() => void handleStrmNfoAction('resume')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        继续刮削
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={scrapingStrmNfo || !cfg.has_tmdb_key}
+                          onClick={() => void handleStrmNfoAction('start', 'episode_group_only', true)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                          title="只刮削已绑定 TMDB 剧集组的剧目（如《灵笼》），覆盖写最新 NFO 与单集剧照"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                          刮削剧集组
+                        </button>
+                        <button
+                          type="button"
+                          disabled={scrapingStrmNfo || !cfg.has_tmdb_key}
+                          onClick={() => void handleStrmNfoAction('start', 'all', Boolean(form.strm_nfo_overwrite))}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap dark:bg-indigo-600 dark:hover:bg-indigo-500"
+                          title="对本地 STRM 目录全部影视生成 NFO 与海报/剧照（已绑剧集组的自动走剧集组）"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${scrapingStrmNfo ? 'animate-spin' : ''}`} />
+                          全库刮削 NFO
+                        </button>
+                      </>
+                    )}
+                  </div>
+                }
+              >
+                <div className="space-y-4">
+                  <div className="grid gap-4 sm:grid-cols-4">
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">自动刮削生效范围</span>
+                      <select
+                        value={form.strm_nfo_mode || 'episode_group_only'}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            strm_nfo_mode:
+                              e.target.value === 'all' || e.target.value === 'off'
+                                ? e.target.value
+                                : 'episode_group_only',
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="episode_group_only">仅已绑剧集组的剧（推荐）</option>
+                        <option value="all">全库接管刮削</option>
+                        <option value="off">关闭自动（仅手动单部触发）</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">下载海报与单集剧照</span>
+                      <select
+                        value={form.strm_nfo_download_images !== false ? 'true' : 'false'}
+                        onChange={(e) =>
+                          setForm({ ...form, strm_nfo_download_images: e.target.value === 'true' })
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="true">开启（海报/背景/单集缩略图）</option>
+                        <option value="false">仅生成 .nfo 文件</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">锁定元数据（lockdata）</span>
+                      <select
+                        value={form.strm_nfo_lockdata !== false ? 'true' : 'false'}
+                        onChange={(e) => setForm({ ...form, strm_nfo_lockdata: e.target.value === 'true' })}
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="true">开启（防 Emby 覆盖剧集组）</option>
+                        <option value="false">关闭（允许 Emby 后续修改）</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">全库批量时覆盖旧 NFO</span>
+                      <select
+                        value={form.strm_nfo_overwrite ? 'true' : 'false'}
+                        onChange={(e) => setForm({ ...form, strm_nfo_overwrite: e.target.value === 'true' })}
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="false">跳过已有（仅补缺，推荐）</option>
+                        <option value="true">强制覆盖重刮</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {strmNfoSummary?.job && (strmNfoSummary.job.running || strmNfoSummary.job.paused || strmNfoSummary.job.lastSummary) && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          {strmNfoSummary.job.running
+                            ? `正在刮削：${strmNfoSummary.job.currentTitle || '准备中…'}`
+                            : strmNfoSummary.job.lastSummary}
+                        </span>
+                        {strmNfoSummary.job.total > 0 && (
+                          <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                            {strmNfoSummary.job.processed}/{strmNfoSummary.job.total} 部 · NFO {strmNfoSummary.job.nfoWritten} · 图 {strmNfoSummary.job.imagesDownloaded}
+                          </span>
+                        )}
+                      </div>
+                      {strmNfoSummary.job.total > 0 && (strmNfoSummary.job.running || strmNfoSummary.job.paused) && (
+                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                          <div
+                            className="h-full rounded-full bg-indigo-500 transition-all"
+                            style={{
+                              width: `${Math.min(100, Math.round((strmNfoSummary.job.processed / Math.max(1, strmNfoSummary.job.total)) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    仅写入本地 STRM 目录（tvshow.nfo / 单集 .nfo / poster.jpg / 单集 -thumb.jpg），绝不改动 115 网盘文件。无论上方范围选什么，均可在「订阅」或作品详情里对任意单部影视一键单独刮削；已绑定 TMDB 剧集组的剧（如《灵笼》）会自动按剧集组顺序生成中文标题、简介与剧照并通知 Emby 刷新。
+                  </p>
                 </div>
               </SettingsSection>
             )}

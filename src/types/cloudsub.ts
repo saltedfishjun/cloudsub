@@ -29,6 +29,43 @@ export type RankingCategoryKey =
 export type VirtualLibSourceMode = 'douban' | 'hybrid' | 'tmdb';
 export type PosterDeliveryMode = 'smart_302' | 'proxy_cache';
 export type EmbyServerMode = 'proxy' | 'pure_standalone';
+export type StrmNfoMode = 'off' | 'episode_group_only' | 'all';
+
+export interface StrmNfoJobState {
+  running: boolean;
+  paused: boolean;
+  scope: 'episode_group_only' | 'all';
+  force: boolean;
+  total: number;
+  processed: number;
+  scrapedShows: number;
+  nfoWritten: number;
+  imagesDownloaded: number;
+  failed: number;
+  skipped: number;
+  currentTitle: string;
+  startedAt: number;
+  finishedAt: number;
+  lastSummary: string;
+}
+
+export interface StrmNfoShowScrapeResult {
+  ok: boolean;
+  showRelDir: string;
+  showTitle: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  usedEpisodeGroup: boolean;
+  episodeGroupName?: string;
+  nfoWritten: number;
+  nfoSkipped: number;
+  imagesDownloaded: number;
+  imagesSkipped: number;
+  episodesMatched: number;
+  episodesUnmatched: number;
+  embyRefreshed?: boolean;
+  msg: string;
+}
 
 export interface CloudScanExtraRoot {
   cid: string;
@@ -721,6 +758,11 @@ export interface SafeConfig {
   strm_prune_orphans: boolean;
   strm_sync_subtitles: boolean;
   strm_delete_cloud_on_missing: boolean;
+  strm_nfo_mode: StrmNfoMode;
+  strm_nfo_download_images: boolean;
+  strm_nfo_lockdata: boolean;
+  strm_nfo_overwrite: boolean;
+  strm_nfo_job?: StrmNfoJobState;
   strm_count?: number;
   upgrade_delete_old: boolean;
   tmdb_base: string;

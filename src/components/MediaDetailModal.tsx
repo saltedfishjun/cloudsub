@@ -8,6 +8,7 @@ import {
   ScanSearch,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ interface MediaDetailModalProps {
   } | null;
   subscription?: Subscription;
   initialPanel?: 'resources' | 'rules';
+  showStrmScrape?: boolean;
   onClose: () => void;
   onPlayMedia?: (target: WebPlayTarget) => void;
   onRectifyMedia?: (target: {
@@ -52,6 +54,7 @@ export function MediaDetailModal({
   media,
   subscription,
   initialPanel = 'resources',
+  showStrmScrape = false,
   onClose,
   onPlayMedia,
   onRectifyMedia,
@@ -287,6 +290,34 @@ export function MediaDetailModal({
       });
       onToast(res?.msg || '订阅筛选规则与归档分区已保存');
       await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleScrapeStrmNfo = async () => {
+    if (!media) return;
+    setBusyAction('strm_nfo');
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/strm/nfo/scrape-show', {
+        method: 'POST',
+        body: JSON.stringify({
+          sub_id: subscription?.id || undefined,
+          tmdb_id: media.tmdb_id,
+          media_type: media.media_type,
+          title,
+          year: detail?.year || media.year,
+          episode_group_id:
+            media.media_type === 'tv'
+              ? episodeGroupInput.trim() || subscription?.tmdb_episode_group_id || undefined
+              : undefined,
+          force: true,
+          refresh_emby: true,
+        }),
+      });
+      onToast(res.msg, res.ok ? 'info' : 'error');
     } catch (err) {
       onToast((err as Error).message, 'error');
     } finally {
@@ -535,6 +566,18 @@ export function MediaDetailModal({
                       移除订阅
                     </button>
                   </>
+                )}
+                {showStrmScrape && (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'strm_nfo'}
+                    onClick={() => void handleScrapeStrmNfo()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
+                    title="对该片本地 STRM 目录生成标准 NFO 与海报/单集剧照（已绑剧集组自动按剧集组顺序刮削并通知 Emby 刷新）"
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${busyAction === 'strm_nfo' ? 'animate-pulse' : ''}`} />
+                    {busyAction === 'strm_nfo' ? '刮削中…' : 'STRM 刮削 NFO'}
+                  </button>
                 )}
                 {onRectifyMedia && (
                   <button
@@ -808,6 +851,18 @@ export function MediaDetailModal({
                             className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                           >
                             恢复默认分季
+                          </button>
+                        )}
+                        {showStrmScrape && (
+                          <button
+                            type="button"
+                            disabled={busyAction === 'strm_nfo'}
+                            onClick={() => void handleScrapeStrmNfo()}
+                            className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25"
+                            title="立即按当前剧集组生成本地 STRM NFO 与单集剧照，并通知 Emby 刷新"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            {busyAction === 'strm_nfo' ? '刮削中…' : '按此刮削 NFO'}
                           </button>
                         )}
                       </div>

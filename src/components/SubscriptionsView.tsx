@@ -13,6 +13,7 @@ import {
   Search,
   Send,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
@@ -27,6 +28,7 @@ interface SubscriptionsViewProps {
   onSelectSub: (sub: Subscription) => void;
   onSelectSubRules?: (sub: Subscription) => void;
   onRectifySub?: (sub: Subscription) => Promise<void> | void;
+  onScrapeStrmSub?: (sub: Subscription) => Promise<void> | void;
   onPlaySub?: (sub: Subscription) => void;
   onPollSub: (id: number) => Promise<void>;
   onTogglePause: (sub: Subscription) => Promise<void>;
@@ -65,6 +67,7 @@ export function SubscriptionsView({
   onSelectSub,
   onSelectSubRules,
   onRectifySub,
+  onScrapeStrmSub,
   onPlaySub,
   onPollSub,
   onTogglePause,
@@ -80,6 +83,7 @@ export function SubscriptionsView({
   const [sortBy, setSortBy] = useState<'time_desc' | 'missing_desc' | 'title_asc'>('time_desc');
   const [pollingId, setPollingId] = useState<number | null>(null);
   const [rectifyingId, setRectifyingId] = useState<number | null>(null);
+  const [scrapingNfoId, setScrapingNfoId] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
@@ -611,6 +615,34 @@ export function SubscriptionsView({
                       <RefreshCw className={`h-3.5 w-3.5 ${pollingId === sub.id ? 'animate-spin' : ''}`} />
                       轮询
                     </button>
+                    {onScrapeStrmSub && sub.have_eps > 0 && (
+                      <button
+                        type="button"
+                        disabled={scrapingNfoId === sub.id}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          setScrapingNfoId(sub.id);
+                          try {
+                            await onScrapeStrmSub(sub);
+                          } finally {
+                            setScrapingNfoId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-300 dark:hover:bg-indigo-500/20"
+                        title={
+                          sub.tmdb_episode_group_id
+                            ? '按已绑定的 TMDB 剧集组单独刮削该剧本地 STRM NFO 与剧照并刷新 Emby'
+                            : '单独刮削该剧本地 STRM NFO 与海报/剧照并刷新 Emby'
+                        }
+                      >
+                        {scrapingNfoId === sub.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        刮削
+                      </button>
+                    )}
                     {onRectifySub && (
                       <button
                         type="button"

@@ -28,6 +28,13 @@ import {
 import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/scheduler.ts';
 import { store } from '../src/server/store.ts';
 import { syncLocalStrmForRectifiedPlansReal } from '../src/server/strm.ts';
+import {
+  buildEpisodeNfoXml,
+  buildMovieNfoXml,
+  buildTvShowNfoXml,
+  discoverLocalStrmShows,
+  parseTmdbEpisodeGroupToSeasonEpisodes,
+} from '../src/server/strmNfoScraper.ts';
 import type { CategoryDirConfig, Subscription, TmdbSeasonInfo } from '../src/types/cloudsub.ts';
 
 interface TestCase {
@@ -1164,6 +1171,155 @@ test('115 batch trash_files unlinks non-manifest local STRMs + companion subtitl
       false,
       'companion subtitle for deleted E1001 must also be cleaned up'
     );
+  } finally {
+    fs.rmSync(strmDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 18. Local STRM Sidecar NFO Scraper: TMDB Episode Group mapping, XML NFO & discovery
+// ---------------------------------------------------------------------------
+test('STRM sidecar NFO scraper maps Episode Group seasons/episodes, escapes XML cleanly, and discovers local STRM shows', () => {
+  const parsed = parseTmdbEpisodeGroupToSeasonEpisodes({
+    id: '613b1e8307faa20086bd38a5',
+    name: 'B站播出版',
+    groups: [
+      {
+        id: 'g_s1',
+        name: '第一季（含终章）',
+        order: 1,
+        episodes: Array.from({ length: 16 }, (_, idx) => ({
+          id: 9000 + idx + 1,
+          name: idx < 12 ? `第${idx + 1}集` : `终章 第${idx - 11}集`,
+          overview: idx === 12 ? '终章剧情 & <关键伏笔>' : '主线剧情',
+          air_date: '2021-05-01',
+          still_path: `/still_${idx + 1}.jpg`,
+          vote_average: 8.9,
+          runtime: 35,
+          season_number: idx < 12 ? 1 : 0,
+          episode_number: idx < 12 ? idx + 1 : idx - 11,
+          order: idx,
+        })),
+      },
+      {
+        id: 'g_s2',
+        name: '第二季',
+        order: 2,
+        episodes: Array.from({ length: 12 }, (_, idx) => ({
+          id: 9200 + idx + 1,
+          name: `第二季 第${idx + 1}集`,
+          overview: '第二季剧情',
+          air_date: '2025-05-23',
+          still_path: `/s2_${idx + 1}.jpg`,
+          vote_average: 9.1,
+          runtime: 38,
+          season_number: 2,
+          episode_number: idx + 1,
+          order: idx,
+        })),
+      },
+    ],
+  });
+
+  assert.equal(parsed.episodes.size, 28, 'Episode Group should produce 16 + 12 = 28 mapped episodes');
+  const s1e13 = parsed.episodes.get('S01E13');
+  assert.ok(s1e13, 'S01E13 must exist in mapped Episode Group');
+  assert.equal(s1e13.seasonNumber, 1);
+  assert.equal(s1e13.episodeNumber, 13);
+  assert.equal(s1e13.origSeason, 0, 'S01E13 remembers original TMDB Season 00 for zh-CN backfill');
+
+  const epXml = buildEpisodeNfoXml(s1e13, '灵笼', { lockdata: true });
+  assert.ok(epXml.includes('<season>1</season>'));
+  assert.ok(epXml.includes('<episode>13</episode>'));
+  assert.ok(epXml.includes('&amp; &lt;关键伏笔&gt;'), 'XML special characters must be escaped');
+  assert.ok(epXml.includes('<lockdata>true</lockdata>'));
+
+  const tvXml = buildTvShowNfoXml(
+    {
+      tmdbId: 91097,
+      imdbId: 'tt10768532',
+      tvdbId: '365692',
+      title: '灵笼',
+      originalTitle: '灵笼',
+      overview: '末日科幻动画',
+      premiered: '2019-07-13',
+      year: '2019',
+      rating: 8.8,
+      genres: ['动画', '科幻'],
+      studios: ['艺画开天'],
+      actors: [{ name: '黄莺', role: '冉冰', order: 0 }],
+      posterPath: '/poster.jpg',
+      backdropPath: '/backdrop.jpg',
+      episodeGroupId: '613b1e8307faa20086bd38a5',
+      episodeGroupName: 'B站播出版',
+      seasons: parsed.seasons,
+      episodes: parsed.episodes,
+    },
+    { lockdata: true }
+  );
+  assert.ok(tvXml.includes('<tmdbid>91097</tmdbid>'));
+  assert.ok(tvXml.includes('<lockdata>true</lockdata>'));
+
+  const mvXml = buildMovieNfoXml(
+    {
+      tmdbId: 27205,
+      imdbId: 'tt1375666',
+      title: '盗梦空间',
+      originalTitle: 'Inception',
+      overview: '梦境潜行',
+      premiered: '2010-07-16',
+      year: '2010',
+      rating: 8.4,
+      runtime: 148,
+      genres: ['科幻', '动作'],
+      studios: ['Warner Bros.'],
+      directors: ['Christopher Nolan'],
+      actors: [{ name: 'Leonardo DiCaprio', role: 'Cobb', order: 0 }],
+      posterPath: '/p.jpg',
+      backdropPath: '/b.jpg',
+    },
+    { lockdata: false }
+  );
+  assert.ok(mvXml.includes('<director>Christopher Nolan</director>'));
+  assert.ok(mvXml.includes('<lockdata>false</lockdata>'));
+
+  const strmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-nfo-discover-'));
+  try {
+    const llS1 = path.join(strmDir, '动漫', '国产动画', '灵笼 (2019) [tmdbid=91097]', 'Season 01');
+    const mvDir = path.join(strmDir, '电影', '欧美电影', '盗梦空间 (2010) [tmdbid=27205]');
+    const tempDir = path.join(strmDir, '_temp', '临时测试');
+    fs.mkdirSync(llS1, { recursive: true });
+    fs.mkdirSync(mvDir, { recursive: true });
+    fs.mkdirSync(tempDir, { recursive: true });
+    fs.writeFileSync(path.join(llS1, '灵笼 - S01E13.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=a1\n');
+    fs.writeFileSync(path.join(mvDir, '盗梦空间 (2010).strm'), 'http://127.0.0.1:3000/api/strm/play?pc=m1\n');
+    fs.writeFileSync(path.join(tempDir, 'temp.strm'), 'http://127.0.0.1:3000/api/strm/play?pc=t1\n');
+
+    const linglongSub = makeOnePieceSub({
+      id: 910,
+      tmdb_id: 91097,
+      title: '灵笼',
+      official: '灵笼',
+      year: '2019',
+      region: '华语',
+      total_eps: 28,
+      tmdb_episode_group_id: '613b1e8307faa20086bd38a5',
+      tmdb_episode_group_name: 'B站播出版',
+    });
+
+    const discovered = discoverLocalStrmShows({
+      strmRoot: strmDir,
+      skipTopDirs: ['_temp'],
+      subs: [linglongSub],
+    });
+    assert.equal(discovered.length, 2, 'should discover 1 TV show + 1 movie and skip _temp');
+    const foundLl = discovered.find((d) => d.tmdbId === 91097);
+    assert.ok(foundLl, 'should discover 灵笼 with TMDB ID 91097');
+    assert.equal(foundLl.mediaType, 'tv');
+    assert.equal(foundLl.episodeGroupId, '613b1e8307faa20086bd38a5');
+    assert.equal(foundLl.files[0]?.epKey, 'S01E13');
+    const foundMv = discovered.find((d) => d.tmdbId === 27205);
+    assert.ok(foundMv && foundMv.mediaType === 'movie', 'should discover Inception as movie');
   } finally {
     fs.rmSync(strmDir, { recursive: true, force: true });
   }
