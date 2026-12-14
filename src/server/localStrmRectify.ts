@@ -43,6 +43,8 @@ import {
   extractPickCodeFromStrmContent,
   isValidPickCode,
   loadStrmManifest,
+  moveCompanionSidecarsForStrm,
+  removeCompanionSidecarsForStrm,
   resolveSafeStrmPath,
   sanitizeFsSegment,
   saveStrmManifest,
@@ -1421,31 +1423,8 @@ export async function applyLocalStrmRectifyReal(params: {
     });
 
     try {
-      const moveSiblingSubtitles = (srcFileAbs: string, dstFileAbs: string) => {
-        try {
-          const srcDir = path.dirname(srcFileAbs);
-          const dstDir = path.dirname(dstFileAbs);
-          const srcStem = path.basename(srcFileAbs).replace(/\.[^.]+$/, '');
-          const dstStem = path.basename(dstFileAbs).replace(/\.[^.]+$/, '');
-          if (!srcStem || !dstStem || !fs.existsSync(srcDir)) return;
-          const srcStemLower = srcStem.toLowerCase();
-          const SUB_EXT_RE = /\.(srt|ass|ssa|sub|vtt|sup|idx)$/i;
-          for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
-            if (!ent.isFile() || !SUB_EXT_RE.test(ent.name)) continue;
-            const lowerName = ent.name.toLowerCase();
-            if (!lowerName.startsWith(srcStemLower)) continue;
-            const suffix = ent.name.slice(srcStem.length);
-            // Require dot/space/dash/underscore boundary so E01 doesn't match E010
-            if (!/^[.\-_ ]/.test(suffix)) continue;
-            const subSrc = path.join(srcDir, ent.name);
-            const subDst = path.join(dstDir, `${dstStem}${suffix}`);
-            if (subSrc !== subDst && fs.existsSync(subSrc)) {
-              safeMoveLocalFile(subSrc, subDst);
-            }
-          }
-        } catch {
-          // best-effort sibling subtitle migration
-        }
+      const moveSiblingSidecars = (srcFileAbs: string, dstFileAbs: string) => {
+        moveCompanionSidecarsForStrm(rootResolved, srcFileAbs, dstFileAbs, safeMoveLocalFile);
       };
 
       if (plan.op === 'local_move_dir' || plan.op === 'local_merge_dir') {
@@ -1466,7 +1445,7 @@ export async function applyLocalStrmRectifyReal(params: {
         const oldRel = toRel(srcAbs);
         const newRel = toRel(dstAbs);
         safeMoveLocalFile(srcAbs, dstAbs);
-        moveSiblingSubtitles(srcAbs, dstAbs);
+        moveSiblingSidecars(srcAbs, dstAbs);
         pruneEmptyLocalAncestors(path.dirname(srcAbs), rootResolved);
         movedFileMappings.set(plan.srcRelFile, newRel);
         movedFileMappings.set(oldRel, newRel);
@@ -1491,7 +1470,7 @@ export async function applyLocalStrmRectifyReal(params: {
           const newRel = toRel(dstAbs);
           if (oldRel === newRel) continue;
           safeMoveLocalFile(srcAbs, dstAbs);
-          moveSiblingSubtitles(srcAbs, dstAbs);
+          moveSiblingSidecars(srcAbs, dstAbs);
           touchedSrcDirs.add(path.dirname(srcAbs));
           movedCount += 1;
           movedFileMappings.set(mv.srcRelFile, newRel);
@@ -1547,6 +1526,9 @@ export async function applyLocalStrmRectifyReal(params: {
           if (!abs || !fs.existsSync(abs)) continue;
           fs.unlinkSync(abs);
           deleted += 1;
+          if (abs.toLowerCase().endsWith('.strm')) {
+            removeCompanionSidecarsForStrm(rootResolved, abs);
+          }
           if (manifest[effRel]) {
             delete manifest[effRel];
             manifestDirty = true;

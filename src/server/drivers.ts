@@ -20,6 +20,7 @@ import type {
 } from '../types/cloudsub.ts';
 import {
   analyzeShareVideoOwnership,
+  checkPerFileIngestSafety,
   classifyMediaCategory,
   cleanTitleForDiscovery,
   computeQualityRank,
@@ -28,7 +29,6 @@ import {
   extractReleaseTags,
   hasShareEntryFormatOrYearConflict,
   inferSmartRegion,
-  isWildlyOutOfRangeEpisodeForSeries,
   isAdPollutedFileName,
   normalizeText,
   stripAdPromoSegments,
@@ -1898,6 +1898,11 @@ async function drainP115Queue(): Promise<void> {
       const ticket = p115HighQueue.shift() || p115NormalQueue.shift();
       if (!ticket) break;
       const now = Date.now();
+      // Fast-drain queued tickets immediately when backoff is active so callers bail out without stalling the queue
+      if (now < p115BackoffUntil) {
+        ticket.resolve();
+        continue;
+      }
       const jitter = Math.floor(
         Math.random() * (ticket.priority === 'high' ? Math.floor(P115_JITTER_MS / 2) : P115_JITTER_MS)
       );
@@ -1999,7 +2004,8 @@ export async function p115FetchJsonGuarded<T extends Record<string, unknown>>(
   }
 
   try {
-    const res = await fetch(url, init);
+    const reqInit: RequestInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(25_000) };
+    const res = await fetch(url, reqInit);
     if (res.status === 405 || res.status === 429 || res.status === 503) {
       return trigger115RiskBackoff(`HTTP ${res.status}`);
     }
@@ -2010,6 +2016,9 @@ export async function p115FetchJsonGuarded<T extends Record<string, unknown>>(
       const stateFlag = json.state;
       if (stateFlag === false && (P115_RISK_ERRNOS.has(errno) || P115_RISK_MSG_RE.test(errText))) {
         return trigger115RiskBackoff(errText || `errno=${errno}`);
+      }
+      if (stateFlag === false && (errno === 99 || P115_COOKIE_EXPIRED_RE.test(errText))) {
+        emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${errText || `errno=${errno}`}），请重新扫码登录`);
       }
     }
     if (res.ok) {
@@ -3281,6 +3290,10 @@ export async function receiveAndArchive115Real(params: {
   alias?: string;
   overview?: string;
   seasonMap?: TmdbSeasonInfo[];
+  totalEps?: number;
+  tmdbStatus?: string;
+  excludeWords?: string;
+  noiseWords?: string;
   allSubs?: Subscription[];
   customReplaceRules?: Array<[string, string]>;
   shareNote?: string;
@@ -3750,6 +3763,11 @@ export async function receiveAndArchive115Real(params: {
           ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
           : cleanFileName || f.name;
 
+      const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
+      const effTotalEps = routedSub ? routedSub.total_eps : (params.totalEps ?? effSourceSub?.total_eps);
+      const effTmdbStatus = routedSub ? routedSub.tmdb_status : (params.tmdbStatus ?? effSourceSub?.tmdb_status);
+      const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
+
       const evaluated = evaluateMatchAndNaming({
         subTitle: effTitle,
         subYear: effYear,
@@ -3761,30 +3779,46 @@ export async function receiveAndArchive115Real(params: {
         alias: effAlias,
         overview: effOverview,
         categoryDirs: params.categoryDirs,
+        excludeWords: effExcludeWords,
+        noiseWords: params.noiseWords,
         note: evalNote,
         fileNameOnly: cleanFileName || f.name,
         seasonMap: effSeasonMap,
+        totalEps: effTotalEps,
+        tmdbStatus: effTmdbStatus,
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),
       });
 
-      // Pre-ingest safety guard: reject wildly out-of-range TV episodes (e.g. E1000+ inside a 200-ep show)
-      // so mis-bundled foreign episodes never pollute the media library.
-      if (effMediaType === 'tv' && !evaluated.is_special) {
-        const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
-        if (
-          isWildlyOutOfRangeEpisodeForSeries(
-            evaluated.season,
-            evaluated.episode,
-            effSeasonMap,
-            effSourceSub?.total_eps
-          )
-        ) {
-          excludedVideoFids.push(f.fid);
-          excludedParentCids.add(parentCid);
-          excludedUnrelatedCount += 1;
-          continue;
-        }
+      // Unified pre-ingest safety guard: reject out-of-range TV episodes, exclude/hard-junk files,
+      // movie trailers, and unnumbered non-special TV files inside multi-episode packs (prevents silent S01E01 overwrite).
+      const hasNumberedSiblingInBatch =
+        effMediaType === 'tv' &&
+        videosToProcess.length > 1 &&
+        videosToProcess.some(
+          (v) =>
+            v.file.fid !== f.fid &&
+            /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9])|^\s*[\[\(（【]?\d{1,4}[\]\)）】]?\.[a-z0-9]{2,5}$)/i.test(
+              v.file.name
+            )
+        );
+      const safety = checkPerFileIngestSafety({
+        fileName: cleanFileName || f.name,
+        mediaType: effMediaType,
+        season: evaluated.season,
+        episode: evaluated.episode,
+        isSpecial: evaluated.is_special,
+        seasonMap: effSeasonMap,
+        totalEps: effTotalEps,
+        tmdbStatus: effTmdbStatus,
+        excludeWords: effExcludeWords,
+        hasNumberedSiblingInBatch,
+      });
+      if (!safety.ok) {
+        excludedVideoFids.push(f.fid);
+        excludedParentCids.add(parentCid);
+        excludedUnrelatedCount += 1;
+        continue;
       }
 
       const targetSegments = [effCls.categoryFolder, effCls.subCategory, effShowDir];
@@ -4257,6 +4291,9 @@ export async function archive115StagingReal(params: {
   tmdbBase?: string;
   tmdbApiKey?: string;
   customReplaceRules?: Array<[string, string]>;
+  excludeWords?: string;
+  noiseWords?: string;
+  minScore?: number;
   upgradeDeleteOld?: boolean;
   protectedFolderNames?: string[];
   skipRecentRxMinutes?: number;
@@ -4619,24 +4656,54 @@ export async function archive115StagingReal(params: {
     let bestEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
 
     for (const sub of params.subs) {
+      const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
       const ev = evaluateMatchAndNaming({
         subTitle: sub.official || sub.title,
         alias: sub.alias,
         subYear: sub.year,
+        yearStrict: sub.year_strict,
         tmdbId: sub.tmdb_id,
         mediaType: sub.media_type,
         genres: sub.genres,
         region: sub.region,
         categoryOverride: sub.category_override,
         overview: sub.overview,
+        includeWords: sub.include_words,
+        excludeWords: subExclude,
+        noiseWords: params.noiseWords,
+        minScore: params.minScore,
         categoryDirs: params.categoryDirs,
         note: evalNote,
         fileNameOnly: cleanFileName || entry.file.name,
         seasonMap: sub.season_map,
+        totalEps: sub.total_eps,
+        tmdbStatus: sub.tmdb_status,
         ext: ext.replace(/^\./, ''),
         customReplaceRules: params.customReplaceRules,
       });
-      if (ev.verdict !== 'rejected' && ev.score >= 0.65 && (!bestEval || ev.score > bestEval.score)) {
+      const hasNumberedSibling =
+        sub.media_type === 'tv' &&
+        videos.some(
+          (v) =>
+            v.parentCid === entry.parentCid &&
+            v.file.fid !== entry.file.fid &&
+            /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9]))/i.test(
+              v.file.name
+            )
+        );
+      const safety = checkPerFileIngestSafety({
+        fileName: cleanFileName || entry.file.name,
+        mediaType: sub.media_type,
+        season: ev.season,
+        episode: ev.episode,
+        isSpecial: ev.is_special,
+        seasonMap: sub.season_map,
+        totalEps: sub.total_eps,
+        tmdbStatus: sub.tmdb_status,
+        excludeWords: subExclude,
+        hasNumberedSiblingInBatch: hasNumberedSibling,
+      });
+      if (safety.ok && ev.verdict === 'auto_transfer' && (!bestEval || ev.score > bestEval.score)) {
         bestSub = sub;
         bestEval = ev;
       }
@@ -4682,29 +4749,47 @@ export async function archive115StagingReal(params: {
           genres: tmdbHit.genres,
           region: tmdbHit.region,
           overview: tmdbHit.overview,
+          excludeWords: params.excludeWords,
+          noiseWords: params.noiseWords,
+          minScore: params.minScore,
           categoryDirs: params.categoryDirs,
           note: evalNote,
           fileNameOnly: cleanFileName || entry.file.name,
           seasonMap: tmdbHit.season_map,
+          totalEps: tmdbHit.episodes,
+          tmdbStatus: tmdbHit.tmdb_status,
           ext: ext.replace(/^\./, ''),
           customReplaceRules: params.customReplaceRules,
         });
-        matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
-        displayTitle = tmdbHit.title;
-        targetMediaType = tmdbHit.media_type;
-        const cls = classifyMediaCategory({
+        const tmdbSafety = checkPerFileIngestSafety({
+          fileName: cleanFileName || entry.file.name,
           mediaType: tmdbHit.media_type,
-          genres: tmdbHit.genres,
-          region: tmdbHit.region,
-          categoryDirs: params.categoryDirs,
-          title: tmdbHit.title,
-          alias: tmdbHit.original_title,
-          overview: tmdbHit.overview,
+          season: ev.season,
+          episode: ev.episode,
+          isSpecial: ev.is_special,
+          seasonMap: tmdbHit.season_map,
+          totalEps: tmdbHit.episodes,
+          tmdbStatus: tmdbHit.tmdb_status,
+          excludeWords: params.excludeWords,
         });
-        const showDir = `${tmdbHit.title}${tmdbHit.year ? ` (${tmdbHit.year})` : ''} {tmdb-${tmdbHit.tmdb_id}}`;
-        targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
-        if (ev.season_dir) targetSegments.push(ev.season_dir);
-        finalName = ev.formatted_file;
+        if (tmdbSafety.ok && ev.verdict === 'auto_transfer') {
+          matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
+          displayTitle = tmdbHit.title;
+          targetMediaType = tmdbHit.media_type;
+          const cls = classifyMediaCategory({
+            mediaType: tmdbHit.media_type,
+            genres: tmdbHit.genres,
+            region: tmdbHit.region,
+            categoryDirs: params.categoryDirs,
+            title: tmdbHit.title,
+            alias: tmdbHit.original_title,
+            overview: tmdbHit.overview,
+          });
+          const showDir = `${tmdbHit.title}${tmdbHit.year ? ` (${tmdbHit.year})` : ''} {tmdb-${tmdbHit.tmdb_id}}`;
+          targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
+          if (ev.season_dir) targetSegments.push(ev.season_dir);
+          finalName = ev.formatted_file;
+        }
       }
     }
 
@@ -4958,6 +5043,8 @@ export async function archivePendingStagedItem115Real(params: {
   sub: Subscription;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   customReplaceRules?: Array<[string, string]>;
+  excludeWords?: string;
+  noiseWords?: string;
   upgradeDeleteOld?: boolean;
   strmConfig?: {
     enable: boolean;
@@ -5269,6 +5356,7 @@ export async function archivePendingStagedItem115Real(params: {
       ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
       : cleanFileName || entry.file.name;
 
+    const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
     const ev = evaluateMatchAndNaming({
       subTitle: displayTitle,
       alias: sub.alias,
@@ -5279,13 +5367,43 @@ export async function archivePendingStagedItem115Real(params: {
       region: sub.region,
       categoryOverride: sub.category_override,
       overview: sub.overview,
+      excludeWords: subExclude,
+      noiseWords: params.noiseWords,
       categoryDirs: params.categoryDirs,
       note: evalNote,
       fileNameOnly: cleanFileName || entry.file.name,
       seasonMap: sub.season_map,
+      totalEps: sub.total_eps,
+      tmdbStatus: sub.tmdb_status,
       ext: ext.replace(/^\./, ''),
       customReplaceRules: params.customReplaceRules,
     });
+
+    const hasNumberedSibling =
+      sub.media_type === 'tv' &&
+      videos.length > 1 &&
+      videos.some(
+        (v) =>
+          v.file.fid !== entry.file.fid &&
+          /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9]))/i.test(
+            v.file.name
+          )
+      );
+    const safety = checkPerFileIngestSafety({
+      fileName: cleanFileName || entry.file.name,
+      mediaType: sub.media_type,
+      season: ev.season,
+      episode: ev.episode,
+      isSpecial: ev.is_special,
+      seasonMap: sub.season_map,
+      totalEps: sub.total_eps,
+      tmdbStatus: sub.tmdb_status,
+      excludeWords: subExclude,
+      hasNumberedSiblingInBatch: hasNumberedSibling,
+    });
+    if (!safety.ok) {
+      continue;
+    }
 
     const targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
     if (ev.season_dir) targetSegments.push(ev.season_dir);
@@ -6017,6 +6135,7 @@ export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
   const gap = Math.max(200, opts?.minGapMs ?? ALI_MIN_GAP_MS);
   const waitSlot = aliQueueChain.then(async () => {
     const now = Date.now();
+    if (now < getScopeBackoffUntil()) return;
     const jitter = Math.floor(Math.random() * ALI_JITTER_MS);
     const waitMs = aliLastReqAt + gap + jitter - now;
     if (waitMs > 0) {
@@ -6042,7 +6161,8 @@ export async function aliFetchJsonGuarded<T extends Record<string, unknown>>(
   }
 
   try {
-    const res = await fetch(url, init);
+    const reqInit: RequestInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(25_000) };
+    const res = await fetch(url, reqInit);
     if (res.status === 429 || res.status === 405 || res.status === 503) {
       const retryAfterRaw = res.headers.get('retry-after');
       const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : NaN;

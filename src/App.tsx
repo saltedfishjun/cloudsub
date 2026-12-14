@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -179,29 +179,44 @@ export default function App() {
     }, 3600);
   }, []);
 
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const inFlightSubKeysRef = useRef<Set<string>>(new Set());
+  const inFlightPollIdsRef = useRef<Set<number>>(new Set());
+  const syncingRef = useRef(false);
+  const refreshingEmbyRef = useRef(false);
+
   const refreshAll = useCallback(async () => {
-    try {
-      const [st, pend, susp, ing] = await Promise.all([
-        apiRequest<AppStatePayload>('/api/state?slim=1'),
-        apiRequest<{ items: PendingItem[]; history?: PendingItem[] }>('/api/pending'),
-        apiRequest<{ items: SuspectItem[] }>('/api/suspect'),
-        apiRequest<{ items: IngestedItem[] }>('/api/ingested'),
-      ]);
-      setState(st);
-      setPendingItems(pend.items || []);
-      setPendingHistory(pend.history || []);
-      setSuspectItems(susp.items || []);
-      setIngestedItems(ing.items || []);
-    } catch (err) {
-      const status = (err as Error & { status?: number }).status;
-      if (status === 401) {
-        setAuthToken('');
-        setAuthRequired(true);
-        setAuthenticated(false);
-        return;
-      }
-      pushToast(`数据加载失败：${(err as Error).message}`, 'error');
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
     }
+    const task = (async () => {
+      try {
+        const [st, pend, susp, ing] = await Promise.all([
+          apiRequest<AppStatePayload>('/api/state?slim=1'),
+          apiRequest<{ items: PendingItem[]; history?: PendingItem[] }>('/api/pending'),
+          apiRequest<{ items: SuspectItem[] }>('/api/suspect'),
+          apiRequest<{ items: IngestedItem[] }>('/api/ingested'),
+        ]);
+        setState(st);
+        setPendingItems(pend.items || []);
+        setPendingHistory(pend.history || []);
+        setSuspectItems(susp.items || []);
+        setIngestedItems(ing.items || []);
+      } catch (err) {
+        const status = (err as Error & { status?: number }).status;
+        if (status === 401) {
+          setAuthToken('');
+          setAuthRequired(true);
+          setAuthenticated(false);
+          return;
+        }
+        pushToast(`数据加载失败：${(err as Error).message}`, 'error');
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+    refreshInFlightRef.current = task;
+    return task;
   }, [pushToast]);
 
   useEffect(() => {
@@ -318,6 +333,9 @@ export default function App() {
   }, [detailTarget, subs]);
 
   const handleQuickSubscribe = async (item: RankingItem) => {
+    const key = `${item.media_type}:${item.tmdb_id || item.title}`;
+    if (inFlightSubKeysRef.current.has(key)) return;
+    inFlightSubKeysRef.current.add(key);
     try {
       await apiRequest('/api/subscriptions', {
         method: 'POST',
@@ -337,10 +355,14 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       pushToast((err as Error).message, 'error');
+    } finally {
+      inFlightSubKeysRef.current.delete(key);
     }
   };
 
   const handlePollSub = async (id: number) => {
+    if (inFlightPollIdsRef.current.has(id)) return;
+    inFlightPollIdsRef.current.add(id);
     try {
       const res = await apiRequest<{ msg: string }>('/api/run', {
         method: 'POST',
@@ -350,6 +372,8 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       pushToast((err as Error).message, 'error');
+    } finally {
+      inFlightPollIdsRef.current.delete(id);
     }
   };
 
@@ -369,6 +393,8 @@ export default function App() {
   };
 
   const handleSyncLibrary = async () => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
     setSyncing(true);
     try {
       const res = await apiRequest<{ titles: number; count: number }>('/api/lib/sync', {
@@ -380,11 +406,14 @@ export default function App() {
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   };
 
   const handleRefreshEmby = async () => {
+    if (refreshingEmbyRef.current) return;
+    refreshingEmbyRef.current = true;
     try {
       const res = await apiRequest<{ msg: string }>('/api/emby/refresh', {
         method: 'POST',
@@ -394,6 +423,8 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       pushToast((err as Error).message, 'error');
+    } finally {
+      refreshingEmbyRef.current = false;
     }
   };
 

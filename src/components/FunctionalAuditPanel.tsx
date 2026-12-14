@@ -131,9 +131,14 @@ export function FunctionalAuditPanel({
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    let inFlight = false;
     if (isRunning) {
       pollTimerRef.current = window.setInterval(() => {
-        void fetchState(true);
+        if (document.hidden || inFlight) return;
+        inFlight = true;
+        void fetchState(true).finally(() => {
+          inFlight = false;
+        });
       }, 1500);
     }
     return () => {

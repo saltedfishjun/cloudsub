@@ -1,3 +1,5 @@
+import type { SafeConfig } from '../types/cloudsub';
+
 let authBearerToken = '';
 
 export function setAuthToken(token: string): void {
@@ -8,13 +10,25 @@ export function getAuthToken(): string {
   return authBearerToken;
 }
 
-export async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
-  const method = String(options?.method || 'GET').toUpperCase();
+export interface ApiRequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+const LONG_TASK_API_RE =
+  /^\/api\/(?:strm\/sync|lib\/sync|run|transfer|rectify\/|emby\/standalone\/(?:scan-115|enrich)|emby\/cover\/|audit\/|pending\/|library\/manage\/|sub\/[^/]+\/rectify)/i;
+
+export function resolveDefaultApiTimeoutMs(url: string): number {
+  return LONG_TASK_API_RE.test(String(url || '')) ? 120_000 : 30_000;
+}
+
+export async function apiRequest<T>(url: string, options?: ApiRequestOptions): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...restOptions } = options || {};
+  const method = String(restOptions.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
-    ...((options?.headers as Record<string, string>) || {}),
+    ...((restOptions.headers as Record<string, string>) || {}),
   };
   if (
-    (options?.body !== undefined || (method !== 'GET' && method !== 'HEAD')) &&
+    (restOptions.body !== undefined || (method !== 'GET' && method !== 'HEAD')) &&
     !headers['Content-Type'] &&
     !headers['content-type']
   ) {
@@ -23,10 +37,57 @@ export async function apiRequest<T>(url: string, options?: RequestInit): Promise
   if (authBearerToken && !headers.Authorization) {
     headers.Authorization = `Bearer ${authBearerToken}`;
   }
-  const res = await fetch(url, {
-    ...options,
-    headers,
-  });
+
+  const effectiveTimeout =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : resolveDefaultApiTimeoutMs(url);
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeout);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...restOptions,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error('请求超时，后台可能仍在处理中，请稍后刷新查看') as Error & {
+        isTimeout?: boolean;
+      };
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    if (externalSignal?.aborted) {
+      throw err;
+    }
+    const rawMsg = (err as Error)?.message || '';
+    if (/failed to fetch|load failed|networkerror/i.test(rawMsg)) {
+      throw new Error('网络连接失败，请检查 CloudSub 服务是否正常运行');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg =
@@ -106,4 +167,71 @@ export function isSafeHttpHref(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+const HHMM_24H_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+/**
+ * Validates critical Settings form fields on the client before submitting to /api/settings,
+ * returning a clear Chinese validation error or null if all values are valid.
+ */
+export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
+  if (form.emby_proxy_enable) {
+    const port = Number(form.emby_proxy_port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      return 'Emby 代理端口必须在 1024–65535 之间';
+    }
+  }
+
+  const urlChecks: Array<[string | undefined, string]> = [
+    [form.emby_url, 'Emby 地址'],
+    [form.strm_base_url, 'STRM 播放地址前缀'],
+    [form.tmdb_base, 'TMDB 接口地址'],
+    [form.pansou_url, 'PanSou 搜索地址'],
+    [form.llm_base, 'AI 接口地址'],
+    [form.public_url, '外部访问地址'],
+  ];
+  for (const [val, label] of urlChecks) {
+    const trimmed = String(val || '').trim();
+    if (trimmed && !isSafeHttpHref(trimmed)) {
+      return `${label}格式无效，请以 http:// 或 https:// 开头`;
+    }
+  }
+
+  if (form.min_score !== undefined) {
+    const score = Number(form.min_score);
+    if (!Number.isFinite(score) || score < 0.1 || score > 1) {
+      return '最低匹配分数阈值需在 0.10–1.00 之间';
+    }
+  }
+
+  if (form.poll_interval_min !== undefined) {
+    const poll = Number(form.poll_interval_min);
+    if (!Number.isFinite(poll) || poll < 1 || poll > 10080) {
+      return '巡检间隔需在 1–10080 分钟之间';
+    }
+  }
+
+  if (form.strm_cache_min !== undefined) {
+    const cacheMin = Number(form.strm_cache_min);
+    if (!Number.isFinite(cacheMin) || cacheMin < 1 || cacheMin > 1440) {
+      return '直链缓存时长需在 1–1440 分钟之间';
+    }
+  }
+
+  if (form.job_daily_at !== undefined) {
+    const t = String(form.job_daily_at || '').trim();
+    if (t && !HHMM_24H_RE.test(t)) {
+      return '每日定时任务时间格式需为 HH:MM（如 04:30）';
+    }
+  }
+
+  if (form.checkin_115_enable && form.checkin_115_at !== undefined) {
+    const t = String(form.checkin_115_at || '').trim();
+    if (t && !HHMM_24H_RE.test(t)) {
+      return '115 每日签到时间格式需为 HH:MM（如 08:30）';
+    }
+  }
+
+  return null;
 }

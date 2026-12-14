@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -43,6 +44,14 @@ export interface Cloud115IndexedFile {
 export class CloudSubDatabase {
   readonly dbPath: string;
   private db: DatabaseSync;
+  private lastSavedDigests = new Map<string, string>();
+  private saveMetrics = {
+    transactions: 0,
+    sectionsWritten: 0,
+    sectionsSkipped: 0,
+    noopSaves: 0,
+  };
+  private closed = false;
 
   constructor(customPath?: string) {
     const dataDir = process.env.CLOUDSUB_DATA
@@ -101,6 +110,9 @@ export class CloudSubDatabase {
         season_map_json TEXT NOT NULL DEFAULT '[]',
         tmdb_episode_group_id TEXT NOT NULL DEFAULT '',
         tmdb_episode_group_name TEXT NOT NULL DEFAULT '',
+        tmdb_status TEXT NOT NULL DEFAULT '',
+        skip_rounds INTEGER NOT NULL DEFAULT 0,
+        miss_rounds INTEGER NOT NULL DEFAULT 0,
         py TEXT NOT NULL DEFAULT '',
         pyi TEXT NOT NULL DEFAULT '',
         sub_source TEXT NOT NULL DEFAULT 'manual',
@@ -230,6 +242,9 @@ export class CloudSubDatabase {
       ['season_map_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['tmdb_episode_group_id', "TEXT NOT NULL DEFAULT ''"],
       ['tmdb_episode_group_name', "TEXT NOT NULL DEFAULT ''"],
+      ['tmdb_status', "TEXT NOT NULL DEFAULT ''"],
+      ['skip_rounds', 'INTEGER NOT NULL DEFAULT 0'],
+      ['miss_rounds', 'INTEGER NOT NULL DEFAULT 0'],
       ['py', "TEXT NOT NULL DEFAULT ''"],
       ['pyi', "TEXT NOT NULL DEFAULT ''"],
       ['sub_source', "TEXT NOT NULL DEFAULT 'manual'"],
@@ -300,6 +315,7 @@ export class CloudSubDatabase {
     this.db
       .prepare('INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')
       .run(key, serialized);
+    this.lastSavedDigests.delete(`kv:${key}`);
   }
 
   hasInitialized(): boolean {
@@ -381,6 +397,9 @@ export class CloudSubDatabase {
         season_map: seasonMap,
         tmdb_episode_group_id: String(r.tmdb_episode_group_id || '').trim() || undefined,
         tmdb_episode_group_name: String(r.tmdb_episode_group_name || '').trim() || undefined,
+        tmdb_status: String(r.tmdb_status || '').trim() || undefined,
+        skip_rounds: Number(r.skip_rounds || 0),
+        miss_rounds: Number(r.miss_rounds || 0),
         py: String(r.py || title.toLowerCase()),
         pyi: String(r.pyi || title.slice(0, 4).toLowerCase()),
         sub_source:
@@ -465,23 +484,73 @@ export class CloudSubDatabase {
     };
   }
 
-  saveAll(snapshot: PersistedSnapshot): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.setKv('cfg', snapshot.cfg);
-      this.setKv('secrets', snapshot.secrets);
-      this.setKv('words_replace', snapshot.wordsReplaceText);
-      this.setKv('jobs', snapshot.jobs);
-      this.setKv('instant_tasks', (snapshot.instantTasks || []).slice(0, 120));
+  private computeDigest(serialized: string): string {
+    return crypto.createHash('sha256').update(serialized).digest('hex');
+  }
 
+  getSaveMetrics(): {
+    transactions: number;
+    sectionsWritten: number;
+    sectionsSkipped: number;
+    noopSaves: number;
+  } {
+    return { ...this.saveMetrics };
+  }
+
+  saveAll(snapshot: PersistedSnapshot): void {
+    if (this.closed) return;
+
+    type DirtySection = {
+      key: string;
+      digest: string;
+      write: () => void;
+    };
+
+    const dirtySections: DirtySection[] = [];
+    let skipped = 0;
+
+    const consider = (key: string, serialized: string, write: () => void) => {
+      const digest = this.computeDigest(serialized);
+      if (this.lastSavedDigests.get(key) === digest) {
+        skipped += 1;
+        return;
+      }
+      dirtySections.push({ key, digest, write });
+    };
+
+    const setKvRaw = (k: string, serialized: string) => {
+      this.db
+        .prepare('INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v')
+        .run(k, serialized);
+    };
+
+    const cfgJson = JSON.stringify(snapshot.cfg);
+    consider('kv:cfg', cfgJson, () => setKvRaw('cfg', cfgJson));
+
+    const secretsJson = JSON.stringify(snapshot.secrets);
+    consider('kv:secrets', secretsJson, () => setKvRaw('secrets', secretsJson));
+
+    const wordsJson = JSON.stringify(snapshot.wordsReplaceText);
+    consider('kv:words_replace', wordsJson, () => setKvRaw('words_replace', wordsJson));
+
+    const jobsJson = JSON.stringify(snapshot.jobs);
+    consider('kv:jobs', jobsJson, () => setKvRaw('jobs', jobsJson));
+
+    const instantTasksSlice = (snapshot.instantTasks || []).slice(0, 120);
+    const instantJson = JSON.stringify(instantTasksSlice);
+    consider('kv:instant_tasks', instantJson, () => setKvRaw('instant_tasks', instantJson));
+
+    const subsJson = JSON.stringify(snapshot.subs);
+    consider('table:subs', subsJson, () => {
       this.db.exec('DELETE FROM subs');
       const insSub = this.db.prepare(`
         INSERT INTO subs (
           id, tmdb_id, media_type, title, official, year, poster, overview,
           genres_json, region, category_override, status, state, state_detail, alias,
           include_words, exclude_words, year_strict, total_eps, have_eps,
-          missing_eps, special_eps, extra_json, season_map_json, tmdb_episode_group_id, tmdb_episode_group_name, py, pyi, sub_source, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          missing_eps, special_eps, extra_json, season_map_json, tmdb_episode_group_id, tmdb_episode_group_name,
+          tmdb_status, skip_rounds, miss_rounds, py, pyi, sub_source, created_at, last_poll_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -513,6 +582,9 @@ export class CloudSubDatabase {
           JSON.stringify(Array.isArray(s.season_map) ? s.season_map : []),
           s.tmdb_episode_group_id || '',
           s.tmdb_episode_group_name || '',
+          s.tmdb_status || '',
+          Number(s.skip_rounds || 0),
+          Number(s.miss_rounds || 0),
           s.py || safeTitle.toLowerCase(),
           s.pyi || safeTitle.slice(0, 4).toLowerCase(),
           s.sub_source || 'manual',
@@ -520,7 +592,11 @@ export class CloudSubDatabase {
           s.last_poll_at
         );
       }
+    });
 
+    const foundSlice = snapshot.found.slice(0, 500);
+    const foundJson = JSON.stringify(foundSlice);
+    consider('table:found', foundJson, () => {
       this.db.exec('DELETE FROM found');
       const insFound = this.db.prepare(`
         INSERT INTO found (
@@ -528,7 +604,7 @@ export class CloudSubDatabase {
           matched, transferred, msg, archive_path, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const f of snapshot.found.slice(0, 500)) {
+      for (const f of foundSlice) {
         insFound.run(
           f.id,
           f.sub_id,
@@ -546,38 +622,69 @@ export class CloudSubDatabase {
           f.updated_at
         );
       }
+    });
 
-      const replaceJsonTable = <T extends { id: number | string }>(
-        table: string,
-        rows: T[],
-        withTmdb = false
-      ) => {
+    const considerJsonTable = <T extends { id: number | string }>(
+      table: string,
+      rows: T[],
+      withTmdb = false
+    ) => {
+      const encoded = rows.map((row) => ({
+        id: withTmdb ? String(row.id) : row.id,
+        tmdbId: withTmdb ? Number((row as unknown as { tmdb_id?: number }).tmdb_id || 0) : 0,
+        json: JSON.stringify(row),
+      }));
+      const combined = encoded.map((e) => e.json).join('\n');
+      consider(`table:${table}`, combined, () => {
         this.db.exec(`DELETE FROM ${table}`);
         const stmt = withTmdb
           ? this.db.prepare(`INSERT INTO ${table} (id, tmdb_id, payload_json) VALUES (?, ?, ?)`)
           : this.db.prepare(`INSERT INTO ${table} (id, payload_json) VALUES (?, ?)`);
-        for (const row of rows) {
+        for (const e of encoded) {
           if (withTmdb) {
-            stmt.run(String(row.id), Number((row as unknown as { tmdb_id?: number }).tmdb_id || 0), JSON.stringify(row));
+            stmt.run(e.id, e.tmdbId, e.json);
           } else {
-            stmt.run(row.id, JSON.stringify(row));
+            stmt.run(e.id, e.json);
           }
         }
-      };
+      });
+    };
 
-      replaceJsonTable('pending', snapshot.pending.slice(0, 300));
-      replaceJsonTable('suspects', snapshot.suspects.slice(0, 200));
-      replaceJsonTable('library', snapshot.library, true);
-      replaceJsonTable('ingested', snapshot.ingested.slice(0, 500));
-      replaceJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 500));
+    considerJsonTable('pending', snapshot.pending.slice(0, 300));
+    considerJsonTable('suspects', snapshot.suspects.slice(0, 200));
+    considerJsonTable('library', snapshot.library, true);
+    considerJsonTable('ingested', snapshot.ingested.slice(0, 500));
+    considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 500));
 
+    const logsSlice = snapshot.logs.slice(0, 500);
+    const logsJson = JSON.stringify(logsSlice);
+    consider('table:logs', logsJson, () => {
       this.db.exec('DELETE FROM logs');
       const insLog = this.db.prepare('INSERT INTO logs (id, ts, level, stage, msg) VALUES (?, ?, ?, ?, ?)');
-      for (const l of snapshot.logs.slice(0, 500)) {
+      for (const l of logsSlice) {
         insLog.run(l.id, l.ts, l.level, l.stage, l.msg);
       }
+    });
 
+    if (dirtySections.length === 0) {
+      this.saveMetrics.noopSaves += 1;
+      this.saveMetrics.sectionsSkipped += skipped;
+      return;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const sec of dirtySections) {
+        sec.write();
+      }
       this.db.exec('COMMIT');
+      // Only advance section digests AFTER the transaction commits cleanly
+      for (const sec of dirtySections) {
+        this.lastSavedDigests.set(sec.key, sec.digest);
+      }
+      this.saveMetrics.transactions += 1;
+      this.saveMetrics.sectionsWritten += dirtySections.length;
+      this.saveMetrics.sectionsSkipped += skipped;
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
@@ -589,11 +696,30 @@ export class CloudSubDatabase {
    * SQLite query-planner optimize so WAL size and page cache stay bounded over months.
    */
   runMaintenance(): { walCheckpointed: boolean } {
+    if (this.closed) return { walCheckpointed: false };
     try {
       this.db.exec('PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;');
       return { walCheckpointed: true };
     } catch {
       return { walCheckpointed: false };
+    }
+  }
+
+  /**
+   * Gracefully checkpoints the WAL and closes the SQLite handle on server shutdown.
+   */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // non-fatal during shutdown
+    }
+    try {
+      this.db.close();
+    } catch {
+      // already closed
     }
   }
 
@@ -942,6 +1068,19 @@ export class CloudSubDatabase {
       };
     } catch {
       return { folderCount: 0, pathFolderCount: 0, fileCount: 0, sha1Count: 0 };
+    }
+  }
+
+  listCloud115FolderPaths(): Array<{ cid: string; relPath: string }> {
+    try {
+      const rows = this.db
+        .prepare("SELECT cid, rel_path FROM cloud115_folders WHERE rel_path != ''")
+        .all() as Array<{ cid: string; rel_path: string }>;
+      return rows
+        .map((r) => ({ cid: String(r.cid || '').trim(), relPath: String(r.rel_path || '').trim() }))
+        .filter((r) => Boolean(r.cid && r.relPath));
+    } catch {
+      return [];
     }
   }
 

@@ -413,6 +413,42 @@ function detectSubtitleLanguage(fileName: string): { language: string; title: st
   return { language: 'chi', title: '外挂字幕' };
 }
 
+/**
+ * Matches folder subtitle files to a video filename using a strict delimiter boundary
+ * so S01E01 never falsely steals S01E010.zh.srt, while allowing any subtitle when
+ * the folder contains only a single video file.
+ */
+export function matchStandaloneVideoSubtitles(
+  videoName: string,
+  subtitles: Array<{ name: string; pickCode: string }>,
+  allowSingleVideoFallback: boolean
+): CloudMediaSubtitle[] {
+  const base = String(videoName || '').replace(/\.[^.]+$/, '').toLowerCase();
+  const matched: CloudMediaSubtitle[] = [];
+  for (const sub of subtitles) {
+    const subLower = String(sub.name || '').toLowerCase();
+    let isMatch = allowSingleVideoFallback;
+    if (!isMatch && base && subLower.startsWith(base) && sub.name.length > base.length) {
+      const suffix = sub.name.slice(base.length);
+      if (/^[.\-_ ]/.test(suffix)) {
+        isMatch = true;
+      }
+    }
+    if (isMatch) {
+      const ext = (sub.name.match(/\.([^.]+)$/)?.[1] || 'srt').toLowerCase();
+      const lang = detectSubtitleLanguage(sub.name);
+      matched.push({
+        pickCode: sub.pickCode,
+        fileName: sub.name,
+        ext,
+        language: lang.language,
+        title: lang.title,
+      });
+    }
+  }
+  return matched;
+}
+
 const NFO_EXT_RE = /\.nfo$/i;
 const LOCAL_POSTER_NAME_RE = /^(?:poster|folder|cover|movie|show|thumb)\.(?:jpg|jpeg|png|webp)$/i;
 const AUX_SKIP_DIR_RE =
@@ -1110,25 +1146,8 @@ export async function scan115CloudLibraryReal(params: {
         !preliminaryCat.isAnimeMovieSubdir &&
         (preliminaryCat.category !== '动漫' || videos.length > 1));
 
-    const matchSubtitles = (videoName: string): CloudMediaSubtitle[] => {
-      const base = videoName.replace(/\.[^.]+$/, '').toLowerCase();
-      const matched: CloudMediaSubtitle[] = [];
-      for (const sub of subtitles) {
-        const subLower = sub.name.toLowerCase();
-        if (subLower.startsWith(base) || videos.length === 1) {
-          const ext = (sub.name.match(/\.([^.]+)$/)?.[1] || 'srt').toLowerCase();
-          const lang = detectSubtitleLanguage(sub.name);
-          matched.push({
-            pickCode: sub.pickCode,
-            fileName: sub.name,
-            ext,
-            language: lang.language,
-            title: lang.title,
-          });
-        }
-      }
-      return matched;
-    };
+    const matchSubtitles = (videoName: string): CloudMediaSubtitle[] =>
+      matchStandaloneVideoSubtitles(videoName, subtitles, videos.length === 1);
 
     const fullPathPrefix = [rootName, ...relParts].filter(Boolean);
 
@@ -3435,9 +3454,19 @@ export async function handleStandaloneEmbyRequest(params: {
   const subMatch = cleanPath.match(/^\/videos\/([^/?]+)\/([^/?]+)\/subtitles\/(\d+)\/stream\.([a-z0-9]+)$/i);
   if (subMatch && (method === 'GET' || method === 'HEAD')) {
     const rawId = decodeURIComponent(subMatch[1] || '');
+    const mediaSourceId = decodeURIComponent(subMatch[2] || '');
     const streamIdx = Number(subMatch[3] || 0);
     const found = findCloudTitleOrEpisode(cloudTitles, rawId);
-    const sub = found.episode?.subtitles[streamIdx - 2];
+    let subList = found.episode?.subtitles || [];
+    if (found.episode?.versions && found.episode.versions.length > 1 && mediaSourceId) {
+      const matchedVer = found.episode.versions.find(
+        (v) => `cs_cloud_ep_${v.pickCode}` === mediaSourceId || v.pickCode === mediaSourceId
+      );
+      if (matchedVer?.subtitles && matchedVer.subtitles.length > 0) {
+        subList = matchedVer.subtitles;
+      }
+    }
+    const sub = streamIdx >= 2 ? subList[streamIdx - 2] : undefined;
     if (sub && ctx.cookie115.trim()) {
       const clientUa = sanitizeClientUserAgent(
         typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
@@ -4152,6 +4181,7 @@ export function handleStandaloneEmbyWebSocketUpgrade(params: {
 
   socket.write(responseHeaders);
   socket.setNoDelay(true);
+  socket.setKeepAlive(true, 30_000);
 
   // Inform Emby client of keepalive cadence immediately
   sendWsText(socket, { MessageType: 'ForceKeepAlive', Data: 60 });

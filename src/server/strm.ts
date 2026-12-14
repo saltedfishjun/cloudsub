@@ -15,7 +15,8 @@ const UA_115 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
-const SUBTITLE_EXT_RE = /\.(ass|srt|ssa|sub|sup|vtt)$/i;
+const SUBTITLE_EXT_RE = /\.(ass|srt|ssa|sub|sup|vtt|idx)$/i;
+const THUMB_EXT_RE = /\.(jpg|jpeg|png|webp)$/i;
 const PICKCODE_RE = /^[A-Za-z0-9]{6,32}$/;
 const STRM_ANCHOR_FILE = '.cloudsub_strm_anchor';
 const STRM_MANIFEST_FILE = '.cloudsub_strm_manifest.json';
@@ -349,9 +350,116 @@ export function writeStrmFile(params: {
   }
 }
 
+function matchCompanionSidecarSuffix(fileName: string, stem: string): string | null {
+  if (!fileName || !stem) return null;
+  const lower = fileName.toLowerCase();
+  const stemLower = stem.toLowerCase();
+  if (!lower.startsWith(stemLower) || fileName.length <= stem.length) return null;
+  const suffix = fileName.slice(stem.length);
+  const suffixLower = suffix.toLowerCase();
+  // Exact episode/movie NFO: <stem>.nfo
+  if (suffixLower === '.nfo') return suffix;
+  // Exact episode thumb: <stem>-thumb.(jpg|jpeg|png|webp)
+  if (suffixLower.startsWith('-thumb.') && THUMB_EXT_RE.test(suffixLower)) return suffix;
+  // Sibling subtitle with strict delimiter boundary so E01 never matches E010
+  if (SUBTITLE_EXT_RE.test(suffixLower) && /^[.\-_ ]/.test(suffix)) return suffix;
+  return null;
+}
+
 /**
- * Removes local .strm files (and manifest entries) for a list of deleted 115 video filenames/fids
- * inside a specific relative folder, without touching any other folder.
+ * Safely deletes companion sidecar files (<stem>.nfo, <stem>-thumb.*, and delimiter-bounded
+ * sibling subtitles) for a deleted .strm file, strictly confined inside strmRoot.
+ * Never removes show/season-level metadata (tvshow.nfo, season.nfo, poster.jpg, fanart.jpg).
+ */
+export function removeCompanionSidecarsForStrm(strmRoot: string, strmAbs: string): number {
+  const rootResolved = getStrmRootResolved(strmRoot);
+  const resolvedStrm = path.resolve(strmAbs);
+  if (!resolvedStrm.startsWith(rootResolved + path.sep)) return 0;
+  if (!resolvedStrm.toLowerCase().endsWith('.strm')) return 0;
+  const dir = path.dirname(resolvedStrm);
+  const stem = path.basename(resolvedStrm).replace(/\.strm$/i, '');
+  if (!stem || !fs.existsSync(dir)) return 0;
+  let removed = 0;
+  let ents: fs.Dirent[];
+  try {
+    ents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const ent of ents) {
+    if (!ent.isFile()) continue;
+    if (!matchCompanionSidecarSuffix(ent.name, stem)) continue;
+    const targetAbs = path.resolve(dir, ent.name);
+    if (!targetAbs.startsWith(rootResolved + path.sep)) continue;
+    try {
+      fs.unlinkSync(targetAbs);
+      removed += 1;
+    } catch {
+      // ignore sidecar unlink failure
+    }
+  }
+  return removed;
+}
+
+/**
+ * Safely moves/renames companion sidecar files (<stem>.nfo, <stem>-thumb.*, and delimiter-bounded
+ * sibling subtitles) alongside a relocated or renamed .strm file, strictly confined inside strmRoot.
+ */
+export function moveCompanionSidecarsForStrm(
+  strmRoot: string,
+  srcStrmAbs: string,
+  dstStrmAbs: string,
+  moveFn: (src: string, dst: string) => void = safeMoveFileSync
+): number {
+  const rootResolved = getStrmRootResolved(strmRoot);
+  const srcResolved = path.resolve(srcStrmAbs);
+  const dstResolved = path.resolve(dstStrmAbs);
+  if (
+    !srcResolved.startsWith(rootResolved + path.sep) ||
+    !dstResolved.startsWith(rootResolved + path.sep)
+  ) {
+    return 0;
+  }
+  const srcDir = path.dirname(srcResolved);
+  const dstDir = path.dirname(dstResolved);
+  const srcStem = path.basename(srcResolved).replace(/\.[^.]+$/, '');
+  const dstStem = path.basename(dstResolved).replace(/\.[^.]+$/, '');
+  if (!srcStem || !dstStem || !fs.existsSync(srcDir)) return 0;
+  let moved = 0;
+  let ents: fs.Dirent[];
+  try {
+    ents = fs.readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const ent of ents) {
+    if (!ent.isFile()) continue;
+    const suffix = matchCompanionSidecarSuffix(ent.name, srcStem);
+    if (!suffix) continue;
+    const subSrc = path.resolve(srcDir, ent.name);
+    const subDst = path.resolve(dstDir, `${dstStem}${suffix}`);
+    if (
+      !subSrc.startsWith(rootResolved + path.sep) ||
+      !subDst.startsWith(rootResolved + path.sep) ||
+      subSrc === subDst
+    ) {
+      continue;
+    }
+    try {
+      if (fs.existsSync(subSrc)) {
+        moveFn(subSrc, subDst);
+        moved += 1;
+      }
+    } catch {
+      // best-effort companion sidecar migration
+    }
+  }
+  return moved;
+}
+
+/**
+ * Removes local .strm files (and companion sidecars + manifest entries) for a list of deleted
+ * 115 video filenames/fids inside a specific relative folder, without touching any other folder.
  */
 export function removeStrmFilesInFolder(params: {
   strmRoot: string;
@@ -365,6 +473,7 @@ export function removeStrmFilesInFolder(params: {
   let manifestDirty = false;
   const manifest = loadStrmManifest(root);
   const fidSet = new Set((params.removedFids || []).filter(Boolean));
+  const touchedDirs = new Set<string>();
 
   for (const name of params.removedFileNames) {
     if (!name) continue;
@@ -373,6 +482,8 @@ export function removeStrmFilesInFolder(params: {
       if (fs.existsSync(strmPath)) {
         fs.unlinkSync(strmPath);
         removed += 1;
+        removeCompanionSidecarsForStrm(root, strmPath);
+        touchedDirs.add(path.dirname(strmPath));
       }
       const rel = path.relative(root, strmPath).split(path.sep).join('/');
       if (manifest[rel]) {
@@ -392,6 +503,8 @@ export function removeStrmFilesInFolder(params: {
         try {
           fs.unlinkSync(abs);
           removed += 1;
+          removeCompanionSidecarsForStrm(root, abs);
+          touchedDirs.add(path.dirname(abs));
         } catch {
           // ignore
         }
@@ -401,6 +514,9 @@ export function removeStrmFilesInFolder(params: {
     }
   }
 
+  for (const d of touchedDirs) {
+    pruneEmptyAncestorDirs(d, root);
+  }
   if (manifestDirty) {
     saveStrmManifest(root, manifest);
   }
@@ -534,6 +650,9 @@ export function deleteLocalStrmRelPaths(strmRoot: string, relPaths: string[]): n
       if (fs.existsSync(full) && fs.statSync(full).isFile()) {
         fs.unlinkSync(full);
         removed += 1;
+        if (full.toLowerCase().endsWith('.strm')) {
+          removeCompanionSidecarsForStrm(rootResolved, full);
+        }
       }
     } catch {
       // ignore
@@ -1491,6 +1610,7 @@ export async function sync115LibraryToStrmReal(params: {
           try {
             fs.unlinkSync(full);
             prunedOrphans += 1;
+            removeCompanionSidecarsForStrm(rootResolved, full);
           } catch {
             // ignore
           }
@@ -2643,33 +2763,7 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
   };
 
   const moveCompanionSubtitles = (oldStrmPath: string, newStrmPath: string) => {
-    const oldDir = path.dirname(oldStrmPath);
-    const newDir = path.dirname(newStrmPath);
-    const oldStem = path.basename(oldStrmPath, '.strm').toLowerCase();
-    const newStem = path.basename(newStrmPath, '.strm');
-    if (!oldStem || !fs.existsSync(oldDir)) return;
-    let ents: fs.Dirent[];
-    try {
-      ents = fs.readdirSync(oldDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of ents) {
-      if (!ent.isFile() || !SUBTITLE_EXT_RE.test(ent.name)) continue;
-      const lower = ent.name.toLowerCase();
-      if (lower.startsWith(oldStem)) {
-        const suffix = ent.name.slice(oldStem.length);
-        const srcSub = path.join(oldDir, ent.name);
-        const dstSub = path.join(newDir, `${newStem}${suffix}`);
-        if (dstSub.startsWith(rootResolved + path.sep)) {
-          try {
-            safeMoveFileSync(srcSub, dstSub);
-          } catch {
-            // ignore subtitle move error
-          }
-        }
-      }
-    }
+    moveCompanionSidecarsForStrm(rootResolved, oldStrmPath, newStrmPath, safeMoveFileSync);
   };
 
   const removeDirRecursiveSafe = (absDir: string): number => {
@@ -2826,7 +2920,6 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
       const unlinkStrmAndCompanionSubs = (strmAbs: string) => {
         if (!strmAbs.startsWith(rootResolved + path.sep) || removedPaths.has(strmAbs)) return;
         const dir = path.dirname(strmAbs);
-        const stemLower = path.basename(strmAbs, '.strm').toLowerCase();
         if (fs.existsSync(strmAbs)) {
           try {
             fs.unlinkSync(strmAbs);
@@ -2841,27 +2934,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
           delete manifest[rel];
           manifestDirty = true;
         }
-        // Also remove companion local subtitles matching the deleted video stem
-        if (stemLower && fs.existsSync(dir)) {
-          try {
-            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-              if (!ent.isFile() || !SUBTITLE_EXT_RE.test(ent.name)) continue;
-              const low = ent.name.toLowerCase();
-              if (low.startsWith(`${stemLower}.`) || low === `${stemLower}${path.extname(low)}`) {
-                const subAbs = path.join(dir, ent.name);
-                if (subAbs.startsWith(rootResolved + path.sep)) {
-                  try {
-                    fs.unlinkSync(subAbs);
-                  } catch {
-                    // ignore
-                  }
-                }
-              }
-            }
-          } catch {
-            // ignore
-          }
-        }
+        // Also remove companion NFO, episode thumb, and delimiter-bounded sibling subtitles
+        removeCompanionSidecarsForStrm(rootResolved, strmAbs);
         pruneEmptyAncestorDirs(dir, rootResolved);
       };
 

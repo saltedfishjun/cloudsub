@@ -25,6 +25,7 @@ import {
 } from './drivers.ts';
 import {
   analyzeShareVideoOwnership,
+  checkPerFileIngestSafety,
   classifyMediaCategory,
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
@@ -49,6 +50,65 @@ const VIDEO_EXT_RE = /\.(mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso|rmvb)$/i;
 const MAX_SIGN_CHECK_BYTES = 8 * 1024 * 1024; // 8 MB safety ceiling for 115 range challenge
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Safely reads at most `expectedLen` bytes from an HTTP Range response so an upstream
+ * CDN that ignores `Range` and returns HTTP 200 with a multi-GB video file can never
+ * exhaust process memory.
+ */
+export async function readBoundedByteRangeResponse(res: Response, expectedLen: number): Promise<Buffer> {
+  if (!res.ok && res.status !== 206) {
+    throw new Error(`阿里分片拉取 HTTP ${res.status}`);
+  }
+  const safeExpected = Math.max(1, Math.min(expectedLen, 8 * 1024 * 1024));
+  const contentLen = Number(res.headers.get('content-length') || 0);
+  if (res.status === 200 && Number.isFinite(contentLen) && contentLen > Math.max(safeExpected * 4, 2 * 1024 * 1024)) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore cancel error
+    }
+    throw new Error(
+      `阿里云盘 CDN 忽略 Range 分片请求（返回完整文件 ${Math.round(contentLen / 1024 / 1024)}MB），已中止防内存溢出`
+    );
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < safeExpected) {
+      throw new Error(`分片长度不足 (${buf.length}/${safeExpected})`);
+    }
+    return buf.subarray(0, safeExpected);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < safeExpected) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const remaining = safeExpected - total;
+        if (value.byteLength > remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel error
+    }
+  }
+  if (total < safeExpected) {
+    throw new Error(`分片长度不足 (${total}/${safeExpected})`);
+  }
+  return Buffer.concat(chunks, total).subarray(0, safeExpected);
+}
 
 // ============================================================================
 // 1. 115 Upload v4.0 Cryptographic Primitives (ECDH secp224r1 + AES-128-CBC + LZ4)
@@ -1962,6 +2022,10 @@ export async function aliShareRapidTransferTo115Real(params: {
   shareNote?: string;
   overview?: string;
   seasonMap?: TmdbSeasonInfo[];
+  totalEps?: number;
+  tmdbStatus?: string;
+  excludeWords?: string;
+  noiseWords?: string;
   allSubs?: Subscription[];
   customReplaceRules?: Array<[string, string]>;
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
@@ -2370,6 +2434,11 @@ export async function aliShareRapidTransferTo115Real(params: {
           ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
           : cleanFileName || srcFile.name;
 
+      const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
+      const effTotalEps = routedSub ? routedSub.total_eps : (params.totalEps ?? effSourceSub?.total_eps);
+      const effTmdbStatus = routedSub ? routedSub.tmdb_status : (params.tmdbStatus ?? effSourceSub?.tmdb_status);
+      const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
+
       const evaluated = evaluateMatchAndNaming({
         subTitle: effTitle,
         subYear: effYear,
@@ -2381,12 +2450,45 @@ export async function aliShareRapidTransferTo115Real(params: {
         alias: effAlias,
         overview: effOverview,
         categoryDirs: params.categoryDirs,
+        excludeWords: effExcludeWords,
+        noiseWords: params.noiseWords,
         note: evalNote,
         fileNameOnly: cleanFileName || srcFile.name,
         seasonMap: effSeasonMap,
+        totalEps: effTotalEps,
+        tmdbStatus: effTmdbStatus,
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),
       });
+
+      // Unified pre-ingest safety guard: reject out-of-range TV episodes, exclude/hard-junk files,
+      // movie trailers, and unnumbered non-special TV files inside multi-episode packs.
+      const hasNumberedSiblingInBatch =
+        effMediaType === 'tv' &&
+        orderedFiles.length > 1 &&
+        orderedFiles.some(
+          (v) =>
+            v.fileId !== srcFile.fileId &&
+            /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9])|^\s*[\[\(（【]?\d{1,4}[\]\)）】]?\.[a-z0-9]{2,5}$)/i.test(
+              v.name
+            )
+        );
+      const safety = checkPerFileIngestSafety({
+        fileName: cleanFileName || srcFile.name,
+        mediaType: effMediaType,
+        season: evaluated.season,
+        episode: evaluated.episode,
+        isSpecial: evaluated.is_special,
+        seasonMap: effSeasonMap,
+        totalEps: effTotalEps,
+        tmdbStatus: effTmdbStatus,
+        excludeWords: effExcludeWords,
+        hasNumberedSiblingInBatch,
+      });
+      if (!safety.ok) {
+        excludedCount += 1;
+        continue;
+      }
 
       const targetSegments = params.trialMode
         ? [params.trialMode.tempSubdir, safeTrialShowDir, ...(evaluated.season_dir ? [evaluated.season_dir] : [])]
@@ -2585,14 +2687,7 @@ export async function aliShareRapidTransferTo115Real(params: {
             signal: AbortSignal.timeout(90000),
           });
         }
-        if (!rangeRes.ok && rangeRes.status !== 206) {
-          throw new Error(`阿里分片拉取 HTTP ${rangeRes.status}`);
-        }
-        const buf = Buffer.from(await rangeRes.arrayBuffer());
-        if (buf.length < expectedLen) {
-          throw new Error(`分片长度不足 (${buf.length}/${expectedLen})`);
-        }
-        return buf.subarray(0, expectedLen);
+        return await readBoundedByteRangeResponse(rangeRes, expectedLen);
       };
 
       const rapid = await rapidUpload115BySha1Real({
@@ -2710,7 +2805,7 @@ export async function aliShareRapidTransferTo115Real(params: {
       } else {
         missedCount += 1;
         lastError = rapid.msg;
-        if (getAliRateLimitState().backoffRemainingSec > 0) {
+        if (getAliRateLimitState().backoffRemainingSec > 0 || get115RateLimitState().backoffRemainingSec > 0) {
           break;
         }
         if (rapid.msg.includes('拉取阿里云盘二次校验分片失败')) {

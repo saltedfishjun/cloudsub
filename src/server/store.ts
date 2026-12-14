@@ -473,6 +473,7 @@ export class CloudSubStore {
   private strmNfoLoopPromise: Promise<void> | null = null;
   private functionalAuditMgr: FunctionalAuditManager | null = null;
   private runningJobs = new Map<string, number>();
+  private inFlightTransferUrls = new Set<string>();
   private nextSchedulerTickAt = 0;
 
   constructor() {
@@ -4766,7 +4767,50 @@ export class CloudSubStore {
    * creates 4-category target path, moves files, triggers Emby refresh & WeCom notify,
    * and persists everything into SQLite.
    */
+  private normalizeTransferUrlKey(rawUrl: string): string {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return '';
+    try {
+      const u = new URL(trimmed);
+      return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+    } catch {
+      return trimmed.toLowerCase();
+    }
+  }
+
   async executeTransferReal(params: {
+    subId: number;
+    tmdbId?: number;
+    mediaType?: 'movie' | 'tv';
+    subTitle: string;
+    year?: string;
+    genres?: string[];
+    region?: MediaRegion;
+    cloud: '115' | 'aliyun';
+    url: string;
+    pw: string;
+    note: string;
+    score: number;
+    prelistedAliFiles?: PendingStagedFileRef[];
+    targetFolderHint?: string;
+  }): Promise<{ ok: boolean; skippedDuplicate?: boolean; record?: FoundRecord; msg: string }> {
+    const urlLockKey = this.normalizeTransferUrlKey(params.url);
+    if (urlLockKey && this.inFlightTransferUrls.has(urlLockKey)) {
+      return {
+        ok: false,
+        skippedDuplicate: true,
+        msg: '该分享链接正在转存处理中，已自动拦截重复并发任务',
+      };
+    }
+    if (urlLockKey) this.inFlightTransferUrls.add(urlLockKey);
+    try {
+      return await this.executeTransferRealUnlocked(params);
+    } finally {
+      if (urlLockKey) this.inFlightTransferUrls.delete(urlLockKey);
+    }
+  }
+
+  private async executeTransferRealUnlocked(params: {
     subId: number;
     tmdbId?: number;
     mediaType?: 'movie' | 'tv';
@@ -4878,6 +4922,10 @@ export class CloudSubStore {
           shareNote: params.note,
           overview: sub?.overview || rank?.overview,
           seasonMap: sub?.season_map,
+          totalEps: sub?.total_eps,
+          tmdbStatus: sub?.tmdb_status,
+          excludeWords: [sub?.exclude_words, this.cfg.exclude_words].filter(Boolean).join(','),
+          noiseWords: this.cfg.noise_words,
           allSubs: this.subs,
           customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
@@ -4994,6 +5042,10 @@ export class CloudSubStore {
           shareNote: params.note,
           overview: sub?.overview || rank?.overview,
           seasonMap: sub?.season_map,
+          totalEps: sub?.total_eps,
+          tmdbStatus: sub?.tmdb_status,
+          excludeWords: [sub?.exclude_words, this.cfg.exclude_words].filter(Boolean).join(','),
+          noiseWords: this.cfg.noise_words,
           allSubs: this.subs,
           customReplaceRules: customRules,
           categoryDirs: this.cfg.category_dirs,
@@ -5291,6 +5343,18 @@ export class CloudSubStore {
           await triggerEmbyRefreshReal({
             embyUrl: this.cfg.emby_url,
             apiKey: this.secrets.emby_api_key,
+          });
+        }
+        if (
+          res.ok &&
+          res.createdOrUpdated > 0 &&
+          this.cfg.strm_nfo_mode !== 'off' &&
+          this.cfg.emby_server_mode !== 'pure_standalone' &&
+          this.secrets.tmdb_api_key.trim()
+        ) {
+          this.startStrmNfoScrapeBackground({
+            scope: this.cfg.strm_nfo_mode,
+            force: false,
           });
         }
         this.persist();
@@ -6869,6 +6933,8 @@ export class CloudSubStore {
             shareNote: chosenNote,
             overview,
             seasonMap,
+            excludeWords: this.cfg.exclude_words,
+            noiseWords: this.cfg.noise_words,
             allSubs: this.subs,
             customReplaceRules: customRules,
             categoryDirs: this.cfg.category_dirs,
@@ -7014,6 +7080,8 @@ export class CloudSubStore {
             shareNote: chosenNote,
             overview,
             seasonMap,
+            excludeWords: this.cfg.exclude_words,
+            noiseWords: this.cfg.noise_words,
             allSubs: this.subs,
             customReplaceRules: customRules,
             categoryDirs: this.cfg.category_dirs,
@@ -7542,7 +7610,12 @@ export class CloudSubStore {
     }
 
     const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
-    const seenUrls = new Set(this.found.map((f) => f.url));
+    const seenUrls = new Set([
+      ...this.found.map((f) => f.url),
+      ...this.pending
+        .filter((p) => p.sub_id === sub.id && p.state === 'ignored')
+        .map((p) => p.url),
+    ]);
 
     // Merge primary + Chinese/alias PanSou results (already deduplicated by URL)
     const mergedItems: PanSouItem[] = [...multiPs.items];
@@ -7711,6 +7784,8 @@ export class CloudSubStore {
         minScore: this.cfg.min_score,
         note: cand.note,
         seasonMap: sub.season_map,
+        totalEps: sub.total_eps,
+        tmdbStatus: sub.tmdb_status,
         customReplaceRules: customRules,
         libraryRootPath: this.cfg.library_root_path,
         categoryDirs: this.cfg.category_dirs,
@@ -7784,7 +7859,7 @@ export class CloudSubStore {
           failed_detail: failedGate?.detail || failDetail,
           gates: evalRes.gates,
         };
-        if (/必含词|排除词|年份|跨类型/.test(failDetail)) {
+        if (/必含词|排除词|噪声|年份|跨类型|冲突|总集数|单季上限|短剧|真人|动漫|电影|剧集/.test(failDetail)) {
           skippedByRuleCount += 1;
           lastRuleSkipNote = cand.note;
           lastRuleSkipReason = failDetail;
@@ -7817,6 +7892,10 @@ export class CloudSubStore {
       const MAX_FAILED_ATTEMPTS_PER_POLL = 6;
       for (const item of autoCandidates) {
         if (transferred >= 2 || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
+        const p115BackedOff = get115RateLimitState().backoffRemainingSec > 0;
+        const aliBlocked = this.cfg.ali_auth_circuit_open || getAliRateLimitState().backoffRemainingSec > 0;
+        if (p115BackedOff) break; // Both 115 direct transfer and Aliyun->115 rapid transfer require 115
+        if (item.cand.cloud === 'aliyun' && aliBlocked) continue;
         const xfer = await this.executeTransferReal({
           subId: sub.id,
           tmdbId: sub.tmdb_id,
@@ -7844,7 +7923,7 @@ export class CloudSubStore {
           if (sub.media_type === 'movie' || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)) {
             break;
           }
-        } else {
+        } else if (!xfer.skippedDuplicate) {
           failedAttempts += 1;
         }
       }
@@ -9222,6 +9301,9 @@ export class CloudSubStore {
       tmdbBase: this.cfg.tmdb_base,
       tmdbApiKey: this.secrets.tmdb_api_key,
       customReplaceRules: parsedRules.rows,
+      excludeWords: this.cfg.exclude_words,
+      noiseWords: this.cfg.noise_words,
+      minScore: this.cfg.min_score,
       upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
       protectedFolderNames,
       skipRecentRxMinutes: isAuto ? 3 : 0,
@@ -9311,6 +9393,8 @@ export class CloudSubStore {
       sub,
       categoryDirs: this.cfg.category_dirs,
       customReplaceRules: parsedRules.rows,
+      excludeWords: this.cfg.exclude_words,
+      noiseWords: this.cfg.noise_words,
       upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
       stagingFiles: item.staging_files,
       stagingFolderCids: item.staging_folder_cids,
@@ -9625,10 +9709,54 @@ export class CloudSubStore {
         const sub = this.subs.find((s) => s.id === item.sub_id);
         const sampleFiles = inspectedFiles.slice(0, 8).map((f) => f.name);
         const hasMultiWorks = detectedWorks.length >= 2;
+        const subCls = sub
+          ? classifyMediaCategory({
+              mediaType: sub.media_type,
+              genres: sub.genres,
+              region: sub.region,
+              categoryDirs: this.cfg.category_dirs,
+              categoryOverride: sub.category_override,
+              title: sub.official || sub.title,
+              alias: sub.alias,
+              overview: sub.overview,
+            })
+          : null;
+        const subTypeDesc = subCls
+          ? `${subCls.categoryFolder}/${subCls.subCategory} (${item.media_type === 'movie' ? '电影' : '剧集'})`
+          : item.media_type === 'movie'
+            ? '电影'
+            : '剧集';
+        const seasonSummary =
+          sub?.season_map && sub.season_map.length > 0
+            ? sub.season_map
+                .filter((s) => s.season_number > 0)
+                .map((s) => `S${String(s.season_number).padStart(2, '0')}:${s.episode_count}集`)
+                .join(' / ')
+            : '';
+        const epMetaDesc =
+          item.media_type === 'tv' && sub
+            ? [
+                sub.total_eps > 0 ? `TMDB总集数：${sub.total_eps}集` : '',
+                sub.tmdb_status ? `状态：${sub.tmdb_status}` : '',
+                seasonSummary ? `分季：${seasonSummary}` : '',
+              ]
+                .filter(Boolean)
+                .join('，')
+            : '';
+        const subRuleDesc = sub
+          ? [
+              sub.include_words ? `必含词：${sub.include_words}` : '',
+              sub.exclude_words ? `排除词：${sub.exclude_words}` : '',
+            ]
+              .filter(Boolean)
+              .join('；')
+          : '';
 
         const prompt = [
           '你是影视订阅审核助手。请结合目标作品与分享包实际内部目录，判断候选资源如何处理，仅输出单行严格 JSON：{"verdict":"approve"|"reject"|"split_bundle"|"unsure","reason":"简短中文理由"}',
-          `目标作品：${item.title} (${item.year || '未知年份'})，类型：${item.media_type === 'movie' ? '电影' : '剧集'}，别名：${sub?.alias || '无'}`,
+          `目标作品：${item.title} (${item.year || '未知年份'})，精准分类：${subTypeDesc}，别名：${sub?.alias || '无'}`,
+          epMetaDesc ? `剧集信息：${epMetaDesc}` : '',
+          subRuleDesc ? `订阅过滤词：${subRuleDesc}` : '',
           `候选标题：${item.note}`,
           shareTitle ? `网盘分享原名：${shareTitle}` : '',
           detectedWorks.length > 0
@@ -9639,7 +9767,7 @@ export class CloudSubStore {
           '规则（务必严格遵守）：',
           '1. 如果是同作品正片或高质量洗版，输出 approve；',
           '2. 如果该分享是同系列/同IP的「剧场版合集 / 电影合集 / 番外多部合集」（例如订阅TV剧集《航海王》，但分享包内是 14 部海贼王剧场版电影合集），绝对不要输出 reject！若包内有多个独立作品目录则输出 split_bundle（系统会自动拆分为各部独立电影待确认），否则输出 unsure 留给人工决定；',
-          '3. 仅当确认为完全无关的不同作品（如《海贼王女》非《航海王》）、或枪版/解说/广告/预告/假资源时才输出 reject；',
+          '3. 仅当确认为完全无关的不同作品（如《海贼王女》非《航海王》）、动漫与真人剧/短剧错配、电影与剧集错配、集数明显超出目标总集数（如目标仅24集却为80集短剧/他剧）、或枪版/解说/广告/预告/假资源时输出 reject；',
           '4. 拿不准或信息不足时输出 unsure（保留在待确认队列由人工核对）。',
         ]
           .filter(Boolean)

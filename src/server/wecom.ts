@@ -791,6 +791,10 @@ export async function sendWecomRichReal(
         msg: `企业微信推送成功 [${WECOM_STYLE_LABELS[actualStyle]}]（接收人：${touser}）${fallbackNote}`,
       };
     }
+    if (sendJson?.errcode === 40001 || sendJson?.errcode === 40014 || sendJson?.errcode === 42001) {
+      wecomTokenCache.token = '';
+      wecomTokenCache.expAt = 0;
+    }
     return {
       ok: false,
       actualStyle,

@@ -80,8 +80,12 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
       .catch(() => {});
   }, []);
 
+  const mountedRef = useRef(true);
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timer115Ref.current) window.clearInterval(timer115Ref.current);
       if (timerAliRef.current) window.clearInterval(timerAliRef.current);
     };
@@ -140,7 +144,13 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
       setQr115Msg(`请使用 115 App 扫码（目标设备：${init.app_label || init.app}）`);
 
       let ticks = 0;
+      let pollInFlight = false;
       timer115Ref.current = window.setInterval(async () => {
+        if (!mountedRef.current) {
+          stop115Poll();
+          return;
+        }
+        if (pollInFlight) return;
         ticks += 1;
         if (ticks > 75) {
           stop115Poll();
@@ -148,6 +158,7 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
           setQr115Msg('二维码已超时，请点击重新生成');
           return;
         }
+        pollInFlight = true;
         try {
           const qs = new URLSearchParams({
             uid: String(init.uid || ''),
@@ -156,6 +167,7 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
             app: String(init.app || effective115App),
           });
           const st = await apiRequest<Qr115StatusResponse>(`/api/cloud/115/qrcode/status?${qs.toString()}`);
+          if (!mountedRef.current) return;
           if (st.status === 1) {
             setQr115Phase('scanned');
             setQr115Msg(st.msg || '已扫码，请在手机上点击确认…');
@@ -173,6 +185,8 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
           }
         } catch {
           // Transient polling hiccup: keep waiting until timeout
+        } finally {
+          pollInFlight = false;
         }
       }, 2000);
     } catch (err) {
@@ -211,7 +225,13 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
       setQrAliMsg('请使用阿里云盘 App 扫码登录');
 
       let ticks = 0;
+      let pollInFlight = false;
       timerAliRef.current = window.setInterval(async () => {
+        if (!mountedRef.current) {
+          stopAliPoll();
+          return;
+        }
+        if (pollInFlight) return;
         ticks += 1;
         if (ticks > 90) {
           stopAliPoll();
@@ -219,9 +239,11 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
           setQrAliMsg('二维码已超时，请点击重新生成');
           return;
         }
+        pollInFlight = true;
         try {
           const qs = new URLSearchParams({ t: String(init.t || ''), ck: String(init.ck || '') });
           const st = await apiRequest<QrAliStatusResponse>(`/api/cloud/ali/qrcode/status?${qs.toString()}`);
+          if (!mountedRef.current) return;
           if (st.status === 'SCANED') {
             setQrAliPhase('scanned');
             setQrAliMsg(st.msg || '已扫码，请在阿里云盘 App 上确认…');
@@ -245,6 +267,8 @@ export function CloudQrLoginPanel({ cfg, onRefresh, onToast }: CloudQrLoginPanel
           }
         } catch {
           // Keep polling on transient network blip
+        } finally {
+          pollInFlight = false;
         }
       }, 2000);
     } catch (err) {

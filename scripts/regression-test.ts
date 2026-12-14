@@ -2,19 +2,28 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { apiRequest, resolveDefaultApiTimeoutMs, validateSettingsForm } from '../src/lib/api.ts';
 import { CloudSubDatabase } from '../src/server/db.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
   extractTmdbEpisodeGroupId,
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
+import { matchStandaloneVideoSubtitles } from '../src/server/embyStandalone.ts';
+import { collectProtected115Cids } from '../src/server/libraryManage.ts';
 import { LibraryRectifyService } from '../src/server/libraryRectifyService.ts';
 import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server/localStrmRectify.ts';
 import {
+  checkPerFileIngestSafety,
   computeTitleSimilarityFast,
+  evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
+  extractBareEpisodeFromFileName,
+  extractReleaseTags,
+  hasShareEntryFormatOrYearConflict,
   isWildlyOutOfRangeEpisodeForSeries,
   mapAbsoluteEpisodeToTmdbSeason,
+  parseCandidateEpisodeRange,
   shouldRemapExplicitSeasonAsAbsolute,
 } from '../src/server/matcher.ts';
 import {
@@ -25,9 +34,14 @@ import {
   sortRectifyExecItemsByPhase,
   type LibraryRectifySubCorrection,
 } from '../src/server/rectifyCore.ts';
+import { readBoundedByteRangeResponse } from '../src/server/rapid115.ts';
 import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/scheduler.ts';
 import { store } from '../src/server/store.ts';
-import { syncLocalStrmForRectifiedPlansReal } from '../src/server/strm.ts';
+import {
+  deleteLocalStrmRelPaths,
+  removeStrmFilesInFolder,
+  syncLocalStrmForRectifiedPlansReal,
+} from '../src/server/strm.ts';
 import {
   buildEpisodeNfoXml,
   buildMovieNfoXml,
@@ -35,6 +49,7 @@ import {
   discoverLocalStrmShows,
   parseTmdbEpisodeGroupToSeasonEpisodes,
 } from '../src/server/strmNfoScraper.ts';
+import { convertSubtitleToWebVtt, decodeSubtitleBuffer } from '../src/server/subtitleVtt.ts';
 import type { CategoryDirConfig, Subscription, TmdbSeasonInfo } from '../src/types/cloudsub.ts';
 
 interface TestCase {
@@ -1323,6 +1338,810 @@ test('STRM sidecar NFO scraper maps Episode Group seasons/episodes, escapes XML 
   } finally {
     fs.rmSync(strmDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 19. Tightened episode upper-bound checks & unified checkPerFileIngestSafety
+// ---------------------------------------------------------------------------
+test('rejects over-total episodes across Ended/Ongoing/per-season bounds and enforces checkPerFileIngestSafety', () => {
+  const twoSeasonShow: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 12, name: '第一季' },
+    { season_number: 2, episode_count: 12, name: '第二季' },
+  ];
+  // Ended 24-ep show: rejects E27/E35/S01E18/S03E01, allows S02E12
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '24', [{ season_number: 1, episode_count: 24 }], 24, 'Ended'), false);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '28', [{ season_number: 1, episode_count: 24 }], 24, 'Ended'), true);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '35', [{ season_number: 1, episode_count: 24 }], 24, 'Returning Series'), true);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '20', twoSeasonShow, 24, 'Returning Series'), true, 'earlier season S01E20 must be rejected');
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(3, '1', twoSeasonShow, 24, 'Ended'), true, 'Ended 2-season show must reject S03');
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(4, '1', twoSeasonShow, 24, 'Returning Series'), true, 'Ongoing 2-season show must reject S04');
+
+  // Long-running ongoing show (斗破苍穹 S05=140, total=200): rejects S05E170 / E250 while allowing S05E148
+  const doupoSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 12 },
+    { season_number: 2, episode_count: 12 },
+    { season_number: 3, episode_count: 12 },
+    { season_number: 4, episode_count: 24 },
+    { season_number: 5, episode_count: 140 },
+  ];
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '148', doupoSeasons, 200, 'Returning Series'), false);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '170', doupoSeasons, 200, 'Returning Series'), true);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '250', doupoSeasons, 200, 'Returning Series'), true);
+
+  // Candidate-level PanSou evaluation rejects pack/single clearly exceeding total episodes
+  const overPack = evaluateMatchAndNaming({
+    subTitle: '成何体统',
+    subYear: '2024',
+    tmdbId: 245001,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '成何体统 4K 动漫 全80集',
+    seasonMap: [{ season_number: 1, episode_count: 24 }],
+    totalEps: 24,
+    tmdbStatus: 'Ended',
+  });
+  assert.equal(overPack.verdict, 'rejected', '全80集 candidate for a 24-ep show must be rejected');
+
+  const overUpdate = evaluateMatchAndNaming({
+    subTitle: '成何体统',
+    subYear: '2024',
+    tmdbId: 245001,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '成何体统 4K 动漫 更新至120集',
+    seasonMap: [{ season_number: 1, episode_count: 24 }],
+    totalEps: 24,
+    tmdbStatus: 'Returning Series',
+  });
+  assert.equal(overUpdate.verdict, 'rejected', '更新至120集 candidate for a 24-ep show must be rejected');
+
+  // Folder range 1-200集 must NOT mask an individual S05E1050 file inside it
+  const maskedOverEp = evaluateMatchAndNaming({
+    subTitle: '斗破苍穹',
+    subYear: '2017',
+    tmdbId: 70515,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '斗破苍穹 1-200集 斗破苍穹 - S05E1050.mkv',
+    fileNameOnly: '斗破苍穹 - S05E1050.mkv',
+    seasonMap: doupoSeasons,
+    totalEps: 200,
+    tmdbStatus: 'Returning Series',
+  });
+  assert.equal(maskedOverEp.verdict, 'rejected', 'S05E1050 inside a 1-200集 folder must still be rejected');
+
+  // 5-digit episode numbers must NOT be truncated to 4 digits
+  const fiveDigit = evaluateMatchAndNaming({
+    subTitle: '斗破苍穹',
+    subYear: '2017',
+    tmdbId: 70515,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '斗破苍穹 - S05E10050.mkv',
+    fileNameOnly: '斗破苍穹 - S05E10050.mkv',
+    seasonMap: doupoSeasons,
+    totalEps: 200,
+  });
+  assert.equal(fiveDigit.episode, '10050');
+  assert.equal(fiveDigit.verdict, 'rejected');
+
+  // Unified checkPerFileIngestSafety blocks over-total, junk, excludeWords, movie trailers, and unnumbered pack files
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '成何体统 - S01E35.mkv',
+      mediaType: 'tv',
+      season: 1,
+      episode: '35',
+      isSpecial: false,
+      totalEps: 24,
+      tmdbStatus: 'Ended',
+    }).ok,
+    false
+  );
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '成何体统 解说版.mp4',
+      mediaType: 'tv',
+      season: 1,
+      episode: '01',
+      isSpecial: false,
+      totalEps: 24,
+    }).ok,
+    false
+  );
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '盗梦空间 预告片.mp4',
+      mediaType: 'movie',
+      season: 1,
+      episode: null,
+      isSpecial: false,
+    }).ok,
+    false
+  );
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '未知附赠视频.mp4',
+      mediaType: 'tv',
+      season: 1,
+      episode: null,
+      isSpecial: false,
+      totalEps: 24,
+      hasNumberedSiblingInBatch: true,
+    }).ok,
+    false,
+    'unnumbered file inside numbered TV batch must be blocked from becoming S01E01'
+  );
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '灵笼 - 第二季前瞻.mkv',
+      mediaType: 'tv',
+      season: 0,
+      episode: '01',
+      isSpecial: true,
+      totalEps: 28,
+    }).ok,
+    true,
+    'legitimate Season 00 preview/special must remain allowed'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 20. Filtering rule loophole fixes (year bonus order, include_words boundary, dates/5.1/全4K)
+// ---------------------------------------------------------------------------
+test('fixes include_words word-boundary, pending leak, year-bonus cap bypass, and date/audio/全4K false parses', () => {
+  // include_words ASCII boundary: "dv" must NOT falsely match "Adventure" or "DVD", and missingInc must NEVER enter pending_review even at low minScore
+  const missInc = evaluateMatchAndNaming({
+    subTitle: 'Adventure Time',
+    subYear: '2010',
+    tmdbId: 15260,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '欧美',
+    includeWords: 'dv',
+    minScore: 0.45,
+    note: 'Adventure Time (2010) S01E01 1080p DVD',
+  });
+  assert.equal(missInc.verdict, 'rejected', 'missing include_words must be rejected even with low minScore and substring "dv" inside Adventure/DVD');
+
+  const hitInc = evaluateMatchAndNaming({
+    subTitle: 'Adventure Time',
+    subYear: '2010',
+    tmdbId: 15260,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '欧美',
+    includeWords: 'dv',
+    note: 'Adventure Time (2010) S01E01 2160p DV',
+  });
+  assert.equal(hitInc.verdict, 'auto_transfer');
+
+  // Exact year bonus (+0.05) must NOT push formatSuspicious above minScore
+  const susp = evaluateMatchAndNaming({
+    subTitle: '灵笼',
+    subYear: '2019',
+    tmdbId: 91097,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    minScore: 0.6,
+    note: '灵笼 (2019) 动漫 真人剧 混包',
+  });
+  assert.notEqual(susp.verdict, 'auto_transfer');
+  assert.ok(susp.score <= 0.55, `Expected suspicious score capped <= 0.55 even with exact year match, got ${susp.score}`);
+
+  // parseCandidateEpisodeRange must ignore dates (2025-05-12), year spans (2019-2025), and "全4K / 全60帧"
+  const dateCov = parseCandidateEpisodeRange('灵笼 2025-05-12 4K', 'tv');
+  assert.equal(dateCov.maxEp, undefined, '2025-05-12 must NOT parse as episode range 5-12');
+  const full4kCov = parseCandidateEpisodeRange('灵笼 全4K 全60帧 高码率', 'tv');
+  assert.equal(full4kCov.maxEp, undefined, '全4K / 全60帧 must NOT parse as maxEp=4 or 60');
+
+  // extractBareEpisodeFromFileName must ignore dates and 5.1/7.1 audio channels
+  assert.equal(extractBareEpisodeFromFileName('灵笼 2025-05-12.mkv'), null);
+  assert.equal(extractBareEpisodeFromFileName('灵笼 5.1.mkv'), null);
+  assert.equal(extractBareEpisodeFromFileName('灵笼 - 05.mkv'), '05');
+
+  // Upload date before show year must not trigger false yearMismatch
+  const uploadDateOk = evaluateMatchAndNaming({
+    subTitle: '灵笼',
+    subYear: '2019',
+    yearStrict: true,
+    tmdbId: 91097,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '2025-05-12更新 灵笼 (2019) 动漫 4K',
+  });
+  assert.equal(uploadDateOk.verdict, 'auto_transfer', 'upload date 2025-05-12 must not override show year (2019)');
+});
+
+// ---------------------------------------------------------------------------
+// 21. Full screening pipeline audit fixes (Movie<->TV, multi-season dedup, colon-prefix, short-title, tag bounds)
+// ---------------------------------------------------------------------------
+test('enforces movie/TV cross-type guards, multi-season dedup, colon-prefix & short-title guards, and release-tag boundaries', () => {
+  // 1) Movie subscription rejects episodic TV pack; share conflict check rejects S01E05.mkv for movie
+  const tvForMovie = evaluateMatchAndNaming({
+    subTitle: '三体',
+    subYear: '2024',
+    tmdbId: 999001,
+    mediaType: 'movie',
+    genres: ['科幻'],
+    region: '华语',
+    note: '三体 (2024) 4K 全30集',
+  });
+  assert.equal(tvForMovie.verdict, 'rejected', 'Movie subscription must reject 全30集 TV pack');
+
+  assert.equal(
+    hasShareEntryFormatOrYearConflict('三体 - S01E05.mkv', {
+      id: 999,
+      status: 'active',
+      title: '三体',
+      year: '2024',
+      mediaType: 'movie',
+      category: '电影',
+    }),
+    true,
+    'Share entry conflict check must reject episodic S01E05 file for movie sub'
+  );
+
+  // 2) TV subscription downgrades standalone theatrical movie to pending_review (not auto_transfer), while allowing pack mentioning 剧场版
+  const movieForTv = evaluateMatchAndNaming({
+    subTitle: '航海王',
+    alias: '海贼王',
+    subYear: '1999',
+    tmdbId: 37854,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    note: '航海王 剧场版15：红发歌姬 4K',
+  });
+  assert.notEqual(movieForTv.verdict, 'auto_transfer', 'Standalone theatrical movie must not auto_transfer into TV sub');
+
+  const packWithMovieForTv = evaluateMatchAndNaming({
+    subTitle: '航海王',
+    alias: '海贼王',
+    subYear: '1999',
+    tmdbId: 37854,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    note: '航海王 全集 更新至1120集 含剧场版 4K',
+  });
+  assert.equal(packWithMovieForTv.verdict, 'auto_transfer', 'TV full pack mentioning 含剧场版 should remain auto_transfer');
+
+  // 3) Multi-season pack dedup: Season 2 pack (更新至12集) must NOT be skipped when haveEps = 16 (Season 1)
+  const s2Note = '灵笼 第二季 更新至12集 4K';
+  const s2Eval = evaluateMatchAndNaming({
+    subTitle: '灵笼',
+    subYear: '2019',
+    tmdbId: 91097,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: s2Note,
+  });
+  const s2Dec = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    valid: 'ok',
+    note: s2Note,
+    mediaType: 'tv',
+    evalRes: s2Eval,
+    libCheck: true,
+    haveEps: 16,
+    missingEps: 12,
+    existingQualityText: '4K',
+  });
+  assert.equal(s2Dec.allow, true, 'Season 2 pack 更新至12集 must NOT be skipped as <= haveEps(16)');
+
+  const s1Note = '灵笼 第一季 更新至12集 4K';
+  const s1Eval = evaluateMatchAndNaming({
+    subTitle: '灵笼',
+    subYear: '2019',
+    tmdbId: 91097,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: s1Note,
+  });
+  const s1Dec = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    valid: 'ok',
+    note: s1Note,
+    mediaType: 'tv',
+    evalRes: s1Eval,
+    libCheck: true,
+    haveEps: 16,
+    missingEps: 12,
+    existingQualityText: '4K',
+  });
+  assert.equal(s1Dec.allow, false, 'Season 1 pack 更新至12集 should still be skipped when haveEps=16');
+
+  // 4) Unrelated franchise colon-prefix collision: "权力的游戏前传：龙族" must NOT match "龙族"
+  const colonCollision = evaluateMatchAndNaming({
+    subTitle: '龙族',
+    subYear: '2022',
+    tmdbId: 205001,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '权力的游戏前传：龙族 2022 4K',
+  });
+  assert.equal(colonCollision.verdict, 'rejected', 'Unrelated colon-prefix franchise must be rejected');
+
+  // 5) Short title buried in long unrelated sentence must NOT auto_transfer
+  const buriedShort = evaluateMatchAndNaming({
+    subTitle: '三体',
+    subYear: '2023',
+    tmdbId: 108545,
+    mediaType: 'tv',
+    genres: ['科幻', '剧情'],
+    region: '华语',
+    note: '强烈推荐年度十大必看硬核科幻类似三体风格的佳作合集 4K',
+  });
+  assert.notEqual(buriedShort.verdict, 'auto_transfer', 'Short title buried deep inside long unrelated text must not auto_transfer');
+
+  // 6) Release tag boundary: S01E720 / S01E1080 must NOT be tagged as 720P / 1080P
+  const tags720 = extractReleaseTags('航海王 - S01E720.mkv');
+  assert.equal((tags720.res || []).length, 0, 'S01E720 must not falsely detect 720P resolution');
+  const tags1080 = extractReleaseTags('航海王 - S01E1080.mkv');
+  assert.equal((tags1080.res || []).length, 0, 'S01E1080 must not falsely detect 1080P resolution');
+  const tagsReal = extractReleaseTags('航海王 - S01E720 1080P.mkv');
+  assert.deepEqual(tagsReal.res, ['1080P'], 'Explicit 1080P next to S01E720 must detect only 1080P');
+
+  // 7) Share upload date must not cause false year conflict
+  assert.equal(
+    hasShareEntryFormatOrYearConflict('2025-05-12更新 灵笼 (2019) 动漫 4K', {
+      id: 910,
+      status: 'active',
+      title: '灵笼',
+      year: '2019',
+      mediaType: 'tv',
+      category: '动漫',
+    }),
+    false,
+    'Upload date 2025-05-12 must not trigger false year conflict against 2019 show'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 22. Stage 1 DB persistence: tmdb_status/skip_rounds/miss_rounds + incremental saveAll()
+// ---------------------------------------------------------------------------
+test('persists tmdb_status/skip_rounds/miss_rounds across restarts and skips unchanged tables in saveAll()', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-stage1-db-'));
+  const dbPath = path.join(tmpDir, 'stage1.db');
+  try {
+    const db1 = new CloudSubDatabase(dbPath);
+    const sub = makeOnePieceSub({
+      id: 42,
+      tmdb_id: 245001,
+      title: '成何体统',
+      official: '成何体统',
+      year: '2024',
+      total_eps: 24,
+      tmdb_status: 'Ended',
+      skip_rounds: 3,
+      miss_rounds: 2,
+    });
+    const baseSnapshot = {
+      cfg: { min_score: 0.72 },
+      secrets: {},
+      wordsReplaceText: '',
+      subs: [sub],
+      found: [],
+      pending: [],
+      suspects: [],
+      library: [],
+      ingested: [],
+      archiveLedger: [],
+      instantTasks: [],
+      logs: [{ id: 1, ts: 1700000000, level: 'INFO' as const, stage: '系统', msg: 'init' }],
+      jobs: [],
+    };
+
+    // First save writes all 13 tracked sections
+    db1.saveAll(baseSnapshot);
+    const m1 = db1.getSaveMetrics();
+    assert.equal(m1.transactions, 1);
+    assert.equal(m1.sectionsWritten, 13);
+
+    // Identical save should be a pure no-op (0 transactions)
+    db1.saveAll(baseSnapshot);
+    const m2 = db1.getSaveMetrics();
+    assert.equal(m2.transactions, 1, 'identical snapshot must not open a new SQLite transaction');
+    assert.equal(m2.noopSaves, 1);
+
+    // Mutating only logs should rewrite ONLY 1 section (table:logs) and skip the other 12
+    const logOnlySnapshot = {
+      ...baseSnapshot,
+      logs: [
+        { id: 2, ts: 1700000005, level: 'INFO' as const, stage: '巡检', msg: 'tick' },
+        ...baseSnapshot.logs,
+      ],
+    };
+    db1.saveAll(logOnlySnapshot);
+    const m3 = db1.getSaveMetrics();
+    assert.equal(m3.transactions, 2);
+    assert.equal(m3.sectionsWritten, 14, 'log-only update must write only 1 table (logs) instead of all 13');
+    db1.close();
+
+    // Reopen fresh DB instance to verify full persistence across restarts
+    const db2 = new CloudSubDatabase(dbPath);
+    const loaded = db2.loadSnapshot();
+    const restoredSub = (loaded.subs || []).find((s) => s.id === 42);
+    assert.ok(restoredSub, 'subscription #42 must be restored');
+    assert.equal(restoredSub.tmdb_status, 'Ended', 'tmdb_status must survive restart');
+    assert.equal(restoredSub.skip_rounds, 3, 'skip_rounds must survive restart');
+    assert.equal(restoredSub.miss_rounds, 2, 'miss_rounds must survive restart');
+    assert.equal((loaded.logs || []).length, 2, 'updated logs must be persisted');
+    db2.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 23. Stage 2 Transfer/Rapid115 hardening: bounded Range read & concurrent URL lock
+// ---------------------------------------------------------------------------
+test('prevents Range-ignored 200-OK OOM in readBoundedByteRangeResponse and blocks concurrent duplicate share transfers', async () => {
+  // 1) Reject HTTP 200 response claiming huge multi-GB Content-Length without buffering
+  let hugeStreamPulled = false;
+  const hugeStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      hugeStreamPulled = true;
+      controller.enqueue(new Uint8Array(1024));
+    },
+  });
+  const hugeRes = new Response(hugeStream, {
+    status: 200,
+    headers: { 'content-length': String(5 * 1024 * 1024 * 1024) },
+  });
+  await assert.rejects(
+    () => readBoundedByteRangeResponse(hugeRes, 131072),
+    /防内存溢出/,
+    'HTTP 200 with huge Content-Length must abort immediately'
+  );
+  assert.equal(hugeStreamPulled, false, 'Huge HTTP 200 stream must be canceled before pulling chunks');
+
+  // 2) Streaming 206 response reads exact expectedLen bytes and stops early
+  let chunksPulled = 0;
+  const partialStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      chunksPulled += 1;
+      controller.enqueue(new Uint8Array(64).fill(chunksPulled));
+      if (chunksPulled >= 100) controller.close();
+    },
+  });
+  const okRes = new Response(partialStream, { status: 206 });
+  const buf = await readBoundedByteRangeResponse(okRes, 100);
+  assert.equal(buf.length, 100, 'Should return exact expectedLen bytes');
+  assert.ok(chunksPulled <= 3, `Should cancel stream once expectedLen bytes are read (pulled ${chunksPulled} chunks)`);
+
+  // 3) Concurrent executeTransferReal on the same normalized share URL is deduplicated
+  const s = store as unknown as {
+    executeTransferRealUnlocked: (p: unknown) => Promise<{ ok: boolean; msg: string }>;
+  };
+  const origUnlocked = s.executeTransferRealUnlocked;
+  let releaseFirst!: () => void;
+  let startedCalls = 0;
+  s.executeTransferRealUnlocked = async () => {
+    startedCalls += 1;
+    await new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    return { ok: true, msg: 'first done' };
+  };
+  try {
+    const p1 = store.executeTransferReal({
+      subId: 0,
+      subTitle: '测试剧集',
+      cloud: '115',
+      url: 'https://115cdn.com/s/sw9999test/',
+      pw: 'abcd',
+      note: '测试',
+      score: 0.9,
+    });
+    // Wait a microtask so p1 enters unlocked body
+    await Promise.resolve();
+    const p2 = await store.executeTransferReal({
+      subId: 0,
+      subTitle: '测试剧集',
+      cloud: '115',
+      url: 'https://115cdn.com/s/sw9999test?password=abcd',
+      pw: 'abcd',
+      note: '测试',
+      score: 0.9,
+    });
+    assert.equal(p2.ok, false);
+    assert.equal(p2.skippedDuplicate, true, 'Second concurrent transfer on same share URL must be blocked');
+    assert.equal(startedCalls, 1, 'Underlying transfer must execute only once');
+    releaseFirst();
+    const r1 = await p1;
+    assert.equal(r1.ok, true);
+  } finally {
+    s.executeTransferRealUnlocked = origUnlocked;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 24. Stage 3 STRM sidecar lifecycle (move/delete/prune) & category CID protection
+// ---------------------------------------------------------------------------
+test('moves and cleans companion NFO/thumb/subtitle sidecars safely without touching S01E010 or show metadata, and protects category CIDs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-stage3-strm-'));
+  try {
+    const showDir = path.join(tmpDir, '动漫', '国漫', '灵笼 (2019)');
+    const s1Dir = path.join(showDir, 'Season 1');
+    const s2Dir = path.join(showDir, 'Season 2');
+    fs.mkdirSync(s1Dir, { recursive: true });
+    fs.mkdirSync(s2Dir, { recursive: true });
+
+    // Show-level metadata must NEVER be moved/deleted by episode operations
+    fs.writeFileSync(path.join(showDir, 'tvshow.nfo'), '<tvshow/>', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, 'poster.jpg'), 'poster', 'utf8');
+
+    // Episode 1 + companion sidecars
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E01.strm'), 'http://example/play/e01\n', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E01.nfo'), '<episodedetails/>', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E01-thumb.jpg'), 'thumb1', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E01.zh.srt'), 'sub1', 'utf8');
+
+    // Episode 10 + companion sidecars (prefix collision trap for S01E01!)
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E010.strm'), 'http://example/play/e10\n', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E010.nfo'), '<episodedetails>10</episodedetails>', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E010-thumb.jpg'), 'thumb10', 'utf8');
+    fs.writeFileSync(path.join(s1Dir, '灵笼.S01E010.zh.srt'), 'sub10', 'utf8');
+
+    // 1) local_move_files_batch moves S01E01 + .nfo + -thumb.jpg + .zh.srt together, leaves S01E010.* & poster.jpg untouched
+    const moveRes = await applyLocalStrmRectifyReal({
+      strmRoot: tmpDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: 'sec',
+      selectedItems: [
+        {
+          id: 'mv-1',
+          title: '灵笼 S01E01 -> S02E01',
+          plan: {
+            op: 'local_move_files_batch',
+            moves: [
+              {
+                srcRelFile: '动漫/国漫/灵笼 (2019)/Season 1/灵笼.S01E01.strm',
+                dstRelFile: '动漫/国漫/灵笼 (2019)/Season 2/灵笼.S02E01.strm',
+              },
+            ],
+          },
+        },
+      ],
+    });
+    assert.equal(moveRes.succeeded, 1);
+    assert.equal(fs.existsSync(path.join(s2Dir, '灵笼.S02E01.strm')), true);
+    assert.equal(fs.existsSync(path.join(s2Dir, '灵笼.S02E01.nfo')), true, 'companion .nfo must move with .strm');
+    assert.equal(fs.existsSync(path.join(s2Dir, '灵笼.S02E01-thumb.jpg')), true, 'companion -thumb.jpg must move with .strm');
+    assert.equal(fs.existsSync(path.join(s2Dir, '灵笼.S02E01.zh.srt')), true, 'companion .zh.srt must move with .strm');
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E01.nfo')), false, 'old .nfo must not remain behind');
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E01-thumb.jpg')), false, 'old -thumb.jpg must not remain behind');
+    // S01E010 & poster.jpg must remain intact!
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010.strm')), true);
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010.nfo')), true, 'S01E010.nfo must not be touched by S01E01 move');
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010-thumb.jpg')), true);
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010.zh.srt')), true);
+    assert.equal(fs.existsSync(path.join(s1Dir, 'poster.jpg')), true);
+
+    // 2) local_delete_files deletes S02E01 + all its companion sidecars and prunes now-empty Season 2
+    const delRes = await applyLocalStrmRectifyReal({
+      strmRoot: tmpDir,
+      strmBaseUrl: 'http://127.0.0.1:3000',
+      strmSecret: 'sec',
+      selectedItems: [
+        {
+          id: 'del-1',
+          title: '删除 S02E01',
+          plan: {
+            op: 'local_delete_files',
+            relFiles: ['动漫/国漫/灵笼 (2019)/Season 2/灵笼.S02E01.strm'],
+          },
+        },
+      ],
+    });
+    assert.equal(delRes.succeeded, 1);
+    assert.equal(fs.existsSync(s2Dir), false, 'Season 2 directory should be pruned once .strm and its sidecars are deleted');
+
+    // 3) deleteLocalStrmRelPaths cleans S01E010 + its companion sidecars while keeping poster.jpg & tvshow.nfo
+    const removedViaLib = deleteLocalStrmRelPaths(tmpDir, ['动漫/国漫/灵笼 (2019)/Season 1/灵笼.S01E010.strm']);
+    assert.equal(removedViaLib, 1);
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010.nfo')), false);
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010-thumb.jpg')), false);
+    assert.equal(fs.existsSync(path.join(s1Dir, '灵笼.S01E010.zh.srt')), false);
+    assert.equal(fs.existsSync(path.join(s1Dir, 'poster.jpg')), true, 'Season poster.jpg must not be deleted');
+    assert.equal(fs.existsSync(path.join(showDir, 'tvshow.nfo')), true, 'tvshow.nfo must not be deleted');
+
+    // 4) removeStrmFilesInFolder cleans up old-version .strm + companion sidecars + empty dir
+    const movieDir = path.join(tmpDir, '电影', '华语电影', '流浪地球 (2019)');
+    fs.mkdirSync(movieDir, { recursive: true });
+    fs.writeFileSync(path.join(movieDir, '流浪地球.1080p.strm'), 'http://example/play/m1\n', 'utf8');
+    fs.writeFileSync(path.join(movieDir, '流浪地球.1080p.nfo'), '<movie/>', 'utf8');
+    fs.writeFileSync(path.join(movieDir, '流浪地球.1080p-thumb.jpg'), 't', 'utf8');
+    fs.writeFileSync(path.join(movieDir, '流浪地球.1080p.chs.ass'), 's', 'utf8');
+    const removedUpgrade = removeStrmFilesInFolder({
+      strmRoot: tmpDir,
+      relativeSegments: ['电影', '华语电影', '流浪地球 (2019)'],
+      removedFileNames: ['流浪地球.1080p.mkv'],
+    });
+    assert.equal(removedUpgrade, 1);
+    assert.equal(fs.existsSync(movieDir), false, 'Emptied movie folder should be pruned after sidecar cleanup');
+
+    // 5) collectProtected115Cids protects indexed top-level category folder CIDs without blocking deeper show CIDs
+    const protectedCids = collectProtected115Cids({
+      cfg: {
+        library_root_cid: '100',
+        library_root_path: '媒体库',
+        cdir_cid: '200',
+        category_dirs: DEFAULT_CATEGORY_DIRS,
+        strm_enable: true,
+        strm_dir: tmpDir,
+        strm_base_url: 'http://127.0.0.1:3000',
+        emby_url: '',
+        emby_auto_refresh: false,
+      },
+      secrets: { cookie115: '', emby_api_key: '', strm_sign_secret: '' },
+      library: [],
+      cloudLibrary: [],
+      subs: [],
+      db: {
+        listCloud115FilesWithRelPath: () => [],
+        deleteCloud115FilesByFids: () => {},
+        listCloud115FolderPaths: () => [
+          { cid: '1001', relPath: '媒体库/电影' },
+          { cid: '1002', relPath: '媒体库/剧集' },
+          { cid: '1003', relPath: '动漫' },
+          { cid: '2001', relPath: '媒体库/剧集/国产剧/灵笼 (2019)' },
+        ],
+      },
+      addLog: () => {},
+      persist: () => {},
+    });
+    assert.equal(protectedCids.has('100'), true, 'library_root_cid must be protected');
+    assert.equal(protectedCids.has('1001'), true, 'top-level category 电影 CID must be protected');
+    assert.equal(protectedCids.has('1002'), true, 'top-level category 剧集 CID must be protected');
+    assert.equal(protectedCids.has('1003'), true, 'top-level category 动漫 CID must be protected');
+    assert.equal(protectedCids.has('2001'), false, 'individual show folder CID should remain deletable');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 25. Stage 4 Subtitle encoding auto-detection (GB18030/UTF-16/UTF-8) & standalone subtitle boundary
+// ---------------------------------------------------------------------------
+test('decodes GB18030/UTF-16LE/UTF-16BE/UTF-8 subtitles cleanly, normalizes SRT timestamps, and enforces standalone subtitle boundaries', () => {
+  // 1) GB18030 / GBK encoded Chinese SRT ("你好世界")
+  const gbkHeader = Buffer.from('1\r\n0:01:02,5 --> 00:01:05,25\r\n', 'ascii');
+  const gbkChinese = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0xca, 0xc0, 0xbd, 0xe7]); // 你好世界 in GBK/GB18030
+  const gbkSrt = Buffer.concat([gbkHeader, gbkChinese, Buffer.from('\r\n', 'ascii')]);
+  const gbkVtt = convertSubtitleToWebVtt(decodeSubtitleBuffer(gbkSrt), 'srt');
+  assert.ok(gbkVtt.startsWith('WEBVTT'), 'Output must be WebVTT');
+  assert.ok(gbkVtt.includes('00:01:02.500 --> 00:01:05.250'), 'Flexible SRT timestamps must normalize to HH:MM:SS.mmm');
+  assert.ok(gbkVtt.includes('你好世界'), 'GB18030/GBK Chinese subtitle text must decode cleanly without mojibake');
+
+  // 2) UTF-16LE with BOM
+  const utf16lePayload = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('1\n00:00:01,000 --> 00:00:03,000\n中文字幕测试\n', 'utf16le'),
+  ]);
+  const utf16leVtt = convertSubtitleToWebVtt(decodeSubtitleBuffer(utf16lePayload), 'srt');
+  assert.ok(utf16leVtt.includes('中文字幕测试'), 'UTF-16LE BOM Chinese subtitle must decode cleanly');
+
+  // 3) UTF-16BE with BOM
+  const leBody = Buffer.from('1\n00:00:01,000 --> 00:00:03,000\n灵笼第二季\n', 'utf16le');
+  const beBody = Buffer.allocUnsafe(leBody.length);
+  for (let i = 0; i + 1 < leBody.length; i += 2) {
+    beBody[i] = leBody[i + 1];
+    beBody[i + 1] = leBody[i];
+  }
+  const utf16bePayload = Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]);
+  const utf16beVtt = convertSubtitleToWebVtt(decodeSubtitleBuffer(utf16bePayload), 'srt');
+  assert.ok(utf16beVtt.includes('灵笼第二季'), 'UTF-16BE BOM Chinese subtitle must decode cleanly');
+
+  // 4) Valid UTF-8 with BOM stays intact
+  const utf8BomPayload = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from('1\n00:00:02,000 --> 00:00:04,500\n简体中文双语\n', 'utf8'),
+  ]);
+  assert.ok(decodeSubtitleBuffer(utf8BomPayload).includes('简体中文双语'));
+
+  // 5) Standalone Emby subtitle matching respects delimiter boundary (E01 must NOT match E010)
+  const subs = [
+    { name: '灵笼.S01E01.zh.srt', pickCode: 'pc_e01_zh' },
+    { name: '灵笼.S01E01.ass', pickCode: 'pc_e01_ass' },
+    { name: '灵笼.S01E010.zh.srt', pickCode: 'pc_e10_zh' },
+    { name: 'generic.srt', pickCode: 'pc_gen' },
+  ];
+  const ep1Subs = matchStandaloneVideoSubtitles('灵笼.S01E01.mkv', subs, false);
+  assert.deepEqual(
+    ep1Subs.map((s) => s.pickCode),
+    ['pc_e01_zh', 'pc_e01_ass'],
+    'S01E01 must match only its own subtitles and never steal S01E010.zh.srt'
+  );
+  const singleMovieSubs = matchStandaloneVideoSubtitles('流浪地球.mkv', [{ name: 'chs.srt', pickCode: 'pc_m' }], true);
+  assert.equal(singleMovieSubs.length, 1, 'Single-video folder fallback should still attach folder subtitles');
+});
+
+// ---------------------------------------------------------------------------
+// 26. Stage 5 Frontend API timeout/abort handling & Settings form validation
+// ---------------------------------------------------------------------------
+test('enforces smart API timeouts with friendly Chinese errors and validates Settings form inputs before submit', async () => {
+  // 1) Default timeout differentiation
+  assert.equal(resolveDefaultApiTimeoutMs('/api/state?slim=1'), 30_000);
+  assert.equal(resolveDefaultApiTimeoutMs('/api/strm/sync'), 120_000);
+  assert.equal(resolveDefaultApiTimeoutMs('/api/emby/standalone/scan-115'), 120_000);
+
+  // 2) apiRequest aborts stalled fetch and throws friendly Chinese timeout error
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => apiRequest('/api/state', { timeoutMs: 25 }),
+      /请求超时/,
+      'Stalled request must abort cleanly with Chinese timeout message'
+    );
+
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => apiRequest('/api/state', { timeoutMs: 1000 }),
+      /网络连接失败/,
+      'Network failure must map to friendly Chinese message'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3) validateSettingsForm catches invalid port, bad URL, out-of-range score/cache, and bad HH:MM
+  assert.equal(
+    validateSettingsForm({
+      emby_proxy_enable: true,
+      emby_proxy_port: 8095,
+      emby_url: 'http://192.168.1.10:8096',
+      min_score: 0.72,
+      poll_interval_min: 15,
+      strm_cache_min: 15,
+      job_daily_at: '04:30',
+      checkin_115_enable: true,
+      checkin_115_at: '08:30',
+    }),
+    null,
+    'Valid settings should pass validation'
+  );
+  assert.match(
+    validateSettingsForm({ emby_proxy_enable: true, emby_proxy_port: 80 }) || '',
+    /1024–65535/,
+    'Privileged proxy port must be rejected'
+  );
+  assert.match(
+    validateSettingsForm({ emby_url: 'ftp://192.168.1.10' }) || '',
+    /http:\/\/ 或 https:\/\//,
+    'Non-HTTP Emby URL must be rejected'
+  );
+  assert.match(
+    validateSettingsForm({ min_score: 1.5 }) || '',
+    /0\.10–1\.00/,
+    'Out-of-range min_score must be rejected'
+  );
+  assert.match(
+    validateSettingsForm({ job_daily_at: '25:99' }) || '',
+    /HH:MM/,
+    'Invalid HH:MM schedule must be rejected'
+  );
 });
 
 // ---------------------------------------------------------------------------

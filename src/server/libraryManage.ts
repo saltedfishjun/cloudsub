@@ -60,6 +60,7 @@ export interface LibraryManageStoreCtx {
       relPath: string;
     }>;
     deleteCloud115FilesByFids: (fids: string[]) => void;
+    listCloud115FolderPaths?: () => Array<{ cid: string; relPath: string }>;
   };
   addLog: (level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR', stage: string, msg: string) => unknown;
   persist: () => void;
@@ -301,6 +302,34 @@ export function collectProtected115Cids(store: LibraryManageStoreCtx): Set<strin
   add(store.cfg.category_dirs?.documentary);
   for (const r of store.cfg.cloud_scan_extra_roots || []) {
     add(r?.cid);
+  }
+  // Protect actual numeric CIDs of indexed top-level category directories (e.g. 电影/剧集/动漫/纪录片)
+  if (typeof store.db?.listCloud115FolderPaths === 'function') {
+    const catNames = new Set(
+      [
+        store.cfg.category_dirs?.movie,
+        store.cfg.category_dirs?.tv,
+        store.cfg.category_dirs?.anime,
+        store.cfg.category_dirs?.documentary,
+      ]
+        .map((s) => normSlash(String(s || '')).toLowerCase())
+        .filter(Boolean)
+    );
+    try {
+      for (const f of store.db.listCloud115FolderPaths()) {
+        const stripped = normSlash(stripLibraryRootPrefix(f.relPath, store.cfg.library_root_path));
+        if (!stripped) {
+          add(f.cid);
+          continue;
+        }
+        const segs = stripped.split('/').filter(Boolean);
+        if (segs.length <= 1 || catNames.has(stripped.toLowerCase())) {
+          add(f.cid);
+        }
+      }
+    } catch {
+      // ignore db read errors
+    }
   }
   return set;
 }

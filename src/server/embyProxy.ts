@@ -199,6 +199,16 @@ function extractEmbyAuthToken(req: IncomingMessage, urlObj: URL, fallbackApiKey:
   return fallbackApiKey.trim();
 }
 
+function safeDecodeUriSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw || '');
+  } catch {
+    return String(raw || '');
+  }
+}
+
+const MAX_PROXY_JSON_BYTES = 10 * 1024 * 1024;
+
 function getIncomingOrigin(req: IncomingMessage): string {
   const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   const proto = xfProto === 'https' ? 'https' : 'http';
@@ -711,8 +721,8 @@ export class Emby302ProxyManager {
     // A. Virtual Library View / Virtual Item Image Proxy: GET /(emby/)?Items/(cs_view_*|cs_tmdb_*)/Images/:type
     const imgMatch = pathname.match(EMBY_ITEM_IMAGE_RE);
     if (imgMatch && (req.method === 'GET' || req.method === 'HEAD')) {
-      const rawId = decodeURIComponent(imgMatch[1] || '');
-      const imageType = decodeURIComponent(imgMatch[2] || 'Primary');
+      const rawId = safeDecodeUriSegment(imgMatch[1] || '');
+      const imageType = safeDecodeUriSegment(imgMatch[2] || 'Primary');
       const viewDef = parseVirtualViewId(rawId);
       if (viewDef) {
         const catalog = await getVirtualLibraryCatalogCached(catalogOpts);
@@ -745,7 +755,7 @@ export class Emby302ProxyManager {
     if (req.method === 'GET' || req.method === 'HEAD') {
       const vMatch = pathname.match(EMBY_VIDEO_STREAM_RE);
       const dMatch = !vMatch ? pathname.match(EMBY_ITEM_DOWNLOAD_RE) : null;
-      const rawId = decodeURIComponent((vMatch ? vMatch[1] : dMatch ? dMatch[1] : '') || '');
+      const rawId = safeDecodeUriSegment((vMatch ? vMatch[1] : dMatch ? dMatch[1] : '') || '');
       const parsed = parseVirtualItemId(rawId);
       if (parsed) {
         if (!ctx.onVirtualPlay) {
@@ -773,7 +783,7 @@ export class Emby302ProxyManager {
     // C. Virtual Item PlaybackInfo: POST|GET /(emby/)?Items/cs_tmdb_*/PlaybackInfo
     const pbMatch = pathname.match(EMBY_PLAYBACK_INFO_RE);
     if (pbMatch && (req.method === 'POST' || req.method === 'GET')) {
-      const rawId = decodeURIComponent(pbMatch[1] || '');
+      const rawId = safeDecodeUriSegment(pbMatch[1] || '');
       const parsed = parseVirtualItemId(rawId);
       if (parsed) {
         // Pre-warm instant transfer / lookup right when PlaybackInfo fires (gives player 1-2s head start!)
@@ -864,7 +874,7 @@ export class Emby302ProxyManager {
     // D3. Virtual Item or Virtual View Single Detail: GET /(emby/)?Users/:uid/Items/(cs_view_*|cs_tmdb_*)
     const detailMatch = pathname.match(EMBY_ITEM_DETAIL_RE);
     if (detailMatch && req.method === 'GET') {
-      const rawId = decodeURIComponent(detailMatch[1] || '');
+      const rawId = safeDecodeUriSegment(detailMatch[1] || '');
       const viewDef = parseVirtualViewId(rawId);
       if (viewDef) {
         const [catalog, serverId] = await Promise.all([
@@ -891,7 +901,7 @@ export class Emby302ProxyManager {
     // E. Virtual Seasons: GET /(emby/)?Shows/cs_tmdb_tv_*/Seasons
     const seasonsMatch = pathname.match(EMBY_SHOW_SEASONS_RE);
     if (seasonsMatch && req.method === 'GET') {
-      const rawId = decodeURIComponent(seasonsMatch[1] || '');
+      const rawId = safeDecodeUriSegment(seasonsMatch[1] || '');
       const parsed = parseVirtualItemId(rawId);
       if (parsed && parsed.mediaType === 'tv') {
         const [detail, serverId] = await Promise.all([
@@ -907,7 +917,7 @@ export class Emby302ProxyManager {
     // F. Virtual Episodes: GET /(emby/)?Shows/cs_tmdb_tv_*/Episodes
     const episodesMatch = pathname.match(EMBY_SHOW_EPISODES_RE);
     if (episodesMatch && req.method === 'GET') {
-      const rawId = decodeURIComponent(episodesMatch[1] || '');
+      const rawId = safeDecodeUriSegment(episodesMatch[1] || '');
       const parsed = parseVirtualItemId(rawId);
       if (parsed && parsed.mediaType === 'tv') {
         const seasonIdParam = urlObj.searchParams.get('SeasonId') || urlObj.searchParams.get('seasonId') || '';
@@ -1055,7 +1065,7 @@ export class Emby302ProxyManager {
     // I. Auxiliary virtual item endpoints (Similar, ThemeMedia, SpecialFeatures, Intros, etc.)
     const auxMatch = pathname.match(EMBY_ITEM_AUX_RE);
     if (auxMatch) {
-      const rawId = decodeURIComponent(auxMatch[1] || '');
+      const rawId = safeDecodeUriSegment(auxMatch[1] || '');
       if (isVirtualItemId(rawId) || isVirtualViewId(rawId)) {
         const sub = (auxMatch[2] || '').toLowerCase();
         if (sub === 'thememedia') {
@@ -1076,7 +1086,7 @@ export class Emby302ProxyManager {
     // J. Native Emby ❤️ Favorite Button -> Subscribe / Unsubscribe in CloudSub!
     const favMatch = pathname.match(EMBY_FAVORITE_ITEM_RE);
     if (favMatch && (req.method === 'POST' || req.method === 'DELETE')) {
-      const rawId = decodeURIComponent(favMatch[1] || '');
+      const rawId = safeDecodeUriSegment(favMatch[1] || '');
       const parsed = parseVirtualItemId(rawId);
       if (parsed) {
         const wantFavorite = req.method === 'POST';
@@ -1097,7 +1107,7 @@ export class Emby302ProxyManager {
 
     // K. Played state toggles on virtual items -> acknowledge cleanly without hitting upstream Emby
     const playedMatch = pathname.match(EMBY_PLAYED_ITEM_RE);
-    if (playedMatch && isVirtualItemId(decodeURIComponent(playedMatch[1] || ''))) {
+    if (playedMatch && isVirtualItemId(safeDecodeUriSegment(playedMatch[1] || ''))) {
       sendJson(res, 200, { Played: false, PlayCount: 0, PlaybackPositionTicks: 0 });
       return true;
     }
@@ -1201,6 +1211,7 @@ export class Emby302ProxyManager {
         method: req.method,
         path: upstreamPath,
         headers,
+        timeout: 20_000,
       },
       (upstreamRes) => {
         const outHeaders: http.OutgoingHttpHeaders = {};
@@ -1209,15 +1220,26 @@ export class Emby302ProxyManager {
           if (HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
           outHeaders[k] = v;
         }
+        upstreamRes.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
         res.writeHead(upstreamRes.statusCode || 200, outHeaders);
         upstreamRes.pipe(res);
       }
     );
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy(new Error('Emby 上游响应超时'));
+    });
     upstreamReq.on('error', (err) => {
       if (!res.headersSent) {
         res.statusCode = 502;
         res.end(`Upstream Emby error: ${err.message}`);
+      } else if (!res.writableEnded) {
+        res.end();
       }
+    });
+    res.once('close', () => {
+      if (!res.writableEnded) upstreamReq.destroy();
     });
     upstreamReq.end(body);
   }
@@ -1246,6 +1268,18 @@ export class Emby302ProxyManager {
       body: Buffer;
       error?: string;
     }>((resolve) => {
+      let settled = false;
+      const done = (payload: {
+        ok: boolean;
+        statusCode: number;
+        headers: http.IncomingHttpHeaders;
+        body: Buffer;
+        error?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        resolve(payload);
+      };
       const upstreamReq = requestMod.request(
         {
           protocol: targetUrl.protocol,
@@ -1258,25 +1292,46 @@ export class Emby302ProxyManager {
         },
         (upstreamRes) => {
           const chunks: Buffer[] = [];
-          upstreamRes.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          let totalBytes = 0;
+          upstreamRes.on('data', (c) => {
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_PROXY_JSON_BYTES) {
+              upstreamReq.destroy(new Error('Emby 响应体积超限'));
+              return;
+            }
+            chunks.push(buf);
+          });
+          upstreamRes.on('error', (err) => {
+            done({ ok: false, statusCode: 502, headers: {}, body: Buffer.alloc(0), error: err.message });
+          });
           upstreamRes.on('end', () => {
-            resolve({
+            done({
               ok: true,
               statusCode: upstreamRes.statusCode || 200,
               headers: upstreamRes.headers,
-              body: Buffer.concat(chunks),
+              body: Buffer.concat(chunks, totalBytes),
             });
           });
         }
       );
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Emby 上游响应超时'));
+      });
       upstreamReq.on('error', (err) => {
-        resolve({
+        done({
           ok: false,
           statusCode: 502,
           headers: {},
           body: Buffer.alloc(0),
           error: err.message,
         });
+      });
+      res.once('close', () => {
+        if (!res.writableEnded && !settled) {
+          upstreamReq.destroy();
+          done({ ok: false, statusCode: 499, headers: {}, body: Buffer.alloc(0), error: 'client closed' });
+        }
       });
       upstreamReq.end();
     });
@@ -1463,6 +1518,18 @@ export class Emby302ProxyManager {
       body: Buffer;
       error?: string;
     }>((resolve) => {
+      let settled = false;
+      const done = (payload: {
+        ok: boolean;
+        statusCode: number;
+        headers: http.IncomingHttpHeaders;
+        body: Buffer;
+        error?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        resolve(payload);
+      };
       const upstreamReq = requestMod.request(
         {
           protocol: targetUrl.protocol,
@@ -1475,25 +1542,46 @@ export class Emby302ProxyManager {
         },
         (upstreamRes) => {
           const chunks: Buffer[] = [];
-          upstreamRes.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          let totalBytes = 0;
+          upstreamRes.on('data', (c) => {
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_PROXY_JSON_BYTES) {
+              upstreamReq.destroy(new Error('Emby 搜索响应体积超限'));
+              return;
+            }
+            chunks.push(buf);
+          });
+          upstreamRes.on('error', (err) => {
+            done({ ok: false, statusCode: 502, headers: {}, body: Buffer.alloc(0), error: err.message });
+          });
           upstreamRes.on('end', () => {
-            resolve({
+            done({
               ok: true,
               statusCode: upstreamRes.statusCode || 200,
               headers: upstreamRes.headers,
-              body: Buffer.concat(chunks),
+              body: Buffer.concat(chunks, totalBytes),
             });
           });
         }
       );
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Emby 上游搜索响应超时'));
+      });
       upstreamReq.on('error', (err) => {
-        resolve({
+        done({
           ok: false,
           statusCode: 502,
           headers: {},
           body: Buffer.alloc(0),
           error: err.message,
         });
+      });
+      res.once('close', () => {
+        if (!res.writableEnded && !settled) {
+          upstreamReq.destroy();
+          done({ ok: false, statusCode: 499, headers: {}, body: Buffer.alloc(0), error: 'client closed' });
+        }
       });
       upstreamReq.end();
     });
@@ -1624,8 +1712,8 @@ export class Emby302ProxyManager {
       const imgMatch = pathname.match(EMBY_ITEM_IMAGE_RE);
       const isVirtualImgReq =
         Boolean(imgMatch) &&
-        (isVirtualItemId(decodeURIComponent(imgMatch![1] || '')) ||
-          isVirtualViewId(decodeURIComponent(imgMatch![1] || '')));
+        (isVirtualItemId(safeDecodeUriSegment(imgMatch![1] || '')) ||
+          isVirtualViewId(safeDecodeUriSegment(imgMatch![1] || '')));
 
       const hasVirtualTarget =
         pathname.includes('cs_tmdb_') ||
@@ -1688,7 +1776,7 @@ export class Emby302ProxyManager {
       const videoMatch = pathname.match(EMBY_VIDEO_STREAM_RE);
       const downloadMatch = !videoMatch ? pathname.match(EMBY_ITEM_DOWNLOAD_RE) : null;
       if (videoMatch || downloadMatch) {
-        const itemId = decodeURIComponent((videoMatch ? videoMatch[1] : downloadMatch![1]) || '');
+        const itemId = safeDecodeUriSegment((videoMatch ? videoMatch[1] : downloadMatch![1]) || '');
         const kind = videoMatch
           ? (videoMatch[2].toLowerCase() === 'original' ? 'original' : 'stream')
           : 'download';
@@ -1726,7 +1814,7 @@ export class Emby302ProxyManager {
     // 5. Inspect & warm cache / rewrite internal CloudSub URLs on PlaybackInfo responses
     const pbMatch = pathname.match(EMBY_PLAYBACK_INFO_RE);
     if (pbMatch && (req.method === 'POST' || req.method === 'GET')) {
-      const itemId = decodeURIComponent(pbMatch[1] || '');
+      const itemId = safeDecodeUriSegment(pbMatch[1] || '');
       await this.proxyPlaybackInfoAndInspect(req, res, targetUrl, itemId, ctx);
       return;
     }
@@ -1857,6 +1945,12 @@ export class Emby302ProxyManager {
     }
 
     await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
       const upstreamReq = requestMod.request(
         {
           protocol: targetUrl.protocol,
@@ -1869,9 +1963,28 @@ export class Emby302ProxyManager {
         },
         (upstreamRes) => {
           const respChunks: Buffer[] = [];
-          upstreamRes.on('data', (c) => respChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          let totalBytes = 0;
+          upstreamRes.on('data', (c) => {
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_PROXY_JSON_BYTES) {
+              upstreamReq.destroy(new Error('PlaybackInfo 响应体积超限'));
+              return;
+            }
+            respChunks.push(buf);
+          });
+          upstreamRes.on('error', (err) => {
+            if (!res.headersSent) {
+              res.statusCode = 502;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.end(JSON.stringify({ ok: false, error: `读取 Emby 响应失败：${err.message}` }));
+            } else if (!res.writableEnded) {
+              res.end();
+            }
+            done();
+          });
           upstreamRes.on('end', () => {
-            let bodyBuf = Buffer.concat(respChunks);
+            let bodyBuf = Buffer.concat(respChunks, totalBytes);
             const contentType = String(upstreamRes.headers['content-type'] || '');
 
             if (upstreamRes.statusCode === 200 && /application\/json/i.test(contentType)) {
@@ -1918,33 +2031,44 @@ export class Emby302ProxyManager {
               }
             }
 
-            const outHeaders: http.OutgoingHttpHeaders = {};
-            for (const [k, v] of Object.entries(upstreamRes.headers)) {
-              if (v === undefined) continue;
-              const lower = k.toLowerCase();
-              if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'content-length' || lower === 'content-encoding') {
-                continue;
+            if (!res.destroyed && !res.writableEnded) {
+              const outHeaders: http.OutgoingHttpHeaders = {};
+              for (const [k, v] of Object.entries(upstreamRes.headers)) {
+                if (v === undefined) continue;
+                const lower = k.toLowerCase();
+                if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'content-length' || lower === 'content-encoding') {
+                  continue;
+                }
+                outHeaders[k] = v;
               }
-              outHeaders[k] = v;
+              const compressed = compressBufferForHttp(req, bodyBuf, upstreamRes.headers['content-type']);
+              applyCompressedResponseHeaders(outHeaders, compressed.body, compressed.encoding);
+              res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+              res.end(compressed.body);
             }
-            const compressed = compressBufferForHttp(req, bodyBuf, upstreamRes.headers['content-type']);
-            applyCompressedResponseHeaders(outHeaders, compressed.body, compressed.encoding);
-            res.writeHead(upstreamRes.statusCode || 200, outHeaders);
-            res.end(compressed.body);
-            resolve();
+            done();
           });
         }
       );
 
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Emby PlaybackInfo 响应超时'));
+      });
       upstreamReq.on('error', (err) => {
         if (!res.headersSent) {
           res.statusCode = 502;
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.end(JSON.stringify({ ok: false, error: `连接 Emby 失败：${err.message}` }));
-        } else {
+        } else if (!res.writableEnded) {
           res.end();
         }
-        resolve();
+        done();
+      });
+      res.once('close', () => {
+        if (!res.writableEnded && !settled) {
+          upstreamReq.destroy();
+          done();
+        }
       });
 
       if (reqBody.length > 0) upstreamReq.write(reqBody);
@@ -1980,6 +2104,9 @@ export class Emby302ProxyManager {
             outHeaders[k] = v;
           }
         }
+        upstreamRes.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
         res.writeHead(upstreamRes.statusCode || 200, outHeaders);
         upstreamRes.pipe(res);
       }
@@ -1990,12 +2117,16 @@ export class Emby302ProxyManager {
         res.statusCode = 502;
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.end(`Emby Upstream Unavailable: ${err.message}`);
-      } else {
+      } else if (!res.writableEnded) {
         res.end();
       }
     });
 
-    res.on('close', () => {
+    req.on('error', () => {
+      upstreamReq.destroy();
+    });
+
+    res.once('close', () => {
       if (!res.writableEnded) {
         upstreamReq.destroy();
       }
@@ -2041,12 +2172,23 @@ export class Emby302ProxyManager {
     const upstreamSocket: net.Socket = isHttps
       ? tls.connect({ host: targetUrl.hostname, port, servername: targetUrl.hostname })
       : net.connect({ host: targetUrl.hostname, port });
+    this.activeSockets.add(upstreamSocket);
+    upstreamSocket.once('close', () => this.activeSockets.delete(upstreamSocket));
 
+    let connected = false;
     const cleanup = () => {
+      if (!connected && !clientSocket.destroyed && clientSocket.writable) {
+        try {
+          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+        } catch {
+          // ignore
+        }
+      }
       if (!clientSocket.destroyed) clientSocket.destroy();
       if (!upstreamSocket.destroyed) upstreamSocket.destroy();
     };
 
+    upstreamSocket.setTimeout(15_000, cleanup);
     upstreamSocket.on('error', cleanup);
     clientSocket.on('error', cleanup);
     upstreamSocket.on('close', () => {
@@ -2057,6 +2199,10 @@ export class Emby302ProxyManager {
     });
 
     const onConnect = () => {
+      connected = true;
+      upstreamSocket.setTimeout(0);
+      clientSocket.setKeepAlive(true, 30_000);
+      upstreamSocket.setKeepAlive(true, 30_000);
       const lines: string[] = [`${req.method || 'GET'} ${upstreamPath} HTTP/1.1`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const name = req.rawHeaders[i];

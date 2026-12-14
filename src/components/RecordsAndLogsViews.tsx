@@ -392,7 +392,11 @@ export function EmbyLibraryView({
 
   useEffect(() => {
     if (embyServerMode !== 'pure_standalone' || !enrichJob?.running) return;
+    let cancelled = false;
+    let inFlight = false;
     const timer = window.setInterval(async () => {
+      if (cancelled || document.hidden || inFlight) return;
+      inFlight = true;
       try {
         const st = await apiRequest<{
           standalone?: {
@@ -401,6 +405,7 @@ export function EmbyLibraryView({
             dynamicViews?: CloudLibraryViewSummary[];
           };
         }>('/api/emby/standalone/status');
+        if (cancelled) return;
         const nextJob = st.standalone?.enrichJob || null;
         if (nextJob) {
           setEnrichJob(nextJob);
@@ -418,9 +423,14 @@ export function EmbyLibraryView({
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [embyServerMode, enrichJob?.running]);
 
   const displayedItems = useMemo(() => {

@@ -29,7 +29,13 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiRequest, formatDateTime, formatNextRelative, formatRelative } from '../lib/api';
+import {
+  apiRequest,
+  formatDateTime,
+  formatNextRelative,
+  formatRelative,
+  validateSettingsForm,
+} from '../lib/api';
 import type {
   CloudDirItem,
   CloudEnrichJobState,
@@ -441,31 +447,54 @@ export function SettingsView({
   const hasRunningJob = jobs.some((j) => j.running);
   useEffect(() => {
     if (tab !== 'jobs') return;
+    let inFlight = false;
     const intervalMs = hasRunningJob ? 5000 : 15000;
     const timer = window.setInterval(() => {
+      if (document.hidden || inFlight) return;
       setClockTick((t) => t + 1);
-      void fetchJobs();
+      inFlight = true;
+      void fetchJobs().finally(() => {
+        inFlight = false;
+      });
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [tab, hasRunningJob]);
 
   useEffect(() => {
     if (tab !== 'emby' || !standaloneSummary?.enrichJob?.running) return;
+    let inFlight = false;
     const timer = window.setInterval(() => {
-      void fetchStandaloneStatus();
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      void fetchStandaloneStatus().finally(() => {
+        inFlight = false;
+      });
     }, 2000);
     return () => window.clearInterval(timer);
   }, [tab, standaloneSummary?.enrichJob?.running]);
 
   useEffect(() => {
     if (tab !== 'emby' || !strmNfoSummary?.job?.running) return;
+    let inFlight = false;
     const timer = window.setInterval(() => {
-      void fetchStrmNfoStatus();
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      void fetchStrmNfoStatus().finally(() => {
+        inFlight = false;
+      });
     }, 2000);
     return () => window.clearInterval(timer);
   }, [tab, strmNfoSummary?.job?.running]);
 
   const handleSaveSettings = async () => {
+    if (saving) return;
+    if (formDirty || !wrDirty) {
+      const validationErr = validateSettingsForm(form);
+      if (validationErr) {
+        onToast(validationErr, 'error');
+        return;
+      }
+    }
     setSaving(true);
     try {
       if (formDirty || !wrDirty) {
@@ -510,6 +539,7 @@ export function SettingsView({
   };
 
   const handleScan115CloudLibrary = async () => {
+    if (scanning115Cloud) return;
     setScanning115Cloud(true);
     try {
       const res = await apiRequest<{
@@ -526,7 +556,7 @@ export function SettingsView({
           enrichJob?: CloudEnrichJobState;
           dynamicViews?: CloudLibraryViewSummary[];
         };
-      }>('/api/emby/standalone/scan-115', { method: 'POST', body: '{}' });
+      }>('/api/emby/standalone/scan-115', { method: 'POST', body: '{}', timeoutMs: 180_000 });
       if (res.standalone) setStandaloneSummary(res.standalone);
       onToast(res.msg, res.ok ? 'info' : 'error');
     } catch (err) {
@@ -540,6 +570,7 @@ export function SettingsView({
     action: 'start' | 'pause' | 'resume' = 'start',
     forceAll = false
   ) => {
+    if (enrichingCloud) return;
     setEnrichingCloud(true);
     try {
       const res = await apiRequest<{
@@ -574,6 +605,7 @@ export function SettingsView({
     scope?: 'episode_group_only' | 'all',
     force?: boolean
   ) => {
+    if (scrapingStrmNfo) return;
     setScrapingStrmNfo(true);
     try {
       const res = await apiRequest<{

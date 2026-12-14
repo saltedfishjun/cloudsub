@@ -85,7 +85,7 @@ import {
   verifyHlsTargetUrl,
   verifyPickCodeSig,
 } from './src/server/strm.ts';
-import { convertSubtitleToWebVtt } from './src/server/subtitleVtt.ts';
+import { convertSubtitleToWebVtt, decodeSubtitleBuffer } from './src/server/subtitleVtt.ts';
 import {
   buildTmdbImageUrl,
   extractTmdbImageRelPathSafe,
@@ -120,6 +120,7 @@ const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(createExpressCompressionMiddleware());
   app.use('/api/emby/covers/upload', express.json({ limit: '10mb' }));
   app.use(express.json({ limit: '256kb' }));
@@ -282,9 +283,30 @@ async function startServer() {
   // =========================================================================
   // External API v1 (/api/ext/*) — constant-time token auth, ro_/rw scopes
   // =========================================================================
+  const extCorsAllowlist = new Set(
+    String(process.env.CLOUDSUB_EXT_CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const isAllowedExtOrigin = (req: express.Request, origin: string): boolean => {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      if (extCorsAllowlist.has(parsed.origin.toLowerCase())) return true;
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      return Boolean(reqHost && parsed.host.toLowerCase() === reqHost);
+    } catch {
+      return false;
+    }
+  };
+
   app.use('/api/ext', (req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin && isAllowedExtOrigin(req, origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-CloudSub-Token');
@@ -312,7 +334,7 @@ async function startServer() {
       pending: store.pending.filter((p) => p.state === 'wait').length,
       library_titles: store.library.length,
       library_files: store.getLibraryFileTotal(),
-      db_path: store.db.dbPath,
+      db_ready: true,
       perm: res.locals.extPerm,
     });
   });
@@ -391,11 +413,19 @@ async function startServer() {
     const note = String(req.body?.note || '外部 API 转存任务').trim();
     const subId = Number(req.body?.sub_id || 0);
     const urlCheck = await isSafeExternalUrlAsync(url);
-    if (!url || !urlCheck.ok) {
-      res.status(400).json({ error: urlCheck.reason || 'invalid url' });
+    if (!url || !urlCheck.ok || !isValidCloudShareUrl(url)) {
+      res.status(400).json({ error: urlCheck.reason || '仅支持合法的 115 / 阿里云盘分享链接' });
       return;
     }
-    const cloud = url.includes('115') ? '115' : 'aliyun';
+    let cloud: '115' | 'aliyun' = 'aliyun';
+    try {
+      const parsedHost = new URL(url).hostname.toLowerCase();
+      if (/(?:^|\.)(?:115\.com|115cdn\.com|anxia\.com)$/i.test(parsedHost)) {
+        cloud = '115';
+      }
+    } catch {
+      cloud = 'aliyun';
+    }
     const sub = store.subs.find((s) => s.id === subId);
     const result = await store.executeTransferReal({
       subId: sub?.id || 0,
@@ -3210,17 +3240,43 @@ async function startServer() {
         res.status(502).send('Upstream subtitle error');
         return;
       }
+      const MAX_SUBTITLE_BYTES = 5 * 1024 * 1024;
       const len = Number(upstream.headers.get('content-length') || 0);
-      if (len > 5 * 1024 * 1024) {
+      if (len > MAX_SUBTITLE_BYTES) {
+        await upstream.body?.cancel().catch(() => {});
         res.status(413).send('Subtitle too large');
         return;
       }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      if (buf.length > 5 * 1024 * 1024) {
-        res.status(413).send('Subtitle too large');
-        return;
+      let buf: Buffer;
+      if (upstream.body) {
+        const reader = upstream.body.getReader();
+        const chunks: Buffer[] = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            total += value.byteLength;
+            if (total > MAX_SUBTITLE_BYTES) {
+              await reader.cancel().catch(() => {});
+              res.status(413).send('Subtitle too large');
+              return;
+            }
+            chunks.push(Buffer.from(value));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        buf = Buffer.concat(chunks, total);
+      } else {
+        buf = Buffer.from(await upstream.arrayBuffer());
+        if (buf.length > MAX_SUBTITLE_BYTES) {
+          res.status(413).send('Subtitle too large');
+          return;
+        }
       }
-      const vtt = convertSubtitleToWebVtt(buf.toString('utf8'), ext);
+      const vtt = convertSubtitleToWebVtt(decodeSubtitleBuffer(buf), ext);
       res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
       res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(vtt);
@@ -4756,6 +4812,32 @@ async function startServer() {
     res.json({ ok: true, msg: '已清空全部对外 API Token' });
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: '请求的接口不存在' });
+  });
+
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const e = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    if (e?.type === 'entity.parse.failed' || e?.status === 400) {
+      res.status(400).json({ ok: false, error: '请求体 JSON 格式不正确' });
+      return;
+    }
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      res.status(413).json({ ok: false, error: '请求体大小超出限制' });
+      return;
+    }
+    console.error(`[CloudSub] Unhandled error on ${req.method} ${req.originalUrl}:`, err);
+    if (req.path.startsWith('/api')) {
+      res.status(500).json({ ok: false, error: '服务器内部处理异常，请查看运行日志' });
+      return;
+    }
+    res.status(500).send('Internal Server Error');
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -4806,9 +4888,10 @@ async function startServer() {
     });
   }
 
+  let stopScheduler: (() => void) | null = null;
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[CloudSub] Server running on http://0.0.0.0:${PORT} (DB: ${store.db.dbPath})`);
-    startBackgroundScheduler();
+    stopScheduler = startBackgroundScheduler();
     reconcileEmbyProxy().catch((err) => {
       console.error('[CloudSub] Emby 302 Proxy init error:', err);
     });
@@ -4818,24 +4901,53 @@ async function startServer() {
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[CloudSub] Received ${signal}, flushing SQLite state and shutting down...`);
+    console.log(`[CloudSub] Received ${signal}, stopping scheduler/proxy and flushing SQLite state...`);
     try {
-      store.flushPersist();
-    } catch (err) {
-      console.error('[CloudSub] Error flushing SQLite during shutdown:', err);
+      stopScheduler?.();
+    } catch {
+      // ignore scheduler stop error
     }
-    httpServer.close(() => {
+    const finishExit = () => {
+      try {
+        store.flushPersist();
+      } catch (err) {
+        console.error('[CloudSub] Error flushing SQLite during shutdown:', err);
+      }
+      try {
+        store.db.close();
+      } catch {
+        // ignore close error
+      }
       process.exit(0);
-    });
+    };
     // Force exit after 4s in case keep-alive sockets hang
-    const forceTimer = setTimeout(() => process.exit(0), 4000);
+    const forceTimer = setTimeout(finishExit, 4000);
     if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    Promise.allSettled([
+      embyProxyManager.stop(),
+      new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+      }),
+    ]).finally(() => {
+      clearTimeout(forceTimer);
+      finishExit();
+    });
   };
 
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.on('beforeExit', () => {
     store.flushPersist();
+  });
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    console.error('[CloudSub] Unhandled promise rejection:', reason);
+    try {
+      store.addLog('ERROR', '系统异常', `捕获未处理异步异常：${msg.slice(0, 200)}`);
+    } catch {
+      // ignore secondary log error
+    }
   });
 }
 
