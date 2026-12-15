@@ -583,6 +583,10 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           });
         }
         this.subs = sanitizedSubs;
+        const activeRestoredIds = new Set(
+          this.subs.filter((s) => s.status === 'active').map((s) => s.id)
+        );
+        this.suspects = this.suspects.filter((sp) => activeRestoredIds.has(sp.sub_id));
         restoredSubs = sanitizedSubs.length;
       }
 

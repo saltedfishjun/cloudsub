@@ -419,6 +419,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
       return;
     }
     const [removed] = store.suspects.splice(idx, 1);
+    store.clearSubscriptionSuspect(removed.sub_id, true);
     store.addLog('INFO', '疑似误判清除', `已清除《${removed.title}》的连续跳过/未命中标记，下轮将正常重试`);
     store.persist();
     res.json({ ok: true, msg: '标记已清除' });

@@ -96,6 +96,9 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
             skipTopDirs,
           });
           this.addLog('INFO', 'STRM核对', res.msg);
+          if (res.ok && (res.createdOrUpdated > 0 || res.prunedOrphans > 0)) {
+            this.reconcileAllSubscriptionsRealCounts({ silent: true });
+          }
           if (
             res.ok &&
             res.createdOrUpdated > 0 &&
@@ -164,6 +167,9 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
         skipTopDirs,
       });
       this.addLog(res.ok && !res.circuitBroken ? 'INFO' : 'WARN', 'STRM同步', res.msg);
+      if (res.ok && (res.createdOrUpdated > 0 || res.prunedOrphans > 0 || res.deletedCloudFiles > 0)) {
+        this.reconcileAllSubscriptionsRealCounts({ silent: true });
+      }
       if (
         res.ok &&
         (res.createdOrUpdated > 0 || res.prunedOrphans > 0 || res.deletedCloudFiles > 0) &&

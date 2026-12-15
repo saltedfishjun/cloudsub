@@ -12,6 +12,10 @@ import {
   WEB_AUTH_FALLBACK_TOKEN_KEY,
   type StorageLike,
 } from '../src/lib/authStorage.ts';
+import {
+  evaluateSubscriptionOverflow,
+  isSubscriptionAnomaly,
+} from '../src/lib/subscriptionAnomaly.ts';
 import { matchesRectifyTargetShow } from '../src/hooks/useRectifyTask.ts';
 import { CloudSubDatabase } from '../src/server/db.ts';
 import {
@@ -24,6 +28,8 @@ import {
   SHORT_SESSION_TTL_SEC,
   SIGN_SECRET_KV_KEY,
 } from '../src/server/routes/auth.ts';
+import { registerPendingRoutes } from '../src/server/routes/pending.ts';
+import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
   extractTmdbEpisodeGroupId,
@@ -59,7 +65,7 @@ import {
 } from '../src/server/rectifyCore.ts';
 import { readBoundedByteRangeResponse } from '../src/server/rapid115.ts';
 import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/scheduler.ts';
-import { store } from '../src/server/store.ts';
+import { CloudSubStore, store } from '../src/server/store.ts';
 import {
   deleteLocalStrmRelPaths,
   removeStrmFilesInFolder,
@@ -3599,6 +3605,539 @@ test('applyRectify (cloud_115) clears queued c115:<cid> & Season-subfolder path 
     );
   } finally {
     globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 36. Grace-aware subscription overflow & anomaly detection (JOJO #115 vs real overflow)
+// ---------------------------------------------------------------------------
+test('evaluateSubscriptionOverflow & isSubscriptionAnomaly align with ongoing grace (JOJO 217/214 allowed, 218+/228 & ended overflow flagged)', () => {
+  const jojoSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 26 },
+    { season_number: 2, episode_count: 48 },
+    { season_number: 3, episode_count: 39 },
+    { season_number: 4, episode_count: 39 },
+    { season_number: 5, episode_count: 38 },
+    { season_number: 6, episode_count: 24 },
+  ];
+
+  const jojoBase: Pick<
+    Subscription,
+    'id' | 'media_type' | 'have_eps' | 'total_eps' | 'season_map' | 'tmdb_status' | 'state_detail'
+  > = {
+    id: 115,
+    media_type: 'tv',
+    have_eps: 217,
+    total_eps: 214,
+    season_map: jojoSeasons,
+    tmdb_status: 'Returning Series',
+    state_detail: '连载中 · 已追平 (217/214)',
+  };
+
+  // JOJO 217/214 -> S06=24 gets +3 ongoing grace => cap 217 => within grace, NOT anomaly
+  const jojoOk = evaluateSubscriptionOverflow(jojoBase);
+  assert.equal(jojoOk.ongoingGrace, 3);
+  assert.equal(jojoOk.allowedMaxEps, 217);
+  assert.equal(jojoOk.isRawOverflow, true);
+  assert.equal(jojoOk.withinOngoingGrace, true);
+  assert.equal(jojoOk.isOverflow, false);
+  assert.equal(jojoOk.extraEps, 3);
+  assert.equal(isSubscriptionAnomaly(jojoBase), false);
+
+  // Exceeding cap by even 1 ep (218) or old broken S06=38 (228) MUST still be flagged as overflow anomaly
+  const jojo218 = { ...jojoBase, have_eps: 218 };
+  assert.equal(evaluateSubscriptionOverflow(jojo218).isOverflow, true);
+  assert.equal(isSubscriptionAnomaly(jojo218), true);
+
+  const jojo228 = { ...jojoBase, have_eps: 228 };
+  assert.equal(evaluateSubscriptionOverflow(jojo228).isOverflow, true);
+  assert.equal(isSubscriptionAnomaly(jojo228), true);
+
+  // Ended show gets strict +0 grace -> even +1 episode is overflow anomaly
+  const endedSub = {
+    id: 201,
+    media_type: 'tv' as const,
+    have_eps: 25,
+    total_eps: 24,
+    season_map: [{ season_number: 1, episode_count: 24 }],
+    tmdb_status: 'Ended',
+    state_detail: '已齐 25/24 集',
+  };
+  const endedEval = evaluateSubscriptionOverflow(endedSub);
+  assert.equal(endedEval.ongoingGrace, 0);
+  assert.equal(endedEval.isOverflow, true);
+  assert.equal(isSubscriptionAnomaly(endedSub), true);
+
+  // Empty/un-enriched tmdb_status is conservatively +0 grace so un-enriched ended shows aren't hidden
+  const unknownStatusSub = { ...endedSub, id: 202, tmdb_status: '' };
+  assert.equal(evaluateSubscriptionOverflow(unknownStatusSub).ongoingGrace, 0);
+  assert.equal(evaluateSubscriptionOverflow(unknownStatusSub).isOverflow, true);
+
+  // Long-running single-season ongoing anime (>=100 eps) gets +12 grace
+  const longAnime = {
+    id: 203,
+    media_type: 'tv' as const,
+    have_eps: 152,
+    total_eps: 140,
+    season_map: [{ season_number: 1, episode_count: 140 }],
+    tmdb_status: 'Returning Series',
+    state_detail: '连载中 · 已追平 (152/140)',
+  };
+  assert.equal(evaluateSubscriptionOverflow(longAnime).ongoingGrace, 12);
+  assert.equal(evaluateSubscriptionOverflow(longAnime).isOverflow, false);
+  assert.equal(evaluateSubscriptionOverflow({ ...longAnime, have_eps: 153 }).isOverflow, true);
+
+  // Suspect membership or anomaly state_detail still flags anomaly even when within grace
+  assert.equal(isSubscriptionAnomaly(jojoBase, new Set([115])), true);
+  assert.equal(isSubscriptionAnomaly({ ...jojoBase, state_detail: 'Emby 点播无源 · 已自动加入追更' }), true);
+});
+
+// ---------------------------------------------------------------------------
+// 37. applyCompletionPolicy & reconcileAllSubscriptionsRealCounts heal paused stale state_detail (#16 龙珠大魔)
+// ---------------------------------------------------------------------------
+test('applyCompletionPolicy & reconcileAllSubscriptionsRealCounts heal paused stale state_detail (#16 龙珠大魔) & preserve done_action=stop reopen', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-sub-state-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const strmDir = path.join(tmpDir, 'strm');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const prevStrm = process.env.CLOUDSUB_STRM_DIR;
+
+  let s1: CloudSubStore | null = null;
+  let s2: CloudSubStore | null = null;
+  try {
+    // Prepare local STRM directory matching #16 龙珠大魔: S00=20 specials, S01=7 regular eps
+    const showDir = path.join(strmDir, '动漫', '日本动漫', '龙珠大魔 (2024) {tmdb-236994}');
+    fs.mkdirSync(path.join(showDir, 'Season 00'), { recursive: true });
+    fs.mkdirSync(path.join(showDir, 'Season 01'), { recursive: true });
+    for (let i = 1; i <= 20; i++) {
+      fs.writeFileSync(
+        path.join(showDir, 'Season 00', `龙珠大魔 - S00E${String(i).padStart(2, '0')}.strm`),
+        'http://127.0.0.1/strm/s0'
+      );
+    }
+    for (let i = 1; i <= 7; i++) {
+      fs.writeFileSync(
+        path.join(showDir, 'Season 01', `龙珠大魔 - S01E${String(i).padStart(2, '0')}.strm`),
+        'http://127.0.0.1/strm/s1'
+      );
+    }
+
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    process.env.CLOUDSUB_STRM_DIR = strmDir;
+
+    s1 = new CloudSubStore();
+    s1.cfg.strm_enable = true;
+    s1.cfg.strm_dir = strmDir;
+
+    // Seed #16 龙珠大魔 in exact production stale state (counts already match disk, ONLY state_detail is stale!)
+    const daima = s1.addSubscription({
+      tmdb_id: 236994,
+      media_type: 'tv',
+      title: '龙珠大魔',
+      year: '2024',
+    });
+    daima.status = 'paused';
+    daima.state = 'tracking';
+    daima.state_detail = '已齐 27/20 集';
+    daima.total_eps = 20;
+    daima.have_eps = 7;
+    daima.special_eps = 20;
+    daima.missing_eps = 13;
+    daima.tmdb_status = 'Ended';
+    s1.persist({ immediate: true });
+
+    const rec = s1.reconcileAllSubscriptionsRealCounts({ silent: true });
+    assert.equal(rec.corrected, 1, 'Stale state_detail alone must count as corrected and persist');
+    assert.equal(daima.status, 'paused');
+    assert.equal(daima.state, 'tracking');
+    assert.equal(daima.state_detail, '已暂停 · 缺 13 集');
+    s1.persist({ immediate: true });
+
+    // Verify done_action='stop' preserves '已完结' across repeated syncs and still auto-reopens on missing eps
+    s1.cfg.done_action = 'stop';
+    const endedSub = s1.addSubscription({
+      tmdb_id: 990001,
+      media_type: 'tv',
+      title: '测试完结剧',
+      year: '2024',
+    });
+    endedSub.status = 'active';
+    endedSub.total_eps = 20;
+    endedSub.have_eps = 20;
+    endedSub.missing_eps = 0;
+    endedSub.tmdb_status = 'Ended';
+
+    s1.applyCompletionPolicy(endedSub);
+    assert.equal(endedSub.status, 'paused');
+    assert.equal(endedSub.state, 'complete');
+    assert.match(endedSub.state_detail, /已完结/);
+
+    // Second applyCompletionPolicy (simulating Emby sync) MUST keep '已完结'
+    s1.applyCompletionPolicy(endedSub);
+    assert.equal(endedSub.status, 'paused');
+    assert.match(endedSub.state_detail, /已完结/, 'Repeated sync must not erase 已完结 on done_action=stop');
+
+    // Now an episode goes missing -> MUST auto-reopen to active/tracking
+    endedSub.have_eps = 18;
+    endedSub.missing_eps = 2;
+    const reopenRes = s1.applyCompletionPolicy(endedSub);
+    assert.equal(reopenRes.reopened, true);
+    assert.equal(endedSub.status, 'active');
+    assert.equal(endedSub.state, 'tracking');
+    assert.equal(endedSub.state_detail, '追更中 · 缺 2 集');
+
+    // Paused ongoing series at missing_eps=0 updates state_detail accurately
+    const ongoingPaused = s1.addSubscription({
+      tmdb_id: 990002,
+      media_type: 'tv',
+      title: '测试暂停连载',
+      year: '2025',
+    });
+    ongoingPaused.status = 'paused';
+    ongoingPaused.total_eps = 24;
+    ongoingPaused.have_eps = 24;
+    ongoingPaused.missing_eps = 0;
+    ongoingPaused.tmdb_status = 'Returning Series';
+    ongoingPaused.state_detail = '追更中 · 缺 5 集';
+    s1.applyCompletionPolicy(ongoingPaused);
+    assert.equal(ongoingPaused.status, 'paused');
+    assert.equal(ongoingPaused.state, 'tracking');
+    assert.equal(ongoingPaused.state_detail, '已暂停 · 连载已追平 (24/24)');
+    s1.persist({ immediate: true });
+    s1.db.close();
+    s1 = null;
+
+    // Restart from SQLite -> #16 龙珠大魔 healed state_detail must survive restart
+    s2 = new CloudSubStore();
+    const reloaded = s2.subs.find((x) => x.tmdb_id === 236994);
+    assert.equal(reloaded?.state_detail, '已暂停 · 缺 13 集');
+    assert.equal(reloaded?.have_eps, 7);
+    assert.equal(reloaded?.special_eps, 20);
+    assert.equal(reloaded?.missing_eps, 13);
+  } finally {
+    if (s1) s1.db.close();
+    if (s2) s2.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    if (prevStrm === undefined) delete process.env.CLOUDSUB_STRM_DIR;
+    else process.env.CLOUDSUB_STRM_DIR = prevStrm;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 38. Suspects lifecycle: clear, rule edit, status change, delete & boot pruning leave zero zombies
+// ---------------------------------------------------------------------------
+test('suspects clear, rule edit, pause/done/delete, and startup boot never leave zombie suspects', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-suspect-life-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+
+  let st: CloudSubStore | null = null;
+  let stBoot: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+
+    // Minimal Express route harness matching registerAuthRoutes pattern
+    type RouteHandler = (req: any, res: any) => any;
+    const postHandlers = new Map<string, RouteHandler>();
+    const fakeApp: any = {
+      get: () => {},
+      post: (route: string, handler: RouteHandler) => {
+        postHandlers.set(route, handler);
+      },
+    };
+    const fakeDeps: any = {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+    };
+    registerPendingRoutes(fakeApp, fakeDeps);
+    registerSubscriptionRoutes(fakeApp, fakeDeps);
+
+    const invokePost = async (route: string, body: Record<string, unknown>) => {
+      const h = postHandlers.get(route);
+      assert.ok(h, `Expected route ${route}`);
+      let statusCode = 200;
+      let jsonBody: any = null;
+      const res = {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(payload: any) {
+          jsonBody = payload;
+          return this;
+        },
+      };
+      await h({ body }, res);
+      return { statusCode, body: jsonBody };
+    };
+
+    // (a) POST /api/suspect/clear resets skip_rounds & miss_rounds so runSkipWatchReal does NOT resurrect it
+    const subA = st.addSubscription({ tmdb_id: 881001, media_type: 'tv', title: '疑似剧A', year: '2025' });
+    subA.skip_rounds = 4;
+    subA.miss_rounds = 3;
+    st.upsertSuspect(subA, 'skip', 4, '连续 4 轮跳过', 'sample');
+    assert.equal(st.suspects.length, 1);
+
+    const clearRes = await invokePost('/api/suspect/clear', { id: st.suspects[0].id });
+    assert.equal(clearRes.statusCode, 200);
+    assert.equal(st.suspects.length, 0);
+    assert.equal(subA.skip_rounds, 0);
+    assert.equal(subA.miss_rounds, 0);
+    st.runSkipWatchReal();
+    assert.equal(st.suspects.length, 0, 'Cleared suspect must NOT resurrect on runSkipWatchReal');
+
+    // (b) Editing matching rules (include_words) clears suspect & rounds
+    subA.skip_rounds = 3;
+    st.upsertSuspect(subA, 'skip', 3, '必含词过严', 'sample');
+    assert.equal(st.suspects.length, 1);
+    const editRes = await invokePost('/api/subscriptions/update', { id: subA.id, include_words: '' });
+    // First set non-empty then clear to ensure change triggers clear
+    assert.equal(editRes.statusCode, 200);
+    const editRes2 = await invokePost('/api/subscriptions/update', { id: subA.id, include_words: '4K' });
+    assert.equal(editRes2.statusCode, 200);
+    assert.equal(st.suspects.length, 0, 'Editing include_words must clear stale suspect');
+    assert.equal(subA.skip_rounds, 0);
+
+    // (c) Marking status='done' updates state='complete', clears '无源' state_detail & suspects
+    const subNoSrc = st.addSubscription({
+      tmdb_id: 881002,
+      media_type: 'movie',
+      title: '无源电影B',
+      year: '2025',
+      sub_source: 'emby_no_source',
+    });
+    subNoSrc.state_detail = 'Emby 点播无源 · 已自动加入追更';
+    subNoSrc.skip_rounds = 3;
+    st.upsertSuspect(subNoSrc, 'skip', 3, 'skip', 'sample');
+    assert.equal(isSubscriptionAnomaly(subNoSrc, new Set([subNoSrc.id])), true);
+
+    const doneRes = await invokePost('/api/subscriptions/update', { id: subNoSrc.id, status: 'done' });
+    assert.equal(doneRes.statusCode, 200);
+    assert.equal(subNoSrc.status, 'done');
+    assert.equal(subNoSrc.state, 'complete');
+    assert.equal(isSubscriptionAnomaly(subNoSrc, new Set(st.suspects.map((x) => x.sub_id))), false);
+    assert.equal(st.suspects.some((x) => x.sub_id === subNoSrc.id), false);
+
+    // (d) Pausing clears suspect & rounds; resuming later does NOT resurrect pre-pause suspect
+    subA.skip_rounds = 3;
+    st.upsertSuspect(subA, 'skip', 3, 'skip', 'sample');
+    await invokePost('/api/subscriptions/update', { id: subA.id, status: 'paused' });
+    assert.equal(st.suspects.some((x) => x.sub_id === subA.id), false);
+    assert.equal(subA.skip_rounds, 0);
+    await invokePost('/api/subscriptions/update', { id: subA.id, status: 'active' });
+    st.runSkipWatchReal();
+    assert.equal(st.suspects.some((x) => x.sub_id === subA.id), false);
+
+    // (e) Deleting subscription immediately prunes its suspect
+    const subDel = st.addSubscription({ tmdb_id: 881003, media_type: 'tv', title: '待删剧C', year: '2025' });
+    subDel.skip_rounds = 2;
+    st.upsertSuspect(subDel, 'skip', 2, 'skip', 'sample');
+    assert.equal(st.suspects.some((x) => x.sub_id === subDel.id), true);
+    const delRes = await invokePost('/api/subscriptions/delete', { id: subDel.id });
+    assert.equal(delRes.statusCode, 200);
+    assert.equal(st.suspects.some((x) => x.sub_id === subDel.id), false, 'Delete sub must prune suspect immediately');
+
+    // (f) Startup boot prunes orphan/non-active suspects persisted in DB
+    subA.status = 'paused';
+    subA.skip_rounds = 5;
+    st.suspects.push({
+      id: 999,
+      sub_id: subA.id,
+      title: subA.title,
+      year: subA.year,
+      media_type: 'tv',
+      poster: '',
+      kind: 'skip',
+      rounds: 5,
+      reason: 'stale',
+      last_note: 'stale',
+      updated_at: Math.floor(Date.now() / 1000),
+    });
+    st.persist({ immediate: true });
+    st.db.close();
+    st = null;
+
+    stBoot = new CloudSubStore();
+    assert.equal(stBoot.suspects.length, 0, 'Boot must prune suspects for non-active/deleted subs');
+    const bootSubA = stBoot.subs.find((x) => x.id === subA.id);
+    assert.equal(bootSubA?.skip_rounds, 0);
+  } finally {
+    if (st) st.db.close();
+    if (stBoot) stBoot.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 39. pollSubscriptionReal clears suspect on positive lib-dedup match; deleteLibraryResourcesReal reconciles sub
+// ---------------------------------------------------------------------------
+test('pollSubscriptionReal clears suspect on positive match (skippedByLib) and deleteLibraryResourcesReal reconciles linked subscription', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-poll-del-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const strmDir = path.join(tmpDir, 'strm');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const prevStrm = process.env.CLOUDSUB_STRM_DIR;
+  const origFetch = globalThis.fetch;
+
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    process.env.CLOUDSUB_STRM_DIR = strmDir;
+
+    st = new CloudSubStore();
+    st.cfg.pansou_url = 'http://127.0.0.1:8888';
+    st.cfg.auto_transfer = false;
+    st.cfg.lib_check = true;
+    st.cfg.strm_enable = true;
+    st.cfg.strm_dir = strmDir;
+
+    // 1. pollSubscriptionReal with candidate matched & skipped by Emby library dedup (transferred === 0, skippedByLib > 0)
+    const subPoll = st.addSubscription({
+      tmdb_id: 771001,
+      media_type: 'movie',
+      title: '星际穿越',
+      year: '2014',
+      genres: ['科幻', '剧情'],
+      region: '欧美',
+    });
+    subPoll.status = 'active';
+    subPoll.have_eps = 1;
+    subPoll.total_eps = 1;
+    subPoll.missing_eps = 0;
+    subPoll.skip_rounds = 3;
+    st.upsertSuspect(subPoll, 'skip', 3, '连续 3 轮跳过', 'old');
+    st.library.push({
+      id: 'lib_interstellar',
+      tmdb_id: 771001,
+      title: '星际穿越',
+      year: '2014',
+      media_type: 'movie',
+      category: '电影',
+      sub_category: '欧美电影',
+      poster: '',
+      library_path: '/媒体库/电影/欧美电影/星际穿越 (2014) {tmdb-771001}',
+      quality: '4K · REMUX · HDR',
+      have_eps: 1,
+      total_eps: 1,
+      special_eps: 0,
+      file_count: 1,
+      size_gb: 60,
+      emby_item_id: 'emby_interstellar',
+      updated_at: Math.floor(Date.now() / 1000),
+    });
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            merged_by_type: {
+              '115': [
+                {
+                  url: 'https://115cdn.com/s/swinterstellar1',
+                  password: '',
+                  note: '星际穿越 2014 1080p WEB-DL H265 中字',
+                  datetime: '2026-12-15T12:00:00Z',
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )) as typeof fetch;
+
+    const pollRes = await st.pollSubscriptionReal(subPoll.id);
+    assert.equal(pollRes.ok, true);
+    assert.equal(subPoll.skip_rounds, 0, 'Positive lib-dedup match must reset skip_rounds');
+    assert.equal(subPoll.miss_rounds, 0);
+    assert.equal(
+      st.suspects.some((sp) => sp.sub_id === subPoll.id),
+      false,
+      'Positive lib-dedup match must clear stale suspect even when transferred === 0'
+    );
+
+    // 2. deleteLibraryResourcesReal on a completed subscription reopens sub & updates counts/state_detail
+    const tvShowDir = path.join(strmDir, '剧集', '国产剧', '测试删库剧 (2025) {tmdb-771002}', 'Season 01');
+    fs.mkdirSync(tvShowDir, { recursive: true });
+    fs.writeFileSync(path.join(tvShowDir, '测试删库剧 - S01E01.strm'), 'http://127.0.0.1/strm/1');
+    fs.writeFileSync(path.join(tvShowDir, '测试删库剧 - S01E02.strm'), 'http://127.0.0.1/strm/2');
+
+    const subTv = st.addSubscription({
+      tmdb_id: 771002,
+      media_type: 'tv',
+      title: '测试删库剧',
+      year: '2025',
+      genres: ['剧情'],
+      region: '华语',
+    });
+    subTv.total_eps = 2;
+    subTv.have_eps = 2;
+    subTv.missing_eps = 0;
+    subTv.status = 'done';
+    subTv.state = 'complete';
+    subTv.state_detail = '已齐 2/2 集';
+    subTv.tmdb_status = 'Ended';
+
+    st.library.push({
+      id: 'lib_del_tv',
+      tmdb_id: 771002,
+      title: '测试删库剧',
+      year: '2025',
+      media_type: 'tv',
+      category: '剧集',
+      sub_category: '国产剧',
+      poster: '',
+      library_path: '/媒体库/剧集/国产剧/测试删库剧 (2025) {tmdb-771002}',
+      quality: '1080P',
+      have_eps: 2,
+      total_eps: 2,
+      special_eps: 0,
+      file_count: 2,
+      size_gb: 2,
+      emby_item_id: 'emby_del_tv',
+      updated_at: Math.floor(Date.now() / 1000),
+    });
+
+    const delRes = await st.deleteLibraryResourcesReal({
+      itemIds: ['lib_del_tv'],
+      deleteCloud: false,
+      deleteStrm: true,
+      removeRecord: true,
+      triggerEmbyRefresh: false,
+    });
+    assert.equal(delRes.ok, true);
+    assert.equal(subTv.have_eps, 0);
+    assert.equal(subTv.missing_eps, 2);
+    assert.equal(subTv.status, 'active', 'Deleting all STRM files must reopen completed subscription');
+    assert.equal(subTv.state, 'tracking');
+    assert.equal(subTv.state_detail, '追更中 · 缺 2 集');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    if (prevStrm === undefined) delete process.env.CLOUDSUB_STRM_DIR;
+    else process.env.CLOUDSUB_STRM_DIR = prevStrm;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

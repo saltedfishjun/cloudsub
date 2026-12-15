@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
+import { evaluateSubscriptionOverflow, isSubscriptionAnomaly } from '../lib/subscriptionAnomaly';
 import type {
   EmbyServerMode,
   ManualShareInspectResult,
@@ -265,12 +266,7 @@ export function SubscriptionsView({
   const activeCount = useMemo(() => subs.filter((s) => s.status === 'active').length, [subs]);
   const doneCount = useMemo(() => subs.filter((s) => s.status !== 'active').length, [subs]);
 
-  const isSubAnomaly = (s: Subscription): boolean => {
-    const isOverflow = s.media_type === 'tv' && s.total_eps > 0 && s.have_eps > s.total_eps;
-    const isSuspect = Boolean(suspectSubIds?.has(s.id));
-    const hasAnomalyState = /整改|无源|异常|疑似误判|超集/.test(s.state_detail || '');
-    return isOverflow || isSuspect || hasAnomalyState;
-  };
+  const isSubAnomaly = (s: Subscription): boolean => isSubscriptionAnomaly(s, suspectSubIds);
 
   const anomalyCount = useMemo(() => {
     return subs.filter((s) => {
@@ -484,7 +480,8 @@ export function SubscriptionsView({
             {filtered.map((sub) => {
               const displayTitle = (sub.official || sub.title || '').trim() || `TMDB #${sub.tmdb_id}`;
               const pct = sub.total_eps > 0 ? Math.min(100, Math.round((sub.have_eps / sub.total_eps) * 100)) : 0;
-              const isOverflow = sub.media_type === 'tv' && sub.total_eps > 0 && sub.have_eps > sub.total_eps;
+              const overflowEval = evaluateSubscriptionOverflow(sub);
+              const isOverflow = overflowEval.isOverflow;
               const needsFix = (sub.state_detail || '').includes('整改') || isOverflow;
               const isRectifyOpen = expandedRectifySubId === sub.id;
               return (
@@ -542,6 +539,14 @@ export function SubscriptionsView({
                       {sub.tmdb_episode_group_id && (
                         <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
                           已绑剧集组
+                        </span>
+                      )}
+                      {overflowEval.withinOngoingGrace && (
+                        <span
+                          title={`TMDB 当前收录 ${sub.total_eps} 集，连载宽限上限 ${overflowEval.allowedMaxEps} 集（+${overflowEval.ongoingGrace} 集），暂不判定为超集异常`}
+                          className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                        >
+                          连载宽限 +{overflowEval.extraEps} 集
                         </span>
                       )}
                       {isOverflow && (

@@ -29,6 +29,7 @@ import {
   formatRelative,
   isSafeHttpHref,
 } from '../lib/api';
+import { evaluateSubscriptionOverflow } from '../lib/subscriptionAnomaly';
 import type {
   CloudEnrichJobState,
   CloudLibraryViewSummary,
@@ -1096,7 +1097,13 @@ export function EmbyLibraryView({
             {displayedItems.map((item) => {
               const linkedSub = item.tmdb_id ? subByTmdb.get(item.tmdb_id) : undefined;
               const missing = Math.max(0, item.total_eps - item.have_eps);
-              const overflow = item.media_type === 'tv' && item.total_eps > 0 && item.have_eps > item.total_eps;
+              const overflow = evaluateSubscriptionOverflow({
+                media_type: item.media_type,
+                have_eps: item.have_eps,
+                total_eps: item.total_eps,
+                season_map: linkedSub?.season_map,
+                tmdb_status: linkedSub?.tmdb_status,
+              }).isOverflow;
               const isSelected = selectedIds.has(item.id);
               const isRectifyOpen = expandedRectifyItemId === item.id;
               const compactQuality = /4K|2160/i.test(item.quality)
@@ -1339,10 +1346,16 @@ export function EmbyLibraryView({
                           className={
                             linkedSub.status === 'done'
                               ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-sky-600 dark:text-sky-400'
+                              : linkedSub.status === 'paused'
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : 'text-sky-600 dark:text-sky-400'
                           }
                         >
-                          {linkedSub.status === 'done' ? '已完结洗版监控' : '追更中'}
+                          {linkedSub.status === 'done'
+                            ? '已完结洗版监控'
+                            : linkedSub.status === 'paused'
+                              ? '已暂停'
+                              : '追更中'}
                         </span>
                       ) : (
                         <span className="text-slate-400 dark:text-slate-500">
@@ -1404,7 +1417,13 @@ export function EmbyLibraryView({
                 displayedItems.map((item) => {
                   const linkedSub = subByTmdb.get(item.tmdb_id);
                   const missing = Math.max(0, item.total_eps - item.have_eps);
-                  const overflow = item.media_type === 'tv' && item.total_eps > 0 && item.have_eps > item.total_eps;
+                  const overflow = evaluateSubscriptionOverflow({
+                    media_type: item.media_type,
+                    have_eps: item.have_eps,
+                    total_eps: item.total_eps,
+                    season_map: linkedSub?.season_map,
+                    tmdb_status: linkedSub?.tmdb_status,
+                  }).isOverflow;
                   const isSelected = selectedIds.has(item.id);
                   const isRectifyOpen = expandedRectifyItemId === item.id;
                   return (
@@ -1514,10 +1533,16 @@ export function EmbyLibraryView({
                             className={
                               linkedSub.status === 'done'
                                 ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-sky-600 dark:text-sky-400'
+                                : linkedSub.status === 'paused'
+                                  ? 'text-slate-500 dark:text-slate-400'
+                                  : 'text-sky-600 dark:text-sky-400'
                             }
                           >
-                            {linkedSub.status === 'done' ? '已完结洗版监控' : '追更中'}
+                            {linkedSub.status === 'done'
+                              ? '已完结洗版监控'
+                              : linkedSub.status === 'paused'
+                                ? '已暂停'
+                                : '追更中'}
                           </span>
                         ) : (
                           <span className="text-slate-400">未订阅</span>

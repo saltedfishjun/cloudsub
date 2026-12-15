@@ -491,6 +491,11 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       // Enrich metadata & official TMDB alternative_titles BEFORE PanSou search so alternate uploader names (e.g. 航海王 <-> 海贼王) are queried on the very first poll
       await this.enrichSubscriptionMetadata(sub);
+      if (!this.subs.some((s) => s.id === sub.id)) {
+        const msg = `《${displayTitle}》已完结齐集并按策略自动移出订阅列表`;
+        this.persist();
+        return { ok: true, msg };
+      }
 
       const multiPs = await this.searchPanSouMultiKeywords({
         primaryTitle: displayTitle,
@@ -888,40 +893,35 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       }
 
       // Dynamic skipwatch / suspects tracking (with full original URLs & gate samples)
-      if (transferred > 0) {
-        sub.skip_rounds = 0;
+      const matchedAnyCandidate =
+        transferred > 0 || autoCandidates.length > 0 || pendingCandidates.length > 0 || skippedByLib > 0;
+      if (sub.status !== 'active' || matchedAnyCandidate) {
+        this.clearSubscriptionSuspect(sub.id, true);
+      } else if (skippedByRuleCount > 0) {
+        sub.skip_rounds = (sub.skip_rounds || 0) + 1;
         sub.miss_rounds = 0;
-        this.suspects = this.suspects.filter((sp) => sp.sub_id !== sub.id);
-      } else if (sub.status === 'active') {
-        if (skippedByRuleCount > 0 && autoCandidates.length === 0) {
-          sub.skip_rounds = (sub.skip_rounds || 0) + 1;
-          if (sub.skip_rounds >= 2) {
-            this.upsertSuspect(
-              sub,
-              'skip',
-              sub.skip_rounds,
-              `连续 ${sub.skip_rounds} 轮因筛选规则跳过候选（${lastRuleSkipReason || '必含词/排除词偏严'}）`,
-              lastRuleSkipNote || displayTitle,
-              ruleSkipSamples
-            );
-          }
-        } else if (
-          mergedItems.length > 0 &&
-          autoCandidates.length === 0 &&
-          pendingCandidates.length === 0 &&
-          skippedByLib === 0
-        ) {
-          sub.miss_rounds = (sub.miss_rounds || 0) + 1;
-          if (sub.miss_rounds >= 3) {
-            this.upsertSuspect(
-              sub,
-              'miss',
-              sub.miss_rounds,
-              `连续 ${sub.miss_rounds} 轮 PanSou 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
-              lastMissNote || mergedItems[0]?.note || displayTitle,
-              missSamples
-            );
-          }
+        if (sub.skip_rounds >= 2) {
+          this.upsertSuspect(
+            sub,
+            'skip',
+            sub.skip_rounds,
+            `连续 ${sub.skip_rounds} 轮因筛选规则跳过候选（${lastRuleSkipReason || '必含词/排除词偏严'}）`,
+            lastRuleSkipNote || displayTitle,
+            ruleSkipSamples
+          );
+        }
+      } else if (mergedItems.length > 0) {
+        sub.miss_rounds = (sub.miss_rounds || 0) + 1;
+        sub.skip_rounds = 0;
+        if (sub.miss_rounds >= 3) {
+          this.upsertSuspect(
+            sub,
+            'miss',
+            sub.miss_rounds,
+            `连续 ${sub.miss_rounds} 轮 PanSou 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
+            lastMissNote || mergedItems[0]?.note || displayTitle,
+            missSamples
+          );
         }
       }
 

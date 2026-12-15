@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, isSafeHttpHref } from '../lib/api';
+import { evaluateSubscriptionOverflow } from '../lib/subscriptionAnomaly';
 import type {
   EmbyServerMode,
   LibraryRectifyTargetShow,
@@ -450,7 +451,9 @@ export function MediaDetailModal({
               </p>
 
               {/* Episode Coverage Strip for Subscriptions */}
-              {subscription && (
+              {subscription && (() => {
+                const subOverflow = evaluateSubscriptionOverflow(subscription);
+                return (
                 <div className="grid grid-cols-2 gap-4 border-y border-slate-200 py-3 sm:grid-cols-4 dark:border-slate-800">
                   <div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">当前状态</div>
@@ -462,9 +465,7 @@ export function MediaDetailModal({
                     <div className="text-xs text-slate-500 dark:text-slate-400">库中已有 / 应有</div>
                     <div
                       className={`mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-sm font-medium tabular-nums ${
-                        subscription.media_type === 'tv' &&
-                        subscription.total_eps > 0 &&
-                        subscription.have_eps > subscription.total_eps
+                        subOverflow.isOverflow
                           ? 'text-amber-600 dark:text-amber-400'
                           : 'text-slate-900 dark:text-slate-100'
                       }`}
@@ -472,9 +473,15 @@ export function MediaDetailModal({
                       <span>
                         {subscription.have_eps} / {subscription.total_eps} 集
                       </span>
-                      {subscription.media_type === 'tv' &&
-                        subscription.total_eps > 0 &&
-                        subscription.have_eps > subscription.total_eps && (
+                      {subOverflow.withinOngoingGrace && (
+                        <span
+                          title={`TMDB 当前收录 ${subscription.total_eps} 集，连载宽限上限 ${subOverflow.allowedMaxEps} 集（+${subOverflow.ongoingGrace} 集）`}
+                          className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-sans text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                        >
+                          连载宽限 +{subOverflow.extraEps}
+                        </span>
+                      )}
+                      {subOverflow.isOverflow && (
                           <button
                             type="button"
                             onClick={() => setActivePanel('rules')}
@@ -504,7 +511,8 @@ export function MediaDetailModal({
                     </div>
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               {/* Action Controls */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
