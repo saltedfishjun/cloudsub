@@ -721,6 +721,8 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
         mediaType,
         title,
         year,
+        findingId: hit.id,
+        findingEntityKey: hit.entityKey,
       });
       if (!res.ok) {
         return { ok: false, msg: res.msg };

@@ -54,6 +54,10 @@ import {
 
 const RECTIFY_SCAN_CACHE_KV_KEY = 'rectify_scan_cache_v1';
 const RECTIFY_SCAN_CACHE_TTL_MS = 12 * 3600 * 1000;
+const AUDIT_SEASON_DIR_RE =
+  /^(?:season\s*\d+|s\d{1,2}|specials?|sp|ova|第\s*[0-9一二三四五六七八九十百]+\s*[季部]|年番\s*\d+)$/i;
+const AUDIT_MEDIA_FILE_EXT_RE =
+  /\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|webm|iso|strm|ass|srt|ssa|sub|sup|vtt|nfo)$/i;
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 
@@ -305,6 +309,190 @@ export class LibraryRectifyService {
       this.task.foundIssues = cached.items.length;
     }
     this.saveScanCacheToDb();
+  }
+
+  /**
+   * Normalizes a cloud_115 or local_strm path into a comparable lowercase show-directory
+   * relative path (with root prefixes and trailing Season subfolders stripped).
+   * Returns '' for shallow/category-level paths (< 2 segments) to avoid false positives.
+   */
+  private normalizeShowPathForAuditMatch(
+    rawPath: string,
+    opts: { libraryRootPath?: string; strmDir?: string; stripFileName?: boolean }
+  ): string {
+    let norm = String(rawPath || '').replace(/\\/g, '/').trim();
+    if (!norm) return '';
+    if (opts.strmDir) {
+      const strmRoot = path.resolve(opts.strmDir).replace(/\\/g, '/').replace(/\/+$/, '');
+      if (strmRoot && norm.toLowerCase().startsWith(strmRoot.toLowerCase() + '/')) {
+        norm = norm.slice(strmRoot.length + 1);
+      }
+    }
+    const segs = splitCloudPathSegments(norm);
+    if (opts.libraryRootPath) {
+      const rootSegs = splitCloudPathSegments(opts.libraryRootPath);
+      if (
+        rootSegs.length > 0 &&
+        segs.length > rootSegs.length &&
+        rootSegs.every((rs, idx) => rs.toLowerCase() === segs[idx].toLowerCase())
+      ) {
+        segs.splice(0, rootSegs.length);
+      }
+    }
+    if (opts.stripFileName && segs.length > 0) {
+      segs.pop();
+    }
+    while (segs.length >= 2 && AUDIT_SEASON_DIR_RE.test(segs[segs.length - 1])) {
+      segs.pop();
+    }
+    if (segs.length < 2) return '';
+    return segs.join('/').toLowerCase();
+  }
+
+  private clearAuditFindingsForLocalApply(
+    succeeded: Array<{
+      meta: LibraryRectifyItem;
+      plan: LocalStrmRectifyExecPlan;
+    }>,
+    cfg: { library_root_path: string; strm_dir: string }
+  ): { deletedFindings: number; clearedWatermarks: number } {
+    if (succeeded.length === 0) return { deletedFindings: 0, clearedWatermarks: 0 };
+    const findingIds = new Set<string>();
+    const entityKeys = new Set<string>();
+    const normalizedShowPaths = new Set<string>();
+    const normDir = (p?: string) =>
+      this.normalizeShowPathForAuditMatch(p || '', {
+        libraryRootPath: cfg.library_root_path,
+        strmDir: cfg.strm_dir,
+      });
+    const normFileParent = (p?: string) =>
+      this.normalizeShowPathForAuditMatch(p || '', {
+        libraryRootPath: cfg.library_root_path,
+        strmDir: cfg.strm_dir,
+        stripFileName: true,
+      });
+
+    for (const { meta, plan } of succeeded) {
+      if (meta.findingId) findingIds.add(meta.findingId);
+      if (meta.findingEntityKey) entityKeys.add(meta.findingEntityKey);
+      if (plan.op === 'local_move_dir') {
+        const p = normDir(plan.srcRelDir);
+        if (p) normalizedShowPaths.add(p);
+      } else if (plan.op === 'local_merge_dir') {
+        const src = normDir(plan.srcRelDir);
+        const dst = normDir(plan.dstRelDir);
+        if (src) normalizedShowPaths.add(src);
+        if (dst) normalizedShowPaths.add(dst);
+      } else if (plan.op === 'local_delete_dir') {
+        const p = normDir(plan.relDir);
+        if (p) normalizedShowPaths.add(p);
+      } else if (plan.op === 'local_move_file') {
+        const p = normFileParent(plan.srcRelFile);
+        if (p) normalizedShowPaths.add(p);
+      } else if (plan.op === 'local_move_files_batch') {
+        for (const mv of plan.moves) {
+          const p = normFileParent(mv.srcRelFile);
+          if (p) normalizedShowPaths.add(p);
+        }
+      } else if (plan.op === 'local_rewrite_strm') {
+        for (const f of plan.relFiles) {
+          const p = normFileParent(f.relFile);
+          if (p) normalizedShowPaths.add(p);
+        }
+      } else if (plan.op === 'local_delete_files') {
+        for (const f of plan.relFiles) {
+          const p = normFileParent(f);
+          if (p) normalizedShowPaths.add(p);
+        }
+      }
+      const metaNorm = AUDIT_MEDIA_FILE_EXT_RE.test(meta.currentPath)
+        ? normFileParent(meta.currentPath)
+        : normDir(meta.currentPath);
+      if (metaNorm) normalizedShowPaths.add(metaNorm);
+    }
+
+    const res = this.ctx.db.clearAuditFindingsByRectifyTargets({
+      findingIds,
+      entityKeys,
+      normalizedShowPaths,
+      normalizeFindingPath: (rawPath) => normDir(rawPath),
+    });
+    return {
+      deletedFindings: res.deletedFindings,
+      clearedWatermarks: res.clearedWatermarks,
+    };
+  }
+
+  private clearAuditFindingsForCloudApply(
+    succeeded: Array<{
+      currentPath: string;
+      findingId?: string;
+      findingEntityKey?: string;
+      plan: LibraryRectifyExecPlan;
+    }>,
+    cfg: { library_root_path: string; strm_dir: string }
+  ): { deletedFindings: number; clearedWatermarks: number } {
+    if (succeeded.length === 0) return { deletedFindings: 0, clearedWatermarks: 0 };
+    const findingIds = new Set<string>();
+    const entityKeys = new Set<string>();
+    const normalizedShowPaths = new Set<string>();
+    const normDir = (p?: string) =>
+      this.normalizeShowPathForAuditMatch(p || '', {
+        libraryRootPath: cfg.library_root_path,
+        strmDir: cfg.strm_dir,
+      });
+    const normFileParent = (p?: string) =>
+      this.normalizeShowPathForAuditMatch(p || '', {
+        libraryRootPath: cfg.library_root_path,
+        strmDir: cfg.strm_dir,
+        stripFileName: true,
+      });
+
+    for (const item of succeeded) {
+      if (item.findingId) findingIds.add(item.findingId);
+      if (item.findingEntityKey) entityKeys.add(item.findingEntityKey);
+      const { plan } = item;
+      if (plan.op === 'move_or_merge_dir') {
+        if (plan.fid) entityKeys.add(`c115:${plan.fid}`);
+        const p = normDir(item.currentPath);
+        if (p) normalizedShowPaths.add(p);
+      } else if (plan.op === 'merge_dup_dir') {
+        if (plan.srcCid) entityKeys.add(`c115:${plan.srcCid}`);
+        if (plan.dstCid) entityKeys.add(`c115:${plan.dstCid}`);
+        const p = normDir(item.currentPath);
+        if (p) normalizedShowPaths.add(p);
+      } else if (plan.op === 'route_video_to_sub') {
+        if (plan.parentCid) entityKeys.add(`c115:${plan.parentCid}`);
+        const p = normFileParent(item.currentPath);
+        if (p) normalizedShowPaths.add(p);
+      } else if (plan.op === 'trash_files') {
+        if (plan.parentCid) {
+          entityKeys.add(`c115:${plan.parentCid}`);
+        } else if (plan.fids.length === 1 && plan.fids[0]) {
+          entityKeys.add(`c115:${plan.fids[0]}`);
+        }
+        if (plan.folderPath) {
+          const p = normDir(plan.folderPath);
+          if (p) normalizedShowPaths.add(p);
+        }
+        const stripFile =
+          Boolean(plan.parentCid && plan.primaryFileName && path.posix.basename(item.currentPath) === plan.primaryFileName) ||
+          AUDIT_MEDIA_FILE_EXT_RE.test(item.currentPath);
+        const curNorm = stripFile ? normFileParent(item.currentPath) : normDir(item.currentPath);
+        if (curNorm) normalizedShowPaths.add(curNorm);
+      }
+    }
+
+    const res = this.ctx.db.clearAuditFindingsByRectifyTargets({
+      findingIds,
+      entityKeys,
+      normalizedShowPaths,
+      normalizeFindingPath: (rawPath) => normDir(rawPath),
+    });
+    return {
+      deletedFindings: res.deletedFindings,
+      clearedWatermarks: res.clearedWatermarks,
+    };
   }
 
   async scanLibraryRectify115(
@@ -1131,6 +1319,8 @@ export class LibraryRectifyService {
     region?: MediaRegion;
     poster?: string;
     overview?: string;
+    findingId?: string;
+    findingEntityKey?: string;
   }): Promise<{
     ok: boolean;
     scanId?: string;
@@ -1174,6 +1364,8 @@ export class LibraryRectifyService {
     };
 
     const libRootSegs = splitCloudPathSegments(cfg.library_root_path || '/媒体库');
+    const findingId = String(params.findingId || '').trim() || undefined;
+    const findingEntityKey = String(params.findingEntityKey || '').trim() || undefined;
     let itemId = `mrect_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
     let newItem: LibraryRectifyItem;
     let cloudPlan: LibraryRectifyExecPlan | undefined;
@@ -1214,6 +1406,8 @@ export class LibraryRectifyService {
         canManualPick: true,
         isManualAdded: true,
         manualOverride: overrideBadge,
+        ...(findingId ? { findingId } : {}),
+        ...(findingEntityKey ? { findingEntityKey } : {}),
       };
     } else {
       const rootResolved = path.resolve(cfg.strm_dir || path.resolve(process.cwd(), 'data', 'strm'));
@@ -1258,11 +1452,20 @@ export class LibraryRectifyService {
         canManualPick: true,
         isManualAdded: true,
         manualOverride: overrideBadge,
+        ...(findingId ? { findingId } : {}),
+        ...(findingEntityKey ? { findingEntityKey } : {}),
       };
     }
 
     let targetScanId = String(params.scanId || '').trim();
     let cached = targetScanId ? this.scanCache.get(targetScanId) : undefined;
+    if (!cached && !targetScanId && this.task.scanResult?.scanId) {
+      const activeCached = this.scanCache.get(this.task.scanResult.scanId);
+      if (activeCached && activeCached.scope === scope) {
+        targetScanId = this.task.scanResult.scanId;
+        cached = activeCached;
+      }
+    }
     if (!cached || cached.scope !== scope) {
       targetScanId = `mscan_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       cached = {
@@ -1275,13 +1478,42 @@ export class LibraryRectifyService {
       this.scanCache.set(targetScanId, cached);
     }
 
-    const dupIdx = cached.items.findIndex(
-      (x) => x.currentPath.toLowerCase() === newItem.currentPath.toLowerCase()
-    );
+    const newNormShowPath = this.normalizeShowPathForAuditMatch(newItem.currentPath, {
+      libraryRootPath: cfg.library_root_path,
+      strmDir: cfg.strm_dir,
+    });
+    const dupIdx = cached.items.findIndex((x) => {
+      if (findingId && x.findingId && x.findingId === findingId) return true;
+      if (scope === 'cloud_115' && cloudPlan?.op === 'move_or_merge_dir') {
+        const existingPlan = cached!.plans[x.id];
+        if (existingPlan?.op === 'move_or_merge_dir' && existingPlan.fid === cloudPlan.fid) {
+          return true;
+        }
+      }
+      if (x.currentPath.toLowerCase() === newItem.currentPath.toLowerCase()) return true;
+      if (newNormShowPath) {
+        const isExistingDirPlan =
+          scope === 'cloud_115'
+            ? cached!.plans[x.id]?.op === 'move_or_merge_dir'
+            : cached!.localPlans?.[x.id]?.op === 'local_move_dir';
+        if (isExistingDirPlan) {
+          const xNorm = this.normalizeShowPathForAuditMatch(x.currentPath, {
+            libraryRootPath: cfg.library_root_path,
+            strmDir: cfg.strm_dir,
+          });
+          if (xNorm && xNorm === newNormShowPath) return true;
+        }
+      }
+      return false;
+    });
     if (dupIdx >= 0) {
-      const existingId = cached.items[dupIdx].id;
-      itemId = existingId;
-      newItem.id = existingId;
+      const existing = cached.items[dupIdx];
+      itemId = existing.id;
+      newItem.id = existing.id;
+      if (!newItem.findingId && existing.findingId) newItem.findingId = existing.findingId;
+      if (!newItem.findingEntityKey && existing.findingEntityKey) {
+        newItem.findingEntityKey = existing.findingEntityKey;
+      }
       cached.items[dupIdx] = newItem;
     } else {
       cached.items.unshift(newItem);
@@ -1842,12 +2074,17 @@ export class LibraryRectifyService {
 
     // Branch A: Local STRM Rectification (pure local disk operations, zero 115 API calls)
     if (cached.scope === 'local_strm') {
-      const selectedLocal: Array<{ id: string; title: string; plan: LocalStrmRectifyExecPlan }> = [];
+      const selectedLocal: Array<{
+        id: string;
+        title: string;
+        meta: LibraryRectifyItem;
+        plan: LocalStrmRectifyExecPlan;
+      }> = [];
       for (const id of uniqIds) {
         const plan = cached.localPlans?.[id];
         const meta = cached.items.find((x) => x.id === id);
         if (plan && meta) {
-          selectedLocal.push({ id, title: meta.title, plan });
+          selectedLocal.push({ id, title: meta.title, meta, plan });
         }
       }
       if (selectedLocal.length === 0) {
@@ -1867,7 +2104,7 @@ export class LibraryRectifyService {
         strmRoot: cfg.strm_dir,
         strmBaseUrl: cfg.strm_base_url,
         strmSecret: secrets.strm_secret,
-        selectedItems: selectedLocal,
+        selectedItems: selectedLocal.map((s) => ({ id: s.id, title: s.title, plan: s.plan })),
         onProgress: (p) => {
           this.task.updatedAt = nowSec();
           this.task.stageLabel = p.stage;
@@ -1888,6 +2125,14 @@ export class LibraryRectifyService {
       const doneIds = new Set(localExec.results.filter((r) => r.ok).map((r) => r.id));
       this.markItemsAppliedAndPersist(scanId, doneIds);
 
+      const localAuditCleared =
+        doneIds.size > 0
+          ? this.clearAuditFindingsForLocalApply(
+              selectedLocal.filter((s) => doneIds.has(s.id)),
+              cfg
+            )
+          : { deletedFindings: 0, clearedWatermarks: 0 };
+
       let embyRefreshed = false;
       if (localExec.succeeded > 0) {
         this.ctx.reconcileAllSubscriptionsRealCounts({ silent: true });
@@ -1902,7 +2147,13 @@ export class LibraryRectifyService {
         }
       }
 
-      const finalMsg = embyRefreshed ? `${localExec.msg}（已触发 Emby 刷新）` : localExec.msg;
+      const localExtras: string[] = [];
+      if (localAuditCleared.deletedFindings > 0) {
+        localExtras.push(`已清理 ${localAuditCleared.deletedFindings} 条自检异常`);
+      }
+      if (embyRefreshed) localExtras.push('已触发 Emby 刷新');
+      const finalMsg =
+        localExtras.length > 0 ? `${localExec.msg}（${localExtras.join('，')}）` : localExec.msg;
       this.ctx.addLog(localExec.ok ? 'INFO' : 'WARN', '本地 STRM 矫正执行', finalMsg);
       this.ctx.persist();
       return {
@@ -1919,6 +2170,8 @@ export class LibraryRectifyService {
       kind: string;
       currentPath: string;
       targetPath: string;
+      findingId?: string;
+      findingEntityKey?: string;
       plan: LibraryRectifyExecPlan;
     }> = [];
     for (const id of uniqIds) {
@@ -1931,6 +2184,8 @@ export class LibraryRectifyService {
           kind: meta.kind,
           currentPath: meta.currentPath,
           targetPath: meta.targetPath,
+          findingId: meta.findingId,
+          findingEntityKey: meta.findingEntityKey,
           plan,
         });
       }
@@ -1979,6 +2234,12 @@ export class LibraryRectifyService {
     const doneIds = new Set(execRes.results.filter((r) => r.ok).map((r) => r.id));
     this.markItemsAppliedAndPersist(scanId, doneIds);
 
+    const executedSucceeded = selectedItems.filter((s) => doneIds.has(s.id));
+    const cloudAuditCleared =
+      executedSucceeded.length > 0
+        ? this.clearAuditFindingsForCloudApply(executedSucceeded, cfg)
+        : { deletedFindings: 0, clearedWatermarks: 0 };
+
     let strmSynced = false;
     let strmSyncNote = '';
     let strmSyncStats: LibraryRectifyApplyResult['strmSyncStats'];
@@ -1988,7 +2249,6 @@ export class LibraryRectifyService {
       if (cfg.strm_enable || hasLocalStrmDir) {
         this.task.stageLabel = '正在自动联动同步本地 STRM…';
         this.task.updatedAt = nowSec();
-        const executedSucceeded = selectedItems.filter((s) => doneIds.has(s.id));
         const targetedRes = await runWith115Priority('high', () =>
           syncLocalStrmForRectifiedPlansReal({
             strmRoot: cfg.strm_dir,
@@ -2022,6 +2282,9 @@ export class LibraryRectifyService {
     }
 
     const extras: string[] = [];
+    if (cloudAuditCleared.deletedFindings > 0) {
+      extras.push(`已清理 ${cloudAuditCleared.deletedFindings} 条自检异常`);
+    }
     if (strmSynced) extras.push(strmSyncNote || '已定向同步本地 STRM');
     if (embyRefreshed) extras.push('已触发 Emby 刷新');
     const finalMsg = extras.length > 0 ? `${execRes.msg}（${extras.join('，')}）` : execRes.msg;
