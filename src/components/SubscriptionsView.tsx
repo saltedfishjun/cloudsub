@@ -2,13 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Award,
-  Calendar as CalendarIcon,
   CheckCircle2,
   ChevronUp,
   FolderSearch,
   Layers,
   Link2,
-  List,
   Loader2,
   Pause,
   Play,
@@ -32,7 +30,6 @@ import type {
 } from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
 import { ShowRectifySection } from './RectifyWorkbench';
-import { SubscriptionCalendarView } from './SubscriptionCalendarView';
 
 interface SubscriptionsViewProps {
   mode?: 'active' | 'done' | 'all';
@@ -40,8 +37,6 @@ interface SubscriptionsViewProps {
   serverMode?: EmbyServerMode;
   doneAction?: SafeConfig['done_action'];
   pollIntervalMin?: number;
-  publicUrl?: string;
-  extTokenCount?: number;
   subs: Subscription[];
   suspectSubIds?: Set<number>;
   onSelectSub: (sub: Subscription) => void;
@@ -83,8 +78,6 @@ export function SubscriptionsView({
   serverMode = 'proxy',
   doneAction = 'keep',
   pollIntervalMin = 30,
-  publicUrl = '',
-  extTokenCount = 0,
   subs,
   suspectSubIds,
   onSelectSub,
@@ -98,7 +91,6 @@ export function SubscriptionsView({
   onRefresh,
   onToast,
 }: SubscriptionsViewProps) {
-  const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
   const [statusTab, setStatusTab] = useState<'active' | 'done' | 'all'>(mode);
   const [kw, setKw] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'panel' | 'emby_favorite' | 'emby_watch' | 'emby_no_source'>('all');
@@ -112,7 +104,6 @@ export function SubscriptionsView({
 
   useEffect(() => {
     if (anomalyJumpNonce > 0) {
-      setViewMode('list');
       setStatusTab('all');
       setOnlyAnomaly(true);
     }
@@ -355,61 +346,29 @@ export function SubscriptionsView({
 
   return (
     <div className="min-w-0 space-y-5">
-      {/* Top Bar: List / Calendar Dual-View Switch + Status Tabs + Actions */}
+      {/* Top Bar: Status Tabs + Actions */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-wrap items-center gap-2">
-          {/* B1: List / Calendar Switch */}
-          <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+          {(
+            [
+              { key: 'active', label: `追更中 (${activeCount})` },
+              { key: 'done', label: `已完结 / 暂停 (${doneCount})` },
+              { key: 'all', label: `全部 (${subs.length})` },
+            ] as const
+          ).map((item) => (
             <button
+              key={item.key}
               type="button"
-              onClick={() => setViewMode('list')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                viewMode === 'list'
+              onClick={() => setStatusTab(item.key)}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                statusTab === item.key
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
-              <List className="h-3.5 w-3.5" />
-              列表
+              {item.label}
             </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('calendar')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                viewMode === 'calendar'
-                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <CalendarIcon className="h-3.5 w-3.5" />
-              追更日历
-            </button>
-          </div>
-
-          {viewMode === 'list' && (
-            <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
-              {(
-                [
-                  { key: 'active', label: `追更中 (${activeCount})` },
-                  { key: 'done', label: `已完结 / 暂停 (${doneCount})` },
-                  { key: 'all', label: `全部 (${subs.length})` },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setStatusTab(item.key)}
-                  className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    statusTab === item.key
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          )}
+          ))}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -433,17 +392,6 @@ export function SubscriptionsView({
         </div>
       </div>
 
-      {viewMode === 'calendar' ? (
-        <SubscriptionCalendarView
-          subs={subs}
-          publicUrl={publicUrl}
-          extTokenCount={extTokenCount}
-          onSelectSub={onSelectSub}
-          onPollSub={onPollSub}
-          onToast={onToast}
-        />
-      ) : (
-      <>
       {/* Filter & Search Toolbar */}
       <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
         <div className="relative min-w-0 flex-1 sm:max-w-sm">
@@ -849,8 +797,6 @@ export function SubscriptionsView({
             })}
           </div>
         </div>
-      )}
-      </>
       )}
 
       {/* Manual Share-Link Feed Modal */}

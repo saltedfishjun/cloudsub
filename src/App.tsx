@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarDays,
   CheckCircle2,
   ClipboardCheck,
   Database,
@@ -55,6 +56,11 @@ const SettingsView = lazy(() =>
 const SubscriptionsView = lazy(() =>
   import('./components/SubscriptionsView').then((m) => ({ default: m.SubscriptionsView }))
 );
+const SubscriptionCalendarView = lazy(() =>
+  import('./components/SubscriptionCalendarView').then((m) => ({
+    default: m.SubscriptionCalendarView,
+  }))
+);
 const WebPlayerModal = lazy(() =>
   import('./components/WebPlayerModal').then((m) => ({ default: m.WebPlayerModal }))
 );
@@ -72,6 +78,7 @@ type TabKey =
   | 'rank'
   | 'instant'
   | 'subs'
+  | 'calendar'
   | 'review'
   | 'emby'
   | 'ingest_rectify'
@@ -99,6 +106,11 @@ const TAB_META: Record<TabKey, { group: string; title: string; subtitle: string 
     group: '发现与追更',
     title: '订阅管理',
     subtitle: '统一管理追更中与已完结/暂停订阅，支持异常筛选、单剧纠错、手动喂链与自动洗版。',
+  },
+  calendar: {
+    group: '发现与追更',
+    title: '追更日历',
+    subtitle: '按周与按月查看订阅剧集播出排期与入库状态，支持一键立即轮询与 .ics 日历订阅。',
   },
   review: {
     group: '审核与维护',
@@ -490,6 +502,7 @@ export default function App() {
         { key: 'rank', label: '热门榜单', icon: Flame },
         { key: 'instant', label: isPureStandalone ? '云端虚拟点播' : 'Emby 点播', icon: Search },
         { key: 'subs', label: '订阅管理', icon: Tv, count: activeSubsCount },
+        { key: 'calendar', label: '追更日历', icon: CalendarDays },
       ],
     },
     {
@@ -824,7 +837,11 @@ export default function App() {
           </div>
         </header>
 
-        <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 space-y-5 px-3.5 py-4 sm:px-8 sm:py-5">
+        <main
+          className={`mx-auto w-full min-w-0 flex-1 space-y-5 px-3.5 py-4 sm:px-8 sm:py-5 ${
+            tab === 'calendar' ? 'max-w-none' : 'max-w-7xl'
+          }`}
+        >
           {/* Compact Top System Health & Actionable Todo Strip */}
           {(() => {
             const cfg = state?.cfg;
@@ -1010,8 +1027,6 @@ export default function App() {
                 serverMode={state?.cfg?.emby_server_mode || 'proxy'}
                 doneAction={state?.cfg?.done_action || 'keep'}
                 pollIntervalMin={state?.cfg?.poll_interval_min || 30}
-                publicUrl={state?.cfg?.public_url || ''}
-                extTokenCount={state?.cfg?.ext_token_count || 0}
                 subs={subs}
                 suspectSubIds={suspectSubIds}
                 onSelectSub={(sub) => {
@@ -1078,6 +1093,30 @@ export default function App() {
                 onSyncLibrary={handleSyncLibrary}
                 onGoToRankings={() => setTab('rank')}
                 onRefresh={refreshAll}
+                onToast={pushToast}
+              />
+            )}
+
+            {tab === 'calendar' && (
+              <SubscriptionCalendarView
+                subs={subs}
+                publicUrl={state?.cfg?.public_url || ''}
+                extTokenCount={state?.cfg?.ext_token_count || 0}
+                onSelectSub={(sub) => {
+                  setDetailInitialPanel('resources');
+                  setDetailAutoRectifyNonce(0);
+                  setDetailTarget({
+                    tmdb_id: sub.tmdb_id,
+                    media_type: sub.media_type,
+                    title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
+                    year: sub.year,
+                    poster: sub.poster,
+                    overview: sub.overview,
+                  });
+                }}
+                onPollSub={handlePollSub}
+                onGoToSubs={() => setTab('subs')}
+                onGoToRankings={() => setTab('rank')}
                 onToast={pushToast}
               />
             )}
