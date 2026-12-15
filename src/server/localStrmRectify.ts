@@ -120,7 +120,7 @@ function safeMoveLocalFile(srcAbs: string, dstAbs: string): void {
     try {
       fs.unlinkSync(dstAbs);
     } catch {
-      // ignore
+      // Safe to ignore: destination may vanish concurrently; if it truly blocks replacement, renameSync below will throw.
     }
   }
   try {
@@ -195,7 +195,7 @@ function inspectStrmContentHealth(params: {
           baseMismatch = true;
         }
       } catch {
-        // ignore invalid configured base url
+        // Safe to ignore: invalid configured strmBaseUrl skips base-origin comparison while still validating the HMAC signature.
       }
     }
 
@@ -1331,7 +1331,7 @@ export async function applyLocalStrmRectifyReal(params: {
           try {
             if (fs.readdirSync(sPath).length === 0) fs.rmdirSync(sPath);
           } catch {
-            // ignore
+            // Safe to ignore: removing an emptied source subdir after moving files is cosmetic best-effort cleanup.
           }
         } else if (ent.isFile()) {
           const oldRel = toRel(sPath);
@@ -1351,7 +1351,7 @@ export async function applyLocalStrmRectifyReal(params: {
     try {
       if (fs.existsSync(srcAbs) && fs.readdirSync(srcAbs).length === 0) fs.rmdirSync(srcAbs);
     } catch {
-      // ignore
+      // Safe to ignore: removing the emptied source root after moving files is cosmetic best-effort cleanup.
     }
     pruneEmptyLocalAncestors(path.dirname(srcAbs), rootResolved);
     return movedCount;
@@ -1369,7 +1369,7 @@ export async function applyLocalStrmRectifyReal(params: {
           try {
             fs.rmdirSync(p);
           } catch {
-            // ignore
+            // Safe to ignore: walk stops at depth > 6 and only unlinks regular files (file errors throw); ENOTEMPTY/ENOENT is expected.
           }
         } else if (ent.isFile()) {
           const rel = toRel(p);
@@ -1386,7 +1386,7 @@ export async function applyLocalStrmRectifyReal(params: {
     try {
       if (fs.existsSync(absDir) && fs.readdirSync(absDir).length === 0) fs.rmdirSync(absDir);
     } catch {
-      // ignore
+      // Safe to ignore: removing the emptied target dir is best-effort cleanup after files are unlinked (file errors already throw).
     }
     pruneEmptyLocalAncestors(path.dirname(absDir), rootResolved);
     return deleted;

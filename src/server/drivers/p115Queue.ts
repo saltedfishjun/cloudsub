@@ -81,8 +81,9 @@ export function set115AlertHook(fn: (kind: P115AlertKind, detail: string) => voi
 export function emit115Alert(kind: P115AlertKind, detail: string): void {
   try {
     p115AlertHook?.(kind, detail);
-  } catch {
-    // ignore alert listener failure
+  } catch (err) {
+    // Non-fatal to the 115 queue/driver, but log so broken alert delivery/persistence is visible.
+    console.warn(`[CloudSub:p115Queue] Alert listener failed (${kind}):`, err);
   }
 }
 

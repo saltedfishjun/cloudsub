@@ -327,8 +327,9 @@ export function collectProtected115Cids(store: LibraryManageStoreCtx): Set<strin
           add(f.cid);
         }
       }
-    } catch {
-      // ignore db read errors
+    } catch (err) {
+      // Non-fatal: still protects configured root/extra CIDs, but log DB read failures for indexed category CIDs.
+      console.warn('[CloudSub:libraryManage] Failed to read indexed 115 folder paths for protected CIDs:', err);
     }
   }
   return set;

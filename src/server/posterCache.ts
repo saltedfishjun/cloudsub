@@ -220,8 +220,9 @@ function writeToDiskCache(hashHex: string, entry: CachedPosterData): void {
       'utf8'
     );
     maybePruneDiskCache();
-  } catch {
-    // non-fatal if disk is read-only or full
+  } catch (err) {
+    // Non-fatal if disk is read-only or full, but log poster cache write failures.
+    console.warn(`[CloudSub:posterCache] Failed to write poster disk cache (${hashHex.slice(0, 12)}):`, err);
   }
 }
 
@@ -249,7 +250,7 @@ function maybePruneDiskCache(): void {
         totalBytes += st.size;
         entries.push({ hash, size: st.size, mtimeMs: st.mtimeMs });
       } catch {
-        // ignore
+        // Safe to ignore: cache file may be concurrently evicted/cleared between readdirSync and statSync; skip entry.
       }
     }
 
@@ -262,8 +263,9 @@ function maybePruneDiskCache(): void {
         totalBytes -= e.size;
       }
     }
-  } catch {
-    // ignore background prune failure
+  } catch (err) {
+    // Non-fatal background prune failure, but log so unbounded disk cache growth or directory I/O errors are visible.
+    console.warn('[CloudSub:posterCache] Background poster disk cache prune failed:', err);
   }
 }
 
@@ -427,12 +429,13 @@ export function getPosterCacheStats(): {
           fileCount += 1;
           totalBytes += st.size;
         } catch {
-          // ignore
+          // Safe to ignore: cache file may be concurrently pruned/cleared between readdirSync and statSync.
         }
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    // Non-fatal: return partial/zero disk stats, but log cache directory read failures.
+    console.warn('[CloudSub:posterCache] Failed to read poster cache directory for stats:', err);
   }
   return {
     fileCount,
@@ -458,13 +461,17 @@ export function clearPosterCache(): { removedFiles: number; freedBytes: number }
             freedBytes += st.size;
           }
           fs.rmSync(full, { force: true });
-        } catch {
-          // ignore
+        } catch (err) {
+          // Ignore benign ENOENT race from concurrent eviction, but log real permission/IO deletion failures.
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            console.warn(`[CloudSub:posterCache] Failed to remove poster cache file (${f}):`, err);
+          }
         }
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    // Non-fatal: return partial clear counts, but log cache directory read failures.
+    console.warn('[CloudSub:posterCache] Failed to clear poster cache directory:', err);
   }
   return { removedFiles, freedBytes };
 }

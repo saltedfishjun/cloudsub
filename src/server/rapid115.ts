@@ -66,7 +66,7 @@ export async function readBoundedByteRangeResponse(res: Response, expectedLen: n
     try {
       await res.body?.cancel();
     } catch {
-      // ignore cancel error
+      // Safe to ignore: best-effort stream cancel before throwing the primary Range error; body may already be closed or locked.
     }
     throw new Error(
       `阿里云盘 CDN 忽略 Range 分片请求（返回完整文件 ${Math.round(contentLen / 1024 / 1024)}MB），已中止防内存溢出`
@@ -101,7 +101,7 @@ export async function readBoundedByteRangeResponse(res: Response, expectedLen: n
     try {
       await reader.cancel();
     } catch {
-      // ignore cancel error
+      // Safe to ignore: best-effort reader cancel during cleanup; stream may already be closed or aborted and must not mask the read result or error.
     }
   }
   if (total < safeExpected) {
@@ -799,8 +799,9 @@ export async function resolveAliShareFolderNameReal(params: {
     if (req.ok && req.status >= 200 && req.status < 300 && req.json?.name && isUsableName(req.json.name)) {
       return String(req.json.name).trim();
     }
-  } catch {
-    // Fall through to fallbacks
+  } catch (err) {
+    // Fall through to fallbacks, but surface the unexpected Aliyun get_by_share failure.
+    console.warn(`[CloudSub:rapid115] Aliyun get_by_share folder name lookup failed (shareId=${shareId}, folderFileId=${folderFileId}):`, err);
   }
 
   // 2. Fallback A: anonymous share info (lists top-level file_infos + share_name)
@@ -834,8 +835,9 @@ export async function resolveAliShareFolderNameReal(params: {
         fallbackShareName = String(req.json.share_name).trim();
       }
     }
-  } catch {
-    // Fall through to root listing fallback
+  } catch (err) {
+    // Fall through to root listing fallback, but surface the unexpected Aliyun anonymous share lookup failure.
+    console.warn(`[CloudSub:rapid115] Aliyun get_share_by_anonymous folder name lookup failed (shareId=${shareId}, folderFileId=${folderFileId}):`, err);
   }
 
   // 3. Fallback B: list share root (1 page) to locate top-level folder by file_id
@@ -870,8 +872,9 @@ export async function resolveAliShareFolderNameReal(params: {
         return String(hit.name).trim();
       }
     }
-  } catch {
-    // Ignore
+  } catch (err) {
+    // Fall back to fallbackShareName, but surface the final Aliyun root listing failure.
+    console.warn(`[CloudSub:rapid115] Aliyun list_by_share root fallback lookup failed (shareId=${shareId}, folderFileId=${folderFileId}):`, err);
   }
 
   return fallbackShareName;
@@ -1307,8 +1310,9 @@ export async function inspectAliShareReal(params: {
         anonReq.json.display_name || topName || anonReq.json.share_name || anonReq.json.share_title || ''
       ).trim();
     }
-  } catch {
-    // Non-fatal: share token + directory walk will still provide folder names
+  } catch (err) {
+    // Non-fatal: share token + directory walk will still provide folder names, but log the unexpected anonymous metadata failure.
+    console.warn(`[CloudSub:rapid115] Failed to fetch anonymous Aliyun share metadata (shareId=${parsed.shareId}):`, err);
   }
 
   const stRes = await getAliShareTokenReal(parsed.shareId, effectivePw, { scope: 'share_scan' });
@@ -2798,8 +2802,9 @@ export async function aliShareRapidTransferTo115Real(params: {
               fileName: evaluated.formatted_file,
               seasonDir: evaluated.season_dir ?? undefined,
             });
-          } catch {
-            // Non-fatal
+          } catch (err) {
+            // Non-fatal so rapid transfer continues for remaining files, but log because onFileRapidReady handles instant-play stream wakeup.
+            console.warn(`[CloudSub:rapid115] onFileRapidReady hook failed (${evaluated.formatted_file}):`, err);
           }
         }
       } else {

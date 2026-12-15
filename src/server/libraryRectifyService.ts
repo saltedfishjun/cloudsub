@@ -184,8 +184,9 @@ export class LibraryRectifyService {
         return;
       }
       this.ctx.db.setKv(RECTIFY_SCAN_CACHE_KV_KEY, payload);
-    } catch {
-      // non-fatal cache persistence failure
+    } catch (err) {
+      // Non-fatal cache persistence failure, but log DB KV write/serialization errors.
+      console.warn('[CloudSub:libraryRectifyService] Failed to persist rectify scan cache to DB:', err);
     }
   }
 
@@ -269,8 +270,9 @@ export class LibraryRectifyService {
       if (droppedExpired) {
         this.saveScanCacheToDb();
       }
-    } catch {
-      // non-fatal cache load failure
+    } catch (err) {
+      // Non-fatal cache load failure, but log DB KV read/restore errors on startup.
+      console.warn('[CloudSub:libraryRectifyService] Failed to load rectify scan cache from DB:', err);
     }
   }
 

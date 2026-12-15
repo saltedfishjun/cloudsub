@@ -280,7 +280,7 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
     try {
       out = out.replace(new RegExp(pat, 'gi'), rep);
     } catch {
-      // Skip invalid rule safely
+      // Safe to ignore: user-supplied custom regex rules may have invalid syntax (validated separately by parseWordsReplaceText); skip without breaking hot-path matching.
     }
   }
   out = restoreCensoredEmojis(out);
@@ -299,7 +299,7 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
     try {
       out = out.replace(new RegExp(pat, 'gi'), rep);
     } catch {
-      // Skip invalid rule safely
+      // Safe to ignore: user-supplied custom regex rules may have invalid syntax (validated separately by parseWordsReplaceText); skip without breaking hot-path matching.
     }
   }
   return stripResidualEmojis(out).replace(/\s+/g, ' ').trim();

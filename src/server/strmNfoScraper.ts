@@ -830,7 +830,7 @@ async function downloadTmdbImageToLocal(params: {
       const st = fs.statSync(resolved);
       if (st.isFile() && st.size > 1024) return 'skipped';
     } catch {
-      // re-download
+      // Safe to ignore: file may have disappeared between existsSync and statSync (TOCTOU) or be unreadable; fall through to re-download and overwrite.
     }
   }
 

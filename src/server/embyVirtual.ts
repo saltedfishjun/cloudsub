@@ -617,8 +617,9 @@ function saveCatalogToDisk(catalog: VirtualLibraryCatalog): void {
     const tmp = `${fp}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(catalog), 'utf-8');
     fs.renameSync(tmp, fp);
-  } catch {
-    // non-fatal cache persist failure
+  } catch (err) {
+    // Non-fatal cache persist failure (in-memory catalog still serves requests), but log disk write/rename errors.
+    console.warn('[CloudSub:embyVirtual] Failed to persist virtual library catalog cache to disk:', err);
   }
 }
 
@@ -2215,7 +2216,7 @@ function findAvailableFont(): { path: string; supportsCjk: boolean } | null {
         return { path: fp, supportsCjk };
       }
     } catch {
-      // continue
+      // Safe to ignore: probing OS-specific candidate font paths; skip unreadable paths and try the next candidate.
     }
   }
   return null;
@@ -2243,7 +2244,7 @@ function loadBundledNoticeMp4(kind: NoticeVideoKind): Buffer | null {
         }
       }
     } catch {
-      // continue
+      // Safe to ignore: probing candidate bundled asset paths; try the next candidate or fall back to runtime generation.
     }
   }
   return null;
@@ -2273,7 +2274,7 @@ export async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buff
       }
     }
   } catch {
-    // regenerate below
+    // Safe to ignore: cached notice MP4 is optional/unreadable and will be regenerated below.
   }
 
   // 3. Last resort: generate with ffmpeg (no -tune stillimage, standard 1s GOP for Safari/Emby/Infuse)
@@ -2372,8 +2373,9 @@ export async function ensureNoticeMp4Buffer(kind: NoticeVideoKind): Promise<Buff
         return buf;
       }
     }
-  } catch {
-    // ffmpeg unavailable on host
+  } catch (err) {
+    // Non-fatal fallback to plain-text notice, but log ffmpeg/filesystem failure when generating notice MP4.
+    console.warn(`[CloudSub:embyVirtual] Failed to generate notice MP4 via ffmpeg (kind=${kind}):`, err);
   }
   return null;
 }

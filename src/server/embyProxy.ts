@@ -330,7 +330,7 @@ export class Emby302ProxyManager {
       try {
         sock.destroy();
       } catch {
-        // ignore
+        // Safe to ignore: socket may already be closed or errored during server shutdown.
       }
     }
     this.activeSockets.clear();
@@ -485,8 +485,9 @@ export class Emby302ProxyManager {
           return this.cachedServerId;
         }
       }
-    } catch {
-      // fallback empty
+    } catch (err) {
+      // Fallback to cached/empty serverId, but log upstream Emby System/Info/Public failure.
+      console.warn('[CloudSub:embyProxy] Failed to fetch upstream Emby ServerId:', err);
     }
     return this.cachedServerId;
   }
@@ -593,8 +594,9 @@ export class Emby302ProxyManager {
           if (found) return found;
         }
       }
-    } catch {
-      // fallback to Items query
+    } catch (err) {
+      // Fallback to Items query below, but log upstream Emby PlaybackInfo lookup failure.
+      console.warn(`[CloudSub:embyProxy] PlaybackInfo lookup failed (itemId=${params.itemId}), falling back to Items query:`, err);
     }
 
     try {
@@ -612,8 +614,9 @@ export class Emby302ProxyManager {
           if (found) return found;
         }
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      // Returns null (and negative-caches for 2m) so playback falls back to upstream proxy; log the Emby Items API failure.
+      console.warn(`[CloudSub:embyProxy] Items lookup failed (itemId=${params.itemId}):`, err);
     }
 
     this.cacheMediaPickCode(params.itemId, params.mediaSourceId || '*', null);
@@ -1130,7 +1133,7 @@ export class Emby302ProxyManager {
         positionSec = Math.max(0, Number(json?.PositionTicks || 0) / 10_000_000);
         runtimeSec = Math.max(0, Number(json?.RunTimeTicks || json?.Item?.RunTimeTicks || 0) / 10_000_000);
       } catch {
-        // non-JSON body -> forward upstream
+        // Safe to ignore: some Emby clients send empty or non-JSON bodies; forward rawBody upstream untouched.
       }
 
       const parsed = parseVirtualItemId(itemId);
@@ -1376,8 +1379,9 @@ export class Emby302ProxyManager {
           parsed.TotalRecordCount = (parsed.Items as unknown[]).length;
           finalBody = Buffer.from(JSON.stringify(parsed), 'utf8');
         }
-      } catch {
-        // keep upstream response untouched
+      } catch (err) {
+        // Keep upstream response untouched, but log so broken virtual-view injection or malformed Emby JSON is visible.
+        console.warn('[CloudSub:embyProxy] Failed to parse/inject virtual views into upstream Emby JSON:', err);
       }
     }
 
@@ -1647,8 +1651,9 @@ export class Emby302ProxyManager {
             finalBody = Buffer.from(JSON.stringify(parsed), 'utf8');
           }
         }
-      } catch {
-        // Keep upstream response untouched if JSON parsing fails
+      } catch (err) {
+        // Keep upstream response untouched, but log so broken search injection or malformed Emby JSON is visible.
+        console.warn('[CloudSub:embyProxy] Failed to parse/inject search results into upstream Emby JSON:', err);
       }
     }
 
@@ -1911,7 +1916,7 @@ export class Emby302ProxyManager {
         return `${parsed.pathname}${parsed.search}${parsed.hash}`;
       }
     } catch {
-      // already relative
+      // Safe to ignore: relative Location headers fail new URL() and need no origin rewriting.
     }
     return loc;
   }
@@ -2016,7 +2021,7 @@ export class Emby302ProxyManager {
                             modified = true;
                           }
                         } catch {
-                          // keep original
+                          // Safe to ignore: msPath may already be a relative URL without an origin; keep original.
                         }
                       }
                     }
@@ -2026,8 +2031,9 @@ export class Emby302ProxyManager {
                     bodyBuf = Buffer.from(JSON.stringify(parsed), 'utf8');
                   }
                 }
-              } catch {
-                // Keep untouched response if JSON parsing fails
+              } catch (err) {
+                // Keep upstream response untouched, but log so failed PlaybackInfo inspection / STRM URL rewriting is visible.
+                console.warn(`[CloudSub:embyProxy] Failed to parse/rewrite PlaybackInfo JSON (itemId=${itemId}):`, err);
               }
             }
 
@@ -2181,7 +2187,7 @@ export class Emby302ProxyManager {
         try {
           clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
         } catch {
-          // ignore
+          // Safe to ignore: best-effort 502 during error/timeout teardown; sockets are destroyed immediately below.
         }
       }
       if (!clientSocket.destroyed) clientSocket.destroy();
