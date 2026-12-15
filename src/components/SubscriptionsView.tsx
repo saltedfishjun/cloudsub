@@ -541,14 +541,6 @@ export function SubscriptionsView({
                           已绑剧集组
                         </span>
                       )}
-                      {overflowEval.withinOngoingGrace && (
-                        <span
-                          title={`TMDB 当前收录 ${sub.total_eps} 集，连载宽限上限 ${overflowEval.allowedMaxEps} 集（+${overflowEval.ongoingGrace} 集），暂不判定为超集异常`}
-                          className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
-                        >
-                          连载宽限 +{overflowEval.extraEps} 集
-                        </span>
-                      )}
                       {isOverflow && (
                         <button
                           type="button"
@@ -560,11 +552,16 @@ export function SubscriptionsView({
                               onSelectSub(sub);
                             }
                           }}
-                          title="库内集数超过 TMDB 标准季集数，点击前往规则页绑定 TMDB 剧集组或排查多出集数"
+                          title={
+                            overflowEval.usedAiredCap
+                              ? `库内已有 ${sub.have_eps} 集，超过 TMDB 实际已上线集数上限（已上线 ${overflowEval.allowedMaxEps} 集 / 计划 ${sub.total_eps} 集），点击排查多出集数或绑定剧集组`
+                              : '库内集数超过 TMDB 标准季集数，点击前往规则页绑定 TMDB 剧集组或排查多出集数'
+                          }
                           className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
                         >
                           <AlertTriangle className="h-3 w-3" />
-                          超集 {sub.have_eps}/{sub.total_eps} · 绑剧集组
+                          超集 {sub.have_eps}/{overflowEval.allowedMaxEps}
+                          {overflowEval.usedAiredCap && overflowEval.allowedMaxEps !== sub.total_eps ? '（已上线）' : ''} · 绑剧集组
                         </button>
                       )}
                     </div>

@@ -3,9 +3,11 @@ import type {
   MediaRegion,
   MediaType,
   RankingItem,
+  TmdbEpisodeAirRef,
   TmdbEpisodeGroupSummary,
   TmdbSeasonInfo,
 } from '../../types/cloudsub.ts';
+import { isOngoingTmdbStatus } from '../../lib/subscriptionAnomaly.ts';
 import {
   computeTitleSimilarityFast,
   inferSmartRegion,
@@ -104,7 +106,226 @@ function buildTmdbRequest(base: string, apiKey: string, endpoint: string, params
   return { url: `${cleanBase}${endpoint}?${qs.toString()}`, headers };
 }
 
-function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType): RankingItem {
+const YMD_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Returns today's YYYY-MM-DD in Asia/Shanghai (UTC+8, no DST). */
+export function getTodayYmdShanghai(nowMs = Date.now()): string {
+  const d = new Date(nowMs + 8 * 3600 * 1000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseEpisodeAirRef(raw: unknown): TmdbEpisodeAirRef | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const sn = Number(r.season_number);
+  const en = Number(r.episode_number);
+  if (!Number.isFinite(sn) || sn < 0 || !Number.isFinite(en) || en < 0) return undefined;
+  return {
+    season_number: Math.floor(sn),
+    episode_number: Math.floor(en),
+    air_date: typeof r.air_date === 'string' && r.air_date.trim() ? r.air_date.trim() : undefined,
+    name: typeof r.name === 'string' && r.name.trim() ? r.name.trim() : undefined,
+  };
+}
+
+/**
+ * Pure helper deriving preliminary per-season `aired_episode_count` from TMDB `/tv/{id}` fields
+ * (`seasons`, `status`, `last_episode_to_air`, `next_episode_to_air`) with 0 extra HTTP requests,
+ * plus the minimal list of season numbers (usually 0 or 1) that should be verified via
+ * `/tv/{id}/season/{n}` for exact `episodes[].air_date <= today` counting.
+ */
+export function deriveAiredSeasonsFromTmdbDetail(params: {
+  seasons: TmdbSeasonInfo[];
+  tmdbStatus?: string;
+  lastEpisodeToAir?: TmdbEpisodeAirRef | null;
+  nextEpisodeToAir?: TmdbEpisodeAirRef | null;
+  hasLastEpisodeField: boolean;
+  todayYmd?: string;
+}): {
+  seasons: TmdbSeasonInfo[];
+  airedTotal?: number;
+  verifySeasonNumbers: number[];
+} {
+  const baseSeasons = params.seasons
+    .map((s) => ({ ...s }))
+    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+    .sort((a, b) => a.season_number - b.season_number);
+  if (!params.hasLastEpisodeField || !isOngoingTmdbStatus(params.tmdbStatus) || baseSeasons.length === 0) {
+    return { seasons: baseSeasons, airedTotal: undefined, verifySeasonNumbers: [] };
+  }
+
+  const todayYmd = params.todayYmd || getTodayYmdShanghai();
+  const last = params.lastEpisodeToAir ?? null;
+  const next = params.nextEpisodeToAir ?? null;
+  const verifySet = new Set<number>();
+
+  if (last && last.season_number >= 1 && last.episode_number >= 1) {
+    let prevSum = 0;
+    for (const s of baseSeasons) {
+      if (s.season_number < last.season_number) {
+        if (s.air_date && YMD_DATE_RE.test(s.air_date) && s.air_date > todayYmd) {
+          s.aired_episode_count = 0;
+        } else {
+          s.aired_episode_count = s.episode_count;
+        }
+      } else if (s.season_number === last.season_number) {
+        if (last.episode_number <= s.episode_count) {
+          s.aired_episode_count = last.episode_number;
+          // Verify mid-season or actively airing seasons via /season/{n}
+          if (last.episode_number < s.episode_count || next?.season_number === s.season_number) {
+            verifySet.add(s.season_number);
+          }
+        } else {
+          // Continuous episode numbering across seasons (e.g. One Piece S21 E1122)
+          const inferred = last.episode_number - prevSum;
+          if (inferred >= 1 && inferred <= s.episode_count) {
+            s.aired_episode_count = inferred;
+          }
+          verifySet.add(s.season_number);
+        }
+      } else {
+        s.aired_episode_count = 0;
+        if (s.air_date && YMD_DATE_RE.test(s.air_date) && s.air_date <= todayYmd) {
+          verifySet.add(s.season_number);
+        }
+      }
+      prevSum += s.episode_count;
+    }
+  } else if (last && last.season_number === 0) {
+    // Most recent broadcast was a Special (S00): pick latest regular season with air_date <= today to verify
+    const pastSeasons = baseSeasons.filter(
+      (s) => s.air_date && YMD_DATE_RE.test(s.air_date) && s.air_date <= todayYmd
+    );
+    const target = pastSeasons.length > 0 ? pastSeasons[pastSeasons.length - 1] : baseSeasons[baseSeasons.length - 1];
+    if (target) {
+      verifySet.add(target.season_number);
+      for (const s of baseSeasons) {
+        if (s.season_number < target.season_number) {
+          s.aired_episode_count =
+            s.air_date && YMD_DATE_RE.test(s.air_date) && s.air_date > todayYmd ? 0 : s.episode_count;
+        } else if (s.season_number > target.season_number) {
+          s.aired_episode_count = 0;
+        }
+      }
+    }
+  } else {
+    // Explicitly null last_episode_to_air in /tv/{id}
+    const pastSeasons = baseSeasons.filter(
+      (s) => s.air_date && YMD_DATE_RE.test(s.air_date) && s.air_date <= todayYmd
+    );
+    if (pastSeasons.length === 0) {
+      // Unaired show (e.g. In Production / Planned): confirmed 0 episodes aired
+      for (const s of baseSeasons) {
+        s.aired_episode_count = 0;
+      }
+    } else {
+      // Season air_date already passed despite null last_episode_to_air: verify latest past season via /season/{n}
+      const target = pastSeasons[pastSeasons.length - 1];
+      verifySet.add(target.season_number);
+      for (const s of baseSeasons) {
+        if (s.season_number < target.season_number) {
+          s.aired_episode_count = s.episode_count;
+        } else if (s.season_number > target.season_number) {
+          s.aired_episode_count = 0;
+        }
+      }
+    }
+  }
+
+  const allHaveAired = baseSeasons.every(
+    (s) => typeof s.aired_episode_count === 'number' && Number.isFinite(s.aired_episode_count) && s.aired_episode_count >= 0
+  );
+  const airedTotal = allHaveAired
+    ? baseSeasons.reduce((sum, s) => sum + Math.max(0, Number(s.aired_episode_count || 0)), 0)
+    : undefined;
+
+  return {
+    seasons: baseSeasons,
+    airedTotal,
+    verifySeasonNumbers: Array.from(verifySet).slice(0, 2),
+  };
+}
+
+/**
+ * Counts regular episodes in a TMDB `/tv/{id}/season/{n}` payload whose `air_date <= todayYmd`.
+ * Returns `{ ok: false }` when all episodes lack `air_date` so callers keep their fallback instead of false 0.
+ */
+export function countAiredEpisodesFromTmdbSeasonPayload(
+  episodes: Array<{ episode_number?: unknown; air_date?: unknown }>,
+  todayYmd = getTodayYmdShanghai()
+): { ok: boolean; airedCount: number; totalCount: number } {
+  const regular = episodes.filter((e) => {
+    const en = Number(e?.episode_number ?? 0);
+    return Number.isFinite(en) && en >= 1;
+  });
+  if (regular.length === 0) {
+    return { ok: true, airedCount: 0, totalCount: 0 };
+  }
+  const withValidDate = regular.filter(
+    (e) => typeof e.air_date === 'string' && YMD_DATE_RE.test(e.air_date.trim())
+  );
+  if (withValidDate.length === 0) {
+    return { ok: false, airedCount: 0, totalCount: regular.length };
+  }
+  const airedCount = withValidDate.filter((e) => String(e.air_date).trim() <= todayYmd).length;
+  return { ok: true, airedCount: Math.min(regular.length, airedCount), totalCount: regular.length };
+}
+
+const TMDB_SEASON_AIRED_TTL_MS = 6 * 60 * 60 * 1000;
+const tmdbSeasonAiredCache = new Map<string, { expiresAt: number; airedCount: number }>();
+
+export async function fetchTmdbSeasonAiredCount(params: {
+  base: string;
+  apiKey: string;
+  tmdbId: number;
+  seasonNumber: number;
+  todayYmd?: string;
+}): Promise<{ ok: boolean; airedCount?: number; error?: string }> {
+  const apiKey = String(params.apiKey || '').trim();
+  const id = Number(params.tmdbId || 0);
+  const sn = Math.floor(Number(params.seasonNumber || 0));
+  if (!apiKey || !id || id >= 9000000 || sn < 1) {
+    return { ok: false, error: '无效的 TMDB 季数查询参数' };
+  }
+  const todayYmd = params.todayYmd || getTodayYmdShanghai();
+  const cacheKey = `${id}:${sn}:${todayYmd}`;
+  const now = Date.now();
+  const cached = tmdbSeasonAiredCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return { ok: true, airedCount: cached.airedCount };
+  }
+  try {
+    const req = buildTmdbRequest(
+      params.base || 'https://api.themoviedb.org/3',
+      apiKey,
+      `/tv/${id}/season/${sn}`,
+      {}
+    );
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 12000 });
+    if (!res.ok) return { ok: false, error: `TMDB HTTP ${res.status}` };
+    const json = (await res.json()) as {
+      episodes?: Array<{ episode_number?: unknown; air_date?: unknown }>;
+    };
+    const eps = Array.isArray(json.episodes) ? json.episodes : [];
+    const counted = countAiredEpisodesFromTmdbSeasonPayload(eps, todayYmd);
+    if (!counted.ok) {
+      return { ok: false, error: '该季剧集缺少有效播出日期' };
+    }
+    tmdbSeasonAiredCache.set(cacheKey, { expiresAt: now + TMDB_SEASON_AIRED_TTL_MS, airedCount: counted.airedCount });
+    if (tmdbSeasonAiredCache.size > 500) {
+      const oldest = tmdbSeasonAiredCache.keys().next().value;
+      if (oldest) tmdbSeasonAiredCache.delete(oldest);
+    }
+    return { ok: true, airedCount: counted.airedCount };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, todayYmd?: string): RankingItem {
   const mediaType: MediaType =
     raw.media_type === 'movie' || raw.media_type === 'tv' ? raw.media_type : fallbackType;
   const title =
@@ -133,7 +354,11 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType): Ran
           .filter(Boolean)
       : [];
 
-  const seasonMap: TmdbSeasonInfo[] | undefined = Array.isArray(raw.seasons)
+  const tmdbStatus = typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : undefined;
+  const lastEpisodeToAir = parseEpisodeAirRef(raw.last_episode_to_air);
+  const nextEpisodeToAir = parseEpisodeAirRef(raw.next_episode_to_air);
+
+  const rawSeasonMap: TmdbSeasonInfo[] | undefined = Array.isArray(raw.seasons)
     ? (raw.seasons as Array<Record<string, unknown>>)
         .map((s) => ({
           season_number: Number(s.season_number ?? 0),
@@ -144,6 +369,21 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType): Ran
         .filter((s) => s.season_number >= 1 && s.episode_count > 0)
         .sort((a, b) => a.season_number - b.season_number)
     : undefined;
+
+  let seasonMap = rawSeasonMap;
+  let airedEpisodes: number | undefined;
+  if (mediaType === 'tv' && rawSeasonMap && rawSeasonMap.length > 0 && 'last_episode_to_air' in raw) {
+    const derived = deriveAiredSeasonsFromTmdbDetail({
+      seasons: rawSeasonMap,
+      tmdbStatus,
+      lastEpisodeToAir: lastEpisodeToAir ?? null,
+      nextEpisodeToAir: nextEpisodeToAir ?? null,
+      hasLastEpisodeField: true,
+      todayYmd,
+    });
+    seasonMap = derived.seasons;
+    airedEpisodes = derived.airedTotal;
+  }
 
   return {
     tmdb_id: Number(raw.id || 0),
@@ -165,8 +405,11 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType): Ran
         : mediaType === 'movie'
           ? 1
           : undefined,
+    aired_episodes: airedEpisodes,
     season_map: seasonMap && seasonMap.length > 0 ? seasonMap : undefined,
-    tmdb_status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : undefined,
+    tmdb_status: tmdbStatus,
+    last_episode_to_air: lastEpisodeToAir,
+    next_episode_to_air: nextEpisodeToAir,
     res: { total: 0, by: { '115': 0, aliyun: 0 } },
   };
 }
@@ -265,6 +508,8 @@ export async function fetchTmdbDetail(params: {
   apiKey: string;
   mediaType: MediaType;
   tmdbId: number;
+  includeAiredSeasonCounts?: boolean;
+  todayYmd?: string;
 }): Promise<{ ok: boolean; item?: RankingItem; error?: string }> {
   if (!params.apiKey.trim()) {
     return { ok: false, error: '未配置 TMDB API Key' };
@@ -274,7 +519,57 @@ export async function fetchTmdbDetail(params: {
     const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 15000 });
     if (!res.ok) return { ok: false, error: `TMDB HTTP ${res.status}` };
     const raw = (await res.json()) as Record<string, unknown>;
-    return { ok: true, item: mapTmdbItem(raw, params.mediaType) };
+    const todayYmd = params.todayYmd || getTodayYmdShanghai();
+    const item = mapTmdbItem(raw, params.mediaType, todayYmd);
+
+    // For ongoing TV series when requested, verify only the active/ambiguous season(s) (usually 0 or 1 call)
+    // via /tv/{id}/season/{n} to get authoritative episodes[].air_date <= today counts.
+    if (
+      params.includeAiredSeasonCounts &&
+      params.mediaType === 'tv' &&
+      item.season_map &&
+      item.season_map.length > 0 &&
+      isOngoingTmdbStatus(item.tmdb_status) &&
+      'last_episode_to_air' in raw
+    ) {
+      const derived = deriveAiredSeasonsFromTmdbDetail({
+        seasons: item.season_map,
+        tmdbStatus: item.tmdb_status,
+        lastEpisodeToAir: item.last_episode_to_air ?? null,
+        nextEpisodeToAir: item.next_episode_to_air ?? null,
+        hasLastEpisodeField: true,
+        todayYmd,
+      });
+      if (derived.verifySeasonNumbers.length > 0) {
+        const verifiedSeasons = derived.seasons.map((s) => ({ ...s }));
+        for (const sn of derived.verifySeasonNumbers) {
+          const target = verifiedSeasons.find((s) => s.season_number === sn);
+          if (!target) continue;
+          const sRes = await fetchTmdbSeasonAiredCount({
+            base: params.base,
+            apiKey: params.apiKey,
+            tmdbId: params.tmdbId,
+            seasonNumber: sn,
+            todayYmd,
+          });
+          if (sRes.ok && typeof sRes.airedCount === 'number' && sRes.airedCount >= 0) {
+            target.aired_episode_count = Math.min(target.episode_count, sRes.airedCount);
+          }
+        }
+        item.season_map = verifiedSeasons;
+        const allValid = verifiedSeasons.every(
+          (s) =>
+            typeof s.aired_episode_count === 'number' &&
+            Number.isFinite(s.aired_episode_count) &&
+            s.aired_episode_count >= 0
+        );
+        item.aired_episodes = allValid
+          ? verifiedSeasons.reduce((sum, s) => sum + Math.max(0, Number(s.aired_episode_count || 0)), 0)
+          : undefined;
+      }
+    }
+
+    return { ok: true, item };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }

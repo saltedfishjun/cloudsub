@@ -443,7 +443,9 @@ export async function archive115StagingReal(params: {
         fileNameOnly: cleanFileName || entry.file.name,
         seasonMap: sub.season_map,
         totalEps: sub.total_eps,
+        airedEps: sub.aired_eps,
         tmdbStatus: sub.tmdb_status,
+        hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
         ext: ext.replace(/^\./, ''),
         customReplaceRules: params.customReplaceRules,
       });
@@ -465,7 +467,9 @@ export async function archive115StagingReal(params: {
         isSpecial: ev.is_special,
         seasonMap: sub.season_map,
         totalEps: sub.total_eps,
+        airedEps: sub.aired_eps,
         tmdbStatus: sub.tmdb_status,
+        hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
         excludeWords: subExclude,
         hasNumberedSiblingInBatch: hasNumberedSibling,
       });
@@ -523,6 +527,7 @@ export async function archive115StagingReal(params: {
           fileNameOnly: cleanFileName || entry.file.name,
           seasonMap: tmdbHit.season_map,
           totalEps: tmdbHit.episodes,
+          airedEps: tmdbHit.aired_episodes,
           tmdbStatus: tmdbHit.tmdb_status,
           ext: ext.replace(/^\./, ''),
           customReplaceRules: params.customReplaceRules,
@@ -535,6 +540,7 @@ export async function archive115StagingReal(params: {
           isSpecial: ev.is_special,
           seasonMap: tmdbHit.season_map,
           totalEps: tmdbHit.episodes,
+          airedEps: tmdbHit.aired_episodes,
           tmdbStatus: tmdbHit.tmdb_status,
           excludeWords: params.excludeWords,
         });
@@ -1140,7 +1146,9 @@ export async function archivePendingStagedItem115Real(params: {
       fileNameOnly: cleanFileName || entry.file.name,
       seasonMap: sub.season_map,
       totalEps: sub.total_eps,
+      airedEps: sub.aired_eps,
       tmdbStatus: sub.tmdb_status,
+      hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
       ext: ext.replace(/^\./, ''),
       customReplaceRules: params.customReplaceRules,
     });
@@ -1161,7 +1169,9 @@ export async function archivePendingStagedItem115Real(params: {
       mediaType: sub.media_type,
       seasonMap: sub.season_map,
       totalEps: sub.total_eps,
+      airedEps: sub.aired_eps,
       tmdbStatus: sub.tmdb_status,
+      hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
     }))
   );
 
@@ -1184,7 +1194,9 @@ export async function archivePendingStagedItem115Real(params: {
       isSpecial: ev.is_special,
       seasonMap: sub.season_map,
       totalEps: sub.total_eps,
+      airedEps: sub.aired_eps,
       tmdbStatus: sub.tmdb_status,
+      hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
       excludeWords: subExclude,
       hasNumberedSiblingInBatch: hasNumberedSibling,
       batchOverflowReason: batchOverflowMap.get(batchSeasonKey),

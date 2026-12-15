@@ -82,7 +82,9 @@ export async function receiveAndArchive115Real(params: {
   overview?: string;
   seasonMap?: TmdbSeasonInfo[];
   totalEps?: number;
+  airedEps?: number;
   tmdbStatus?: string;
+  hasEpisodeGroup?: boolean;
   excludeWords?: string;
   noiseWords?: string;
   allSubs?: Subscription[];
@@ -498,7 +500,9 @@ export async function receiveAndArchive115Real(params: {
       effShowDir: string;
       effSeasonMap?: TmdbSeasonInfo[];
       effTotalEps?: number;
+      effAiredEps?: number;
       effTmdbStatus?: string;
+      effHasEpisodeGroup?: boolean;
       effExcludeWords: string;
       cleanFileName: string;
       evaluated: ReturnType<typeof evaluateMatchAndNaming>;
@@ -576,7 +580,11 @@ export async function receiveAndArchive115Real(params: {
 
       const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
       const effTotalEps = routedSub ? routedSub.total_eps : (params.totalEps ?? effSourceSub?.total_eps);
+      const effAiredEps = routedSub ? routedSub.aired_eps : (params.airedEps ?? effSourceSub?.aired_eps);
       const effTmdbStatus = routedSub ? routedSub.tmdb_status : (params.tmdbStatus ?? effSourceSub?.tmdb_status);
+      const effHasEpisodeGroup = routedSub
+        ? Boolean((routedSub.tmdb_episode_group_id || '').trim())
+        : (params.hasEpisodeGroup ?? Boolean((effSourceSub?.tmdb_episode_group_id || '').trim()));
       const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
 
       const evaluated = evaluateMatchAndNaming({
@@ -596,7 +604,9 @@ export async function receiveAndArchive115Real(params: {
         fileNameOnly: cleanFileName || f.name,
         seasonMap: effSeasonMap,
         totalEps: effTotalEps,
+        airedEps: effAiredEps,
         tmdbStatus: effTmdbStatus,
+        hasEpisodeGroup: effHasEpisodeGroup,
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),
       });
@@ -615,7 +625,9 @@ export async function receiveAndArchive115Real(params: {
         effShowDir,
         effSeasonMap,
         effTotalEps,
+        effAiredEps,
         effTmdbStatus,
+        effHasEpisodeGroup,
         effExcludeWords,
         cleanFileName: cleanFileName || f.name,
         evaluated,
@@ -632,7 +644,9 @@ export async function receiveAndArchive115Real(params: {
         mediaType: p.effMediaType,
         seasonMap: p.effSeasonMap,
         totalEps: p.effTotalEps,
+        airedEps: p.effAiredEps,
         tmdbStatus: p.effTmdbStatus,
+        hasEpisodeGroup: p.effHasEpisodeGroup,
       }))
     );
 
@@ -650,7 +664,9 @@ export async function receiveAndArchive115Real(params: {
         effShowDir,
         effSeasonMap,
         effTotalEps,
+        effAiredEps,
         effTmdbStatus,
+        effHasEpisodeGroup,
         effExcludeWords,
         cleanFileName,
         evaluated,
@@ -677,7 +693,9 @@ export async function receiveAndArchive115Real(params: {
         isSpecial: evaluated.is_special,
         seasonMap: effSeasonMap,
         totalEps: effTotalEps,
+        airedEps: effAiredEps,
         tmdbStatus: effTmdbStatus,
+        hasEpisodeGroup: effHasEpisodeGroup,
         excludeWords: effExcludeWords,
         hasNumberedSiblingInBatch,
         batchOverflowReason: batchOverflowMap.get(batchSeasonKey),

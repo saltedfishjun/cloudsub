@@ -270,6 +270,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
         let totalEps = mediaType === 'movie' ? 1 : 0;
         let seasonMap: Subscription['season_map'] = undefined;
         let tmdbStatus = '';
+        let airedEps: number | undefined = undefined;
 
         if (this.secrets.tmdb_api_key.trim()) {
           if (tmdbId > 0) {
@@ -278,6 +279,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               mediaType,
               apiKey: this.secrets.tmdb_api_key,
               base: this.cfg.tmdb_base,
+              includeAiredSeasonCounts: mediaType === 'tv',
             });
             const detail = detailRes.ok ? detailRes.item : undefined;
             if (detail) {
@@ -291,6 +293,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               totalEps = detail.episodes || totalEps;
               seasonMap = detail.season_map;
               tmdbStatus = detail.tmdb_status || '';
+              airedEps = detail.aired_episodes;
             }
           } else {
             const resolvedTmdb = await smartResolveTmdbCandidate({
@@ -319,6 +322,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
                 mediaType,
                 apiKey: this.secrets.tmdb_api_key,
                 base: this.cfg.tmdb_base,
+                includeAiredSeasonCounts: mediaType === 'tv',
               });
               const detail = detailRes.ok ? detailRes.item : undefined;
               if (detail) {
@@ -332,6 +336,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
                 totalEps = detail.episodes || totalEps;
                 seasonMap = detail.season_map;
                 tmdbStatus = detail.tmdb_status || '';
+                airedEps = detail.aired_episodes;
               }
             }
           }
@@ -361,6 +366,9 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               }
               if (seasonMap && seasonMap.length > 0) linkedSub.season_map = seasonMap;
               if (tmdbStatus) linkedSub.tmdb_status = tmdbStatus;
+              if (typeof airedEps === 'number' && Number.isFinite(airedEps) && airedEps >= 0) {
+                linkedSub.aired_eps = Math.floor(airedEps);
+              }
               linkedSub.status = 'active';
               linkedSub.state = 'tracking';
               linkedSub.state_detail = 'Emby 点播无源 · 已自动加入追更';
@@ -486,6 +494,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
                   customReplaceRules: customRules,
                   seasonMap,
                   totalEps,
+                  airedEps,
                   tmdbStatus,
                 });
                 // Prefer 115 slightly over Aliyun for faster instant playback, and prefer already-verified live links
@@ -691,6 +700,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               overview,
               seasonMap,
               totalEps,
+              airedEps,
               tmdbStatus,
               excludeWords: this.cfg.exclude_words,
               noiseWords: this.cfg.noise_words,
@@ -840,6 +850,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               overview,
               seasonMap,
               totalEps,
+              airedEps,
               tmdbStatus,
               excludeWords: this.cfg.exclude_words,
               noiseWords: this.cfg.noise_words,
@@ -938,6 +949,15 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               target.season_map = seasonMap;
             }
             if (tmdbStatus && !target.tmdb_status) target.tmdb_status = tmdbStatus;
+            if (
+              !target.tmdb_episode_group_id &&
+              target.aired_eps === undefined &&
+              typeof airedEps === 'number' &&
+              Number.isFinite(airedEps) &&
+              airedEps >= 0
+            ) {
+              target.aired_eps = Math.floor(airedEps);
+            }
             if (totalEps > 0) target.total_eps = Math.max(target.total_eps, totalEps);
             const localReal = this.getRealLocalArchivedCounts(target);
             const effTotal = target.media_type === 'movie' ? Math.max(1, target.total_eps) : target.total_eps;

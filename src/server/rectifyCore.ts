@@ -15,8 +15,10 @@ import {
   inferSmartRegion,
   mapAbsoluteEpisodeToTmdbSeason,
   normalizeText,
+  resolveEffectiveSeriesBounds,
   shouldRemapExplicitSeasonAsAbsolute,
 } from './matcher.ts';
+import { isOngoingTmdbStatus } from '../lib/subscriptionAnomaly.ts';
 
 export interface LibraryRectifySubCorrection {
   subId: number;
@@ -39,6 +41,7 @@ export interface ResolvedRectifyShowMeta {
   overview: string;
   seasonMap?: TmdbSeasonInfo[];
   totalEps?: number;
+  airedEps?: number;
   tmdbStatus?: string;
   episodeGroupId?: string;
   episodeGroupName?: string;
@@ -79,6 +82,7 @@ export interface TmdbLookupDeps {
     apiKey: string;
     tmdbId: number;
     mediaType: MediaType;
+    includeAiredSeasonCounts?: boolean;
   }) => Promise<{ ok: boolean; item?: RankingItem | null }>;
   fetchTmdbAlternativeTitles: (params: {
     base: string;
@@ -171,6 +175,7 @@ export function createRectifyShowResolver(params: {
       apiKey: tmdbApiKey,
       tmdbId,
       mediaType,
+      includeAiredSeasonCounts: mediaType === 'tv',
     });
     if (dRes.ok && dRes.item) {
       const d = dRes.item;
@@ -185,6 +190,7 @@ export function createRectifyShowResolver(params: {
         overview: d.overview || '',
         seasonMap: d.season_map,
         totalEps: d.episodes,
+        airedEps: d.aired_episodes,
         tmdbStatus: d.tmdb_status,
         source: `TMDB ${mediaType === 'movie' ? '电影' : '剧集'} #${d.tmdb_id}`,
       };
@@ -222,6 +228,7 @@ export function createRectifyShowResolver(params: {
       let effectiveTmdbId = sub.tmdb_id;
       let effectiveSeasonMap = sub.season_map;
       let effectiveTotalEps = sub.total_eps > 0 ? sub.total_eps : undefined;
+      let effectiveAiredEps = sub.aired_eps;
       let effectiveTmdbStatus = sub.tmdb_status;
       const boundEpisodeGroupId = (sub.tmdb_episode_group_id || '').trim();
       const boundEpisodeGroupName = (sub.tmdb_episode_group_name || '').trim();
@@ -237,8 +244,23 @@ export function createRectifyShowResolver(params: {
         sub.media_type === 'tv' &&
         !boundEpisodeGroupId &&
         (!effectiveSeasonMap || effectiveSeasonMap.length === 0);
+      const hasSeasonAiredData = Array.isArray(effectiveSeasonMap)
+        ? effectiveSeasonMap.some(
+            (s) =>
+              s.season_number >= 1 &&
+              typeof s.aired_episode_count === 'number' &&
+              Number.isFinite(s.aired_episode_count) &&
+              s.aired_episode_count >= 0
+          )
+        : false;
+      const needsAiredData =
+        sub.media_type === 'tv' &&
+        !boundEpisodeGroupId &&
+        isOngoingTmdbStatus(effectiveTmdbStatus) &&
+        effectiveAiredEps === undefined &&
+        !hasSeasonAiredData;
 
-      if ((!sub.category_override || needsSeasonMap) && tmdbApiKey) {
+      if ((!sub.category_override || needsSeasonMap || needsAiredData) && tmdbApiKey) {
         let tmdbMeta: ResolvedRectifyShowMeta | null = null;
         if (hasRealTmdbId) {
           tmdbMeta = await fetchDetailCached(sub.tmdb_id, sub.media_type, sub.year || parsedYear);
@@ -252,6 +274,7 @@ export function createRectifyShowResolver(params: {
             const hit = hitRes.item;
             let hitSeasonMap = hit.season_map;
             let hitTotalEps = hit.episodes;
+            let hitAiredEps = hit.aired_episodes;
             let hitStatus = hit.tmdb_status;
             if (hit.tmdb_id > 0 && hit.tmdb_id < 9000000) {
               effectiveTmdbId = hit.tmdb_id;
@@ -261,6 +284,7 @@ export function createRectifyShowResolver(params: {
                   hitSeasonMap = tvDetail.seasonMap;
                 }
                 if (tvDetail?.totalEps) hitTotalEps = tvDetail.totalEps;
+                if (tvDetail?.airedEps !== undefined) hitAiredEps = tvDetail.airedEps;
                 if (tvDetail?.tmdbStatus) hitStatus = tvDetail.tmdbStatus;
               }
             }
@@ -275,6 +299,7 @@ export function createRectifyShowResolver(params: {
               overview: hit.overview || '',
               seasonMap: hitSeasonMap,
               totalEps: hitTotalEps,
+              airedEps: hitAiredEps,
               tmdbStatus: hitStatus,
               source: `TMDB ${sub.media_type === 'movie' ? '电影' : '剧集'} #${effectiveTmdbId}`,
             };
@@ -297,6 +322,9 @@ export function createRectifyShowResolver(params: {
           }
           if (!boundEpisodeGroupId && tmdbMeta.totalEps && tmdbMeta.totalEps > 0) {
             effectiveTotalEps = tmdbMeta.totalEps;
+          }
+          if (!boundEpisodeGroupId && tmdbMeta.airedEps !== undefined) {
+            effectiveAiredEps = tmdbMeta.airedEps;
           }
           if (tmdbMeta.tmdbStatus) {
             effectiveTmdbStatus = tmdbMeta.tmdbStatus;
@@ -349,6 +377,7 @@ export function createRectifyShowResolver(params: {
         overview: sub.overview || '',
         seasonMap: effectiveSeasonMap,
         totalEps: effectiveTotalEps,
+        airedEps: boundEpisodeGroupId ? undefined : effectiveAiredEps,
         tmdbStatus: effectiveTmdbStatus,
         episodeGroupId: boundEpisodeGroupId || undefined,
         episodeGroupName: boundEpisodeGroupName || undefined,
@@ -445,6 +474,7 @@ export function createRectifyShowResolver(params: {
         const hit = hitRes.item;
         let hitSeasonMap = hit.season_map;
           let hitTotalEps = hit.episodes;
+          let hitAiredEps = hit.aired_episodes;
           let hitStatus = hit.tmdb_status;
           if (hit.media_type === 'tv' && hit.tmdb_id > 0 && (!hitSeasonMap || hitSeasonMap.length === 0)) {
             const tvDetail = await fetchDetailCached(hit.tmdb_id, 'tv', parsedYear);
@@ -452,6 +482,7 @@ export function createRectifyShowResolver(params: {
               hitSeasonMap = tvDetail.seasonMap;
             }
             if (tvDetail?.totalEps) hitTotalEps = tvDetail.totalEps;
+            if (tvDetail?.airedEps !== undefined) hitAiredEps = tvDetail.airedEps;
             if (tvDetail?.tmdbStatus) hitStatus = tvDetail.tmdbStatus;
           }
           const mergedAlias = Array.from(
@@ -468,6 +499,7 @@ export function createRectifyShowResolver(params: {
             overview: hit.overview || '',
             seasonMap: hitSeasonMap,
             totalEps: hitTotalEps,
+            airedEps: hitAiredEps,
             tmdbStatus: hitStatus,
             source: `${searchSourcePrefix} #${hit.tmdb_id}`,
           };
@@ -625,11 +657,16 @@ export function evaluateTvFileEpisodeBounds(params: {
     }
   }
 
-  const regularSeasons = (meta.seasonMap || [])
-    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
-    .sort((a, b) => a.season_number - b.season_number);
-  const totalFromMap = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
-  const totalRegularEps = totalFromMap > 0 ? totalFromMap : (meta.totalEps || 0);
+  const eff = resolveEffectiveSeriesBounds({
+    seasonMap: meta.seasonMap,
+    totalEps: meta.totalEps,
+    airedEps: meta.airedEps,
+    tmdbStatus: meta.tmdbStatus,
+    hasEpisodeGroup: Boolean(meta.episodeGroupId),
+  });
+  const regularSeasons = eff.regularSeasons;
+  const plannedRegularEps = eff.plannedFromMap > 0 ? eff.plannedFromMap : (meta.totalEps || 0);
+  const totalRegularEps = eff.usedAiredCap ? eff.effectiveTotalEps : plannedRegularEps;
 
   // 1. Preview / 前瞻 / 先导 / 预告 / PV / 花絮 sitting in a regular Season 01+ directory
   if (
@@ -648,18 +685,21 @@ export function evaluateTvFileEpisodeBounds(params: {
     };
   }
 
-  if (!parsedEpisode || parsedEpisode <= 0 || totalRegularEps <= 0) return null;
+  if (!parsedEpisode || parsedEpisode <= 0 || (!eff.usedAiredCap && totalRegularEps <= 0)) return null;
   if (SPECIAL_FILENAME_RE.test(checkText) && !seMatch) return null;
 
   // If valid in-bounds absolute-episode remapping explains this episode (e.g. One Piece S01E110 -> S04E18),
   // let evaluateTvFileSeasonMisalignment handle it as a legitimate season realignment — UNLESS the mapped
-  // target episode ALREADY exists in the show (e.g.《灵笼》S01E13..16 while Season 02 already has S02E01..12),
-  // in which case this is a genuine TMDB season-count overflow (hinting TMDB Episode Group binding)!
+  // target episode ALREADY exists in the show (e.g.《灵笼》S01E13..16 while Season 02 already has S02E01..12)
+  // OR exceeds the target season's effective aired cap, in which case this is a genuine overflow!
   if (regularSeasons.length >= 2) {
     const absTarget = mapAbsoluteEpisodeToTmdbSeason(String(parsedEpisode), regularSeasons);
+    const absTargetEpNum = absTarget ? Math.floor(Number(absTarget.episode)) : 0;
+    const absTargetSeasonCap = absTarget ? (eff.seasonCaps.get(absTarget.season) ?? 0) : 0;
+    const absTargetWithinCap = Boolean(absTarget && absTargetEpNum > 0 && absTargetEpNum <= absTargetSeasonCap);
     const absTargetKey = absTarget ? `S${absTarget.season}E${Number(absTarget.episode)}` : '';
     const targetAlreadyExists = Boolean(absTargetKey && params.existingSeasonEps?.has(absTargetKey));
-    if (!targetAlreadyExists) {
+    if (absTargetWithinCap && !targetAlreadyExists) {
       if (shouldRemapExplicitSeasonAsAbsolute(parsedSeason, String(parsedEpisode), regularSeasons)) {
         return null;
       }
@@ -667,12 +707,12 @@ export function evaluateTvFileEpisodeBounds(params: {
       const maxOngoingGrace = computeOngoingEpisodeGrace({
         isEnded: false,
         seasonEpCount: lastSeasonEpCount,
-        totalRegularEps,
+        totalRegularEps: plannedRegularEps,
       });
       if (
         !hasExplicitSeason &&
         parsedEpisode > regularSeasons[0].episode_count &&
-        parsedEpisode <= totalRegularEps + maxOngoingGrace
+        parsedEpisode <= plannedRegularEps + maxOngoingGrace
       ) {
         return null;
       }
@@ -683,10 +723,11 @@ export function evaluateTvFileEpisodeBounds(params: {
     regularSeasons.length > 0 ? regularSeasons[regularSeasons.length - 1].season_number : 1;
 
   // 2. Severe foreign / wildly out-of-range episode (e.g. E1050 inside a 200-ep show like 斗破苍穹)
-  const severeThreshold = totalRegularEps + Math.max(30, Math.ceil(totalRegularEps * 0.5));
+  const severeBase = Math.max(plannedRegularEps, totalRegularEps);
+  const severeThreshold = severeBase + Math.max(30, Math.ceil(severeBase * 0.5));
   const isWildlyForeign =
-    parsedEpisode > severeThreshold ||
-    (parsedEpisode >= 500 && parsedEpisode > totalRegularEps * 2) ||
+    (severeBase > 0 && parsedEpisode > severeThreshold) ||
+    (severeBase > 0 && parsedEpisode >= 500 && parsedEpisode > severeBase * 2) ||
     (regularSeasons.length > 0 && parsedSeason > maxSeasonNum + 2);
 
   if (isWildlyForeign) {
@@ -697,11 +738,11 @@ export function evaluateTvFileEpisodeBounds(params: {
       parsedSeason,
       parsedEpisode,
       totalRegularEps,
-      reason: `集号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 远超《${meta.title}》全剧总集数（TMDB 共 ${totalRegularEps} 集，${meta.source}），高度疑似误入库的其他剧集文件，不应改名而应移出清理`,
+      reason: `集号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 远超《${meta.title}》全剧总集数（TMDB 共 ${severeBase} 集，${meta.source}），高度疑似误入库的其他剧集文件，不应改名而应移出清理`,
     };
   }
 
-  // 3. Moderate episode overflow past TMDB season or total count (e.g. 灵笼 29 集超出 TMDB 默认 24 集)
+  // 3. Moderate episode overflow past TMDB aired/season/total count (zero grace)
   const isEnded = /^(?:ended|canceled|cancelled)$/i.test(meta.tmdbStatus || '');
   const epGroupHint = meta.episodeGroupId
     ? ''
@@ -720,23 +761,27 @@ export function evaluateTvFileEpisodeBounds(params: {
         reason: `季号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 超出《${meta.title}》TMDB 现有分季范围（共 ${maxSeasonNum} 季 / ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
       };
     }
+    const seasonCap = eff.seasonCaps.get(parsedSeason) ?? seasonInfo.episode_count;
     const lastSeasonGrace = computeOngoingEpisodeGrace({
       isEnded,
-      seasonEpCount: seasonInfo.episode_count,
+      seasonEpCount: seasonCap,
       totalRegularEps,
     });
-    const seasonLimit =
-      parsedSeason < maxSeasonNum ? seasonInfo.episode_count : seasonInfo.episode_count + lastSeasonGrace;
+    const seasonLimit = parsedSeason < maxSeasonNum ? seasonCap : seasonCap + lastSeasonGrace;
     if (parsedEpisode > seasonLimit) {
+      const capDesc =
+        eff.usedAiredCap && seasonCap < seasonInfo.episode_count
+          ? `TMDB 第 ${parsedSeason} 季已上线 ${seasonCap} 集 / 计划 ${seasonInfo.episode_count} 集、全剧已上线 ${totalRegularEps} 集`
+          : `TMDB 第 ${parsedSeason} 季共 ${seasonCap} 集、全剧共 ${totalRegularEps} 集`;
       return {
         anomaly: 'episode_overflow',
         severity: 'medium',
         selectedByDefault: false,
         parsedSeason,
         parsedEpisode,
-        maxSeasonEp: seasonInfo.episode_count,
+        maxSeasonEp: seasonCap,
         totalRegularEps,
-        reason: `集号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 超出该季上限（TMDB 第 ${parsedSeason} 季共 ${seasonInfo.episode_count} 集、全剧共 ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
+        reason: `集号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 超出该季上限（${capDesc}，${meta.source}）${epGroupHint}`,
       };
     }
   } else {
@@ -745,6 +790,10 @@ export function evaluateTvFileEpisodeBounds(params: {
       totalRegularEps,
     });
     if (parsedEpisode > totalRegularEps + ongoingGrace) {
+      const capDesc =
+        eff.usedAiredCap && totalRegularEps < plannedRegularEps
+          ? `TMDB 实际已上线 ${totalRegularEps} 集 / 计划 ${plannedRegularEps} 集`
+          : `TMDB 全剧总集数共 ${totalRegularEps} 集`;
       return {
         anomaly: 'episode_overflow',
         severity: 'medium',
@@ -752,7 +801,7 @@ export function evaluateTvFileEpisodeBounds(params: {
         parsedSeason,
         parsedEpisode,
         totalRegularEps,
-        reason: `集号 E${parsedEpisode} 超出《${meta.title}》TMDB 全剧总集数（共 ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
+        reason: `集号 E${parsedEpisode} 超出《${meta.title}》${capDesc}（${meta.source}）${epGroupHint}`,
       };
     }
   }
@@ -895,11 +944,19 @@ export function sanitizeSeasonMap(raw: unknown): TmdbSeasonInfo[] | undefined {
     const seasonNum = Math.floor(sn);
     const epCount = Math.floor(ec);
     const prev = bySeason.get(seasonNum);
+    const rawAired = r.aired_episode_count;
+    const airedCount =
+      typeof rawAired === 'number' && Number.isFinite(rawAired) && rawAired >= 0
+        ? Math.min(epCount, Math.floor(rawAired))
+        : undefined;
+    const airDate = typeof r.air_date === 'string' && r.air_date.trim() ? r.air_date.trim().slice(0, 16) : undefined;
     if (!prev || epCount > prev.episode_count) {
       bySeason.set(seasonNum, {
         season_number: seasonNum,
         episode_count: epCount,
+        ...(airedCount !== undefined ? { aired_episode_count: airedCount } : {}),
         name: typeof r.name === 'string' && r.name.trim() ? r.name.trim().slice(0, 80) : `Season ${seasonNum}`,
+        ...(airDate ? { air_date: airDate } : {}),
       });
     }
   }

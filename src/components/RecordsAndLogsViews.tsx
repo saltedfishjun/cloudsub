@@ -1101,8 +1101,10 @@ export function EmbyLibraryView({
                 media_type: item.media_type,
                 have_eps: item.have_eps,
                 total_eps: item.total_eps,
+                aired_eps: linkedSub?.aired_eps,
                 season_map: linkedSub?.season_map,
                 tmdb_status: linkedSub?.tmdb_status,
+                tmdb_episode_group_id: linkedSub?.tmdb_episode_group_id,
               }).isOverflow;
               const isSelected = selectedIds.has(item.id);
               const isRectifyOpen = expandedRectifyItemId === item.id;
@@ -1421,8 +1423,10 @@ export function EmbyLibraryView({
                     media_type: item.media_type,
                     have_eps: item.have_eps,
                     total_eps: item.total_eps,
+                    aired_eps: linkedSub?.aired_eps,
                     season_map: linkedSub?.season_map,
                     tmdb_status: linkedSub?.tmdb_status,
+                    tmdb_episode_group_id: linkedSub?.tmdb_episode_group_id,
                   }).isOverflow;
                   const isSelected = selectedIds.has(item.id);
                   const isRectifyOpen = expandedRectifyItemId === item.id;

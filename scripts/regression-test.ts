@@ -13,9 +13,15 @@ import {
   type StorageLike,
 } from '../src/lib/authStorage.ts';
 import {
+  computeOngoingEpisodeGrace,
   evaluateSubscriptionOverflow,
   isSubscriptionAnomaly,
+  resolveEffectiveSeriesBounds,
 } from '../src/lib/subscriptionAnomaly.ts';
+import {
+  countAiredEpisodesFromTmdbSeasonPayload,
+  deriveAiredSeasonsFromTmdbDetail,
+} from '../src/server/drivers/tmdb.ts';
 import { matchesRectifyTargetShow } from '../src/hooks/useRectifyTask.ts';
 import { CloudSubDatabase } from '../src/server/db.ts';
 import {
@@ -778,14 +784,15 @@ test('foreign out-of-range episodes (E1000+ in 200-ep show) flagged as grouped d
     { season_number: 5, episode_count: 140, name: '年番' },
   ];
 
-  // Bounded absolute mapper must reject wildly out-of-range E1050 (total=200)
+  // Bounded absolute mapper must reject wildly out-of-range E1050 and any >total E205 under zero grace
   assert.equal(mapAbsoluteEpisodeToTmdbSeason('1050', doupoSeasons), null);
   assert.equal(shouldRemapExplicitSeasonAsAbsolute(5, '1050', doupoSeasons), false);
-  // While still accepting legitimate ongoing episodes near boundary (205 <= 200+12)
-  assert.deepEqual(mapAbsoluteEpisodeToTmdbSeason('205', doupoSeasons), {
+  assert.equal(mapAbsoluteEpisodeToTmdbSeason('205', doupoSeasons), null);
+  // While still mapping legitimate in-bounds episodes up to total=200 (200 -> S05E140)
+  assert.deepEqual(mapAbsoluteEpisodeToTmdbSeason('200', doupoSeasons), {
     season: 5,
-    episode: '145',
-    mappedFromAbsolute: 205,
+    episode: '140',
+    mappedFromAbsolute: 200,
   });
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-foreign-ep-'));
@@ -1113,9 +1120,14 @@ test('pre-ingest routes previews/前瞻 to Season 00 and rejects wildly out-of-r
     'legitimate S05E140 must be allowed'
   );
   assert.equal(
+    isWildlyOutOfRangeEpisodeForSeries(5, '141', doupoSeasons, 200),
+    true,
+    'over-cap S05E141 must be rejected under zero ongoing grace'
+  );
+  assert.equal(
     isWildlyOutOfRangeEpisodeForSeries(5, '148', doupoSeasons, 200),
-    false,
-    'ongoing near-boundary episode S05E148 must be allowed'
+    true,
+    'over-cap S05E148 must be rejected under zero ongoing grace'
   );
 });
 
@@ -1390,7 +1402,7 @@ test('rejects over-total episodes across Ended/Ongoing/per-season bounds and enf
   assert.equal(isWildlyOutOfRangeEpisodeForSeries(3, '1', twoSeasonShow, 24, 'Ended'), true, 'Ended 2-season show must reject S03');
   assert.equal(isWildlyOutOfRangeEpisodeForSeries(4, '1', twoSeasonShow, 24, 'Returning Series'), true, 'Ongoing 2-season show must reject S04');
 
-  // Long-running ongoing show (斗破苍穹 S05=140, total=200): rejects S05E170 / E250 while allowing S05E148
+  // Long-running ongoing show (斗破苍穹 S05=140, total=200): zero grace -> allows S05E140, rejects S05E141/S05E148/S05E170/E250
   const doupoSeasons: TmdbSeasonInfo[] = [
     { season_number: 1, episode_count: 12 },
     { season_number: 2, episode_count: 12 },
@@ -1398,9 +1410,18 @@ test('rejects over-total episodes across Ended/Ongoing/per-season bounds and enf
     { season_number: 4, episode_count: 24 },
     { season_number: 5, episode_count: 140 },
   ];
-  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '148', doupoSeasons, 200, 'Returning Series'), false);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '140', doupoSeasons, 200, 'Returning Series'), false);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '141', doupoSeasons, 200, 'Returning Series'), true);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '148', doupoSeasons, 200, 'Returning Series'), true);
   assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '170', doupoSeasons, 200, 'Returning Series'), true);
   assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '250', doupoSeasons, 200, 'Returning Series'), true);
+  // With explicit aired_episode_count=130 on S05, strictly capped at 130
+  const doupoAiredSeasons: TmdbSeasonInfo[] = [
+    ...doupoSeasons.slice(0, 4).map((s) => ({ ...s, aired_episode_count: s.episode_count })),
+    { season_number: 5, episode_count: 140, aired_episode_count: 130 },
+  ];
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '130', doupoAiredSeasons, 200, 'Returning Series'), false);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '131', doupoAiredSeasons, 200, 'Returning Series'), true);
 
   // Candidate-level PanSou evaluation rejects pack/single clearly exceeding total episodes
   const overPack = evaluateMatchAndNaming({
@@ -2392,21 +2413,63 @@ test('blocks S06E13–E38 when seasonMap lacks Season 6 (5 seasons 190 eps + tot
     assert.equal(res.ok, false, `Expected ${ep}.mp4 in overflowing S06E13..E38 batch to be blocked`);
   }
 
-  // 3) Non-regression: legitimate newly-airing unindexed next season, multi-season bundles, cumulative folder + SxxEyy, and Episode Groups
+  // 3) Zero grace on unindexed seasons:
+  //    - When totalEps=190 matches 5-season map (0 implied S06 eps), unindexed S06 is strictly rejected
+  //    - When totalEps=214 (stale 5-season map, 24 implied S06 eps) without aired data, S06E01..E24 is allowed & S06E25+ rejected
+  //    - When airedEps=202 (12 implied aired S06 eps), S06E01..E12 is allowed & S06E13+ rejected
   assert.equal(
     evalJojo5('JOJO的奇妙冒险 第六季 更新至06集 4K', 190).verdict,
+    'rejected',
+    'Unindexed S06 with 0 implied delta (total=190 == map=190) must be rejected under zero grace'
+  );
+  assert.equal(
+    evaluateMatchAndNaming({
+      subTitle: 'JOJO的奇妙冒险',
+      subYear: '2012',
+      tmdbId: 45790,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      note: 'JOJO的奇妙冒险 第六季 更新至12集 4K',
+      seasonMap: jojo5Seasons,
+      totalEps: 214,
+      airedEps: 202,
+      tmdbStatus: 'Returning Series',
+    }).verdict,
     'auto_transfer',
-    'Brand-new unindexed ongoing S06E01..E06 must remain allowed'
+    'Stale 5-season map with airedEps=202 (12 aired S06 eps) must allow S06E01..E12'
+  );
+  assert.equal(
+    evaluateMatchAndNaming({
+      subTitle: 'JOJO的奇妙冒险',
+      subYear: '2012',
+      tmdbId: 45790,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      note: 'JOJO的奇妙冒险 第六季 更新至13集 4K',
+      seasonMap: jojo5Seasons,
+      totalEps: 214,
+      airedEps: 202,
+      tmdbStatus: 'Returning Series',
+    }).verdict,
+    'rejected',
+    'Stale 5-season map with airedEps=202 (12 aired S06 eps) must reject S06E13'
   );
   assert.equal(
     evalJojo5('JOJO的奇妙冒险 S06E01-E24 4K', 214).verdict,
     'auto_transfer',
-    'Valid S06E01-E24 matching implied 24-ep delta must remain allowed'
+    'Valid S06E01-E24 matching implied 24-ep delta (when aired unknown) must remain allowed'
+  );
+  assert.equal(
+    evalJojo5('JOJO的奇妙冒险 S06E01-E25 4K', 214).verdict,
+    'rejected',
+    'S06E01-E25 exceeding implied 24-ep delta must be rejected under zero grace'
   );
   assert.equal(
     evalJojo5('JOJO的奇妙冒险 第1-6季 全214集 4K', 214).verdict,
     'auto_transfer',
-    'Multi-season bundle 全214集 must check against series total, not single season'
+    'Multi-season bundle 全214集 must check against series total (when aired unknown), not single season'
   );
 
   // Valid S05E100 inside cumulative "1-200集" folder must NOT be falsely rejected as S05E200
@@ -3612,8 +3675,12 @@ test('applyRectify (cloud_115) clears queued c115:<cid> & Season-subfolder path 
 // ---------------------------------------------------------------------------
 // 36. Grace-aware subscription overflow & anomaly detection (JOJO #115 vs real overflow)
 // ---------------------------------------------------------------------------
-test('evaluateSubscriptionOverflow & isSubscriptionAnomaly align with ongoing grace (JOJO 217/214 allowed, 218+/228 & ended overflow flagged)', () => {
-  const jojoSeasons: TmdbSeasonInfo[] = [
+test('evaluateSubscriptionOverflow & isSubscriptionAnomaly enforce zero grace & TMDB aired cap (JOJO 217 vs 202 aired / 214 fallback flagged)', () => {
+  assert.equal(computeOngoingEpisodeGrace({ isEnded: false, seasonEpCount: 24, totalRegularEps: 214 }), 0);
+  assert.equal(computeOngoingEpisodeGrace({ isEnded: false, seasonEpCount: 140, totalRegularEps: 200 }), 0);
+  assert.equal(computeOngoingEpisodeGrace({ isEnded: true, seasonEpCount: 24, totalRegularEps: 24 }), 0);
+
+  const jojoSeasonsNoAired: TmdbSeasonInfo[] = [
     { season_number: 1, episode_count: 26 },
     { season_number: 2, episode_count: 48 },
     { season_number: 3, episode_count: 39 },
@@ -3621,40 +3688,56 @@ test('evaluateSubscriptionOverflow & isSubscriptionAnomaly align with ongoing gr
     { season_number: 5, episode_count: 38 },
     { season_number: 6, episode_count: 24 },
   ];
+  const jojoSeasonsAired202: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 26, aired_episode_count: 26 },
+    { season_number: 2, episode_count: 48, aired_episode_count: 48 },
+    { season_number: 3, episode_count: 39, aired_episode_count: 39 },
+    { season_number: 4, episode_count: 39, aired_episode_count: 39 },
+    { season_number: 5, episode_count: 38, aired_episode_count: 38 },
+    { season_number: 6, episode_count: 24, aired_episode_count: 12 },
+  ];
 
   const jojoBase: Pick<
     Subscription,
     'id' | 'media_type' | 'have_eps' | 'total_eps' | 'season_map' | 'tmdb_status' | 'state_detail'
-  > = {
+  > &
+    Partial<Pick<Subscription, 'aired_eps' | 'tmdb_episode_group_id'>> = {
     id: 115,
     media_type: 'tv',
     have_eps: 217,
     total_eps: 214,
-    season_map: jojoSeasons,
+    season_map: jojoSeasonsNoAired,
     tmdb_status: 'Returning Series',
     state_detail: '连载中 · 已追平 (217/214)',
   };
 
-  // JOJO 217/214 -> S06=24 gets +3 ongoing grace => cap 217 => within grace, NOT anomaly
-  const jojoOk = evaluateSubscriptionOverflow(jojoBase);
-  assert.equal(jojoOk.ongoingGrace, 3);
-  assert.equal(jojoOk.allowedMaxEps, 217);
-  assert.equal(jojoOk.isRawOverflow, true);
-  assert.equal(jojoOk.withinOngoingGrace, true);
-  assert.equal(jojoOk.isOverflow, false);
-  assert.equal(jojoOk.extraEps, 3);
-  assert.equal(isSubscriptionAnomaly(jojoBase), false);
+  // 1) Aired unknown fallback -> planned 214 (+0 grace): 217/214 is overflow (+3), 214/214 is OK
+  const jojoFallback = evaluateSubscriptionOverflow(jojoBase);
+  assert.equal(jojoFallback.ongoingGrace, 0);
+  assert.equal(jojoFallback.withinOngoingGrace, false);
+  assert.equal(jojoFallback.usedAiredCap, false);
+  assert.equal(jojoFallback.allowedMaxEps, 214);
+  assert.equal(jojoFallback.isRawOverflow, true);
+  assert.equal(jojoFallback.isOverflow, true);
+  assert.equal(jojoFallback.extraEps, 3);
+  assert.equal(isSubscriptionAnomaly(jojoBase), true);
+  assert.equal(evaluateSubscriptionOverflow({ ...jojoBase, have_eps: 214 }).isOverflow, false);
+  assert.equal(isSubscriptionAnomaly({ ...jojoBase, have_eps: 214 }), false);
 
-  // Exceeding cap by even 1 ep (218) or old broken S06=38 (228) MUST still be flagged as overflow anomaly
-  const jojo218 = { ...jojoBase, have_eps: 218 };
-  assert.equal(evaluateSubscriptionOverflow(jojo218).isOverflow, true);
-  assert.equal(isSubscriptionAnomaly(jojo218), true);
+  // 2) With TMDB actually-aired 202 (S06 aired 12/24): cap = 202 (+0 grace) -> 217 is +15 overflow, 203 is +1 overflow, 202 is OK
+  const jojoAired217 = { ...jojoBase, season_map: jojoSeasonsAired202, aired_eps: 202 };
+  const jojoAiredEval = evaluateSubscriptionOverflow(jojoAired217);
+  assert.equal(jojoAiredEval.usedAiredCap, true);
+  assert.equal(jojoAiredEval.airedEps, 202);
+  assert.equal(jojoAiredEval.allowedMaxEps, 202);
+  assert.equal(jojoAiredEval.isOverflow, true);
+  assert.equal(jojoAiredEval.extraEps, 15);
+  assert.equal(isSubscriptionAnomaly(jojoAired217), true);
+  assert.equal(evaluateSubscriptionOverflow({ ...jojoAired217, have_eps: 203 }).isOverflow, true);
+  assert.equal(evaluateSubscriptionOverflow({ ...jojoAired217, have_eps: 202 }).isOverflow, false);
+  assert.equal(isSubscriptionAnomaly({ ...jojoAired217, have_eps: 202 }), false);
 
-  const jojo228 = { ...jojoBase, have_eps: 228 };
-  assert.equal(evaluateSubscriptionOverflow(jojo228).isOverflow, true);
-  assert.equal(isSubscriptionAnomaly(jojo228), true);
-
-  // Ended show gets strict +0 grace -> even +1 episode is overflow anomaly
+  // 3) Ended show gets strict +0 grace -> even +1 episode is overflow anomaly
   const endedSub = {
     id: 201,
     media_type: 'tv' as const,
@@ -3669,28 +3752,30 @@ test('evaluateSubscriptionOverflow & isSubscriptionAnomaly align with ongoing gr
   assert.equal(endedEval.isOverflow, true);
   assert.equal(isSubscriptionAnomaly(endedSub), true);
 
-  // Empty/un-enriched tmdb_status is conservatively +0 grace so un-enriched ended shows aren't hidden
+  // 4) Empty/un-enriched tmdb_status is strictly +0 against total_eps
   const unknownStatusSub = { ...endedSub, id: 202, tmdb_status: '' };
   assert.equal(evaluateSubscriptionOverflow(unknownStatusSub).ongoingGrace, 0);
   assert.equal(evaluateSubscriptionOverflow(unknownStatusSub).isOverflow, true);
 
-  // Long-running single-season ongoing anime (>=100 eps) gets +12 grace
+  // 5) Long-running single-season ongoing anime (>=100 eps) ALSO has zero grace (140 allowed, 141 flagged)
   const longAnime = {
     id: 203,
     media_type: 'tv' as const,
-    have_eps: 152,
+    have_eps: 140,
     total_eps: 140,
     season_map: [{ season_number: 1, episode_count: 140 }],
     tmdb_status: 'Returning Series',
-    state_detail: '连载中 · 已追平 (152/140)',
+    state_detail: '连载中 · 已追平 (140/140)',
   };
-  assert.equal(evaluateSubscriptionOverflow(longAnime).ongoingGrace, 12);
+  assert.equal(evaluateSubscriptionOverflow(longAnime).ongoingGrace, 0);
   assert.equal(evaluateSubscriptionOverflow(longAnime).isOverflow, false);
-  assert.equal(evaluateSubscriptionOverflow({ ...longAnime, have_eps: 153 }).isOverflow, true);
+  assert.equal(evaluateSubscriptionOverflow({ ...longAnime, have_eps: 141 }).isOverflow, true);
+  assert.equal(evaluateSubscriptionOverflow({ ...longAnime, have_eps: 152 }).isOverflow, true);
 
-  // Suspect membership or anomaly state_detail still flags anomaly even when within grace
-  assert.equal(isSubscriptionAnomaly(jojoBase, new Set([115])), true);
-  assert.equal(isSubscriptionAnomaly({ ...jojoBase, state_detail: 'Emby 点播无源 · 已自动加入追更' }), true);
+  // 6) Suspect membership or anomaly state_detail still flags anomaly even when have_eps <= cap
+  const jojoClean202 = { ...jojoAired217, have_eps: 202 };
+  assert.equal(isSubscriptionAnomaly(jojoClean202, new Set([115])), true);
+  assert.equal(isSubscriptionAnomaly({ ...jojoClean202, state_detail: 'Emby 点播无源 · 已自动加入追更' }), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -4138,6 +4223,368 @@ test('pollSubscriptionReal clears suspect on positive match (skippedByLib) and d
     else process.env.CLOUDSUB_CLEAN_START = prevClean;
     if (prevStrm === undefined) delete process.env.CLOUDSUB_STRM_DIR;
     else process.env.CLOUDSUB_STRM_DIR = prevStrm;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 40. TMDB aired-episode derivation & season payload counting
+// ---------------------------------------------------------------------------
+test('deriveAiredSeasonsFromTmdbDetail & countAiredEpisodesFromTmdbSeasonPayload derive exact aired caps & fallbacks', () => {
+  const jojoSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 26, air_date: '2012-10-06' },
+    { season_number: 2, episode_count: 48, air_date: '2014-04-05' },
+    { season_number: 3, episode_count: 39, air_date: '2016-04-02' },
+    { season_number: 4, episode_count: 39, air_date: '2018-10-06' },
+    { season_number: 5, episode_count: 38, air_date: '2021-12-01' },
+    { season_number: 6, episode_count: 24, air_date: '2026-03-19' },
+  ];
+
+  // 1) Ongoing JOJO mid-S06 (last=S06E12, next=S06E13): 190 + 12 = 202, verify S06
+  const jojoDerived = deriveAiredSeasonsFromTmdbDetail({
+    seasons: jojoSeasons,
+    tmdbStatus: 'Returning Series',
+    lastEpisodeToAir: { season_number: 6, episode_number: 12, air_date: '2026-12-10' },
+    nextEpisodeToAir: { season_number: 6, episode_number: 13, air_date: '2026-12-17' },
+    hasLastEpisodeField: true,
+    todayYmd: '2026-12-15',
+  });
+  assert.equal(jojoDerived.airedTotal, 202);
+  assert.equal(jojoDerived.seasons[5].aired_episode_count, 12);
+  assert.deepEqual(jojoDerived.verifySeasonNumbers, [6]);
+
+  // 2) Ongoing show between seasons (S01=12 fully aired, S02 planned future): 0 extra /season calls needed
+  const betweenDerived = deriveAiredSeasonsFromTmdbDetail({
+    seasons: [
+      { season_number: 1, episode_count: 12, air_date: '2025-01-05' },
+      { season_number: 2, episode_count: 12, air_date: '2027-04-01' },
+    ],
+    tmdbStatus: 'Returning Series',
+    lastEpisodeToAir: { season_number: 1, episode_number: 12, air_date: '2025-03-23' },
+    nextEpisodeToAir: null,
+    hasLastEpisodeField: true,
+    todayYmd: '2026-12-15',
+  });
+  assert.equal(betweenDerived.airedTotal, 12);
+  assert.equal(betweenDerived.seasons[0].aired_episode_count, 12);
+  assert.equal(betweenDerived.seasons[1].aired_episode_count, 0);
+  assert.deepEqual(betweenDerived.verifySeasonNumbers, []);
+
+  // 3) Unaired In Production / Planned show (last_episode_to_air = null, future air_date): airedTotal = 0
+  const unairedDerived = deriveAiredSeasonsFromTmdbDetail({
+    seasons: [{ season_number: 1, episode_count: 16, air_date: '2027-06-01' }],
+    tmdbStatus: 'In Production',
+    lastEpisodeToAir: null,
+    nextEpisodeToAir: { season_number: 1, episode_number: 1, air_date: '2027-06-01' },
+    hasLastEpisodeField: true,
+    todayYmd: '2026-12-15',
+  });
+  assert.equal(unairedDerived.airedTotal, 0);
+  assert.equal(unairedDerived.seasons[0].aired_episode_count, 0);
+
+  // 4) Ended show -> does not set aired cap (uses planned/final episode_count)
+  const endedDerived = deriveAiredSeasonsFromTmdbDetail({
+    seasons: [{ season_number: 1, episode_count: 24, air_date: '2024-01-01' }],
+    tmdbStatus: 'Ended',
+    lastEpisodeToAir: { season_number: 1, episode_number: 24, air_date: '2024-06-01' },
+    nextEpisodeToAir: null,
+    hasLastEpisodeField: true,
+    todayYmd: '2026-12-15',
+  });
+  assert.equal(endedDerived.airedTotal, undefined);
+  assert.deepEqual(endedDerived.verifySeasonNumbers, []);
+
+  // 5) Continuous episode numbering across seasons (e.g. S01=100, S02=50, last=S02E120 -> inferred 20 + verify S02)
+  const continuousDerived = deriveAiredSeasonsFromTmdbDetail({
+    seasons: [
+      { season_number: 1, episode_count: 100, air_date: '2020-01-01' },
+      { season_number: 2, episode_count: 50, air_date: '2022-01-01' },
+    ],
+    tmdbStatus: 'Returning Series',
+    lastEpisodeToAir: { season_number: 2, episode_number: 120, air_date: '2026-12-10' },
+    nextEpisodeToAir: null,
+    hasLastEpisodeField: true,
+    todayYmd: '2026-12-15',
+  });
+  assert.equal(continuousDerived.airedTotal, 120);
+  assert.equal(continuousDerived.seasons[1].aired_episode_count, 20);
+  assert.deepEqual(continuousDerived.verifySeasonNumbers, [2]);
+
+  // 6) Special S00 as last_episode_to_air -> schedules verification of latest regular past season, no false 0
+  const specialLastDerived = deriveAiredSeasonsFromTmdbDetail({
+    seasons: [
+      { season_number: 1, episode_count: 12, air_date: '2024-01-01' },
+      { season_number: 2, episode_count: 12, air_date: '2026-10-01' },
+    ],
+    tmdbStatus: 'Returning Series',
+    lastEpisodeToAir: { season_number: 0, episode_number: 2, air_date: '2026-12-14' },
+    nextEpisodeToAir: null,
+    hasLastEpisodeField: true,
+    todayYmd: '2026-12-15',
+  });
+  assert.equal(specialLastDerived.airedTotal, undefined);
+  assert.equal(specialLastDerived.seasons[0].aired_episode_count, 12);
+  assert.equal(specialLastDerived.seasons[1].aired_episode_count, undefined);
+  assert.deepEqual(specialLastDerived.verifySeasonNumbers, [2]);
+
+  // 7) Season episode payload air_date counting + all-missing-date safe fallback
+  const counted = countAiredEpisodesFromTmdbSeasonPayload(
+    [
+      { episode_number: 1, air_date: '2026-10-01' },
+      { episode_number: 2, air_date: '2026-12-15' },
+      { episode_number: 3, air_date: '2026-12-22' },
+      { episode_number: 4, air_date: null },
+    ],
+    '2026-12-15'
+  );
+  assert.deepEqual(counted, { ok: true, airedCount: 2, totalCount: 4 });
+
+  const noDates = countAiredEpisodesFromTmdbSeasonPayload(
+    [
+      { episode_number: 1, air_date: null },
+      { episode_number: 2, air_date: '' },
+    ],
+    '2026-12-15'
+  );
+  assert.equal(noDates.ok, false, 'Missing air_date on all episodes must return ok:false instead of false 0');
+});
+
+// ---------------------------------------------------------------------------
+// 41. Four-way consistency (matcher / pre-ingest / rectifyCore / subscriptionAnomaly) & SQLite aired_eps persistence
+// ---------------------------------------------------------------------------
+test('four-way consistency on aired cap (JOJO 202/214, explicit airedEps distribution, In Production 0-aired, Episode Group) & SQLite aired_eps persistence', () => {
+  const jojoSeasonsPlain: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 26 },
+    { season_number: 2, episode_count: 48 },
+    { season_number: 3, episode_count: 39 },
+    { season_number: 4, episode_count: 39 },
+    { season_number: 5, episode_count: 38 },
+    { season_number: 6, episode_count: 24 },
+  ];
+
+  // A) Explicit airedEps=202 WITHOUT per-season aired_episode_count must still distribute S06 cap = 12
+  const boundsFromExplicit = resolveEffectiveSeriesBounds({
+    seasonMap: jojoSeasonsPlain,
+    totalEps: 214,
+    airedEps: 202,
+    tmdbStatus: 'Returning Series',
+  });
+  assert.equal(boundsFromExplicit.usedAiredCap, true);
+  assert.equal(boundsFromExplicit.effectiveTotalEps, 202);
+  assert.equal(boundsFromExplicit.seasonCaps.get(5), 38);
+  assert.equal(boundsFromExplicit.seasonCaps.get(6), 12);
+
+  // 1. Matcher screening (pack & single episode)
+  const jojoScreen = (note: string, opts?: { airedEps?: number; hasEpisodeGroup?: boolean }) =>
+    evaluateMatchAndNaming({
+      subTitle: 'JOJO的奇妙冒险',
+      subYear: '2012',
+      tmdbId: 45790,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      note,
+      seasonMap: jojoSeasonsPlain,
+      totalEps: 214,
+      airedEps: opts?.airedEps,
+      tmdbStatus: 'Returning Series',
+      hasEpisodeGroup: opts?.hasEpisodeGroup,
+    });
+  assert.equal(jojoScreen('JOJO的奇妙冒险 S06E01-E12 4K', { airedEps: 202 }).verdict, 'auto_transfer');
+  assert.equal(jojoScreen('JOJO的奇妙冒险 S06E01-E13 4K', { airedEps: 202 }).verdict, 'rejected');
+  assert.equal(jojoScreen('JOJO的奇妙冒险 全1-202集 4K', { airedEps: 202 }).verdict, 'auto_transfer');
+  assert.equal(jojoScreen('JOJO的奇妙冒险 全1-214集 4K', { airedEps: 202 }).verdict, 'rejected');
+  // Fallback when airedEps is unknown -> planned 214 (+0 grace)
+  assert.equal(jojoScreen('JOJO的奇妙冒险 S06E01-E24 4K').verdict, 'auto_transfer');
+  assert.equal(jojoScreen('JOJO的奇妙冒险 S06E01-E25 4K').verdict, 'rejected');
+  // Bound Episode Group ignores airedEps cap and strictly follows episode-group total/seasons
+  assert.equal(
+    jojoScreen('JOJO的奇妙冒险 S06E01-E24 4K', { airedEps: 202, hasEpisodeGroup: true }).verdict,
+    'auto_transfer'
+  );
+
+  // 2. Pre-ingest checkPerFileIngestSafety
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: 'JOJO的奇妙冒险 - S06E12.mkv',
+      mediaType: 'tv',
+      season: 6,
+      episode: '12',
+      isSpecial: false,
+      seasonMap: jojoSeasonsPlain,
+      totalEps: 214,
+      airedEps: 202,
+      tmdbStatus: 'Returning Series',
+    }).ok,
+    true
+  );
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: 'JOJO的奇妙冒险 - S06E13.mkv',
+      mediaType: 'tv',
+      season: 6,
+      episode: '13',
+      isSpecial: false,
+      seasonMap: jojoSeasonsPlain,
+      totalEps: 214,
+      airedEps: 202,
+      tmdbStatus: 'Returning Series',
+    }).ok,
+    false
+  );
+
+  // 3. rectifyCore evaluateTvFileEpisodeBounds
+  const jojoRectifyMeta = {
+    title: 'JOJO的奇妙冒险',
+    alias: '',
+    year: '2012',
+    tmdbId: 45790,
+    mediaType: 'tv' as const,
+    genres: ['动画'],
+    region: '日韩' as const,
+    overview: '',
+    seasonMap: jojoSeasonsPlain,
+    totalEps: 214,
+    airedEps: 202,
+    tmdbStatus: 'Returning Series',
+    source: '订阅 #115',
+  };
+  assert.equal(
+    evaluateTvFileEpisodeBounds({
+      meta: jojoRectifyMeta,
+      fileName: 'JOJO的奇妙冒险 - S06E12.strm',
+      isSeasonSubdir: true,
+      currentSeasonNum: 6,
+    }),
+    null
+  );
+  const s6e13Rectify = evaluateTvFileEpisodeBounds({
+    meta: jojoRectifyMeta,
+    fileName: 'JOJO的奇妙冒险 - S06E13.strm',
+    isSeasonSubdir: true,
+    currentSeasonNum: 6,
+  });
+  assert.ok(s6e13Rectify && s6e13Rectify.anomaly === 'episode_overflow' && s6e13Rectify.maxSeasonEp === 12);
+
+  // 4. Unaired In Production / Planned (airedEps=0, have_eps=0): NOT overflow anomaly, yet blocks fake S01E01 pre-ingest & rectify
+  const unairedSub = {
+    id: 999,
+    media_type: 'tv' as const,
+    have_eps: 0,
+    total_eps: 16,
+    aired_eps: 0,
+    season_map: [{ season_number: 1, episode_count: 16, aired_episode_count: 0 }],
+    tmdb_status: 'In Production',
+    state_detail: '追更中 · 缺 16 集',
+  };
+  assert.equal(evaluateSubscriptionOverflow(unairedSub).isOverflow, false);
+  assert.equal(isSubscriptionAnomaly(unairedSub), false);
+  assert.equal(evaluateSubscriptionOverflow({ ...unairedSub, have_eps: 1 }).isOverflow, true);
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '未开播剧 - S01E01.mkv',
+      mediaType: 'tv',
+      season: 1,
+      episode: '1',
+      isSpecial: false,
+      seasonMap: unairedSub.season_map,
+      totalEps: 16,
+      airedEps: 0,
+      tmdbStatus: 'In Production',
+    }).ok,
+    false
+  );
+  assert.equal(
+    evaluateTvFileEpisodeBounds({
+      meta: {
+        title: '未开播剧',
+        alias: '',
+        year: '2027',
+        tmdbId: 888888,
+        mediaType: 'tv',
+        genres: ['剧情'],
+        region: '华语',
+        overview: '',
+        seasonMap: [{ season_number: 1, episode_count: 16 }],
+        totalEps: 16,
+        airedEps: 0,
+        tmdbStatus: 'In Production',
+        source: '订阅 #999',
+      },
+      fileName: '未开播剧 - S01E01.strm',
+      isSeasonSubdir: true,
+      currentSeasonNum: 1,
+    })?.anomaly,
+    'episode_overflow'
+  );
+
+  // 5. SQLite persistence of Subscription.aired_eps & season_map[].aired_episode_count across restarts
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-aired-db-'));
+  try {
+    const dbPath = path.join(tmpDir, 'aired.db');
+    const db1 = new CloudSubDatabase(dbPath);
+    const persistedSub = makeOnePieceSub({
+      id: 115,
+      tmdb_id: 45790,
+      title: 'JOJO的奇妙冒险',
+      official: 'JOJO的奇妙冒险',
+      year: '2012',
+      total_eps: 214,
+      aired_eps: 202,
+      have_eps: 217,
+      tmdb_status: 'Returning Series',
+      season_map: jojoSeasonsPlain.map((s) => ({
+        ...s,
+        aired_episode_count: s.season_number === 6 ? 12 : s.episode_count,
+      })),
+    });
+    const unknownAiredSub = makeOnePieceSub({
+      id: 116,
+      tmdb_id: 45791,
+      title: '未知已播剧',
+      official: '未知已播剧',
+      total_eps: 24,
+      aired_eps: undefined,
+      tmdb_status: 'Returning Series',
+    });
+    const zeroAiredSub = makeOnePieceSub({
+      id: 117,
+      tmdb_id: 45792,
+      title: '未开播剧',
+      official: '未开播剧',
+      total_eps: 12,
+      aired_eps: 0,
+      tmdb_status: 'In Production',
+    });
+    db1.saveAll({
+      cfg: {},
+      secrets: {},
+      wordsReplaceText: '',
+      subs: [persistedSub, unknownAiredSub, zeroAiredSub],
+      found: [],
+      pending: [],
+      suspects: [],
+      library: [],
+      ingested: [],
+      archiveLedger: [],
+      instantTasks: [],
+      logs: [],
+      jobs: [],
+    });
+    db1.close();
+
+    const db2 = new CloudSubDatabase(dbPath);
+    const loaded = db2.loadSnapshot();
+    db2.close();
+    const loadedSubs = loaded.subs || [];
+    const loadedJojo = loadedSubs.find((s) => s.id === 115);
+    const loadedUnknown = loadedSubs.find((s) => s.id === 116);
+    const loadedZero = loadedSubs.find((s) => s.id === 117);
+    assert.equal(loadedJojo?.aired_eps, 202);
+    assert.equal(loadedJojo?.season_map?.find((s) => s.season_number === 6)?.aired_episode_count, 12);
+    assert.equal(loadedUnknown?.aired_eps, undefined, 'SQLite -1 sentinel must deserialize to undefined');
+    assert.equal(loadedZero?.aired_eps, 0, 'SQLite 0 aired_eps must deserialize to 0 (not undefined)');
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

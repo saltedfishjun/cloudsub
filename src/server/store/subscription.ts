@@ -289,6 +289,15 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             .filter((s) => s.season_number >= 1 && s.episode_count > 0)
             .reduce((acc, s) => acc + s.episode_count, 0)
         : 0;
+      const hasAiredSeasonData =
+        Array.isArray(sub.season_map) &&
+        sub.season_map.some(
+          (s) =>
+            s.season_number >= 1 &&
+            typeof s.aired_episode_count === 'number' &&
+            Number.isFinite(s.aired_episode_count) &&
+            s.aired_episode_count >= 0
+        );
       const needsSeasonMap =
         sub.media_type === 'tv' &&
         (!Array.isArray(sub.season_map) ||
@@ -296,12 +305,11 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           (!hasBoundEpisodeGroup && sub.total_eps > seasonMapSum && statusRefreshEligible) ||
           (!hasBoundEpisodeGroup &&
             this.isOngoingSeries(sub) &&
-            Date.now() - lastStatusRefresh > ongoingSeasonRefreshCooldownMs));
+            statusRefreshEligible &&
+            (!hasAiredSeasonData || sub.aired_eps === undefined || Date.now() - lastStatusRefresh > ongoingSeasonRefreshCooldownMs)));
       const needsStatus =
         !sub.tmdb_status ||
-        (this.isOngoingSeries(sub) &&
-          statusRefreshEligible &&
-          (Boolean(opts?.forceRefreshStatus) || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)));
+        (this.isOngoingSeries(sub) && statusRefreshEligible);
       const lastAliasRefresh = this.tmdbAliasRefreshAt.get(sub.id) || 0;
       const aliasRefreshCooldownMs = 12 * 60 * 60 * 1000;
       const aliasManuallyEdited = this.manualAliasEditedSubIds.has(sub.id);
@@ -349,6 +357,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           apiKey: this.secrets.tmdb_api_key,
           mediaType: sub.media_type,
           tmdbId: sub.tmdb_id,
+          includeAiredSeasonCounts: sub.media_type === 'tv' && !hasBoundEpisodeGroup,
         });
         if (detail.ok && detail.item) {
           this.tmdbStatusRefreshAt.set(sub.id, Date.now());
@@ -380,7 +389,19 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           if (!hasBoundEpisodeGroup && detail.item.season_map && detail.item.season_map.length > 0) {
             sub.season_map = detail.item.season_map;
           }
+          if (!hasBoundEpisodeGroup && sub.media_type === 'tv') {
+            if (isNowEnded) {
+              sub.aired_eps = undefined;
+            } else if (
+              typeof detail.item.aired_episodes === 'number' &&
+              Number.isFinite(detail.item.aired_episodes) &&
+              detail.item.aired_episodes >= 0
+            ) {
+              sub.aired_eps = Math.floor(detail.item.aired_episodes);
+            }
+          }
           if (hasBoundEpisodeGroup && sub.media_type === 'tv') {
+            sub.aired_eps = undefined;
             const eg = await fetchTmdbEpisodeGroupDetail({
               base: this.cfg.tmdb_base,
               apiKey: this.secrets.tmdb_api_key,
@@ -505,6 +526,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             apiKey: this.secrets.tmdb_api_key,
             mediaType: 'tv',
             tmdbId: sub.tmdb_id,
+            includeAiredSeasonCounts: true,
           });
           if (detail.ok && detail.item) {
             if (detail.item.season_map && detail.item.season_map.length > 0) {
@@ -516,6 +538,12 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             if (detail.item.tmdb_status) {
               sub.tmdb_status = detail.item.tmdb_status;
             }
+            sub.aired_eps =
+              typeof detail.item.aired_episodes === 'number' &&
+              Number.isFinite(detail.item.aired_episodes) &&
+              detail.item.aired_episodes >= 0
+                ? Math.floor(detail.item.aired_episodes)
+                : undefined;
             restoredDetail = `（已恢复 TMDB 默认全集 ${sub.total_eps} 集）`;
           }
         }
@@ -557,6 +585,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       sub.tmdb_episode_group_id = eg.groupId || groupId;
       sub.tmdb_episode_group_name = eg.groupName || groupId;
       sub.season_map = eg.seasonMap;
+      sub.aired_eps = undefined;
       sub.total_eps = eg.totalEps;
       sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
       this.applyCompletionPolicy(sub);
