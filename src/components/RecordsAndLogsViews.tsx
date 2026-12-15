@@ -329,7 +329,10 @@ export function EmbyLibraryView({
     }
     setExpandedRectifyItemId(item.id);
     setRectifyAutoScanNonce((n) => n + 1);
+    // Single-show rectify lives inline under the clicked row; switch the grid view to the
+    // list view so the panel renders directly beneath its own item instead of above the grid.
     if (viewMode === 'poster') {
+      setViewMode('table');
       window.requestAnimationFrame(() => {
         posterRectifyPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
