@@ -30,6 +30,59 @@ export type VirtualLibSourceMode = 'douban' | 'hybrid' | 'tmdb';
 export type PosterDeliveryMode = 'smart_302' | 'proxy_cache';
 export type EmbyServerMode = 'proxy' | 'pure_standalone';
 export type StrmNfoMode = 'off' | 'episode_group_only' | 'all';
+export type PollingTier = 'T1' | 'T2' | 'T3' | 'T4' | 'T5';
+export type QualityCeiling =
+  | 'none'
+  | '1080p_web'
+  | '1080p_bluray'
+  | '4k_web'
+  | '4k_hdr_dv'
+  | '4k_bluray'
+  | '4k_remux'
+  | 'unlimited';
+export type SubscriptionQualityCeiling = QualityCeiling | 'inherit';
+
+export interface QualityCeilingDefaults {
+  movie: QualityCeiling;
+  tv: QualityCeiling;
+  anime: QualityCeiling;
+  documentary: QualityCeiling;
+}
+
+export interface EpisodeScheduleCacheRow {
+  tmdb_id: number;
+  media_type: MediaType;
+  season_number: number;
+  episode_number: number;
+  air_date: string;
+  title: string;
+  still_path: string;
+  updated_at: number;
+}
+
+export type CalendarItemStatus = 'archived' | 'aired_missing' | 'today' | 'upcoming';
+
+export interface CalendarEpisodeItem {
+  id: string;
+  sub_id: number;
+  tmdb_id: number;
+  media_type: MediaType;
+  title: string;
+  poster: string;
+  category: MediaCategory;
+  season_number: number;
+  episode_number: number;
+  episode_end?: number;
+  episode_count?: number;
+  ep_label: string;
+  ep_title: string;
+  air_date: string;
+  still_path?: string;
+  status: CalendarItemStatus;
+  days_diff: number;
+  polling_tier?: PollingTier;
+  polling_tier_label?: string;
+}
 
 export interface StrmNfoJobState {
   running: boolean;
@@ -325,6 +378,7 @@ export interface RankingItem {
   aired_episodes?: number;
   season_map?: TmdbSeasonInfo[];
   tmdb_status?: string;
+  release_date?: string;
   last_episode_to_air?: TmdbEpisodeAirRef;
   next_episode_to_air?: TmdbEpisodeAirRef;
   cast?: string[];
@@ -363,6 +417,20 @@ export interface Subscription {
   tmdb_episode_group_id?: string;
   tmdb_episode_group_name?: string;
   tmdb_status?: string;
+  /** B1: Smart polling schedule summary fields */
+  next_air_date?: string;
+  next_air_ep?: string;
+  last_air_date?: string;
+  air_cadence_days?: number;
+  next_poll_due_at?: number;
+  polling_tier?: PollingTier;
+  /** B2: Quality ceiling & graduation fields */
+  quality_ceiling?: SubscriptionQualityCeiling;
+  upgrade_graduated?: boolean;
+  upgrade_graduated_reason?: string;
+  completed_at?: number;
+  upgrade_reached_eps?: number;
+  upgrade_total_eps?: number;
   skip_rounds?: number;
   miss_rounds?: number;
   extra_list: string[];
@@ -710,10 +778,14 @@ export interface CategoryDirConfig {
 
 export interface SafeConfig {
   poll_interval_min: number;
+  smart_polling_enable: boolean;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
   done_poll_hours: number;
+  done_upgrade_max_days: number;
+  quality_ceiling_defaults: QualityCeilingDefaults;
+  upgrade_reject_above_ceiling_remux: boolean;
   cdir_cid: string;
   cdir_path: string;
   library_root_cid: string;

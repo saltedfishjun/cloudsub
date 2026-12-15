@@ -13,6 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, isSafeHttpHref } from '../lib/api';
+import {
+  formatQualityCeilingLabel,
+  QUALITY_CEILING_OPTIONS,
+} from '../lib/qualityProfile';
 import { evaluateSubscriptionOverflow } from '../lib/subscriptionAnomaly';
 import type {
   EmbyServerMode,
@@ -23,6 +27,7 @@ import type {
   PanSouItem,
   RankingItem,
   Subscription,
+  SubscriptionQualityCeiling,
   TmdbEpisodeGroupSummary,
   WebPlaybackContextPayload,
 } from '../types/cloudsub';
@@ -81,6 +86,7 @@ export function MediaDetailModal({
   const [yearStrict, setYearStrict] = useState(false);
   const [categoryOverride, setCategoryOverride] = useState<MediaCategory | ''>('');
   const [region, setRegion] = useState<MediaRegion>('华语');
+  const [qualityCeiling, setQualityCeiling] = useState<SubscriptionQualityCeiling>('inherit');
   const [episodeGroupInput, setEpisodeGroupInput] = useState('');
   const [availableEpGroups, setAvailableEpGroups] = useState<TmdbEpisodeGroupSummary[]>([]);
   const [loadingEpGroups, setLoadingEpGroups] = useState(false);
@@ -167,6 +173,7 @@ export function MediaDetailModal({
       setYearStrict(Boolean(subscription.year_strict));
       setCategoryOverride(subscription.category_override || '');
       setRegion(subscription.region || '华语');
+      setQualityCeiling(subscription.quality_ceiling || 'inherit');
       setEpisodeGroupInput(subscription.tmdb_episode_group_id || '');
       setAvailableEpGroups([]);
     }
@@ -300,6 +307,7 @@ export function MediaDetailModal({
         year_strict: yearStrict,
         category_override: categoryOverride,
         region,
+        quality_ceiling: qualityCeiling,
       };
       if (media.media_type === 'tv' && !isSyntheticId) {
         payload.tmdb_episode_group_id = episodeGroupInput.trim();
@@ -860,6 +868,69 @@ export function MediaDetailModal({
                     <option value="欧美">欧美（欧美动画 / 欧美剧 / 欧美电影）</option>
                     <option value="其他">其他</option>
                   </select>
+                </label>
+
+                <label className="block space-y-1.5 sm:col-span-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    画质洗版封顶档位（达标即毕业停止洗版）
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={qualityCeiling}
+                      onChange={(e) => setQualityCeiling(e.target.value as SubscriptionQualityCeiling)}
+                      className="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      <option value="inherit">继承全局分类默认（推荐）</option>
+                      {QUALITY_CEILING_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    {subscription?.status === 'done' && (
+                      <button
+                        type="button"
+                        disabled={busyAction === 'graduate'}
+                        onClick={async () => {
+                          if (!subscription) return;
+                          setBusyAction('graduate');
+                          try {
+                            const nextVal = !subscription.upgrade_graduated;
+                            await apiRequest('/api/subscriptions/update', {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                id: subscription.id,
+                                upgrade_graduated: nextVal,
+                              }),
+                            });
+                            onToast(
+                              nextVal
+                                ? `已手动标记《${title}》画质毕业（停止洗版轮询）`
+                                : `已重置《${title}》毕业状态，恢复洗版追踪`
+                            );
+                            await onRefresh();
+                          } catch (err) {
+                            onToast((err as Error).message, 'error');
+                          } finally {
+                            setBusyAction(null);
+                          }
+                        }}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        {subscription.upgrade_graduated ? '重置毕业（重新洗版）' : '手动标记毕业'}
+                      </button>
+                    )}
+                  </div>
+                  {subscription?.status === 'done' && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      当前状态：
+                      {subscription.upgrade_graduated
+                        ? `已毕业（${subscription.upgrade_graduated_reason || formatQualityCeilingLabel(subscription.quality_ceiling)}）`
+                        : typeof subscription.upgrade_total_eps === 'number' && subscription.upgrade_total_eps > 0
+                          ? `洗版追踪中（${subscription.upgrade_reached_eps ?? 0}/${subscription.upgrade_total_eps} 集已达标）`
+                          : '洗版追踪中'}
+                    </p>
+                  )}
                 </label>
 
                 {media.media_type === 'tv' && !isSyntheticId && (

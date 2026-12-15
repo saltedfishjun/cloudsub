@@ -36,6 +36,11 @@ import {
   formatRelative,
   validateSettingsForm,
 } from '../lib/api';
+import {
+  DEFAULT_QUALITY_CEILING_DEFAULTS,
+  formatQualityCeilingShortLabel,
+  QUALITY_CEILING_OPTIONS,
+} from '../lib/qualityProfile';
 import type {
   CloudDirItem,
   CloudEnrichJobState,
@@ -47,6 +52,7 @@ import type {
   EmbyServerMode,
   JobStatusItem,
   MediaCategory,
+  QualityCeiling,
   SafeConfig,
   StandaloneSessionInfo,
   StrmNfoJobState,
@@ -263,7 +269,7 @@ export function SettingsView({
           'cloud_maintenance',
         ];
       case 'match':
-        return ['match_core', 'match_words', 'match_replace'];
+        return ['match_core', 'match_quality_ceiling', 'match_words', 'match_replace'];
       case 'emby':
         return form.emby_server_mode === 'pure_standalone'
           ? ['emby_mode', 'emby_source', 'emby_sessions', 'emby_poster']
@@ -1739,6 +1745,123 @@ export function SettingsView({
                   <option value="true">开启（旧版移入 115 回收站）</option>
                 </select>
               </label>
+            </div>
+
+            {/* B1 Smart Tiered Polling Switch */}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/50">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                  按上线时间分层智能轮询（T1–T5）
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  缺集（T1）与播出热窗（T2）全速轮询；常规等更期（T3）暂停 PanSou 至播出前 1 天自动唤醒；未开播/停播（T4）仅每日核查 TMDB。关闭则回退全量扁平轮询。
+                </p>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={form.smart_polling_enable !== false}
+                  onChange={(e) => setForm({ ...form, smart_polling_enable: e.target.checked })}
+                  className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                />
+                {form.smart_polling_enable !== false ? '已开启' : '已关闭'}
+              </label>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            title="完结洗版画质封顶与毕业机制"
+            summary={`电影 ${formatQualityCeilingShortLabel(form.quality_ceiling_defaults?.movie || DEFAULT_QUALITY_CEILING_DEFAULTS.movie)} · 剧集 ${formatQualityCeilingShortLabel(form.quality_ceiling_defaults?.tv || DEFAULT_QUALITY_CEILING_DEFAULTS.tv)} · 动漫 ${formatQualityCeilingShortLabel(form.quality_ceiling_defaults?.anime || DEFAULT_QUALITY_CEILING_DEFAULTS.anime)} · 最长 ${form.done_upgrade_max_days ?? 180} 天`}
+            open={openSections.match_quality_ceiling ?? true}
+            onToggle={() => toggleSection('match_quality_ceiling')}
+          >
+            <div className="space-y-4">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                仅在「完结订阅策略 = 保留并长周期洗版」时生效。默认采用<strong>软封顶</strong>：本地达到目标档位后自动毕业停洗（首次入库遇到更高规格不拒绝）；半达标剧集仅替换未达标单集，绝不覆盖已达标集。
+              </p>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {(
+                  [
+                    { key: 'movie', label: '电影默认封顶' },
+                    { key: 'tv', label: '剧集默认封顶' },
+                    { key: 'anime', label: '动漫默认封顶' },
+                    { key: 'documentary', label: '纪录片默认封顶' },
+                  ] as const
+                ).map((item) => {
+                  const curDefaults = {
+                    ...DEFAULT_QUALITY_CEILING_DEFAULTS,
+                    ...(form.quality_ceiling_defaults || {}),
+                  };
+                  return (
+                    <label key={item.key} className="space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        {item.label}
+                      </span>
+                      <select
+                        value={curDefaults[item.key]}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            quality_ceiling_defaults: {
+                              ...curDefaults,
+                              [item.key]: e.target.value as QualityCeiling,
+                            },
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        {QUALITY_CEILING_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    完结洗版最长生命周期（天，0 = 不限）
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={3650}
+                    value={form.done_upgrade_max_days ?? 180}
+                    onChange={(e) =>
+                      setForm({ ...form, done_upgrade_max_days: Math.max(0, Number(e.target.value)) })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                    完结齐集超过设定天数仍未达画质上限，自动休眠停洗避免僵尸任务（默认 180 天，仍可手动触发）。
+                  </span>
+                </label>
+
+                <div className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                        剧集 / 动漫拒收超大原盘（REMUX / BDMV）
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        独立硬保护开关：当剧集或动漫封顶低于 4K REMUX 时，直接拦截超大 REMUX / BDMV 整季原盘包，保护网盘空间。
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.upgrade_reject_above_ceiling_remux)}
+                      onChange={(e) =>
+                        setForm({ ...form, upgrade_reject_above_ceiling_remux: e.target.checked })
+                      }
+                      className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </SettingsSection>
 

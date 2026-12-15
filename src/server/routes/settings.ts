@@ -2,6 +2,7 @@ import type { Express } from 'express';
 import { validateServiceUrl } from '../drivers.ts';
 import { hashStandalonePassword } from '../embyStandalone.ts';
 import { normalizeVirtualViewKeys } from '../embyVirtual.ts';
+import { normalizeQualityCeilingDefaults } from '../../lib/qualityProfile.ts';
 import { sanitizeFsSegment } from '../strm.ts';
 import {
   buildTmdbImageUrl,
@@ -66,10 +67,16 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       }
     }
 
+    const prevDoneAction = store.cfg.done_action;
+    const prevDoneUpgradeMaxDays = store.cfg.done_upgrade_max_days;
+    const prevCeilingsJson = JSON.stringify(store.cfg.quality_ceiling_defaults);
+    const prevSmartPolling = store.cfg.smart_polling_enable;
+
     const numericFields = [
       'poll_interval_min',
       'min_score',
       'done_poll_hours',
+      'done_upgrade_max_days',
       'ali_temp_keep_hours',
       'clean_115_days',
       'clean_ali_days',
@@ -130,8 +137,13 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       1,
       Math.min(720, Math.round(Number(store.cfg.cover_auto_hours || 24)))
     );
+    store.cfg.done_upgrade_max_days = Math.max(
+      0,
+      Math.min(3650, Math.round(Number(store.cfg.done_upgrade_max_days ?? 180)))
+    );
 
     const boolFields = [
+      'smart_polling_enable',
       'auto_transfer',
       'lib_check',
       'emby_truth',
@@ -153,6 +165,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'cloud_auto_enrich',
       'cloud_scan_read_nfo',
       'upgrade_delete_old',
+      'upgrade_reject_above_ceiling_remux',
       'checkin_115_enable',
       'jobs_enable',
       'cover_auto_enable',
@@ -359,6 +372,22 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
         anime: String(cd.anime || store.cfg.category_dirs.anime).trim(),
         documentary: String(cd.documentary || store.cfg.category_dirs.documentary).trim(),
       };
+    }
+    if (body.quality_ceiling_defaults && typeof body.quality_ceiling_defaults === 'object') {
+      store.cfg.quality_ceiling_defaults = normalizeQualityCeilingDefaults({
+        ...store.cfg.quality_ceiling_defaults,
+        ...body.quality_ceiling_defaults,
+      });
+    }
+    const ceilingsChanged =
+      JSON.stringify(store.cfg.quality_ceiling_defaults) !== prevCeilingsJson ||
+      store.cfg.done_upgrade_max_days !== prevDoneUpgradeMaxDays ||
+      store.cfg.done_action !== prevDoneAction;
+    if (ceilingsChanged) {
+      store.recomputeAllDoneGraduations({ silent: false });
+    }
+    if (store.cfg.smart_polling_enable !== prevSmartPolling) {
+      store.refreshAllSubscriptionPollingTiers();
     }
 
     if (typeof body.tmdb_api_key === 'string' && body.tmdb_api_key.trim()) {

@@ -6,6 +6,7 @@ import type {
   MediaRegion,
   MediaType,
   PendingStagedFileRef,
+  QualityCeiling,
   Subscription,
   TmdbSeasonInfo,
 } from '../../types/cloudsub.ts';
@@ -93,6 +94,8 @@ export async function receiveAndArchive115Real(params: {
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
   allowUpgradeDoneSubs?: boolean;
+  qualityCeiling?: QualityCeiling;
+  rejectAboveCeilingRemux?: boolean;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
   strmConfig?: {
@@ -874,7 +877,12 @@ export async function receiveAndArchive115Real(params: {
       const { keepItems, skipItems, skippedVideoCount } = classifyIncomingAgainstExisting115Folder(
         grp.items,
         existingInDest,
-        grp.mediaType
+        grp.mediaType,
+        {
+          qualityCeiling: params.qualityCeiling,
+          rejectAboveCeilingRemux: params.rejectAboveCeilingRemux,
+          category: grp.effCategory,
+        }
       );
       if (skippedVideoCount > 0) {
         skippedExistingCount += skippedVideoCount;

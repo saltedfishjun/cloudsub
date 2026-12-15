@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
+  Calendar as CalendarIcon,
   CheckCircle2,
   ChevronUp,
   FolderSearch,
   Layers,
   Link2,
+  List,
   Loader2,
   Pause,
   Play,
@@ -18,20 +21,27 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
+import { formatPollingTierBadge } from '../lib/pollingTier';
 import { evaluateSubscriptionOverflow, isSubscriptionAnomaly } from '../lib/subscriptionAnomaly';
 import type {
   EmbyServerMode,
   ManualShareInspectResult,
   RankingItem,
+  SafeConfig,
   Subscription,
 } from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
 import { ShowRectifySection } from './RectifyWorkbench';
+import { SubscriptionCalendarView } from './SubscriptionCalendarView';
 
 interface SubscriptionsViewProps {
   mode?: 'active' | 'done' | 'all';
   anomalyJumpNonce?: number;
   serverMode?: EmbyServerMode;
+  doneAction?: SafeConfig['done_action'];
+  pollIntervalMin?: number;
+  publicUrl?: string;
+  extTokenCount?: number;
   subs: Subscription[];
   suspectSubIds?: Set<number>;
   onSelectSub: (sub: Subscription) => void;
@@ -71,6 +81,10 @@ export function SubscriptionsView({
   mode = 'active',
   anomalyJumpNonce = 0,
   serverMode = 'proxy',
+  doneAction = 'keep',
+  pollIntervalMin = 30,
+  publicUrl = '',
+  extTokenCount = 0,
   subs,
   suspectSubIds,
   onSelectSub,
@@ -84,6 +98,7 @@ export function SubscriptionsView({
   onRefresh,
   onToast,
 }: SubscriptionsViewProps) {
+  const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
   const [statusTab, setStatusTab] = useState<'active' | 'done' | 'all'>(mode);
   const [kw, setKw] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'panel' | 'emby_favorite' | 'emby_watch' | 'emby_no_source'>('all');
@@ -97,6 +112,7 @@ export function SubscriptionsView({
 
   useEffect(() => {
     if (anomalyJumpNonce > 0) {
+      setViewMode('list');
       setStatusTab('all');
       setOnlyAnomaly(true);
     }
@@ -339,29 +355,61 @@ export function SubscriptionsView({
 
   return (
     <div className="min-w-0 space-y-5">
-      {/* Status Segmented Tabs (Active / Done-Paused / All) */}
+      {/* Top Bar: List / Calendar Dual-View Switch + Status Tabs + Actions */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
-          {(
-            [
-              { key: 'active', label: `追更中 (${activeCount})` },
-              { key: 'done', label: `已完结 / 暂停 (${doneCount})` },
-              { key: 'all', label: `全部 (${subs.length})` },
-            ] as const
-          ).map((item) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {/* B1: List / Calendar Switch */}
+          <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
             <button
-              key={item.key}
               type="button"
-              onClick={() => setStatusTab(item.key)}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                statusTab === item.key
+              onClick={() => setViewMode('list')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                viewMode === 'list'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
-              {item.label}
+              <List className="h-3.5 w-3.5" />
+              列表
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setViewMode('calendar')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                viewMode === 'calendar'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <CalendarIcon className="h-3.5 w-3.5" />
+              追更日历
+            </button>
+          </div>
+
+          {viewMode === 'list' && (
+            <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+              {(
+                [
+                  { key: 'active', label: `追更中 (${activeCount})` },
+                  { key: 'done', label: `已完结 / 暂停 (${doneCount})` },
+                  { key: 'all', label: `全部 (${subs.length})` },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setStatusTab(item.key)}
+                  className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    statusTab === item.key
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -385,6 +433,17 @@ export function SubscriptionsView({
         </div>
       </div>
 
+      {viewMode === 'calendar' ? (
+        <SubscriptionCalendarView
+          subs={subs}
+          publicUrl={publicUrl}
+          extTokenCount={extTokenCount}
+          onSelectSub={onSelectSub}
+          onPollSub={onPollSub}
+          onToast={onToast}
+        />
+      ) : (
+      <>
       {/* Filter & Search Toolbar */}
       <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
         <div className="relative min-w-0 flex-1 sm:max-w-sm">
@@ -541,6 +600,42 @@ export function SubscriptionsView({
                           已绑剧集组
                         </span>
                       )}
+                      {sub.status === 'active' && sub.polling_tier && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${
+                            sub.polling_tier === 'T1' || sub.polling_tier === 'T2'
+                              ? 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300'
+                              : sub.polling_tier === 'T3' || sub.polling_tier === 'T4'
+                                ? 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                                : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300'
+                          }`}
+                          title={
+                            sub.next_air_date
+                              ? `下集排期：${sub.next_air_ep ? `${sub.next_air_ep} · ` : ''}${sub.next_air_date}`
+                              : undefined
+                          }
+                        >
+                          {formatPollingTierBadge(sub.polling_tier, pollIntervalMin)}
+                        </span>
+                      )}
+                      {sub.status === 'done' && doneAction === 'keep' && (
+                        sub.upgrade_graduated ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                            title={sub.upgrade_graduated_reason || '已达到洗版画质上限，停止自动洗版轮询'}
+                          >
+                            <Award className="h-3 w-3" />
+                            已毕业
+                          </span>
+                        ) : typeof sub.upgrade_total_eps === 'number' && sub.upgrade_total_eps > 0 ? (
+                          <span
+                            className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-300"
+                            title="当前已达到目标画质上限的集数进度"
+                          >
+                            洗版进度 {sub.upgrade_reached_eps ?? 0}/{sub.upgrade_total_eps} 集达标
+                          </span>
+                        ) : null
+                      )}
                       {isOverflow && (
                         <button
                           type="button"
@@ -582,6 +677,15 @@ export function SubscriptionsView({
                       ) : null}
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">上次轮询 {formatRelative(sub.last_poll_at)}</span>
+                      {sub.status === 'active' && sub.next_air_date && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums text-sky-600 dark:text-sky-400">
+                            下集 {sub.next_air_ep ? `${sub.next_air_ep} · ` : ''}
+                            {sub.next_air_date.slice(5)}
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     {/* Slim Episode Coverage Bar */}
@@ -745,6 +849,8 @@ export function SubscriptionsView({
             })}
           </div>
         </div>
+      )}
+      </>
       )}
 
       {/* Manual Share-Link Feed Modal */}

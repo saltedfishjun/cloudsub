@@ -4,6 +4,7 @@ import {
   resolveExternalToTmdb,
   wrapPosterForWebProxy,
 } from '../externalRankings.ts';
+import { isValidSubscriptionQualityCeiling } from '../../lib/qualityProfile.ts';
 import type { MediaCategory, MediaRegion } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
 
@@ -131,6 +132,39 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
     ) {
       sub.category_override = req.body.category_override as MediaCategory | '';
     }
+    let graduationChanged = false;
+    if (isValidSubscriptionQualityCeiling(req.body.quality_ceiling)) {
+      if (req.body.quality_ceiling !== (sub.quality_ceiling || 'inherit')) {
+        sub.quality_ceiling = req.body.quality_ceiling;
+        graduationChanged = true;
+      }
+    }
+    if (typeof req.body.upgrade_graduated === 'boolean') {
+      if (req.body.upgrade_graduated) {
+        sub.upgrade_graduated = true;
+        sub.upgrade_graduated_reason = '用户手动标记画质毕业';
+        if (sub.status === 'done') {
+          sub.state_detail =
+            sub.media_type === 'movie'
+              ? '已入库 · 画质已毕业'
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集 · 已毕业`;
+        }
+      } else {
+        sub.upgrade_graduated = false;
+        sub.upgrade_graduated_reason = undefined;
+        // Reset TTL clock when user explicitly wakes up a graduated/timed-out subscription
+        if (sub.status === 'done') {
+          sub.completed_at = Math.floor(Date.now() / 1000);
+          sub.state_detail =
+            sub.media_type === 'movie'
+              ? store.cfg.done_action === 'keep'
+                ? '已入库 · 长周期洗版'
+                : '已入库 · 电影齐集'
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+        }
+      }
+      graduationChanged = false;
+    }
     if (req.body.status === 'active' || req.body.status === 'paused' || req.body.status === 'done') {
       const prevStatus = sub.status;
       sub.status = req.body.status;
@@ -188,6 +222,19 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
         epGroupMsg = bindRes.msg;
       }
     }
+    if (graduationChanged && sub.status === 'done') {
+      const gradRes = store.evaluateAndApplySubscriptionGraduation(sub, { preserveManual: false });
+      sub.state_detail =
+        sub.media_type === 'movie'
+          ? store.cfg.done_action === 'keep'
+            ? gradRes.graduated
+              ? '已入库 · 画质已毕业'
+              : '已入库 · 长周期洗版'
+            : '已入库 · 电影齐集'
+          : gradRes.graduated && store.cfg.done_action === 'keep'
+            ? `已齐 ${sub.have_eps}/${sub.total_eps} 集 · 已毕业`
+            : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+    }
     if (matchingRulesChanged) {
       store.clearSubscriptionSuspect(sub.id, true);
     }
@@ -209,5 +256,58 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
     store.addLog('INFO', '删除订阅', `已移除订阅《${removed.official || removed.title}》(#${removed.id})`);
     store.persist();
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // B1: Airing Calendar API + RFC 5545 .ics Subscription Endpoint
+  // =========================================================================
+  app.get('/api/calendar', async (req, res) => {
+    const fromYmd = typeof req.query.from === 'string' ? req.query.from.trim() : undefined;
+    const toYmd = typeof req.query.to === 'string' ? req.query.to.trim() : undefined;
+    const statusFilter = req.query.status === 'unarchived' ? 'unarchived' : 'all';
+    const rawCat = String(req.query.category || 'all').trim();
+    const categoryFilter: MediaCategory | 'all' =
+      rawCat === '电影' || rawCat === '剧集' || rawCat === '动漫' || rawCat === '纪录片'
+        ? rawCat
+        : 'all';
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    let refreshedShows = 0;
+    if (forceRefresh) {
+      refreshedShows = await store.refreshStaleScheduleCachesReal({ force: true, maxSubs: 12 });
+    } else {
+      // Opportunistically hydrate up to 4 active shows with missing/stale cache (non-blocking if TMDB key absent)
+      refreshedShows = await store.refreshStaleScheduleCachesReal({ force: false, maxSubs: 4 });
+    }
+
+    const payload = store.buildCalendarPayload({
+      fromYmd,
+      toYmd,
+      statusFilter,
+      categoryFilter,
+    });
+
+    res.json({
+      ok: true,
+      ...payload,
+      refreshed_shows: refreshedShows,
+      ics_token_ready: store.secrets.ext_tokens.length > 0,
+    });
+  });
+
+  app.get('/api/calendar.ics', (req, res) => {
+    const token = String(req.query.token || req.headers['x-cloudsub-token'] || '').trim();
+    const verdict = store.verifyExtToken(token);
+    if (!verdict.ok) {
+      res.status(401).type('text/plain; charset=utf-8').send(verdict.error || 'unauthorized');
+      return;
+    }
+    const fromYmd = typeof req.query.from === 'string' ? req.query.from.trim() : undefined;
+    const toYmd = typeof req.query.to === 'string' ? req.query.to.trim() : undefined;
+    const ics = store.buildCalendarIcs({ fromYmd, toYmd });
+    res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="cloudsub-calendar.ics"');
+    res.setHeader('Cache-Control', 'private, max-age=900');
+    res.send(ics);
   });
 }

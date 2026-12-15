@@ -4,14 +4,17 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   ArchiveLedgerEntry,
+  EpisodeScheduleCacheRow,
   FoundRecord,
   IngestedItem,
   InstantIngestTask,
   JobStatusItem,
   LibraryItem,
   LogEntry,
+  MediaType,
   PendingItem,
   Subscription,
+  SubscriptionQualityCeiling,
   SuspectItem,
 } from '../types/cloudsub.ts';
 
@@ -112,6 +115,15 @@ export class CloudSubDatabase {
         tmdb_episode_group_id TEXT NOT NULL DEFAULT '',
         tmdb_episode_group_name TEXT NOT NULL DEFAULT '',
         tmdb_status TEXT NOT NULL DEFAULT '',
+        next_air_date TEXT NOT NULL DEFAULT '',
+        next_air_ep TEXT NOT NULL DEFAULT '',
+        last_air_date TEXT NOT NULL DEFAULT '',
+        air_cadence_days INTEGER NOT NULL DEFAULT 0,
+        next_poll_due_at INTEGER NOT NULL DEFAULT 0,
+        quality_ceiling TEXT NOT NULL DEFAULT 'inherit',
+        upgrade_graduated INTEGER NOT NULL DEFAULT 0,
+        upgrade_graduated_reason TEXT NOT NULL DEFAULT '',
+        completed_at INTEGER NOT NULL DEFAULT 0,
         skip_rounds INTEGER NOT NULL DEFAULT 0,
         miss_rounds INTEGER NOT NULL DEFAULT 0,
         py TEXT NOT NULL DEFAULT '',
@@ -213,6 +225,21 @@ export class CloudSubDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_audit_findings_entity ON audit_findings(entity_key);
+
+      CREATE TABLE IF NOT EXISTS episode_schedule_cache (
+        tmdb_id INTEGER NOT NULL,
+        media_type TEXT NOT NULL DEFAULT 'tv',
+        season_number INTEGER NOT NULL,
+        episode_number INTEGER NOT NULL,
+        air_date TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        still_path TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (tmdb_id, media_type, season_number, episode_number)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_episode_schedule_air_date ON episode_schedule_cache(air_date);
+      CREATE INDEX IF NOT EXISTS idx_episode_schedule_tmdb ON episode_schedule_cache(tmdb_id, media_type, season_number);
     `);
 
     // Graceful migration if user mounts an older Python cloudsub.db
@@ -245,6 +272,15 @@ export class CloudSubDatabase {
       ['tmdb_episode_group_id', "TEXT NOT NULL DEFAULT ''"],
       ['tmdb_episode_group_name', "TEXT NOT NULL DEFAULT ''"],
       ['tmdb_status', "TEXT NOT NULL DEFAULT ''"],
+      ['next_air_date', "TEXT NOT NULL DEFAULT ''"],
+      ['next_air_ep', "TEXT NOT NULL DEFAULT ''"],
+      ['last_air_date', "TEXT NOT NULL DEFAULT ''"],
+      ['air_cadence_days', 'INTEGER NOT NULL DEFAULT 0'],
+      ['next_poll_due_at', 'INTEGER NOT NULL DEFAULT 0'],
+      ['quality_ceiling', "TEXT NOT NULL DEFAULT 'inherit'"],
+      ['upgrade_graduated', 'INTEGER NOT NULL DEFAULT 0'],
+      ['upgrade_graduated_reason', "TEXT NOT NULL DEFAULT ''"],
+      ['completed_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['skip_rounds', 'INTEGER NOT NULL DEFAULT 0'],
       ['miss_rounds', 'INTEGER NOT NULL DEFAULT 0'],
       ['py', "TEXT NOT NULL DEFAULT ''"],
@@ -419,6 +455,15 @@ export class CloudSubDatabase {
         tmdb_episode_group_id: String(r.tmdb_episode_group_id || '').trim() || undefined,
         tmdb_episode_group_name: String(r.tmdb_episode_group_name || '').trim() || undefined,
         tmdb_status: String(r.tmdb_status || '').trim() || undefined,
+        next_air_date: String(r.next_air_date || '').trim() || undefined,
+        next_air_ep: String(r.next_air_ep || '').trim() || undefined,
+        last_air_date: String(r.last_air_date || '').trim() || undefined,
+        air_cadence_days: Number(r.air_cadence_days || 0) > 0 ? Math.floor(Number(r.air_cadence_days)) : undefined,
+        next_poll_due_at: Number(r.next_poll_due_at || 0) > 0 ? Math.floor(Number(r.next_poll_due_at)) : undefined,
+        quality_ceiling: (String(r.quality_ceiling || 'inherit').trim() || 'inherit') as SubscriptionQualityCeiling,
+        upgrade_graduated: Boolean(r.upgrade_graduated),
+        upgrade_graduated_reason: String(r.upgrade_graduated_reason || '').trim() || undefined,
+        completed_at: Number(r.completed_at || 0) > 0 ? Math.floor(Number(r.completed_at)) : undefined,
         skip_rounds: Number(r.skip_rounds || 0),
         miss_rounds: Number(r.miss_rounds || 0),
         py: String(r.py || title.toLowerCase()),
@@ -572,8 +617,10 @@ export class CloudSubDatabase {
           genres_json, region, category_override, status, state, state_detail, alias,
           include_words, exclude_words, year_strict, total_eps, aired_eps, have_eps,
           missing_eps, special_eps, extra_json, season_map_json, tmdb_episode_group_id, tmdb_episode_group_name,
-          tmdb_status, skip_rounds, miss_rounds, py, pyi, sub_source, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          tmdb_status, next_air_date, next_air_ep, last_air_date, air_cadence_days, next_poll_due_at,
+          quality_ceiling, upgrade_graduated, upgrade_graduated_reason, completed_at,
+          skip_rounds, miss_rounds, py, pyi, sub_source, created_at, last_poll_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -611,6 +658,15 @@ export class CloudSubDatabase {
           s.tmdb_episode_group_id || '',
           s.tmdb_episode_group_name || '',
           s.tmdb_status || '',
+          s.next_air_date || '',
+          s.next_air_ep || '',
+          s.last_air_date || '',
+          Number(s.air_cadence_days || 0),
+          Number(s.next_poll_due_at || 0),
+          s.quality_ceiling || 'inherit',
+          s.upgrade_graduated ? 1 : 0,
+          s.upgrade_graduated_reason || '',
+          Number(s.completed_at || 0),
           Number(s.skip_rounds || 0),
           Number(s.miss_rounds || 0),
           s.py || safeTitle.toLowerCase(),
@@ -1526,6 +1582,199 @@ export class CloudSubDatabase {
       // Non-fatal: rectify already succeeded on disk/cloud; audit findings can still be refreshed by re-running audit.
       console.warn('[CloudSub:db] 清理已矫正审计异常与水位失败:', err);
       return { deletedFindings: 0, clearedWatermarks: 0, matchedFindingIds: [], clearedEntityKeys: [] };
+    }
+  }
+
+  // =========================================================================
+  // B1: Episode Schedule Cache (episode_schedule_cache)
+  // =========================================================================
+
+  upsertEpisodeScheduleRows(
+    tmdbId: number,
+    mediaType: MediaType,
+    seasonNumber: number,
+    rows: Array<{
+      episode_number: number;
+      air_date: string;
+      title?: string;
+      still_path?: string;
+    }>,
+    updatedAt = Math.floor(Date.now() / 1000)
+  ): void {
+    if (this.closed || !tmdbId || tmdbId <= 0) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db
+          .prepare(
+            'DELETE FROM episode_schedule_cache WHERE tmdb_id = ? AND media_type = ? AND season_number = ?'
+          )
+          .run(tmdbId, mediaType, seasonNumber);
+        const ins = this.db.prepare(`
+          INSERT INTO episode_schedule_cache (
+            tmdb_id, media_type, season_number, episode_number, air_date, title, still_path, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
+            air_date = excluded.air_date,
+            title = excluded.title,
+            still_path = excluded.still_path,
+            updated_at = excluded.updated_at
+        `);
+        for (const row of rows) {
+          if (!row.air_date) continue;
+          ins.run(
+            tmdbId,
+            mediaType,
+            seasonNumber,
+            Math.floor(Number(row.episode_number || 0)),
+            String(row.air_date || '').trim(),
+            String(row.title || '').trim(),
+            String(row.still_path || '').trim(),
+            updatedAt
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch (err) {
+      console.warn(`[CloudSub:db] 写入 episode_schedule_cache 失败 (tmdb=${tmdbId}):`, err);
+    }
+  }
+
+  replaceAllEpisodeScheduleForShow(
+    tmdbId: number,
+    mediaType: MediaType,
+    rows: Array<{
+      season_number: number;
+      episode_number: number;
+      air_date: string;
+      title?: string;
+      still_path?: string;
+    }>,
+    updatedAt = Math.floor(Date.now() / 1000)
+  ): void {
+    if (this.closed || !tmdbId || tmdbId <= 0) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db
+          .prepare('DELETE FROM episode_schedule_cache WHERE tmdb_id = ? AND media_type = ?')
+          .run(tmdbId, mediaType);
+        const ins = this.db.prepare(`
+          INSERT INTO episode_schedule_cache (
+            tmdb_id, media_type, season_number, episode_number, air_date, title, still_path, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
+            air_date = excluded.air_date,
+            title = excluded.title,
+            still_path = excluded.still_path,
+            updated_at = excluded.updated_at
+        `);
+        for (const row of rows) {
+          if (!row.air_date) continue;
+          ins.run(
+            tmdbId,
+            mediaType,
+            Math.floor(Number(row.season_number || 0)),
+            Math.floor(Number(row.episode_number || 0)),
+            String(row.air_date || '').trim(),
+            String(row.title || '').trim(),
+            String(row.still_path || '').trim(),
+            updatedAt
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch (err) {
+      console.warn(`[CloudSub:db] 替换 episode_schedule_cache 失败 (tmdb=${tmdbId}):`, err);
+    }
+  }
+
+  getEpisodeScheduleUpdatedAt(tmdbId: number, mediaType: MediaType, seasonNumber?: number): number {
+    if (this.closed || !tmdbId || tmdbId <= 0) return 0;
+    try {
+      const row =
+        typeof seasonNumber === 'number'
+          ? (this.db
+              .prepare(
+                'SELECT MAX(updated_at) AS ts FROM episode_schedule_cache WHERE tmdb_id = ? AND media_type = ? AND season_number = ?'
+              )
+              .get(tmdbId, mediaType, seasonNumber) as { ts: number | null } | undefined)
+          : (this.db
+              .prepare(
+                'SELECT MAX(updated_at) AS ts FROM episode_schedule_cache WHERE tmdb_id = ? AND media_type = ?'
+              )
+              .get(tmdbId, mediaType) as { ts: number | null } | undefined);
+      return Number(row?.ts || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  listEpisodeScheduleRows(params?: {
+    tmdbId?: number;
+    mediaType?: MediaType;
+    fromYmd?: string;
+    toYmd?: string;
+  }): EpisodeScheduleCacheRow[] {
+    if (this.closed) return [];
+    const clauses: string[] = [];
+    const values: Array<string | number> = [];
+    if (params?.tmdbId && params.tmdbId > 0) {
+      clauses.push('tmdb_id = ?');
+      values.push(params.tmdbId);
+    }
+    if (params?.mediaType) {
+      clauses.push('media_type = ?');
+      values.push(params.mediaType);
+    }
+    if (params?.fromYmd) {
+      clauses.push('air_date >= ?');
+      values.push(params.fromYmd);
+    }
+    if (params?.toYmd) {
+      clauses.push('air_date <= ?');
+      values.push(params.toYmd);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT tmdb_id, media_type, season_number, episode_number, air_date, title, still_path, updated_at
+           FROM episode_schedule_cache ${where}
+           ORDER BY air_date ASC, tmdb_id ASC, season_number ASC, episode_number ASC`
+        )
+        .all(...values) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        tmdb_id: Number(r.tmdb_id || 0),
+        media_type: r.media_type === 'movie' ? 'movie' : 'tv',
+        season_number: Number(r.season_number || 0),
+        episode_number: Number(r.episode_number || 0),
+        air_date: String(r.air_date || ''),
+        title: String(r.title || ''),
+        still_path: String(r.still_path || ''),
+        updated_at: Number(r.updated_at || 0),
+      }));
+    } catch (err) {
+      console.warn('[CloudSub:db] 读取 episode_schedule_cache 失败:', err);
+      return [];
+    }
+  }
+
+  pruneOldEpisodeScheduleRows(olderThanYmd: string): number {
+    if (this.closed || !olderThanYmd) return 0;
+    try {
+      const res = this.db
+        .prepare("DELETE FROM episode_schedule_cache WHERE air_date != '' AND air_date < ?")
+        .run(olderThanYmd);
+      return Number(res.changes || 0);
+    } catch {
+      return 0;
     }
   }
 }

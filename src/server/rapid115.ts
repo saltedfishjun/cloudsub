@@ -7,9 +7,16 @@ import type {
   MediaRegion,
   MediaType,
   PendingStagedFileRef,
+  QualityCeiling,
   Subscription,
   TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
+import {
+  meetsQualityCeiling,
+  parseQualityProfile,
+  shouldRejectRemuxAboveCeiling,
+  type QualityProfile,
+} from '../lib/qualityProfile.ts';
 import {
   aliFetchJsonGuarded,
   classifyIncomingAgainstExisting115Folder,
@@ -37,6 +44,7 @@ import {
 import {
   computeSimpleQualityRank,
   extractEpisodeKeyFromMediaName,
+  listExistingLocalEpisodeProfiles,
   listExistingLocalEpisodeRanks,
   recordStrmManifestEntry,
   writeStrmFile,
@@ -2038,6 +2046,8 @@ export async function aliShareRapidTransferTo115Real(params: {
   categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
   upgradeDeleteOld?: boolean;
   allowUpgradeDoneSubs?: boolean;
+  qualityCeiling?: QualityCeiling;
+  rejectAboveCeilingRemux?: boolean;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
   strmConfig?: {
@@ -2592,7 +2602,23 @@ export async function aliShareRapidTransferTo115Real(params: {
         ? [params.trialMode.tempSubdir, safeTrialShowDir, ...(evaluated.season_dir ? [evaluated.season_dir] : [])]
         : [effCls.categoryFolder, effCls.subCategory, effShowDir, ...(evaluated.season_dir ? [evaluated.season_dir] : [])];
 
-      // Skip already-archived episodes at equal or higher quality (still allows higher-quality upgrades / 洗版)
+      // Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling
+      if (
+        !params.trialMode &&
+        params.rejectAboveCeilingRemux &&
+        params.qualityCeiling &&
+        shouldRejectRemuxAboveCeiling({
+          profile: parseQualityProfile(`${evaluated.formatted_file} ${srcFile.name} ${cleanParentHint}`),
+          ceiling: params.qualityCeiling,
+          category: effCls.category,
+          rejectAboveCeilingRemux: true,
+        })
+      ) {
+        skippedExistingCount += 1;
+        continue;
+      }
+
+      // Skip already-archived episodes at equal or higher quality, or already meeting B2 quality ceiling
       if (!params.trialMode && params.strmConfig?.enable && params.strmConfig.dir) {
         const dirKey = `${effMediaType}::${targetSegments.join('/')}`;
         let existingRanks = localDirRankCache.get(dirKey);
@@ -2610,6 +2636,18 @@ export async function aliShareRapidTransferTo115Real(params: {
             : extractEpisodeKeyFromMediaName(evaluated.formatted_file, evaluated.season_dir || '')?.key ||
               `RAW:${evaluated.formatted_file.replace(/\.[A-Za-z0-9]{2,5}$/, '').toLowerCase()}`;
         const existingRank = existingRanks.get(candKey);
+        if (existingRank !== undefined && params.qualityCeiling) {
+          const existingProfiles = listExistingLocalEpisodeProfiles(
+            params.strmConfig.dir,
+            targetSegments,
+            effMediaType
+          );
+          const existingProf: QualityProfile | undefined = existingProfiles.get(candKey);
+          if (existingProf && meetsQualityCeiling(existingProf, params.qualityCeiling)) {
+            skippedExistingCount += 1;
+            continue;
+          }
+        }
         const candRank = computeSimpleQualityRank(
           `${evaluated.formatted_file} ${srcFile.name} ${cleanParentHint}`
         );
@@ -2666,7 +2704,12 @@ export async function aliShareRapidTransferTo115Real(params: {
             },
           ],
           existingInDest,
-          effMediaType
+          effMediaType,
+          {
+            qualityCeiling: params.qualityCeiling,
+            rejectAboveCeilingRemux: params.rejectAboveCeilingRemux,
+            category: effCls.category,
+          }
         );
         if (preCheck.keepItems.length === 0) {
           skippedExistingCount += 1;
@@ -2737,7 +2780,12 @@ export async function aliShareRapidTransferTo115Real(params: {
             },
           ],
           existingInDest,
-          effMediaType
+          effMediaType,
+          {
+            qualityCeiling: params.qualityCeiling,
+            rejectAboveCeilingRemux: params.rejectAboveCeilingRemux,
+            category: effCls.category,
+          }
         );
         if (shaCheck.keepItems.length === 0) {
           skippedExistingCount += 1;

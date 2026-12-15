@@ -506,6 +506,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       let routedOtherCount = 0;
       let excludedCount = 0;
       const allowUpgradeDoneSubs = this.cfg.done_action === 'keep';
+      const subCeilingInfo =
+        sub && this.cfg.done_action === 'keep' ? this.getEffectiveQualityCeilingForSub(sub) : undefined;
+      const effectiveQualityCeiling = subCeilingInfo?.ceiling;
+      const rejectAboveCeilingRemux = Boolean(this.cfg.upgrade_reject_above_ceiling_remux);
 
       // If real 115 cookie is present, execute real 115 API transfer/rename/archive + STRM!
       if (this.secrets.cookie115.trim()) {
@@ -539,6 +543,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             categoryDirs: this.cfg.category_dirs,
             upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
             allowUpgradeDoneSubs,
+            qualityCeiling: effectiveQualityCeiling,
+            rejectAboveCeilingRemux,
             hasCrossFormatCounterpart: crossConflict.hasConflict,
             counterpartYear: crossConflict.conflictYear,
             strmConfig: {
@@ -664,6 +670,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             categoryDirs: this.cfg.category_dirs,
             upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
             allowUpgradeDoneSubs,
+            qualityCeiling: effectiveQualityCeiling,
+            rejectAboveCeilingRemux,
             hasCrossFormatCounterpart: crossConflict.hasConflict,
             counterpartYear: crossConflict.conflictYear,
             strmConfig: {
@@ -885,6 +893,9 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         if (excludedCount > 0) sourceParts.push(`过滤异类 ${excludedCount} 个`);
 
         const latestLib = this.library.find((l) => l.tmdb_id === notifyTmdbId && l.media_type === notifyMediaType);
+        if (notifySub && notifySub.status === 'done') {
+          this.evaluateAndApplySubscriptionGraduation(notifySub, { preserveManual: true });
+        }
         const haveEps = notifySub?.have_eps ?? latestLib?.have_eps ?? epSummary.count;
         const totalEps = notifySub?.total_eps ?? latestLib?.total_eps ?? 0;
         const jumpUrl =

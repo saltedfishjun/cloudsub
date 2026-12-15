@@ -3,6 +3,7 @@ import type {
   MediaCategory,
   MediaRegion,
   PanSouItem,
+  QualityCeiling,
   TmdbEpisodeGroupSummary,
   SubSource,
   Subscription,
@@ -13,10 +14,13 @@ import {
   fetchTmdbDetail,
   fetchTmdbEpisodeGroupDetail,
   fetchTmdbEpisodeGroups,
+  fetchTmdbMovieDigitalReleaseDate,
+  fetchTmdbSeasonEpisodes,
   searchPanSouReal,
 } from '../drivers.ts';
 import {
   buildPanSouSearchKeywords,
+  classifyMediaCategory,
   extractSafeTmdbAliases,
   inferSmartRegion,
   mergeAliasStrings,
@@ -24,6 +28,25 @@ import {
 } from '../matcher.ts';
 import { isSyntheticExternalId, resolveExternalToTmdb } from '../externalRankings.ts';
 import { isOngoingTmdbStatus } from '../../lib/subscriptionAnomaly.ts';
+import {
+  addYmdDays,
+  evaluateSubscriptionPollingTier,
+  getShanghaiYmd,
+  inferAirCadenceDays,
+  isValidYmd,
+  type PollingTierDecision,
+} from '../../lib/pollingTier.ts';
+import {
+  evaluateSubscriptionGraduation,
+  resolveEffectiveQualityCeiling,
+  type GraduationEvalResult,
+} from '../../lib/qualityProfile.ts';
+import {
+  buildCalendarIcsFeed,
+  buildSubscriptionCalendar,
+  formatEpisodeCode,
+  type BuildCalendarResult,
+} from '../calendar.ts';
 import { countLocalArchivedEpisodesForShow } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
@@ -86,6 +109,35 @@ export interface SubscriptionStoreMethods {
   };
   reconcileAllSubscriptionsRealCounts(opts?: { silent?: boolean }): { corrected: number; reopened: number };
   applyCompletionPolicy(sub: Subscription): { removed: boolean; reopened?: boolean };
+  getLastTmdbRefreshSec(subId: number): number;
+  refreshSubscriptionPollingTier(sub: Subscription, nowSecOverride?: number): PollingTierDecision;
+  refreshAllSubscriptionPollingTiers(nowSecOverride?: number): void;
+  refreshSubscriptionScheduleCacheReal(
+    sub: Subscription,
+    opts?: { force?: boolean }
+  ): Promise<{ ok: boolean; updated: boolean; cachedCount: number }>;
+  refreshStaleScheduleCachesReal(opts?: { force?: boolean; maxSubs?: number }): Promise<number>;
+  buildCalendarPayload(params?: {
+    fromYmd?: string;
+    toYmd?: string;
+    statusFilter?: 'all' | 'unarchived';
+    categoryFilter?: MediaCategory | 'all';
+    nowSecOverride?: number;
+  }): BuildCalendarResult;
+  buildCalendarIcs(params?: { fromYmd?: string; toYmd?: string; nowSecOverride?: number }): string;
+  getEffectiveQualityCeilingForSub(sub: Subscription): {
+    category: MediaCategory;
+    ceiling: QualityCeiling;
+  };
+  evaluateAndApplySubscriptionGraduation(
+    sub: Subscription,
+    opts?: { nowSec?: number; preserveManual?: boolean }
+  ): GraduationEvalResult;
+  recomputeAllDoneGraduations(opts?: { silent?: boolean; nowSec?: number }): {
+    checked: number;
+    graduated: number;
+    reopened: number;
+  };
 }
 
 declare module '../store.ts' {
@@ -399,6 +451,50 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             ) {
               sub.aired_eps = Math.floor(detail.item.aired_episodes);
             }
+            if (detail.item.last_episode_to_air?.air_date && isValidYmd(detail.item.last_episode_to_air.air_date)) {
+              sub.last_air_date = detail.item.last_episode_to_air.air_date;
+            }
+            if (
+              detail.item.next_episode_to_air?.air_date &&
+              isValidYmd(detail.item.next_episode_to_air.air_date)
+            ) {
+              sub.next_air_date = detail.item.next_episode_to_air.air_date;
+              sub.next_air_ep = formatEpisodeCode(
+                detail.item.next_episode_to_air.season_number,
+                detail.item.next_episode_to_air.episode_number
+              );
+            } else if (isNowEnded) {
+              sub.next_air_date = undefined;
+              sub.next_air_ep = undefined;
+            }
+          }
+          if (sub.media_type === 'movie') {
+            const todayYmd = getShanghaiYmd();
+            const relDate = detail.item.release_date;
+            if (relDate && isValidYmd(relDate)) {
+              if (relDate > todayYmd || sub.have_eps === 0) {
+                const dig = await fetchTmdbMovieDigitalReleaseDate({
+                  base: this.cfg.tmdb_base,
+                  apiKey: this.secrets.tmdb_api_key,
+                  tmdbId: sub.tmdb_id,
+                  fallbackReleaseDate: relDate,
+                });
+                const chosenDate = dig.releaseDate || relDate;
+                if (chosenDate && isValidYmd(chosenDate)) {
+                  sub.next_air_date = chosenDate;
+                  sub.next_air_ep = dig.isDigital ? '流媒体上线' : '电影上映';
+                  this.db.upsertEpisodeScheduleRows(sub.tmdb_id, 'movie', 0, [
+                    {
+                      episode_number: 1,
+                      air_date: chosenDate,
+                      title: dig.isDigital ? '流媒体上线' : '院线上映',
+                    },
+                  ]);
+                }
+              } else {
+                sub.last_air_date = relDate;
+              }
+            }
           }
           if (hasBoundEpisodeGroup && sub.media_type === 'tv') {
             sub.aired_eps = undefined;
@@ -412,10 +508,17 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
               sub.total_eps = eg.totalEps;
               sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
               if (eg.groupName) sub.tmdb_episode_group_name = eg.groupName;
+              if (eg.episodes && eg.episodes.length > 0) {
+                this.applyEpisodeScheduleSummary(sub, eg.episodes, true);
+              }
             }
           }
           if (nextStatus) {
             sub.tmdb_status = nextStatus;
+          }
+          // Refresh current season episode_schedule_cache for active TV series (6h TTL)
+          if (sub.media_type === 'tv' && sub.status === 'active' && !hasBoundEpisodeGroup) {
+            await this.refreshSubscriptionScheduleCacheReal(sub, { force: Boolean(opts?.forceRefreshStatus) });
           }
           if (
             sub.total_eps !== prevTotalEps ||
@@ -424,6 +527,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           ) {
             this.applyCompletionPolicy(sub);
           }
+          this.refreshSubscriptionPollingTier(sub);
           if (!sub.poster && detail.item.poster) {
             sub.poster = detail.item.poster;
           }
@@ -850,6 +954,9 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           sub.status = 'active';
           reopened = true;
         }
+        sub.upgrade_graduated = false;
+        sub.upgrade_graduated_reason = undefined;
+        sub.completed_at = undefined;
         sub.state = 'tracking';
         if (sub.status === 'active') {
           sub.state_detail =
@@ -867,6 +974,9 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       }
 
       if (this.isOngoingSeries(sub)) {
+        sub.upgrade_graduated = false;
+        sub.upgrade_graduated_reason = undefined;
+        sub.completed_at = undefined;
         sub.state = 'tracking';
         if (sub.status === 'paused') {
           sub.state_detail = `已暂停 · 连载已追平 (${sub.have_eps}/${sub.total_eps})`;
@@ -895,12 +1005,22 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         return { removed: false };
       }
       if (sub.status !== 'active') {
+        if (sub.status === 'done' && this.cfg.done_action === 'keep') {
+          if (!sub.completed_at || sub.completed_at <= 0) {
+            sub.completed_at = nowSec();
+          }
+          this.evaluateAndApplySubscriptionGraduation(sub);
+        }
         sub.state_detail =
           sub.media_type === 'movie'
             ? this.cfg.done_action === 'keep'
-              ? '已入库 · 长周期洗版'
+              ? sub.upgrade_graduated
+                ? '已入库 · 画质已毕业'
+                : '已入库 · 长周期洗版'
               : '已入库 · 电影齐集'
-            : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+            : sub.upgrade_graduated && this.cfg.done_action === 'keep'
+              ? `已齐 ${sub.have_eps}/${sub.total_eps} 集 · 已毕业`
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
         return { removed: false };
       }
 
@@ -923,12 +1043,426 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             : `已完结 · 停止轮询 (${sub.have_eps}/${sub.total_eps})`;
       } else {
         sub.status = 'done';
+        if (!sub.completed_at || sub.completed_at <= 0) {
+          sub.completed_at = nowSec();
+        }
+        this.evaluateAndApplySubscriptionGraduation(sub);
         sub.state_detail =
           sub.media_type === 'movie'
-            ? '已入库 · 长周期洗版'
-            : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+            ? sub.upgrade_graduated
+              ? '已入库 · 画质已毕业'
+              : '已入库 · 长周期洗版'
+            : sub.upgrade_graduated
+              ? `已齐 ${sub.have_eps}/${sub.total_eps} 集 · 已毕业`
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
       }
       return { removed: false };
+    }
+
+    private applyEpisodeScheduleSummary(
+      sub: Subscription,
+      episodes: Array<{
+        season_number: number;
+        episode_number: number;
+        air_date: string;
+        name?: string;
+        still_path?: string;
+      }>,
+      replaceAllSeasons: boolean
+    ): void {
+      const todayYmd = getShanghaiYmd();
+      const windowFrom = addYmdDays(todayYmd, -30);
+      const windowTo = addYmdDays(todayYmd, 90);
+      const validEps = episodes.filter((e) => isValidYmd(e.air_date));
+      const cachedRows = validEps.filter((e) => e.air_date >= windowFrom && e.air_date <= windowTo);
+
+      if (replaceAllSeasons) {
+        this.db.replaceAllEpisodeScheduleForShow(
+          sub.tmdb_id,
+          sub.media_type,
+          cachedRows.map((e) => ({
+            season_number: e.season_number,
+            episode_number: e.episode_number,
+            air_date: e.air_date,
+            title: e.name || '',
+            still_path: e.still_path || '',
+          }))
+        );
+      } else if (cachedRows.length > 0) {
+        const bySeason = new Map<number, typeof cachedRows>();
+        for (const r of cachedRows) {
+          const list = bySeason.get(r.season_number) || [];
+          list.push(r);
+          bySeason.set(r.season_number, list);
+        }
+        for (const [sn, rows] of bySeason.entries()) {
+          this.db.upsertEpisodeScheduleRows(
+            sub.tmdb_id,
+            sub.media_type,
+            sn,
+            rows.map((e) => ({
+              episode_number: e.episode_number,
+              air_date: e.air_date,
+              title: e.name || '',
+              still_path: e.still_path || '',
+            }))
+          );
+        }
+      }
+
+      const cadence = inferAirCadenceDays(validEps.map((e) => e.air_date));
+      if (cadence && cadence > 0) {
+        sub.air_cadence_days = cadence;
+      }
+
+      // Fill last_air_date / next_air_date from episode schedule if missing or more accurate
+      const sorted = validEps.slice().sort((a, b) => {
+        if (a.air_date !== b.air_date) return a.air_date.localeCompare(b.air_date);
+        if (a.season_number !== b.season_number) return a.season_number - b.season_number;
+        return a.episode_number - b.episode_number;
+      });
+      const aired = sorted.filter((e) => e.air_date <= todayYmd);
+      const upcoming = sorted.filter((e) => e.air_date > todayYmd);
+      if (aired.length > 0) {
+        const latestAired = aired[aired.length - 1];
+        if (!sub.last_air_date || latestAired.air_date >= sub.last_air_date) {
+          sub.last_air_date = latestAired.air_date;
+        }
+      }
+      if (!sub.next_air_date && upcoming.length > 0) {
+        const nextEp = upcoming[0];
+        sub.next_air_date = nextEp.air_date;
+        sub.next_air_ep = formatEpisodeCode(nextEp.season_number, nextEp.episode_number);
+      }
+    }
+
+    getLastTmdbRefreshSec(subId: number): number {
+      const ms = this.tmdbStatusRefreshAt.get(subId) || 0;
+      return ms > 0 ? Math.floor(ms / 1000) : 0;
+    }
+
+    refreshSubscriptionPollingTier(sub: Subscription, nowSecOverride?: number): PollingTierDecision {
+      const now = nowSecOverride ?? nowSec();
+      const decision = evaluateSubscriptionPollingTier({
+        sub,
+        pollIntervalMin: this.cfg.poll_interval_min || 30,
+        nowSec: now,
+        lastTmdbRefreshSec: this.getLastTmdbRefreshSec(sub.id),
+        smartPollingEnabled: this.cfg.smart_polling_enable !== false,
+      });
+      sub.polling_tier = decision.tier;
+      sub.next_poll_due_at = decision.nextPollDueAt;
+      return decision;
+    }
+
+    refreshAllSubscriptionPollingTiers(nowSecOverride?: number): void {
+      const now = nowSecOverride ?? nowSec();
+      for (const sub of this.subs) {
+        if (sub.status === 'active') {
+          this.refreshSubscriptionPollingTier(sub, now);
+        } else {
+          sub.polling_tier = undefined;
+        }
+      }
+    }
+
+    async refreshSubscriptionScheduleCacheReal(
+      sub: Subscription,
+      opts?: { force?: boolean }
+    ): Promise<{ ok: boolean; updated: boolean; cachedCount: number }> {
+      if (
+        !this.secrets.tmdb_api_key.trim() ||
+        !sub.tmdb_id ||
+        sub.tmdb_id <= 0 ||
+        isSyntheticExternalId(sub.tmdb_id) ||
+        sub.tmdb_id >= 9000000
+      ) {
+        return { ok: false, updated: false, cachedCount: 0 };
+      }
+
+      const ttlSec = 6 * 3600;
+      const now = nowSec();
+      if (sub.media_type === 'movie') {
+        const lastCached = this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, 'movie', 0);
+        if (!opts?.force && lastCached > 0 && now - lastCached < ttlSec) {
+          return { ok: true, updated: false, cachedCount: 0 };
+        }
+        const dig = await fetchTmdbMovieDigitalReleaseDate({
+          base: this.cfg.tmdb_base,
+          apiKey: this.secrets.tmdb_api_key,
+          tmdbId: sub.tmdb_id,
+          fallbackReleaseDate: sub.next_air_date || sub.last_air_date,
+        });
+        if (dig.ok && dig.releaseDate && isValidYmd(dig.releaseDate)) {
+          sub.next_air_date = dig.releaseDate;
+          sub.next_air_ep = dig.isDigital ? '流媒体上线' : '电影上映';
+          this.db.upsertEpisodeScheduleRows(
+            sub.tmdb_id,
+            'movie',
+            0,
+            [
+              {
+                episode_number: 1,
+                air_date: dig.releaseDate,
+                title: dig.isDigital ? '流媒体上线' : '院线上映',
+              },
+            ],
+            now
+          );
+          return { ok: true, updated: true, cachedCount: 1 };
+        }
+        return { ok: false, updated: false, cachedCount: 0 };
+      }
+
+      // TV series with bound Episode Group -> map directly from episode group detail
+      if ((sub.tmdb_episode_group_id || '').trim()) {
+        const lastCached = this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, 'tv');
+        if (!opts?.force && lastCached > 0 && now - lastCached < ttlSec) {
+          return { ok: true, updated: false, cachedCount: 0 };
+        }
+        const eg = await fetchTmdbEpisodeGroupDetail({
+          base: this.cfg.tmdb_base,
+          apiKey: this.secrets.tmdb_api_key,
+          groupId: sub.tmdb_episode_group_id!,
+        });
+        if (eg.ok && eg.episodes && eg.episodes.length > 0) {
+          this.applyEpisodeScheduleSummary(sub, eg.episodes, true);
+          return { ok: true, updated: true, cachedCount: eg.episodes.length };
+        }
+        return { ok: false, updated: false, cachedCount: 0 };
+      }
+
+      // Standard TV series: pick current active season (latest regular season or season from next_air_ep)
+      const regularSeasons = (sub.season_map || [])
+        .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+        .sort((a, b) => a.season_number - b.season_number);
+      const parsedNext = sub.next_air_ep?.match(/^S0*(\d{1,2})E/i);
+      let targetSeason = parsedNext ? Number(parsedNext[1]) : 0;
+      if (!targetSeason && regularSeasons.length > 0) {
+        const todayYmd = getShanghaiYmd();
+        const started = regularSeasons.filter((s) => !s.air_date || s.air_date <= todayYmd);
+        targetSeason =
+          started.length > 0
+            ? started[started.length - 1].season_number
+            : regularSeasons[regularSeasons.length - 1].season_number;
+      }
+      if (!targetSeason) targetSeason = 1;
+
+      const lastCached = this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, 'tv', targetSeason);
+      if (!opts?.force && lastCached > 0 && now - lastCached < ttlSec) {
+        return { ok: true, updated: false, cachedCount: 0 };
+      }
+
+      const seasonRes = await fetchTmdbSeasonEpisodes({
+        base: this.cfg.tmdb_base,
+        apiKey: this.secrets.tmdb_api_key,
+        tmdbId: sub.tmdb_id,
+        seasonNumber: targetSeason,
+      });
+      if (!seasonRes.ok) {
+        return { ok: false, updated: false, cachedCount: 0 };
+      }
+      this.applyEpisodeScheduleSummary(sub, seasonRes.episodes, false);
+      return { ok: true, updated: true, cachedCount: seasonRes.episodes.length };
+    }
+
+    async refreshStaleScheduleCachesReal(opts?: {
+      force?: boolean;
+      maxSubs?: number;
+    }): Promise<number> {
+      const maxSubs = Math.max(1, Math.min(30, opts?.maxSubs ?? 10));
+      let refreshed = 0;
+      const targets = this.subs.filter((s) => s.status === 'active');
+      for (const sub of targets) {
+        if (refreshed >= maxSubs) break;
+        const res = await this.refreshSubscriptionScheduleCacheReal(sub, { force: opts?.force });
+        if (res.updated) {
+          this.refreshSubscriptionPollingTier(sub);
+          refreshed += 1;
+        }
+      }
+      if (refreshed > 0) {
+        // Prune very old cache entries (> 60 days old)
+        this.db.pruneOldEpisodeScheduleRows(addYmdDays(getShanghaiYmd(), -60));
+        this.persist();
+      }
+      return refreshed;
+    }
+
+    buildCalendarPayload(params?: {
+      fromYmd?: string;
+      toYmd?: string;
+      statusFilter?: 'all' | 'unarchived';
+      categoryFilter?: MediaCategory | 'all';
+      nowSecOverride?: number;
+    }): BuildCalendarResult {
+      const now = params?.nowSecOverride ?? nowSec();
+      const todayYmd = getShanghaiYmd(now * 1000);
+      const fromYmd =
+        params?.fromYmd && isValidYmd(params.fromYmd) ? params.fromYmd : addYmdDays(todayYmd, -3);
+      const toYmd =
+        params?.toYmd && isValidYmd(params.toYmd) ? params.toYmd : addYmdDays(todayYmd, 10);
+
+      const rows = this.db.listEpisodeScheduleRows({ fromYmd, toYmd });
+      return buildSubscriptionCalendar({
+        subs: this.subs,
+        scheduleRows: rows,
+        library: this.library,
+        categoryDirs: this.cfg.category_dirs,
+        pollIntervalMin: this.cfg.poll_interval_min || 30,
+        smartPollingEnabled: this.cfg.smart_polling_enable !== false,
+        fromYmd,
+        toYmd,
+        todayYmd,
+        nowSec: now,
+        statusFilter: params?.statusFilter || 'all',
+        categoryFilter: params?.categoryFilter || 'all',
+        getLocalArchivedKeys: (sub) => {
+          const local = this.getRealLocalArchivedCounts(sub);
+          return local ? new Set(local.regularKeys) : null;
+        },
+      });
+    }
+
+    buildCalendarIcs(params?: { fromYmd?: string; toYmd?: string; nowSecOverride?: number }): string {
+      const now = params?.nowSecOverride ?? nowSec();
+      const todayYmd = getShanghaiYmd(now * 1000);
+      const fromYmd =
+        params?.fromYmd && isValidYmd(params.fromYmd) ? params.fromYmd : addYmdDays(todayYmd, -14);
+      const toYmd =
+        params?.toYmd && isValidYmd(params.toYmd) ? params.toYmd : addYmdDays(todayYmd, 60);
+      const payload = this.buildCalendarPayload({ fromYmd, toYmd, nowSecOverride: now });
+      return buildCalendarIcsFeed(payload.items, { nowMs: now * 1000 });
+    }
+
+    // =========================================================================
+    // B2: Quality Ceiling & Graduation Evaluation
+    // =========================================================================
+
+    getEffectiveQualityCeilingForSub(sub: Subscription): {
+      category: MediaCategory;
+      ceiling: QualityCeiling;
+    } {
+      const cls = classifyMediaCategory({
+        mediaType: sub.media_type,
+        genres: sub.genres,
+        region: sub.region,
+        categoryDirs: this.cfg.category_dirs,
+        categoryOverride: sub.category_override,
+        title: sub.official || sub.title,
+        alias: sub.alias,
+        overview: sub.overview,
+      });
+      const ceiling = resolveEffectiveQualityCeiling({
+        subCeiling: sub.quality_ceiling,
+        category: cls.category,
+        defaults: this.cfg.quality_ceiling_defaults,
+      });
+      return { category: cls.category, ceiling };
+    }
+
+    evaluateAndApplySubscriptionGraduation(
+      sub: Subscription,
+      opts?: { nowSec?: number; preserveManual?: boolean }
+    ): GraduationEvalResult {
+      const now = opts?.nowSec ?? nowSec();
+      const { ceiling } = this.getEffectiveQualityCeilingForSub(sub);
+      const local = this.getRealLocalArchivedCounts(sub);
+      const libMatch = this.library.find(
+        (l) => l.tmdb_id === sub.tmdb_id && l.media_type === sub.media_type
+      );
+
+      if (sub.status === 'done' && sub.missing_eps === 0 && !sub.completed_at) {
+        sub.completed_at = now;
+      }
+
+      const evalRes = evaluateSubscriptionGraduation({
+        mediaType: sub.media_type,
+        status: sub.status,
+        isOngoing: this.isOngoingSeries(sub),
+        haveEps: sub.have_eps,
+        totalEps: sub.total_eps,
+        missingEps: sub.missing_eps,
+        subCeiling: sub.quality_ceiling,
+        effectiveCeiling: ceiling,
+        doneAction: this.cfg.done_action,
+        doneUpgradeMaxDays: Number(this.cfg.done_upgrade_max_days ?? 180),
+        completedAt: sub.completed_at,
+        nowSec: now,
+        localEpisodeProfiles: local?.regularProfiles,
+        libraryQualityText: libMatch?.quality,
+      });
+
+      sub.upgrade_reached_eps = evalRes.reachedCount;
+      sub.upgrade_total_eps = evalRes.totalCount;
+
+      const isManualGraduated =
+        Boolean(opts?.preserveManual) &&
+        Boolean(sub.upgrade_graduated) &&
+        Boolean(sub.upgrade_graduated_reason?.includes('手动标记'));
+
+      if (!evalRes.eligible) {
+        if (!isManualGraduated) {
+          sub.upgrade_graduated = false;
+          sub.upgrade_graduated_reason = undefined;
+        }
+        return evalRes;
+      }
+
+      if (isManualGraduated) {
+        return { ...evalRes, graduated: true, graduatedReason: sub.upgrade_graduated_reason || '用户手动标记画质毕业' };
+      }
+
+      sub.upgrade_graduated = evalRes.graduated;
+      sub.upgrade_graduated_reason = evalRes.graduated ? evalRes.graduatedReason : undefined;
+      return evalRes;
+    }
+
+    recomputeAllDoneGraduations(opts?: { silent?: boolean; nowSec?: number }): {
+      checked: number;
+      graduated: number;
+      reopened: number;
+    } {
+      const now = opts?.nowSec ?? nowSec();
+      let checked = 0;
+      let graduated = 0;
+      let reopened = 0;
+
+      for (const sub of this.subs) {
+        if (sub.status !== 'done') continue;
+        checked += 1;
+        const wasGraduated = Boolean(sub.upgrade_graduated);
+        const res = this.evaluateAndApplySubscriptionGraduation(sub, {
+          nowSec: now,
+          preserveManual: false,
+        });
+        if (res.graduated) {
+          graduated += 1;
+          if (!wasGraduated) {
+            sub.state_detail =
+              sub.media_type === 'movie'
+                ? '已入库 · 画质已毕业'
+                : `已齐 ${sub.have_eps}/${sub.total_eps} 集 · 已毕业`;
+          }
+        } else if (wasGraduated) {
+          reopened += 1;
+          sub.state_detail =
+            sub.media_type === 'movie'
+              ? '已入库 · 长周期洗版'
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+        }
+      }
+
+      if (!opts?.silent && (graduated > 0 || reopened > 0)) {
+        this.addLog(
+          'INFO',
+          '画质毕业重算',
+          `已本地重算 ${checked} 条完结订阅画质档位：已毕业 ${graduated} 条${
+            reopened > 0 ? `，重新唤醒洗版 ${reopened} 条` : ''
+          }`
+        );
+      }
+      return { checked, graduated, reopened };
     }
   }
   mountPrototypeMethods(Target, SubscriptionStoreMixin);
