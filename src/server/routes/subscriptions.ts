@@ -261,7 +261,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
   // =========================================================================
   // B1: Airing Calendar API + RFC 5545 .ics Subscription Endpoint
   // =========================================================================
-  app.get('/api/calendar', async (req, res) => {
+  app.get('/api/calendar', (req, res) => {
     const fromYmd = typeof req.query.from === 'string' ? req.query.from.trim() : undefined;
     const toYmd = typeof req.query.to === 'string' ? req.query.to.trim() : undefined;
     const statusFilter = req.query.status === 'unarchived' ? 'unarchived' : 'all';
@@ -272,14 +272,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
         : 'all';
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
 
-    let refreshedShows = 0;
-    if (forceRefresh) {
-      refreshedShows = await store.refreshStaleScheduleCachesReal({ force: true, maxSubs: 12 });
-    } else {
-      // Opportunistically hydrate up to 4 active shows with missing/stale cache (non-blocking if TMDB key absent)
-      refreshedShows = await store.refreshStaleScheduleCachesReal({ force: false, maxSubs: 4 });
-    }
-
+    // Always read local SQLite cache synchronously (non-blocking, target <200ms)
     const payload = store.buildCalendarPayload({
       fromYmd,
       toYmd,
@@ -287,10 +280,29 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       categoryFilter,
     });
 
+    // Trigger single-flight background TMDB refresh when requested or cache has missing/stale shows
+    const trigger = store.triggerBackgroundScheduleRefresh({
+      force: forceRefresh,
+      maxSubs: forceRefresh ? 12 : 6,
+    });
+    const refreshState = store.getScheduleRefreshState();
+    const coverage = store.getScheduleCacheCoverage();
+
     res.json({
       ok: true,
       ...payload,
-      refreshed_shows: refreshedShows,
+      refreshed_shows: refreshState.lastRefreshedShows,
+      refresh_queued: trigger.queued,
+      refresh_running: trigger.running,
+      refresh_reason: trigger.reason,
+      last_refresh_at: refreshState.lastRefreshAt,
+      cache_coverage: {
+        cached_shows: coverage.cachedShows,
+        fresh_shows: coverage.freshShows,
+        eligible_active: coverage.eligibleActive,
+        total_active: coverage.totalActive,
+        missing_or_stale: coverage.missingOrStaleShows,
+      },
       ics_token_ready: store.secrets.ext_tokens.length > 0,
     });
   });

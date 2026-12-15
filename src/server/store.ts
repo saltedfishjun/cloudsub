@@ -70,7 +70,7 @@ import { applyStandaloneMethods } from './store/standalone.ts';
 import { applyInstantMethods } from './store/instant.ts';
 import { applyVirtualPlayMethods } from './store/virtualPlay.ts';
 import { applyTransferMethods } from './store/transfer.ts';
-import { applySubscriptionMethods } from './store/subscription.ts';
+import { applySubscriptionMethods, type ScheduleWarmBatchResult } from './store/subscription.ts';
 import { applyPendingMethods } from './store/pending.ts';
 import { applySubscriptionPollMethods } from './store/subscriptionPoll.ts';
 
@@ -283,6 +283,11 @@ export class CloudSubStore {
   >();
   protected tmdbStatusRefreshAt = new Map<number, number>();
   protected tmdbAliasRefreshAt = new Map<number, number>();
+  protected scheduleCacheCheckedAt = new Map<string, number>();
+  protected scheduleCacheFailedAt = new Map<string, number>();
+  protected scheduleRefreshInFlight: Promise<ScheduleWarmBatchResult> | null = null;
+  protected scheduleRefreshLastRefreshedShows = 0;
+  protected scheduleRefreshLastAt = 0;
   protected manualAliasEditedSubIds = new Set<number>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private persistDirty = false;
@@ -1377,6 +1382,15 @@ export class CloudSubStore {
         last_run_at: 0,
         last_status: 'idle',
         last_summary: '开启后按配方定时重新抽图合成并推送 Emby 媒体库封面',
+      },
+      {
+        key: 'schedule_warm',
+        name: '追更日历排期预热',
+        interval_label: '每 45 分钟',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '定时错峰预热活跃订阅的 TMDB 排期缓存，加速追更日历加载',
       },
     ];
 

@@ -228,6 +228,12 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
             job.next_run_at = nextInterval(job.last_run_at, coverHours * 3600, job.enabled, isRunning);
             break;
           }
+          case 'schedule_warm': {
+            job.interval_label = '每 45 分钟';
+            job.enabled = Boolean(this.secrets.tmdb_api_key.trim());
+            job.next_run_at = nextInterval(job.last_run_at, 45 * 60, job.enabled, isRunning);
+            break;
+          }
           default:
             break;
         }

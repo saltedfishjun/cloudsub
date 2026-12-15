@@ -15,6 +15,7 @@ import type {
   MediaRegion,
 } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
+import { formatScheduleWarmSummary } from '../store/subscription.ts';
 
 export function registerMiscRoutes(app: Express, deps: BaseRouteDeps): void {
   const { store } = deps;
@@ -127,6 +128,15 @@ export function registerMiscRoutes(app: Express, deps: BaseRouteDeps): void {
         const coverRes = await store.runAutoCoverUpdateReal();
         job.last_status = coverRes.ok ? 'ok' : 'warn';
         job.last_summary = coverRes.msg;
+      } else if (key === 'schedule_warm') {
+        if (!store.secrets.tmdb_api_key.trim()) {
+          job.last_status = 'warn';
+          job.last_summary = '未配置 TMDB API Key，跳过排期缓存预热';
+        } else {
+          const warmRes = await store.runScheduleWarmBatch({ force: false, maxSubs: 10 });
+          job.last_status = warmRes.failed > 0 && warmRes.refreshed === 0 ? 'warn' : 'ok';
+          job.last_summary = formatScheduleWarmSummary(warmRes);
+        }
       } else if (key === 'daily') {
         const rep = await store.runDailyReport();
         job.last_status = rep.ok ? 'ok' : 'warn';

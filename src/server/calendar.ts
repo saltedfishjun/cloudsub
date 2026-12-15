@@ -87,7 +87,7 @@ export function buildSubscriptionCalendar(params: BuildCalendarParams): BuildCal
 
   const subByKey = new Map<string, Subscription>();
   const subCategoryMap = new Map<number, MediaCategory>();
-  const subArchivedKeysMap = new Map<number, Set<string>>();
+  const subArchivedKeysMap = new Map<number, Set<string> | null>();
   const subTierMap = new Map<
     number,
     { tier: CalendarEpisodeItem['polling_tier']; tierLabel: string }
@@ -108,11 +108,6 @@ export function buildSubscriptionCalendar(params: BuildCalendarParams): BuildCal
     });
     subCategoryMap.set(sub.id, cls.category);
 
-    const localKeys = params.getLocalArchivedKeys?.(sub);
-    if (localKeys) {
-      subArchivedKeysMap.set(sub.id, localKeys);
-    }
-
     const tierDec = evaluateSubscriptionPollingTier({
       sub,
       pollIntervalMin: params.pollIntervalMin,
@@ -123,8 +118,17 @@ export function buildSubscriptionCalendar(params: BuildCalendarParams): BuildCal
     subTierMap.set(sub.id, { tier: tierDec.tier, tierLabel: tierDec.tierLabel });
   }
 
+  const getArchivedKeysLazy = (sub: Subscription): Set<string> | null => {
+    if (subArchivedKeysMap.has(sub.id)) {
+      return subArchivedKeysMap.get(sub.id) ?? null;
+    }
+    const resolved = params.getLocalArchivedKeys ? params.getLocalArchivedKeys(sub) : null;
+    subArchivedKeysMap.set(sub.id, resolved);
+    return resolved;
+  };
+
   const isEpisodeArchived = (sub: Subscription, seasonNumber: number, episodeNumber: number): boolean => {
-    const localKeys = subArchivedKeysMap.get(sub.id);
+    const localKeys = getArchivedKeysLazy(sub);
     if (sub.media_type === 'movie') {
       if (localKeys && (localKeys.has('MOVIE') || localKeys.has('__MOVIE__'))) return true;
       if (sub.have_eps >= 1) return true;
