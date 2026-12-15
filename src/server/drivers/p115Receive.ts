@@ -14,6 +14,7 @@ import {
   checkPerFileIngestSafety,
   classifyMediaCategory,
   computeTitleSimilarityFast,
+  detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
   isAdPollutedFileName,
   stripAdPromoSegments,
@@ -484,6 +485,26 @@ export async function receiveAndArchive115Real(params: {
     let archivedVideoCount = 0;
     let routedOtherCount = 0;
 
+    const preparedVideos: Array<{
+      f: P115FileEntry;
+      parentCid: string;
+      decision: ReturnType<typeof analyzeShareVideoOwnership>['decisions'] extends Map<string, infer V> ? V : never;
+      routedSub?: Subscription;
+      effTitle: string;
+      effYear: string;
+      effTmdbId: number;
+      effMediaType: MediaType;
+      effCls: ReturnType<typeof classifyMediaCategory>;
+      effShowDir: string;
+      effSeasonMap?: TmdbSeasonInfo[];
+      effTotalEps?: number;
+      effTmdbStatus?: string;
+      effExcludeWords: string;
+      cleanFileName: string;
+      evaluated: ReturnType<typeof evaluateMatchAndNaming>;
+      batchSeasonKey: string;
+    }> = [];
+
     for (const { file: f, parentHint, parentCid } of videosToProcess) {
       const decision = ownership.decisions.get(f.fid) || { action: 'keep_target' as const };
       if (decision.action === 'discover_companion') {
@@ -580,8 +601,64 @@ export async function receiveAndArchive115Real(params: {
         ext: ext.replace(/^\./, ''),
       });
 
-      // Unified pre-ingest safety guard: reject out-of-range TV episodes, exclude/hard-junk files,
-      // movie trailers, and unnumbered non-special TV files inside multi-episode packs (prevents silent S01E01 overwrite).
+      const effSubKey = routedSub ? routedSub.id : params.sourceSubId || effTmdbId || 0;
+      preparedVideos.push({
+        f,
+        parentCid,
+        decision,
+        routedSub,
+        effTitle,
+        effYear,
+        effTmdbId,
+        effMediaType,
+        effCls,
+        effShowDir,
+        effSeasonMap,
+        effTotalEps,
+        effTmdbStatus,
+        effExcludeWords,
+        cleanFileName: cleanFileName || f.name,
+        evaluated,
+        batchSeasonKey: `${effSubKey}:${evaluated.season}`,
+      });
+    }
+
+    const batchOverflowMap = detectOverflowingSeasonBatches(
+      preparedVideos.map((p) => ({
+        key: p.batchSeasonKey,
+        season: p.evaluated.season,
+        episode: p.evaluated.episode,
+        isSpecial: p.evaluated.is_special,
+        mediaType: p.effMediaType,
+        seasonMap: p.effSeasonMap,
+        totalEps: p.effTotalEps,
+        tmdbStatus: p.effTmdbStatus,
+      }))
+    );
+
+    for (const item of preparedVideos) {
+      const {
+        f,
+        parentCid,
+        decision,
+        routedSub,
+        effTitle,
+        effYear,
+        effTmdbId,
+        effMediaType,
+        effCls,
+        effShowDir,
+        effSeasonMap,
+        effTotalEps,
+        effTmdbStatus,
+        effExcludeWords,
+        cleanFileName,
+        evaluated,
+        batchSeasonKey,
+      } = item;
+
+      // Unified pre-ingest safety guard: reject out-of-range TV episodes, systematically overflowing season batches,
+      // exclude/hard-junk files, movie trailers, and unnumbered non-special TV files inside multi-episode packs.
       const hasNumberedSiblingInBatch =
         effMediaType === 'tv' &&
         videosToProcess.length > 1 &&
@@ -593,7 +670,7 @@ export async function receiveAndArchive115Real(params: {
             )
         );
       const safety = checkPerFileIngestSafety({
-        fileName: cleanFileName || f.name,
+        fileName: cleanFileName,
         mediaType: effMediaType,
         season: evaluated.season,
         episode: evaluated.episode,
@@ -603,6 +680,7 @@ export async function receiveAndArchive115Real(params: {
         tmdbStatus: effTmdbStatus,
         excludeWords: effExcludeWords,
         hasNumberedSiblingInBatch,
+        batchOverflowReason: batchOverflowMap.get(batchSeasonKey),
       });
       if (!safety.ok) {
         excludedVideoFids.push(f.fid);

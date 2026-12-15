@@ -485,6 +485,8 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
                   categoryDirs: this.cfg.category_dirs,
                   customReplaceRules: customRules,
                   seasonMap,
+                  totalEps,
+                  tmdbStatus,
                 });
                 // Prefer 115 slightly over Aliyun for faster instant playback, and prefer already-verified live links
                 const rankScore =
@@ -688,6 +690,8 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               shareNote: chosenNote,
               overview,
               seasonMap,
+              totalEps,
+              tmdbStatus,
               excludeWords: this.cfg.exclude_words,
               noiseWords: this.cfg.noise_words,
               allSubs: this.subs,
@@ -835,6 +839,8 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               shareNote: chosenNote,
               overview,
               seasonMap,
+              totalEps,
+              tmdbStatus,
               excludeWords: this.cfg.exclude_words,
               noiseWords: this.cfg.noise_words,
               allSubs: this.subs,

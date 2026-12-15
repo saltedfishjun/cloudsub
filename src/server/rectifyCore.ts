@@ -9,6 +9,7 @@ import type {
 } from '../types/cloudsub.ts';
 import {
   cleanTitleForDiscovery,
+  computeOngoingEpisodeGrace,
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
   inferSmartRegion,
@@ -662,7 +663,12 @@ export function evaluateTvFileEpisodeBounds(params: {
       if (shouldRemapExplicitSeasonAsAbsolute(parsedSeason, String(parsedEpisode), regularSeasons)) {
         return null;
       }
-      const maxOngoingGrace = totalRegularEps >= 100 ? 12 : 2;
+      const lastSeasonEpCount = regularSeasons[regularSeasons.length - 1].episode_count;
+      const maxOngoingGrace = computeOngoingEpisodeGrace({
+        isEnded: false,
+        seasonEpCount: lastSeasonEpCount,
+        totalRegularEps,
+      });
       if (
         !hasExplicitSeason &&
         parsedEpisode > regularSeasons[0].episode_count &&
@@ -697,7 +703,6 @@ export function evaluateTvFileEpisodeBounds(params: {
 
   // 3. Moderate episode overflow past TMDB season or total count (e.g. 灵笼 29 集超出 TMDB 默认 24 集)
   const isEnded = /^(?:ended|canceled|cancelled)$/i.test(meta.tmdbStatus || '');
-  const ongoingGrace = isEnded ? 0 : totalRegularEps >= 100 ? 12 : 2;
   const epGroupHint = meta.episodeGroupId
     ? ''
     : '（若本剧实际按非默认分季，如 TMDB 剧集组，请先在订阅详情中绑定对应剧集组后重扫）';
@@ -715,8 +720,13 @@ export function evaluateTvFileEpisodeBounds(params: {
         reason: `季号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 超出《${meta.title}》TMDB 现有分季范围（共 ${maxSeasonNum} 季 / ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
       };
     }
+    const lastSeasonGrace = computeOngoingEpisodeGrace({
+      isEnded,
+      seasonEpCount: seasonInfo.episode_count,
+      totalRegularEps,
+    });
     const seasonLimit =
-      parsedSeason < maxSeasonNum ? seasonInfo.episode_count : seasonInfo.episode_count + ongoingGrace;
+      parsedSeason < maxSeasonNum ? seasonInfo.episode_count : seasonInfo.episode_count + lastSeasonGrace;
     if (parsedEpisode > seasonLimit) {
       return {
         anomaly: 'episode_overflow',
@@ -729,16 +739,22 @@ export function evaluateTvFileEpisodeBounds(params: {
         reason: `集号 S${String(parsedSeason).padStart(2, '0')}E${parsedEpisode} 超出该季上限（TMDB 第 ${parsedSeason} 季共 ${seasonInfo.episode_count} 集、全剧共 ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
       };
     }
-  } else if (parsedEpisode > totalRegularEps + ongoingGrace) {
-    return {
-      anomaly: 'episode_overflow',
-      severity: 'medium',
-      selectedByDefault: false,
-      parsedSeason,
-      parsedEpisode,
+  } else {
+    const ongoingGrace = computeOngoingEpisodeGrace({
+      isEnded,
       totalRegularEps,
-      reason: `集号 E${parsedEpisode} 超出《${meta.title}》TMDB 全剧总集数（共 ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
-    };
+    });
+    if (parsedEpisode > totalRegularEps + ongoingGrace) {
+      return {
+        anomaly: 'episode_overflow',
+        severity: 'medium',
+        selectedByDefault: false,
+        parsedSeason,
+        parsedEpisode,
+        totalRegularEps,
+        reason: `集号 E${parsedEpisode} 超出《${meta.title}》TMDB 全剧总集数（共 ${totalRegularEps} 集，${meta.source}）${epGroupHint}`,
+      };
+    }
   }
 
   return null;
