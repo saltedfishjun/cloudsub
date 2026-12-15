@@ -440,8 +440,9 @@ export async function fetchEmbyItemPlayableSourcesReal(params: {
             mediaSources = [...pbSources, ...mediaSources];
           }
         }
-      } catch {
-        // fallback to item.MediaSources
+      } catch (err) {
+        // Fallback to item.MediaSources, but surface the upstream Emby PlaybackInfo fetch failure.
+        console.warn(`[CloudSub:emby] PlaybackInfo fetch failed (itemId=${itemId}), falling back to item.MediaSources:`, err);
       }
     }
 
@@ -510,8 +511,9 @@ export async function triggerEmbyRefreshReal(params: {
           }),
           signal: AbortSignal.timeout(10000),
         });
-      } catch {
-        // Fallback to standard Library/Refresh below
+      } catch (err) {
+        // Fallback to standard Library/Refresh below, but log the targeted update request failure.
+        console.warn('[CloudSub:emby] Library/Media/Updated request failed, falling back to Library/Refresh:', err);
       }
     }
 

@@ -240,8 +240,9 @@ export async function checkin115Real(
       });
       const uJson = (await uRes.json().catch(() => null)) as { user_id?: string | number } | null;
       if (uJson?.user_id) userId = String(uJson.user_id);
-    } catch {
-      // ignore
+    } catch (err) {
+      // Caller handles missing userId below, but log the 115 uploadinfo failure so network errors are not masked as invalid cookies.
+      console.warn('[CloudSub:p115Maintenance] Failed to fetch 115 uploadinfo for userId:', err);
     }
   }
   if (!userId) {
@@ -329,8 +330,9 @@ export async function checkin115Real(
               balance?: number;
             } | null;
             balance = Number(balJson?.data?.balance ?? balJson?.data?.points ?? balJson?.balance ?? 0);
-          } catch {
-            // Optional balance query
+          } catch (err) {
+            // Non-fatal: check-in already succeeded and balance display is optional, but log the 115 API failure.
+            console.warn('[CloudSub:p115Maintenance] Optional 115 points balance query failed:', err);
           }
         }
 

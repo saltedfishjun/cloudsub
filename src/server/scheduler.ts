@@ -64,7 +64,7 @@ function getShanghaiNow(): { ymd: string; hm: string } {
       return { ymd: `${y}-${m}-${d}`, hm: `${hh === '24' ? '00' : hh}:${mm}` };
     }
   } catch {
-    // fallback
+    // Safe to ignore: Intl.DateTimeFormat('Asia/Shanghai') only throws RangeError on minimal ICU builds without tzdata; fall back to UTC ISO string.
   }
   const iso = new Date().toISOString();
   return { ymd: iso.slice(0, 10), hm: iso.slice(11, 16) };
@@ -96,8 +96,9 @@ function reclaimStaleRunningJobs(now: number): void {
     store.syncJobsWithConfig();
     try {
       store.persist();
-    } catch {
-      // non-fatal
+    } catch (err) {
+      // Non-fatal so the scheduler tick continues, but log the state persistence failure after reclaiming stale jobs.
+      console.warn('[CloudSub:scheduler] Failed to persist state after reclaiming stale jobs:', err);
     }
   }
 }
@@ -151,8 +152,9 @@ function launchJob(
       store.syncJobsWithConfig();
       try {
         store.persist();
-      } catch {
-        // ignore secondary persist error
+      } catch (err) {
+        // Do not throw out of finally (would mask job completion/error), but log the state persistence failure.
+        console.warn(`[CloudSub:scheduler] Failed to persist state after job "${jobKey}":`, err);
       }
     }
   })();
@@ -177,8 +179,9 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     lastLowSpecMaintAt = now;
     try {
       store.runLowSpecMaintenance();
-    } catch {
-      // non-fatal housekeeping
+    } catch (err) {
+      // Non-fatal so scheduled jobs still run, but log hourly low-spec maintenance failures.
+      console.warn('[CloudSub:scheduler] Hourly low-spec maintenance failed:', err);
     }
   }
 

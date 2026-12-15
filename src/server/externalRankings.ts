@@ -75,7 +75,7 @@ export function isAllowedExternalPosterUrl(rawUrl: string): {
     const cfgImg = new URL(getTmdbNetworkConfig().imageBase);
     if (cfgImg.hostname) tmdbHosts.add(cfgImg.hostname.toLowerCase());
   } catch {
-    // ignore
+    // Safe to ignore: if configured TMDB imageBase is not a valid URL, fall back to the default 'image.tmdb.org' allowlist.
   }
   if (tmdbHosts.has(host) && parsed.pathname.startsWith('/t/p/')) {
     return { allowed: true, kind: 'tmdb', parsed };
@@ -1374,8 +1374,9 @@ export async function searchDomesticExternal(params: {
         });
       }
     }
-  } catch {
-    // non-fatal
+  } catch (err) {
+    // Non-fatal so Bangumi supplement can still run, but log the Douban suggest search failure.
+    console.warn('[CloudSub:externalRankings] Douban suggest search failed:', err);
   }
 
   // 2. Bangumi search supplement (great for anime keywords)
@@ -1402,8 +1403,9 @@ export async function searchDomesticExternal(params: {
           out.push(mapped);
         }
       }
-    } catch {
-      // non-fatal
+    } catch (err) {
+      // Non-fatal: return any results collected so far, but log the Bangumi search failure.
+      console.warn('[CloudSub:externalRankings] Bangumi subject search failed:', err);
     }
   }
 

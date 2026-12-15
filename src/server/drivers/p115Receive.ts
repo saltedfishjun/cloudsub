@@ -717,8 +717,9 @@ export async function receiveAndArchive115Real(params: {
             tempCloudCid: rxCid || undefined,
             videos: readyVideos,
           });
-        } catch {
-          // Non-fatal: continue archiving
+        } catch (err) {
+          // Non-fatal so 115 archiving continues, but log because onVideosReady handles standalone indexing, temp STRM, and instant-play wakeup.
+          console.warn(`[CloudSub:p115Receive] onVideosReady hook failed (${showDirName}):`, err);
         }
       }
     }

@@ -333,8 +333,9 @@ export function compressBufferForHttp(
     if (compressed.length < body.length) {
       return { body: compressed, encoding };
     }
-  } catch {
-    // Fall back to uncompressed body on any zlib failure
+  } catch (err) {
+    // Fall back to uncompressed body on any zlib failure, but log unexpected compression errors.
+    console.warn(`[CloudSub:httpCompression] Buffer compression (${encoding}) failed, falling back to uncompressed body:`, err);
   }
   return { body, encoding: null };
 }
@@ -747,8 +748,9 @@ export function createExpressCompressionMiddleware() {
                 flushDeferredHead();
                 return callback ? origEnd(compressed, callback) : origEnd(compressed);
               }
-            } catch {
-              // Fall back to uncompressed response
+            } catch (err) {
+              // Fall back to uncompressed response, but log unexpected compression or header errors.
+              console.warn(`[CloudSub:httpCompression] Response compression (${chosenEncoding}) failed, falling back to uncompressed response:`, err);
             }
           } else {
             markVaryHeader();

@@ -838,8 +838,9 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             force: false,
             refreshEmby: false,
           });
-        } catch {
-          // Non-fatal: continue to Emby refresh
+        } catch (err) {
+          // Non-fatal: continue to Emby refresh, but log the pre-refresh STRM NFO/artwork scrape failure.
+          console.warn(`[CloudSub:transfer] Pre-refresh STRM NFO scrape failed (${notifyTitle}):`, err);
         }
       }
 

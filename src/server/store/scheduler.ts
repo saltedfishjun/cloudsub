@@ -246,7 +246,7 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
         const d = parts.find((p) => p.type === 'day')?.value || '';
         if (y && m && d) return `${y}-${m}-${d}`;
       } catch {
-        // fallback
+        // Safe to ignore: Intl.DateTimeFormat('Asia/Shanghai') only throws RangeError on minimal ICU builds without tzdata; fall back to UTC ISO date.
       }
       return new Date().toISOString().slice(0, 10);
     }

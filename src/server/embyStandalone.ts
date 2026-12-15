@@ -3526,8 +3526,9 @@ export async function handleStandaloneEmbyRequest(params: {
             if (probe.height) found.episode.height = probe.height;
             ctx.saveCloudTitles?.(cloudTitles);
           }
-        } catch {
-          // non-fatal probe failure; filename inference still provides accurate codec/HDR/res
+        } catch (err) {
+          // Non-fatal: filename inference still provides codec/HDR/res, but log 115 probe or cloud title persist failures.
+          console.warn(`[CloudSub:embyStandalone] 115 video probe or cloud title save failed (pickCode=${found.episode.pickCode}):`, err);
         }
       }
       const defaultMin = found.title.mediaType === 'movie' ? 115 : 45;
@@ -4124,7 +4125,7 @@ function sendWsText(socket: net.Socket, obj: unknown): void {
     const payload = Buffer.from(JSON.stringify(obj), 'utf8');
     socket.write(buildWsFrame(0x1, payload));
   } catch {
-    // ignore closed socket
+    // Safe to ignore: client WebSocket may close between writability check and socket.write().
   }
 }
 
@@ -4252,7 +4253,7 @@ export function handleStandaloneEmbyWebSocketUpgrade(params: {
         try {
           socket.write(buildWsFrame(0x8, Buffer.alloc(0)));
         } catch {
-          // ignore
+          // Safe to ignore: best-effort Close ack frame; socket may already be closed and cleanup() runs immediately below.
         }
         cleanup();
         return;
@@ -4261,7 +4262,7 @@ export function handleStandaloneEmbyWebSocketUpgrade(params: {
         try {
           socket.write(buildWsFrame(0xa, payload));
         } catch {
-          // ignore
+          // Safe to ignore: best-effort Pong response; socket may already be closed or closing.
         }
       } else if (opcode === 0x1) {
         // Text JSON message (e.g., {"MessageType":"KeepAlive"} or {"MessageType":"SessionsStart"})
@@ -4271,7 +4272,7 @@ export function handleStandaloneEmbyWebSocketUpgrade(params: {
             sendWsText(socket, { MessageType: 'KeepAlive' });
           }
         } catch {
-          // ignore non-JSON frames
+          // Safe to ignore: non-JSON text frames are ignored by this lightweight KeepAlive WebSocket handler.
         }
       }
     }

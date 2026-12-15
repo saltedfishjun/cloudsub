@@ -37,8 +37,9 @@ export function setAliAlertHook(fn: (kind: AliAlertKind, detail: string) => void
 function emitAliAlert(kind: AliAlertKind, detail: string): void {
   try {
     aliAlertHook?.(kind, detail);
-  } catch {
-    // ignore alert listener failure
+  } catch (err) {
+    // Non-fatal to the Aliyunpan driver, but log so broken alert delivery/persistence is visible.
+    console.warn(`[CloudSub:ali] Alert listener failed (${kind}):`, err);
   }
 }
 

@@ -1151,7 +1151,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
               }
               if (parsed.reason) reason = String(parsed.reason).slice(0, 120);
             } catch {
-              // keep fallback
+              // Safe to ignore: free-form LLM replies may contain non-JSON braces; fallback keeps verdict='unsure' and surfaces the raw reply snippet in ai_verdict and logs.
             }
           }
 

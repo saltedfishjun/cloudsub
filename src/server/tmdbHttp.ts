@@ -254,17 +254,17 @@ function requestViaHttpProxyOnce(
       try {
         innerReq?.destroy();
       } catch {
-        // ignore
+        // Safe to ignore: best-effort cleanup of inner HTTPS request that may already be closed or destroyed on error/timeout.
       }
       try {
         tlsSocket?.destroy();
       } catch {
-        // ignore
+        // Safe to ignore: best-effort cleanup of TLS tunnel socket that may already be closed or destroyed on error/timeout.
       }
       try {
         connectReq?.destroy();
       } catch {
-        // ignore
+        // Safe to ignore: best-effort cleanup of proxy CONNECT request that may already be closed or destroyed on error/timeout.
       }
     };
 

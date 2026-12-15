@@ -106,8 +106,9 @@ export async function searchPanSouReal(params: {
             }
           }
         }
-      } catch {
-        // Non-fatal: link check optional
+      } catch (err) {
+        // Non-fatal: return unchecked search results, but log the PanSou link liveness check failure.
+        console.warn('[CloudSub:pansou] Link liveness check failed:', err);
       }
     }
 

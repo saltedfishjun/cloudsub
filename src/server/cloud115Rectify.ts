@@ -211,7 +211,7 @@ export async function scan115LibraryAuditReal(params: {
         event,
       });
     } catch {
-      // ignore progress hook error
+      // Safe to ignore: progress hook is non-critical UI telemetry and must not abort the rectify scan.
     }
   };
 
@@ -1524,7 +1524,7 @@ export async function apply115LibraryRectifyReal(params: {
         event,
       });
     } catch {
-      // ignore
+      // Safe to ignore: progress hook is non-critical UI telemetry and must not abort the rectify apply loop.
     }
   };
 
