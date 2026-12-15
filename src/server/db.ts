@@ -1716,6 +1716,43 @@ export class CloudSubDatabase {
     }
   }
 
+  getEpisodeScheduleUpdatedAtMap(): {
+    bySeason: Map<string, number>;
+    byShow: Map<string, number>;
+  } {
+    const bySeason = new Map<string, number>();
+    const byShow = new Map<string, number>();
+    if (this.closed) return { bySeason, byShow };
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT tmdb_id, media_type, season_number, MAX(updated_at) AS ts
+           FROM episode_schedule_cache
+           GROUP BY tmdb_id, media_type, season_number`
+        )
+        .all() as Array<{
+        tmdb_id: number;
+        media_type: string;
+        season_number: number;
+        ts: number | null;
+      }>;
+      for (const r of rows) {
+        const tmdbId = Number(r.tmdb_id || 0);
+        const ts = Number(r.ts || 0);
+        if (!tmdbId || ts <= 0) continue;
+        const mt: MediaType = r.media_type === 'movie' ? 'movie' : 'tv';
+        const sn = Math.floor(Number(r.season_number || 0));
+        bySeason.set(`${mt}:${tmdbId}:${sn}`, ts);
+        const showKey = `${mt}:${tmdbId}`;
+        const prev = byShow.get(showKey) || 0;
+        if (ts > prev) byShow.set(showKey, ts);
+      }
+    } catch (err) {
+      console.warn('[CloudSub:db] 读取 episode_schedule_cache 更新时间索引失败:', err);
+    }
+    return { bySeason, byShow };
+  }
+
   listEpisodeScheduleRows(params?: {
     tmdbId?: number;
     mediaType?: MediaType;

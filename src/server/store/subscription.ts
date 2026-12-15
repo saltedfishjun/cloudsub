@@ -34,6 +34,7 @@ import {
   getShanghaiYmd,
   inferAirCadenceDays,
   isValidYmd,
+  type PollingTier,
   type PollingTierDecision,
 } from '../../lib/pollingTier.ts';
 import {
@@ -50,6 +51,94 @@ import {
 import { countLocalArchivedEpisodesForShow } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
+
+export const SCHEDULE_CACHE_TTL_SEC = 6 * 3600;
+export const SCHEDULE_CACHE_FAIL_COOLDOWN_SEC = 30 * 60;
+export const SCHEDULE_WARM_DEFAULT_MAX_SUBS = 10;
+
+export interface ScheduleCacheCoverage {
+  totalActive: number;
+  eligibleActive: number;
+  cachedShows: number;
+  freshShows: number;
+  missingOrStaleShows: number;
+  dueShows: number;
+}
+
+export interface ScheduleWarmBatchResult {
+  attempted: number;
+  refreshed: number;
+  failed: number;
+  coverage: ScheduleCacheCoverage;
+}
+
+export type ScheduleRefreshTriggerReason =
+  | 'queued'
+  | 'already_running'
+  | 'up_to_date'
+  | 'no_tmdb_key';
+
+export interface ScheduleRefreshTriggerResult {
+  queued: boolean;
+  running: boolean;
+  reason: ScheduleRefreshTriggerReason;
+}
+
+export function formatScheduleWarmSummary(res: ScheduleWarmBatchResult): string {
+  const { coverage } = res;
+  if (coverage.eligibleActive === 0) {
+    return '暂无可预热的活跃订阅，跳过排期缓存刷新';
+  }
+  if (res.attempted === 0) {
+    return `活跃订阅排期缓存均在 6h 有效期内（缓存覆盖 ${coverage.cachedShows}/${coverage.eligibleActive} 部，有效 ${coverage.freshShows} 部）`;
+  }
+  const failNote = res.failed > 0 ? `，失败 ${res.failed} 部` : '';
+  return `本次预热刷新 ${res.refreshed} 部（请求 ${res.attempted} 部${failNote}），缓存覆盖 ${coverage.cachedShows}/${coverage.eligibleActive} 部（6h 有效 ${coverage.freshShows} 部，待补刷 ${coverage.missingOrStaleShows} 部）`;
+}
+
+const TIER_PRIORITY_RANK: Record<PollingTier, number> = {
+  T1: 0,
+  T2: 1,
+  T3: 2,
+  T5: 3,
+  T4: 4,
+};
+
+function isScheduleCacheEligibleSub(sub: Subscription): boolean {
+  return (
+    sub.status === 'active' &&
+    Boolean(
+      sub.tmdb_id &&
+        sub.tmdb_id > 0 &&
+        !isSyntheticExternalId(sub.tmdb_id) &&
+        sub.tmdb_id < 9000000
+    )
+  );
+}
+
+function resolveTargetSeasonForSchedule(sub: Subscription, nowSecVal: number): number | undefined {
+  if (sub.media_type === 'movie') return 0;
+  if ((sub.tmdb_episode_group_id || '').trim()) return undefined;
+  const regularSeasons = (sub.season_map || [])
+    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+    .sort((a, b) => a.season_number - b.season_number);
+  const parsedNext = sub.next_air_ep?.match(/^S0*(\d{1,2})E/i);
+  let targetSeason = parsedNext ? Number(parsedNext[1]) : 0;
+  if (!targetSeason && regularSeasons.length > 0) {
+    const todayYmd = getShanghaiYmd(nowSecVal * 1000);
+    const started = regularSeasons.filter((s) => !s.air_date || s.air_date <= todayYmd);
+    targetSeason =
+      started.length > 0
+        ? started[started.length - 1].season_number
+        : regularSeasons[regularSeasons.length - 1].season_number;
+  }
+  if (!targetSeason) targetSeason = 1;
+  return targetSeason;
+}
+
+function getScheduleCacheKey(sub: Subscription, targetSeason?: number): string {
+  return `${sub.media_type}:${sub.tmdb_id}:${targetSeason === undefined ? 'eg' : targetSeason}`;
+}
 
 export interface SubscriptionStoreMethods {
   getPanSouCandidates(kw: string): PanSouItem[];
@@ -114,9 +203,31 @@ export interface SubscriptionStoreMethods {
   refreshAllSubscriptionPollingTiers(nowSecOverride?: number): void;
   refreshSubscriptionScheduleCacheReal(
     sub: Subscription,
-    opts?: { force?: boolean }
-  ): Promise<{ ok: boolean; updated: boolean; cachedCount: number }>;
-  refreshStaleScheduleCachesReal(opts?: { force?: boolean; maxSubs?: number }): Promise<number>;
+    opts?: { force?: boolean; nowSecOverride?: number }
+  ): Promise<{ ok: boolean; updated: boolean; cachedCount: number; attempted?: boolean }>;
+  getScheduleCacheCoverage(nowSecOverride?: number): ScheduleCacheCoverage;
+  isScheduleRefreshRunning(): boolean;
+  getScheduleRefreshState(): {
+    running: boolean;
+    lastRefreshedShows: number;
+    lastRefreshAt: number;
+  };
+  runScheduleWarmBatch(opts?: {
+    force?: boolean;
+    maxSubs?: number;
+    nowSecOverride?: number;
+  }): Promise<ScheduleWarmBatchResult>;
+  triggerBackgroundScheduleRefresh(opts?: {
+    force?: boolean;
+    maxSubs?: number;
+    nowSecOverride?: number;
+  }): ScheduleRefreshTriggerResult;
+  resetScheduleRefreshStateForTest(): void;
+  refreshStaleScheduleCachesReal(opts?: {
+    force?: boolean;
+    maxSubs?: number;
+    nowSecOverride?: number;
+  }): Promise<number>;
   buildCalendarPayload(params?: {
     fromYmd?: string;
     toYmd?: string;
@@ -1168,8 +1279,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
 
     async refreshSubscriptionScheduleCacheReal(
       sub: Subscription,
-      opts?: { force?: boolean }
-    ): Promise<{ ok: boolean; updated: boolean; cachedCount: number }> {
+      opts?: { force?: boolean; nowSecOverride?: number }
+    ): Promise<{ ok: boolean; updated: boolean; cachedCount: number; attempted?: boolean }> {
       if (
         !this.secrets.tmdb_api_key.trim() ||
         !sub.tmdb_id ||
@@ -1177,16 +1288,27 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         isSyntheticExternalId(sub.tmdb_id) ||
         sub.tmdb_id >= 9000000
       ) {
-        return { ok: false, updated: false, cachedCount: 0 };
+        return { ok: false, updated: false, cachedCount: 0, attempted: false };
       }
 
-      const ttlSec = 6 * 3600;
-      const now = nowSec();
+      const now = opts?.nowSecOverride ?? nowSec();
+      const targetSeason = resolveTargetSeasonForSchedule(sub, now);
+      const cacheKey = getScheduleCacheKey(sub, targetSeason);
+      const dbUpdatedAt =
+        targetSeason === undefined
+          ? this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, sub.media_type)
+          : this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, sub.media_type, targetSeason);
+      const memCheckedAt = this.scheduleCacheCheckedAt.get(cacheKey) || 0;
+      const lastChecked = Math.max(dbUpdatedAt, memCheckedAt);
+      if (!opts?.force && lastChecked > 0 && now - lastChecked < SCHEDULE_CACHE_TTL_SEC) {
+        return { ok: true, updated: false, cachedCount: 0, attempted: false };
+      }
+      const lastFailed = this.scheduleCacheFailedAt.get(cacheKey) || 0;
+      if (!opts?.force && lastFailed > 0 && now - lastFailed < SCHEDULE_CACHE_FAIL_COOLDOWN_SEC) {
+        return { ok: false, updated: false, cachedCount: 0, attempted: false };
+      }
+
       if (sub.media_type === 'movie') {
-        const lastCached = this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, 'movie', 0);
-        if (!opts?.force && lastCached > 0 && now - lastCached < ttlSec) {
-          return { ok: true, updated: false, cachedCount: 0 };
-        }
         const dig = await fetchTmdbMovieDigitalReleaseDate({
           base: this.cfg.tmdb_base,
           apiKey: this.secrets.tmdb_api_key,
@@ -1209,17 +1331,21 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             ],
             now
           );
-          return { ok: true, updated: true, cachedCount: 1 };
+          this.scheduleCacheCheckedAt.set(cacheKey, now);
+          this.scheduleCacheFailedAt.delete(cacheKey);
+          return { ok: true, updated: true, cachedCount: 1, attempted: true };
         }
-        return { ok: false, updated: false, cachedCount: 0 };
+        if (dig.ok) {
+          this.scheduleCacheCheckedAt.set(cacheKey, now);
+          this.scheduleCacheFailedAt.delete(cacheKey);
+          return { ok: true, updated: false, cachedCount: 0, attempted: true };
+        }
+        this.scheduleCacheFailedAt.set(cacheKey, now);
+        return { ok: false, updated: false, cachedCount: 0, attempted: true };
       }
 
       // TV series with bound Episode Group -> map directly from episode group detail
       if ((sub.tmdb_episode_group_id || '').trim()) {
-        const lastCached = this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, 'tv');
-        if (!opts?.force && lastCached > 0 && now - lastCached < ttlSec) {
-          return { ok: true, updated: false, cachedCount: 0 };
-        }
         const eg = await fetchTmdbEpisodeGroupDetail({
           base: this.cfg.tmdb_base,
           apiKey: this.secrets.tmdb_api_key,
@@ -1227,66 +1353,279 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         });
         if (eg.ok && eg.episodes && eg.episodes.length > 0) {
           this.applyEpisodeScheduleSummary(sub, eg.episodes, true);
-          return { ok: true, updated: true, cachedCount: eg.episodes.length };
+          this.scheduleCacheCheckedAt.set(cacheKey, now);
+          this.scheduleCacheFailedAt.delete(cacheKey);
+          return { ok: true, updated: true, cachedCount: eg.episodes.length, attempted: true };
         }
-        return { ok: false, updated: false, cachedCount: 0 };
-      }
-
-      // Standard TV series: pick current active season (latest regular season or season from next_air_ep)
-      const regularSeasons = (sub.season_map || [])
-        .filter((s) => s.season_number >= 1 && s.episode_count > 0)
-        .sort((a, b) => a.season_number - b.season_number);
-      const parsedNext = sub.next_air_ep?.match(/^S0*(\d{1,2})E/i);
-      let targetSeason = parsedNext ? Number(parsedNext[1]) : 0;
-      if (!targetSeason && regularSeasons.length > 0) {
-        const todayYmd = getShanghaiYmd();
-        const started = regularSeasons.filter((s) => !s.air_date || s.air_date <= todayYmd);
-        targetSeason =
-          started.length > 0
-            ? started[started.length - 1].season_number
-            : regularSeasons[regularSeasons.length - 1].season_number;
-      }
-      if (!targetSeason) targetSeason = 1;
-
-      const lastCached = this.db.getEpisodeScheduleUpdatedAt(sub.tmdb_id, 'tv', targetSeason);
-      if (!opts?.force && lastCached > 0 && now - lastCached < ttlSec) {
-        return { ok: true, updated: false, cachedCount: 0 };
+        if (eg.ok) {
+          this.scheduleCacheCheckedAt.set(cacheKey, now);
+          this.scheduleCacheFailedAt.delete(cacheKey);
+          return { ok: true, updated: false, cachedCount: 0, attempted: true };
+        }
+        this.scheduleCacheFailedAt.set(cacheKey, now);
+        return { ok: false, updated: false, cachedCount: 0, attempted: true };
       }
 
       const seasonRes = await fetchTmdbSeasonEpisodes({
         base: this.cfg.tmdb_base,
         apiKey: this.secrets.tmdb_api_key,
         tmdbId: sub.tmdb_id,
-        seasonNumber: targetSeason,
+        seasonNumber: targetSeason ?? 1,
       });
       if (!seasonRes.ok) {
-        return { ok: false, updated: false, cachedCount: 0 };
+        this.scheduleCacheFailedAt.set(cacheKey, now);
+        return { ok: false, updated: false, cachedCount: 0, attempted: true };
       }
       this.applyEpisodeScheduleSummary(sub, seasonRes.episodes, false);
-      return { ok: true, updated: true, cachedCount: seasonRes.episodes.length };
+      this.scheduleCacheCheckedAt.set(cacheKey, now);
+      this.scheduleCacheFailedAt.delete(cacheKey);
+      return { ok: true, updated: true, cachedCount: seasonRes.episodes.length, attempted: true };
+    }
+
+    getScheduleCacheCoverage(nowSecOverride?: number): ScheduleCacheCoverage {
+      const now = nowSecOverride ?? nowSec();
+      const { bySeason, byShow } = this.db.getEpisodeScheduleUpdatedAtMap();
+      let totalActive = 0;
+      let eligibleActive = 0;
+      let cachedShows = 0;
+      let freshShows = 0;
+      let dueShows = 0;
+
+      for (const sub of this.subs) {
+        if (sub.status !== 'active') continue;
+        totalActive += 1;
+        if (!isScheduleCacheEligibleSub(sub)) continue;
+        eligibleActive += 1;
+
+        const targetSeason = resolveTargetSeasonForSchedule(sub, now);
+        const cacheKey = getScheduleCacheKey(sub, targetSeason);
+        const dbTs =
+          targetSeason === undefined
+            ? byShow.get(`${sub.media_type}:${sub.tmdb_id}`) || 0
+            : bySeason.get(`${sub.media_type}:${sub.tmdb_id}:${targetSeason}`) || 0;
+        if (dbTs > 0) cachedShows += 1;
+
+        const checkedAt = Math.max(dbTs, this.scheduleCacheCheckedAt.get(cacheKey) || 0);
+        const isFresh = checkedAt > 0 && now - checkedAt < SCHEDULE_CACHE_TTL_SEC;
+        if (isFresh) {
+          freshShows += 1;
+        } else {
+          const failedAt = this.scheduleCacheFailedAt.get(cacheKey) || 0;
+          const inFailCooldown = failedAt > 0 && now - failedAt < SCHEDULE_CACHE_FAIL_COOLDOWN_SEC;
+          if (!inFailCooldown) {
+            dueShows += 1;
+          }
+        }
+      }
+
+      return {
+        totalActive,
+        eligibleActive,
+        cachedShows,
+        freshShows,
+        missingOrStaleShows: Math.max(0, eligibleActive - freshShows),
+        dueShows,
+      };
+    }
+
+    isScheduleRefreshRunning(): boolean {
+      return this.scheduleRefreshInFlight !== null;
+    }
+
+    getScheduleRefreshState(): {
+      running: boolean;
+      lastRefreshedShows: number;
+      lastRefreshAt: number;
+    } {
+      return {
+        running: this.scheduleRefreshInFlight !== null,
+        lastRefreshedShows: this.scheduleRefreshLastRefreshedShows,
+        lastRefreshAt: this.scheduleRefreshLastAt,
+      };
+    }
+
+    resetScheduleRefreshStateForTest(): void {
+      this.scheduleCacheCheckedAt.clear();
+      this.scheduleCacheFailedAt.clear();
+      this.scheduleRefreshInFlight = null;
+      this.scheduleRefreshLastRefreshedShows = 0;
+      this.scheduleRefreshLastAt = 0;
+    }
+
+    runScheduleWarmBatch(opts?: {
+      force?: boolean;
+      maxSubs?: number;
+      nowSecOverride?: number;
+    }): Promise<ScheduleWarmBatchResult> {
+      if (this.scheduleRefreshInFlight) {
+        return this.scheduleRefreshInFlight;
+      }
+
+      const force = Boolean(opts?.force);
+      const maxSubs = Math.max(1, Math.min(30, opts?.maxSubs ?? SCHEDULE_WARM_DEFAULT_MAX_SUBS));
+      const now = opts?.nowSecOverride ?? nowSec();
+
+      const task = (async (): Promise<ScheduleWarmBatchResult> => {
+        // Yield once so non-blocking callers (e.g. GET /api/calendar) return immediately
+        await Promise.resolve();
+        if (!this.secrets.tmdb_api_key.trim()) {
+          return {
+            attempted: 0,
+            refreshed: 0,
+            failed: 0,
+            coverage: this.getScheduleCacheCoverage(opts?.nowSecOverride),
+          };
+        }
+
+        const { bySeason, byShow } = this.db.getEpisodeScheduleUpdatedAtMap();
+        const todayYmd = getShanghaiYmd(now * 1000);
+        const smartEnabled = this.cfg.smart_polling_enable !== false;
+        const pollMin = this.cfg.poll_interval_min || 30;
+
+        interface Candidate {
+          sub: Subscription;
+          bucket: number;
+          tierRank: number;
+          checkedAt: number;
+          lastPollAt: number;
+        }
+        const candidates: Candidate[] = [];
+
+        for (const sub of this.subs) {
+          if (!isScheduleCacheEligibleSub(sub)) continue;
+          const targetSeason = resolveTargetSeasonForSchedule(sub, now);
+          const cacheKey = getScheduleCacheKey(sub, targetSeason);
+          const dbTs =
+            targetSeason === undefined
+              ? byShow.get(`${sub.media_type}:${sub.tmdb_id}`) || 0
+              : bySeason.get(`${sub.media_type}:${sub.tmdb_id}:${targetSeason}`) || 0;
+          const checkedAt = Math.max(dbTs, this.scheduleCacheCheckedAt.get(cacheKey) || 0);
+          const isFresh = checkedAt > 0 && now - checkedAt < SCHEDULE_CACHE_TTL_SEC;
+          const failedAt = this.scheduleCacheFailedAt.get(cacheKey) || 0;
+          const inFailCooldown = failedAt > 0 && now - failedAt < SCHEDULE_CACHE_FAIL_COOLDOWN_SEC;
+
+          if (!force && (isFresh || inFailCooldown)) continue;
+
+          const tierDec = evaluateSubscriptionPollingTier({
+            sub,
+            pollIntervalMin: pollMin,
+            nowSec: now,
+            todayYmd,
+            lastTmdbRefreshSec: this.getLastTmdbRefreshSec(sub.id),
+            smartPollingEnabled: smartEnabled,
+          });
+          sub.polling_tier = tierDec.tier;
+          sub.next_poll_due_at = tierDec.nextPollDueAt;
+
+          const isHot = tierDec.tier === 'T1' || tierDec.tier === 'T2';
+          const isMissing = checkedAt <= 0;
+          // Prioritize T1/T2 uncached -> other uncached (prevents cold-start starvation) -> T1/T2 stale -> other stale
+          const bucket = isMissing ? (isHot ? 0 : 1) : isHot ? 2 : 3;
+
+          candidates.push({
+            sub,
+            bucket,
+            tierRank: TIER_PRIORITY_RANK[tierDec.tier] ?? 9,
+            checkedAt,
+            lastPollAt: Number(sub.last_poll_at || 0),
+          });
+        }
+
+        candidates.sort((a, b) => {
+          if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+          if (a.tierRank !== b.tierRank) return a.tierRank - b.tierRank;
+          if (a.checkedAt !== b.checkedAt) return a.checkedAt - b.checkedAt;
+          if (a.lastPollAt !== b.lastPollAt) return a.lastPollAt - b.lastPollAt;
+          return a.sub.id - b.sub.id;
+        });
+
+        let attempted = 0;
+        let refreshed = 0;
+        let failed = 0;
+
+        for (const item of candidates) {
+          if (attempted >= maxSubs) break;
+          try {
+            const res = await this.refreshSubscriptionScheduleCacheReal(item.sub, {
+              force,
+              nowSecOverride: opts?.nowSecOverride,
+            });
+            const didAttempt = res.attempted ?? (res.updated || !res.ok);
+            if (didAttempt) attempted += 1;
+            if (res.updated) {
+              this.refreshSubscriptionPollingTier(item.sub, opts?.nowSecOverride);
+              refreshed += 1;
+            } else if (!res.ok && didAttempt) {
+              failed += 1;
+            }
+          } catch (err) {
+            attempted += 1;
+            failed += 1;
+            console.warn(
+              `[CloudSub:calendar] 预热订阅 #${item.sub.id} (${item.sub.official || item.sub.title}) 排期异常:`,
+              err
+            );
+          }
+        }
+
+        if (refreshed > 0) {
+          // Prune very old cache entries (> 60 days old)
+          this.db.pruneOldEpisodeScheduleRows(addYmdDays(getShanghaiYmd(now * 1000), -60));
+          this.persist();
+        }
+        if (attempted > 0 || force) {
+          this.scheduleRefreshLastRefreshedShows = refreshed;
+          this.scheduleRefreshLastAt = now;
+        }
+
+        return {
+          attempted,
+          refreshed,
+          failed,
+          coverage: this.getScheduleCacheCoverage(opts?.nowSecOverride),
+        };
+      })();
+
+      this.scheduleRefreshInFlight = task;
+      task.finally(() => {
+        if (this.scheduleRefreshInFlight === task) {
+          this.scheduleRefreshInFlight = null;
+        }
+      });
+      return task;
+    }
+
+    triggerBackgroundScheduleRefresh(opts?: {
+      force?: boolean;
+      maxSubs?: number;
+      nowSecOverride?: number;
+    }): ScheduleRefreshTriggerResult {
+      if (!this.secrets.tmdb_api_key.trim()) {
+        return { queued: false, running: false, reason: 'no_tmdb_key' };
+      }
+      if (this.scheduleRefreshInFlight !== null) {
+        return { queued: false, running: true, reason: 'already_running' };
+      }
+      if (!opts?.force) {
+        const cov = this.getScheduleCacheCoverage(opts?.nowSecOverride);
+        if (cov.dueShows <= 0) {
+          return { queued: false, running: false, reason: 'up_to_date' };
+        }
+      }
+      const task = this.runScheduleWarmBatch(opts);
+      task.catch((err) => {
+        console.warn('[CloudSub:calendar] 后台排期刷新异常:', err);
+      });
+      return { queued: true, running: true, reason: 'queued' };
     }
 
     async refreshStaleScheduleCachesReal(opts?: {
       force?: boolean;
       maxSubs?: number;
+      nowSecOverride?: number;
     }): Promise<number> {
-      const maxSubs = Math.max(1, Math.min(30, opts?.maxSubs ?? 10));
-      let refreshed = 0;
-      const targets = this.subs.filter((s) => s.status === 'active');
-      for (const sub of targets) {
-        if (refreshed >= maxSubs) break;
-        const res = await this.refreshSubscriptionScheduleCacheReal(sub, { force: opts?.force });
-        if (res.updated) {
-          this.refreshSubscriptionPollingTier(sub);
-          refreshed += 1;
-        }
-      }
-      if (refreshed > 0) {
-        // Prune very old cache entries (> 60 days old)
-        this.db.pruneOldEpisodeScheduleRows(addYmdDays(getShanghaiYmd(), -60));
-        this.persist();
-      }
-      return refreshed;
+      const res = await this.runScheduleWarmBatch(opts);
+      return res.refreshed;
     }
 
     buildCalendarPayload(params?: {

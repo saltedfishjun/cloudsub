@@ -44,6 +44,17 @@ interface CalendarApiResponse {
     upcoming: number;
   };
   refreshed_shows?: number;
+  refresh_queued?: boolean;
+  refresh_running?: boolean;
+  refresh_reason?: 'queued' | 'already_running' | 'up_to_date' | 'no_tmdb_key';
+  last_refresh_at?: number;
+  cache_coverage?: {
+    cached_shows: number;
+    fresh_shows: number;
+    eligible_active: number;
+    total_active: number;
+    missing_or_stale: number;
+  };
   ics_token_ready?: boolean;
 }
 
@@ -234,12 +245,14 @@ export function SubscriptionCalendarView({
   const [icsTokenReady, setIcsTokenReady] = useState<boolean>(extTokenCount > 0);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [bgRefreshing, setBgRefreshing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollingSubIds, setPollingSubIds] = useState<Set<number>>(() => new Set());
   const [icsOpen, setIcsOpen] = useState<boolean>(false);
   const [copiedIcs, setCopiedIcs] = useState<boolean>(false);
 
   const requestSeqRef = useRef(0);
+  const bgPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const monthDetailRef = useRef<HTMLDivElement | null>(null);
 
   const subById = useMemo(() => {
@@ -276,9 +289,17 @@ export function SubscriptionCalendarView({
     };
   }, [calMode, weekStartYmd, weekEndYmd, monthGrid.fromYmd, monthGrid.toYmd]);
 
+  const clearBgPollTimer = useCallback(() => {
+    if (bgPollTimerRef.current !== null) {
+      clearTimeout(bgPollTimerRef.current);
+      bgPollTimerRef.current = null;
+    }
+  }, []);
+
   const loadCalendar = useCallback(
-    async (opts?: { forceRefresh?: boolean; silent?: boolean }) => {
+    async (opts?: { forceRefresh?: boolean; silent?: boolean; bgPollAttempt?: number }) => {
       const seq = ++requestSeqRef.current;
+      clearBgPollTimer();
       if (opts?.forceRefresh) {
         setRefreshing(true);
       } else if (!opts?.silent) {
@@ -299,18 +320,40 @@ export function SubscriptionCalendarView({
         setItems(res.items || []);
         if (res.stats) setStats(res.stats);
         if (typeof res.ics_token_ready === 'boolean') setIcsTokenReady(res.ics_token_ready);
+
+        const isBgActive = Boolean(res.refresh_queued || res.refresh_running);
+        setBgRefreshing(isBgActive);
+
         if (opts?.forceRefresh) {
-          onToast(
-            res.refreshed_shows
-              ? `已刷新 ${res.refreshed_shows} 部剧集的 TMDB 排期缓存`
-              : '排期已是最新状态'
-          );
+          if (res.refresh_queued) {
+            onToast('已触发后台刷新，稍后将自动更新排期');
+          } else if (res.refresh_running) {
+            onToast('后台排期刷新正在进行中，稍后将自动更新');
+          } else if (res.refresh_reason === 'no_tmdb_key') {
+            onToast('未配置 TMDB API Key，当前展示本地缓存排期');
+          } else {
+            onToast('排期缓存已是最新状态');
+          }
+        }
+
+        // Gently follow up via short silent cache read while background TMDB refresh is running
+        const attempt = opts?.bgPollAttempt ?? 0;
+        const maxFollowUps = opts?.forceRefresh ? 3 : 2;
+        if (isBgActive && attempt < maxFollowUps) {
+          bgPollTimerRef.current = setTimeout(() => {
+            bgPollTimerRef.current = null;
+            if (seq === requestSeqRef.current) {
+              void loadCalendar({ silent: true, bgPollAttempt: attempt + 1 });
+            }
+          }, 3000);
         }
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         const msg = (err as Error).message || '网络请求异常';
         setLoadError(msg);
-        onToast(`加载追更日历失败：${msg}`, 'error');
+        if (!opts?.silent) {
+          onToast(`加载追更日历失败：${msg}`, 'error');
+        }
       } finally {
         if (seq === requestSeqRef.current) {
           setLoading(false);
@@ -318,12 +361,15 @@ export function SubscriptionCalendarView({
         }
       }
     },
-    [rangeBounds.fromYmd, rangeBounds.toYmd, statusFilter, categoryFilter, onToast]
+    [rangeBounds.fromYmd, rangeBounds.toYmd, statusFilter, categoryFilter, onToast, clearBgPollTimer]
   );
 
   useEffect(() => {
     void loadCalendar();
-  }, [loadCalendar]);
+    return () => {
+      clearBgPollTimer();
+    };
+  }, [loadCalendar, clearBgPollTimer]);
 
   const itemsByDate = useMemo(() => {
     const map = new Map<string, CalendarEpisodeItem[]>();
@@ -805,10 +851,15 @@ export function SubscriptionCalendarView({
               type="button"
               disabled={refreshing}
               onClick={() => void loadCalendar({ forceRefresh: true })}
+              title={
+                bgRefreshing
+                  ? '后台正在同步 TMDB 排期缓存，点击可立即重读本地缓存'
+                  : '触发后台异步刷新 TMDB 排期缓存'
+              }
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-55 dark:bg-sky-600 dark:hover:bg-sky-500"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              {refreshing ? '刷新中…' : '刷新排期'}
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing || bgRefreshing ? 'animate-spin' : ''}`} />
+              {refreshing ? '触发中…' : bgRefreshing ? '后台刷新中…' : '刷新排期'}
             </button>
           </div>
         </div>
@@ -865,6 +916,13 @@ export function SubscriptionCalendarView({
               即将播出
               <span className="font-mono font-semibold tabular-nums">{stats.upcoming}</span>
             </span>
+
+            {bgRefreshing && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-200/80 bg-sky-50/80 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                <RefreshCw className="h-3 w-3 animate-spin" />
+                后台同步排期中
+              </span>
+            )}
           </div>
 
           {hasActiveFilters && (
@@ -1070,7 +1128,7 @@ export function SubscriptionCalendarView({
                   ? '尝试清除状态或分类筛选，或切换前后周查看其它播出排期。'
                   : subs.length === 0
                     ? '先前往热门榜单添加想追的剧集或动漫，系统会自动同步 TMDB 当季播出表。'
-                    : '可以点击「刷新排期」强制拉取 TMDB 当季播出表，或切换「月视图」浏览更远日期的排期。'}
+                    : '可以点击「刷新排期」触发后台拉取 TMDB 当季播出表，或切换「月视图」浏览更远日期的排期。'}
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
                 {hasActiveFilters ? (
@@ -1100,8 +1158,8 @@ export function SubscriptionCalendarView({
                     onClick={() => void loadCalendar({ forceRefresh: true })}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
                   >
-                    <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                    刷新 TMDB 排期
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshing || bgRefreshing ? 'animate-spin' : ''}`} />
+                    {refreshing ? '触发中…' : bgRefreshing ? '后台刷新中…' : '触发后台刷新'}
                   </button>
                 )}
                 <button
@@ -1310,7 +1368,7 @@ export function SubscriptionCalendarView({
                 <span>
                   {hasActiveFilters
                     ? '当前筛选条件下本月暂无匹配排期。'
-                    : `${monthCursor.year}年${monthCursor.month}月暂无订阅剧集播出排期，可点击「刷新排期」同步 TMDB 播出表。`}
+                    : `${monthCursor.year}年${monthCursor.month}月暂无订阅剧集播出排期，可点击「刷新排期」触发后台同步 TMDB 播出表。`}
                 </span>
               </div>
               <div className="flex items-center gap-2">

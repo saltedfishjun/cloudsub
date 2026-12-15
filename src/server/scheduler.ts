@@ -1,5 +1,6 @@
 import { clean115EmptyDirsReal, hasActive115Receive } from './drivers.ts';
 import { evaluateSubscriptionPollingTier } from '../lib/pollingTier.ts';
+import { formatScheduleWarmSummary } from './store/subscription.ts';
 import { store } from './store.ts';
 
 const SCHEDULER_TICK_MS = 30_000;
@@ -23,6 +24,7 @@ const JOB_MAX_DURATION_SEC: Record<string, number> = {
   instant_cleanup: 10 * 60,
   checkin_115: 10 * 60,
   daily: 10 * 60,
+  schedule_warm: 10 * 60,
 };
 
 interface ActiveRunMeta {
@@ -385,6 +387,32 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     }
   );
 
+  // 2d. Periodic Calendar Episode Schedule Cache Warmup (staggered vs watchdog, rate-limited)
+  const scheduleWarmIntervalSec = 45 * 60;
+  const scheduleWarmMaxSubs = 10;
+  scheduleIfDue(
+    'schedule_warm',
+    '追更日历排期预热',
+    Boolean(store.secrets.tmdb_api_key.trim()) &&
+      !store.isJobRunning('watchdog') &&
+      !store.isScheduleRefreshRunning() &&
+      now - getEffectiveLastRun('schedule_warm') >= scheduleWarmIntervalSec,
+    async () => {
+      const warmRes = await store.runScheduleWarmBatch({
+        force: false,
+        maxSubs: scheduleWarmMaxSubs,
+        nowSecOverride: opts?.nowSecOverride,
+      });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'schedule_warm');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = warmRes.failed > 0 && warmRes.refreshed === 0 ? 'warn' : 'ok';
+        job.last_summary = formatScheduleWarmSummary(warmRes);
+      }
+    }
+  );
+
   // 3. Periodic 115 Empty Directory, 115 Expired Staging & Aliyun Expired Temp Cleanup
   const cleanInterval = Math.max(15, store.cfg.job_clean_empty_min || 60) * 60;
   scheduleIfDue(
@@ -533,6 +561,7 @@ export function resetSchedulerStateForTest(): void {
   for (const j of store.jobs) {
     store.setJobRunning(j.key, null);
   }
+  store.resetScheduleRefreshStateForTest();
   lastLowSpecMaintAt = 0;
 }
 

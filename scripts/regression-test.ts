@@ -19,7 +19,9 @@ import {
   resolveEffectiveSeriesBounds,
 } from '../src/lib/subscriptionAnomaly.ts';
 import {
+  addYmdDays,
   evaluateSubscriptionPollingTier,
+  getShanghaiYmd,
   inferAirCadenceDays,
   shanghaiMidnightUnixSec,
 } from '../src/lib/pollingTier.ts';
@@ -5286,6 +5288,355 @@ test('scheduler watchdog skips T3 waiting subs & graduated done subs, and wakes 
     store.pollSubscriptionReal = origPoll;
     store.enrichSubscriptionMetadata = origEnrich;
     store.persist = origPersist;
+    resetSchedulerStateForTest();
+  }
+});
+
+test('GET /api/calendar reads local cache non-blocking (<200ms), deduplicates in-flight refresh, and queues refresh=1 asynchronously', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-cal-nonblock-'));
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'cal.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    const calStore = new CloudSubStore();
+    st = calStore;
+    calStore.persist = () => {};
+    calStore.flushPersist = () => {};
+    calStore.cfg.strm_enable = false;
+    calStore.secrets.tmdb_api_key = 'test-tmdb-key';
+    calStore.resetScheduleRefreshStateForTest();
+
+    const todayYmd = '2026-12-15';
+    const fixedNow = shanghaiMidnightUnixSec(todayYmd) + 12 * 3600;
+    const subs: Subscription[] = [];
+    for (let i = 1; i <= 12; i++) {
+      subs.push(
+        makeOnePieceSub({
+          id: 500 + i,
+          tmdb_id: 70000 + i,
+          title: `追更测试剧 ${i}`,
+          official: `追更测试剧 ${i}`,
+          status: 'active',
+          have_eps: 0,
+          total_eps: 12,
+          aired_eps: 2,
+          missing_eps: 12,
+          season_map: [{ season_number: 1, episode_count: 12, air_date: '2026-11-01' }],
+          tmdb_status: 'Returning Series',
+          last_poll_at: fixedNow - (20 - i) * 60,
+        })
+      );
+    }
+    calStore.subs = subs;
+    // Seed local cache for 1 show so calendar has immediate cached content
+    calStore.db.upsertEpisodeScheduleRows(
+      70001,
+      'tv',
+      1,
+      [{ episode_number: 1, air_date: todayYmd, title: '第一集缓存命中' }],
+      Math.floor(Date.now() / 1000)
+    );
+
+    let batchGateResolve!: () => void;
+    let batchGate = new Promise<void>((resolve) => {
+      batchGateResolve = resolve;
+    });
+    const refreshedIds: number[] = [];
+
+    calStore.refreshSubscriptionScheduleCacheReal = async (sub) => {
+      await batchGate;
+      refreshedIds.push(sub.id);
+      calStore.db.upsertEpisodeScheduleRows(
+        sub.tmdb_id,
+        sub.media_type,
+        1,
+        [{ episode_number: 1, air_date: todayYmd, title: `刷新 ${sub.id}` }],
+        Math.floor(Date.now() / 1000)
+      );
+      return { ok: true, updated: true, cachedCount: 1, attempted: true };
+    };
+
+    type RouteHandler = (req: any, res: any) => any;
+    const getHandlers = new Map<string, RouteHandler>();
+    const fakeApp: any = {
+      get: (route: string, handler: RouteHandler) => {
+        getHandlers.set(route, handler);
+      },
+      post: () => {},
+    };
+    registerSubscriptionRoutes(fakeApp, { store: calStore } as any);
+
+    const invokeGet = (route: string, query: Record<string, string>) => {
+      const h = getHandlers.get(route);
+      assert.ok(h, `Expected GET route ${route}`);
+      let statusCode = 200;
+      let jsonBody: any = null;
+      const res = {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(payload: any) {
+          jsonBody = payload;
+          return this;
+        },
+      };
+      const t0 = performance.now();
+      const maybePromise = h({ query, headers: {} }, res);
+      assert.equal(maybePromise, undefined, 'GET /api/calendar handler must be synchronous (non-blocking)');
+      const elapsedMs = performance.now() - t0;
+      return { statusCode, body: jsonBody, elapsedMs };
+    };
+
+    // 1st GET /api/calendar: returns cached item immediately (<200ms) while TMDB is blocked, queues async batch
+    const r1 = invokeGet('/api/calendar', { from: '2026-12-12', to: '2026-12-25' });
+    assert.equal(r1.statusCode, 200);
+    assert.ok(r1.elapsedMs < 200, `1st GET /api/calendar took ${r1.elapsedMs.toFixed(1)}ms, expected <200ms`);
+    assert.equal(r1.body.ok, true);
+    assert.equal(r1.body.items.length, 1, 'Must immediately serve cached episode row');
+    assert.equal(r1.body.items[0].ep_title, '第一集缓存命中');
+    assert.equal(typeof r1.body.refreshed_shows, 'number', 'refreshed_shows must remain compatible number');
+    assert.equal(r1.body.refresh_queued, true, '1st call with missing cache should queue background refresh');
+    assert.equal(r1.body.refresh_running, true);
+    assert.equal(r1.body.refresh_reason, 'queued');
+
+    // 2nd GET /api/calendar while batch is in-flight: must return immediately and deduplicate
+    const r2 = invokeGet('/api/calendar', { from: '2026-12-12', to: '2026-12-25' });
+    assert.equal(r2.statusCode, 200);
+    assert.ok(r2.elapsedMs < 200, `2nd GET /api/calendar took ${r2.elapsedMs.toFixed(1)}ms, expected <200ms`);
+    assert.equal(r2.body.refresh_queued, false, 'Must not queue duplicate batch while in-flight');
+    assert.equal(r2.body.refresh_running, true);
+    assert.equal(r2.body.refresh_reason, 'already_running');
+
+    // Release 1st batch and wait for it to finish
+    batchGateResolve();
+    for (let i = 0; i < 40 && calStore.isScheduleRefreshRunning(); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(calStore.isScheduleRefreshRunning(), false, '1st background batch should finish cleanly');
+    assert.equal(refreshedIds.length, 6, 'Passive calendar background refresh must cap at 6 shows per batch');
+
+    // Manual refresh=1 when idle: must NOT block waiting for TMDB, and must queue forced batch (up to 12 shows)
+    refreshedIds.length = 0;
+    batchGate = new Promise<void>((resolve) => {
+      batchGateResolve = resolve;
+    });
+    const rForce = invokeGet('/api/calendar', { from: '2026-12-12', to: '2026-12-25', refresh: '1' });
+    assert.equal(rForce.statusCode, 200);
+    assert.ok(
+      rForce.elapsedMs < 200,
+      `GET /api/calendar?refresh=1 took ${rForce.elapsedMs.toFixed(1)}ms, expected <200ms`
+    );
+    assert.equal(rForce.body.refresh_queued, true, 'refresh=1 must queue async forced refresh');
+    assert.equal(rForce.body.refresh_running, true);
+    assert.equal(rForce.body.refreshed_shows, 6, 'refreshed_shows reports previous completed batch count');
+
+    batchGateResolve();
+    for (let i = 0; i < 40 && calStore.isScheduleRefreshRunning(); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(calStore.isScheduleRefreshRunning(), false);
+    assert.equal(refreshedIds.length, 12, 'Manual force refresh batch should refresh up to 12 shows asynchronously');
+    assert.equal(calStore.getScheduleRefreshState().lastRefreshedShows, 12);
+  } finally {
+    st?.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('scheduler schedule_warm rate-limits per tick, prioritizes T1/T2 without cold-start starvation, avoids watchdog collision, and logs coverage', async () => {
+  const origSubs = store.subs;
+  const origCfg = structuredClone(store.cfg);
+  const origSecrets = structuredClone(store.secrets);
+  const origJobs = structuredClone(store.jobs);
+  const origPersist = store.persist;
+  const origRefreshOne = store.refreshSubscriptionScheduleCacheReal;
+  const createdTmdbIds: number[] = [];
+
+  try {
+    resetSchedulerStateForTest();
+    // Anchor simulated clock ahead of wall clock so memLastAttempt (wall clock) never masks synthetic tick advances
+    const fixedNow = Math.floor(Date.now() / 1000) + 86400;
+    const todayYmd = getShanghaiYmd(fixedNow * 1000);
+    const t3NextAirYmd = addYmdDays(todayYmd, 7);
+
+    store.persist = () => {};
+    store.cfg.jobs_enable = true;
+    store.cfg.pansou_url = '';
+    store.cfg.smart_polling_enable = true;
+    store.cfg.poll_interval_min = 30;
+    store.secrets.tmdb_api_key = 'test-tmdb-key';
+
+    // Pause all other jobs so only schedule_warm is due
+    for (const j of store.jobs) {
+      j.last_run_at = j.key === 'schedule_warm' ? 0 : fixedNow + 86400 * 30;
+    }
+
+    // Build 15 active subs: 3 T1 (missing eps), 2 T2 (hot window), 10 T3 (waiting)
+    const testSubs: Subscription[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const tmdbId = 880000 + i;
+      createdTmdbIds.push(tmdbId);
+      testSubs.push(
+        makeOnePieceSub({
+          id: 800 + i,
+          tmdb_id: tmdbId,
+          title: `T1剧 ${i}`,
+          official: `T1剧 ${i}`,
+          status: 'active',
+          total_eps: 20,
+          aired_eps: 10,
+          have_eps: 8,
+          missing_eps: 12,
+          season_map: [{ season_number: 1, episode_count: 20, air_date: '2026-10-01' }],
+          tmdb_status: 'Returning Series',
+          last_poll_at: fixedNow - 1000 + i * 10,
+        })
+      );
+    }
+    for (let i = 1; i <= 2; i++) {
+      const tmdbId = 880010 + i;
+      createdTmdbIds.push(tmdbId);
+      testSubs.push(
+        makeOnePieceSub({
+          id: 810 + i,
+          tmdb_id: tmdbId,
+          title: `T2热窗剧 ${i}`,
+          official: `T2热窗剧 ${i}`,
+          status: 'active',
+          total_eps: 20,
+          aired_eps: 10,
+          have_eps: 10,
+          missing_eps: 10,
+          season_map: [{ season_number: 1, episode_count: 20, air_date: '2026-10-01' }],
+          tmdb_status: 'Returning Series',
+          next_air_date: todayYmd,
+          next_air_ep: 'S01E11',
+          last_poll_at: fixedNow - 2000 + i * 10,
+        })
+      );
+    }
+    for (let i = 1; i <= 10; i++) {
+      const tmdbId = 880020 + i;
+      createdTmdbIds.push(tmdbId);
+      testSubs.push(
+        makeOnePieceSub({
+          id: 820 + i,
+          tmdb_id: tmdbId,
+          title: `T3等更剧 ${i}`,
+          official: `T3等更剧 ${i}`,
+          status: 'active',
+          total_eps: 20,
+          aired_eps: 10,
+          have_eps: 10,
+          missing_eps: 10,
+          season_map: [{ season_number: 1, episode_count: 20, air_date: '2026-10-01' }],
+          tmdb_status: 'Returning Series',
+          next_air_date: t3NextAirYmd,
+          next_air_ep: 'S01E11',
+          // Reverse order so higher id has older last_poll_at
+          last_poll_at: fixedNow - i * 100,
+        })
+      );
+    }
+    store.subs = testSubs;
+
+    const callOrder: number[] = [];
+    store.refreshSubscriptionScheduleCacheReal = async (sub, opts) => {
+      const ts = opts?.nowSecOverride ?? fixedNow;
+      callOrder.push(sub.id);
+      store.db.upsertEpisodeScheduleRows(
+        sub.tmdb_id,
+        sub.media_type,
+        1,
+        [{ episode_number: 1, air_date: todayYmd, title: `暖机 ${sub.id}` }],
+        ts
+      );
+      return { ok: true, updated: true, cachedCount: 1, attempted: true };
+    };
+
+    // 1) While watchdog is running, schedule_warm must defer to avoid overlapping PanSou polling
+    store.setJobRunning('watchdog', fixedNow);
+    const blockedLaunch = await runScheduledTick({ awaitAll: true, nowSecOverride: fixedNow });
+    assert.equal(
+      blockedLaunch.includes('schedule_warm'),
+      false,
+      'schedule_warm must not collide with running watchdog job'
+    );
+    store.setJobRunning('watchdog', null);
+
+    // 2) Tick 1: warms max 10 subs -> 3 T1 + 2 T2 first, then 5 oldest-polled T3 (#830..#826)
+    const l1 = await runScheduledTick({ awaitAll: true, nowSecOverride: fixedNow });
+    assert.ok(l1.includes('schedule_warm'), 'schedule_warm should launch when watchdog is idle');
+    assert.equal(callOrder.length, 10, 'schedule_warm must rate-limit to 10 subs per tick');
+    assert.deepEqual(
+      callOrder.slice(0, 3),
+      [801, 802, 803],
+      'T1 subs must be warmed first'
+    );
+    assert.deepEqual(
+      callOrder.slice(3, 5),
+      [811, 812],
+      'T2 hot-window subs must follow T1'
+    );
+    assert.deepEqual(
+      callOrder.slice(5, 10),
+      [830, 829, 828, 827, 826],
+      'Remaining slots must pick T3 subs from oldest last_poll_at to newest'
+    );
+    const warmJob = store.jobs.find((j) => j.key === 'schedule_warm')!;
+    assert.equal(warmJob.last_status, 'ok');
+    assert.ok(
+      warmJob.last_summary.includes('10/15'),
+      `Expected coverage 10/15 in last_summary, got: ${warmJob.last_summary}`
+    );
+
+    // 3) Tick 2 (+45m): warms only the remaining 5 uncached T3 subs (#825..#821)
+    callOrder.length = 0;
+    const tick2Now = fixedNow + 46 * 60;
+    warmJob.last_run_at = fixedNow;
+    const l2 = await runScheduledTick({ awaitAll: true, nowSecOverride: tick2Now });
+    assert.ok(l2.includes('schedule_warm'));
+    assert.deepEqual(
+      callOrder,
+      [825, 824, 823, 822, 821],
+      'Tick 2 must cover the remaining 5 uncached subs and skip fresh (<6h) ones'
+    );
+    assert.ok(
+      warmJob.last_summary.includes('15/15'),
+      `Expected full coverage 15/15 in last_summary, got: ${warmJob.last_summary}`
+    );
+
+    // 4) Tick 3 (+92m): all 15 within 6h TTL -> 0 TMDB requests
+    callOrder.length = 0;
+    const tick3Now = fixedNow + 92 * 60;
+    warmJob.last_run_at = tick2Now;
+    await runScheduledTick({ awaitAll: true, nowSecOverride: tick3Now });
+    assert.equal(callOrder.length, 0, 'All 15 subs are fresh within 6h TTL; must issue 0 refreshes');
+
+    // 5) Tick 4 (+7h, all expired): re-prioritizes T1/T2 first again (capped at 10)
+    callOrder.length = 0;
+    const tick4Now = fixedNow + 7 * 3600;
+    warmJob.last_run_at = tick3Now;
+    await runScheduledTick({ awaitAll: true, nowSecOverride: tick4Now });
+    assert.equal(callOrder.length, 10, 'Expired batch must still respect 10-sub cap');
+    assert.deepEqual(callOrder.slice(0, 5), [801, 802, 803, 811, 812], 'Stale T1/T2 must refresh first');
+  } finally {
+    for (const tid of createdTmdbIds) {
+      store.db.replaceAllEpisodeScheduleForShow(tid, 'tv', []);
+    }
+    store.subs = origSubs;
+    store.cfg = origCfg;
+    store.secrets = origSecrets;
+    store.jobs = origJobs;
+    store.persist = origPersist;
+    store.refreshSubscriptionScheduleCacheReal = origRefreshOne;
     resetSchedulerStateForTest();
   }
 });
