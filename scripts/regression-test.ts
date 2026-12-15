@@ -30,6 +30,7 @@ import {
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
 import { matchStandaloneVideoSubtitles } from '../src/server/embyStandalone.ts';
+import { FunctionalAuditManager } from '../src/server/functionalAudit.ts';
 import { collectProtected115Cids } from '../src/server/libraryManage.ts';
 import { LibraryRectifyService } from '../src/server/libraryRectifyService.ts';
 import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server/localStrmRectify.ts';
@@ -72,7 +73,12 @@ import {
   parseTmdbEpisodeGroupToSeasonEpisodes,
 } from '../src/server/strmNfoScraper.ts';
 import { convertSubtitleToWebVtt, decodeSubtitleBuffer } from '../src/server/subtitleVtt.ts';
-import type { CategoryDirConfig, Subscription, TmdbSeasonInfo } from '../src/types/cloudsub.ts';
+import type {
+  CategoryDirConfig,
+  LibraryItem,
+  Subscription,
+  TmdbSeasonInfo,
+} from '../src/types/cloudsub.ts';
 
 interface TestCase {
   name: string;
@@ -3066,6 +3072,534 @@ test('Client auth fallback never writes storage on same-origin Cookie success, a
     // Explicit clear scrubs both storages
     clearStoredFallbackToken({ local, session });
     assert.equal(readStoredFallbackToken({ local, session }), null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 34. Audit Finding Clearing + Watermark Invalidation on Local STRM Rectify
+// ---------------------------------------------------------------------------
+test('applyRectify (local_strm) clears linked & path-matched audit findings, invalidates watermarks for re-audit, and preserves ignored findings', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-audit-rectify-local-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const strmRoot = path.join(tmpDir, 'strm');
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    // Prepare two misclassified local STRM directories + one ignored directory
+    const dirOnePiece = path.join(strmRoot, '剧集', '日韩剧', '航海王 (1999) {tmdb-37854}', 'Season 01');
+    const dirDragon = path.join(strmRoot, '剧集', '日韩剧', '龙族 (2022) {tmdb-208763}', 'Season 01');
+    const dirIgnored = path.join(strmRoot, '电影', '华语电影', '已忽略测试片 (2020)');
+    fs.mkdirSync(dirOnePiece, { recursive: true });
+    fs.mkdirSync(dirDragon, { recursive: true });
+    fs.mkdirSync(dirIgnored, { recursive: true });
+    fs.writeFileSync(
+      path.join(dirOnePiece, '航海王 (1999) - S01E01.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pc34000000001\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(dirDragon, '龙族 (2022) - S01E01.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pc34000000002\n',
+      'utf8'
+    );
+
+    const db = new CloudSubDatabase(dbPath);
+    const libItems: LibraryItem[] = [
+      {
+        id: 'lib_onepiece',
+        tmdb_id: 0,
+        media_type: 'tv',
+        title: '航海王',
+        year: '1999',
+        poster: '',
+        category: '剧集',
+        sub_category: '日韩剧',
+        library_path: '/剧集/日韩剧/航海王 (1999) {tmdb-37854}',
+        quality: '1080p',
+        have_eps: 1,
+        total_eps: 1,
+        special_eps: 0,
+        file_count: 1,
+        size_gb: 0.1,
+        emby_item_id: 'emby_op',
+        updated_at: 1700000000,
+      },
+      {
+        id: 'lib_dragon',
+        tmdb_id: 0,
+        media_type: 'tv',
+        title: '龙族',
+        year: '2022',
+        poster: '',
+        category: '剧集',
+        sub_category: '日韩剧',
+        library_path: '/剧集/日韩剧/龙族 (2022) {tmdb-208763}',
+        quality: '1080p',
+        have_eps: 1,
+        total_eps: 1,
+        special_eps: 0,
+        file_count: 1,
+        size_gb: 0.1,
+        emby_item_id: 'emby_dr',
+        updated_at: 1700000000,
+      },
+      {
+        id: 'lib_ignored',
+        tmdb_id: 0,
+        media_type: 'movie',
+        title: '已忽略测试片',
+        year: '2020',
+        poster: '',
+        category: '电影',
+        sub_category: '华语电影',
+        library_path: '/电影/华语电影/已忽略测试片 (2020)',
+        quality: '1080p',
+        have_eps: 1,
+        total_eps: 1,
+        special_eps: 0,
+        file_count: 1,
+        size_gb: 0.1,
+        emby_item_id: 'emby_ig',
+        updated_at: 1700000000,
+      },
+    ];
+
+    const mgr = new FunctionalAuditManager({
+      db,
+      getServerMode: () => 'proxy',
+      getLibraryItems: () => libItems,
+      getSubs: () => [],
+      getLlmConfig: () => ({
+        base: '',
+        model: '',
+        apiKey: '',
+        profileMode: 'auto',
+        webSearchEnable: false,
+        searchProvider: 'builtin',
+        searchUrl: '',
+        searchApiKey: '',
+      }),
+      getTmdbConfig: () => ({ base: '', apiKey: '', proxy: '' }),
+      predictRectifyTarget: () => ({
+        predictedCategory: '动漫',
+        predictedCategoryFolder: '动漫',
+        predictedSubCategory: '日本动漫',
+        canonicalShowDir: '航海王 (1999) {tmdb-37854}',
+        targetPath: '/媒体库/动漫/日本动漫/航海王 (1999) {tmdb-37854}',
+      }),
+      addLog: () => {},
+    });
+
+    const waitAuditDone = async () => {
+      for (let i = 0; i < 200; i++) {
+        if (mgr.getState().progress.status !== 'running') return mgr.getState();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('FunctionalAuditManager did not finish in time');
+    };
+
+    // 1) Initial full audit produces 3 open findings + 3 issue watermarks
+    mgr.start({ mode: 'full', aiEnabled: false });
+    const st1 = await waitAuditDone();
+    assert.equal(st1.findings.length, 3);
+    const fOnePiece = st1.findings.find((f) => f.entityKey === 'lib:lib_onepiece')!;
+    const fDragon = st1.findings.find((f) => f.entityKey === 'lib:lib_dragon')!;
+    const fIgnored = st1.findings.find((f) => f.entityKey === 'lib:lib_ignored')!;
+    assert.ok(fOnePiece && fDragon && fIgnored);
+
+    mgr.ignoreFinding(fIgnored.id, true);
+    mgr.markFindingQueued(fOnePiece.id);
+    mgr.markFindingQueued(fDragon.id);
+    assert.equal(mgr.getState().stats.queuedFindings, 2);
+    assert.equal(mgr.getState().stats.ignoredFindings, 1);
+
+    const onePieceSub = makeOnePieceSub();
+    const dragonSub: Subscription = {
+      ...makeOnePieceSub(),
+      id: 99,
+      tmdb_id: 208763,
+      title: '龙族',
+      official: '龙族',
+      alias: 'Dragon Raja',
+      year: '2022',
+      genres: ['动画', '奇幻'],
+      region: '华语',
+    };
+    const svc = new LibraryRectifyService({
+      db,
+      getConfig: () => ({
+        library_root_cid: '0',
+        library_root_path: '/媒体库',
+        cdir_cid: '',
+        cdir_path: '/中转待整理',
+        category_dirs: DEFAULT_CATEGORY_DIRS,
+        tmdb_base: 'https://api.themoviedb.org/3',
+        upgrade_delete_old: false,
+        strm_dir: strmRoot,
+        strm_base_url: 'http://127.0.0.1:3000',
+        strm_enable: true,
+        instant_temp_subdir: '_temp',
+        emby_auto_refresh: false,
+        emby_url: '',
+      }),
+      getSecrets: () => ({ cookie115: '', tmdb_api_key: '', strm_secret: '', emby_api_key: '' }),
+      getSubs: () => [onePieceSub, dragonSub],
+      getPending: () => [],
+      getWordsReplaceText: () => '',
+      getProtected115Cids: () => new Set<string>(),
+      applyRectifySubCorrections: () => 0,
+      reconcileAllSubscriptionsRealCounts: () => {},
+      addLog: () => {},
+      persist: () => {},
+    });
+
+    // 2) Sequential pushes without scanId reuse the same active scanCache + dedup same finding
+    const push1 = await svc.addManualItem({
+      scope: 'local_strm',
+      folderPath: fOnePiece.currentPath.replace(/^\/+/, ''),
+      tmdbId: 37854,
+      mediaType: 'tv',
+      title: '航海王',
+      year: '1999',
+      findingId: fOnePiece.id,
+      findingEntityKey: fOnePiece.entityKey,
+    });
+    assert.equal(push1.ok, true);
+    assert.equal(push1.item?.findingId, fOnePiece.id);
+
+    const push2 = await svc.addManualItem({
+      scope: 'local_strm',
+      folderPath: fDragon.currentPath.replace(/^\/+/, ''),
+      tmdbId: 208763,
+      mediaType: 'tv',
+      title: '龙族',
+      year: '2022',
+      findingId: fDragon.id,
+      findingEntityKey: fDragon.entityKey,
+    });
+    assert.equal(push2.ok, true);
+    assert.equal(push2.scanId, push1.scanId, 'Second queued finding must merge into active scanId');
+    assert.equal(push2.scanResult?.items.length, 2, 'Both queued findings must coexist in scanCache');
+
+    // Re-pushing fOnePiece must deduplicate in place rather than create a 3rd entry
+    const push1Dup = await svc.addManualItem({
+      scope: 'local_strm',
+      folderPath: fOnePiece.currentPath.replace(/^\/+/, ''),
+      tmdbId: 37854,
+      mediaType: 'tv',
+      title: '航海王',
+      year: '1999',
+      findingId: fOnePiece.id,
+      findingEntityKey: fOnePiece.entityKey,
+    });
+    assert.equal(push1Dup.ok, true);
+    assert.equal(push1Dup.scanId, push1.scanId);
+    assert.equal(push1Dup.scanResult?.items.length, 2, 'Duplicate push of same finding must deduplicate');
+
+    // 3) Apply ONLY One Piece -> clears its finding & watermark, leaves Dragon & Ignored intact
+    const applyRes1 = await svc.applyRectify(push1.scanId!, [push1.item!.id]);
+    assert.equal(applyRes1.ok, true);
+    assert.equal(applyRes1.succeeded, 1);
+
+    const stAfterApply1 = mgr.getState();
+    assert.equal(stAfterApply1.findings.some((f) => f.id === fOnePiece.id), false, 'Applied finding must be deleted');
+    assert.equal(stAfterApply1.findings.some((f) => f.id === fDragon.id && f.status === 'queued_rectify'), true, 'Unapplied finding must remain queued_rectify');
+    assert.equal(stAfterApply1.findings.some((f) => f.id === fIgnored.id && f.status === 'ignored'), true, 'Ignored finding must be preserved');
+    assert.equal(stAfterApply1.stats.queuedFindings, 1);
+
+    const wmAfterApply1 = db.getAuditWatermarks();
+    assert.equal(wmAfterApply1.has('lib:lib_onepiece'), false, 'Rectified entity watermark must be cleared');
+    assert.equal(wmAfterApply1.has('lib:lib_dragon'), true, 'Unapplied entity watermark must stay');
+    assert.equal(wmAfterApply1.get('lib:lib_ignored')?.ignored, true, 'Ignored entity watermark must stay');
+
+    // 4) Incremental re-audit must NOT skip lib:lib_onepiece (even with identical fingerprint!) and re-reports it as open
+    mgr.start({ mode: 'incremental', aiEnabled: false });
+    const stInc = await waitAuditDone();
+    assert.equal(stInc.progress.targetEntities, 1, 'Only cleared entity should be re-audited in incremental mode');
+    assert.equal(stInc.progress.skippedByWatermark, 2, 'Dragon and Ignored stay skipped by watermark');
+    const reReported = stInc.findings.find((f) => f.entityKey === 'lib:lib_onepiece');
+    assert.ok(reReported, 'Issue persisting on rectified entity must be freshly re-reported');
+    assert.equal(reReported!.status, 'open');
+
+    // 5) Path-fallback clearing (regular local scan WITHOUT findingId/findingEntityKey) clears Dragon queued_rectify finding
+    const scanFallback = await svc.scanLibraryRectifyLocalStrm(['剧集/日韩剧/龙族 (2022) {tmdb-208763}']);
+    assert.equal(scanFallback.ok, true);
+    const dragonDirItem = scanFallback.items.find((i) => i.kind === 'misclassified_dir');
+    assert.ok(dragonDirItem, 'Regular local scan should flag misclassified Dragon folder');
+    assert.equal(dragonDirItem!.findingId, undefined, 'Regular scan item has no explicit findingId');
+
+    const applyDragon = await svc.applyRectify(scanFallback.scanId, [dragonDirItem!.id]);
+    assert.equal(applyDragon.ok, true);
+    assert.equal(applyDragon.succeeded, 1);
+    assert.equal(
+      mgr.getState().findings.some((f) => f.id === fDragon.id),
+      false,
+      'Path-fallback match must clear queued_rectify finding even without explicit findingId'
+    );
+    assert.equal(db.getAuditWatermarks().has('lib:lib_dragon'), false, 'Dragon watermark must also be cleared');
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 35. Audit Finding Clearing + Watermark Invalidation on 115 Cloud Rectify
+// ---------------------------------------------------------------------------
+test('applyRectify (cloud_115) clears queued c115:<cid> & Season-subfolder path findings, persists link across restart, and allows incremental re-check', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-audit-rectify-c115-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const origFetch = globalThis.fetch;
+  try {
+    const db = new CloudSubDatabase(dbPath);
+    const swordCid = '3577402824536884646';
+    const dragonCid = '3573795604205143556';
+    const dragonSeasonCid = '3573795604205149999';
+
+    // Seed 115 index mirroring real production mixed_files findings
+    db.replaceCloud115FolderSnapshot(
+      swordCid,
+      [
+        { fid: 'f_sw_1', cid: swordCid, pickCode: 'pc_sw1', name: '海贼王被诅咒的圣剑.2004.1080p.mkv', size: 1000, updatedAt: 1700000100 },
+        { fid: 'f_sw_2', cid: swordCid, pickCode: 'pc_sw2', name: '灌篮高手剧场版.2022.1080p.mkv', size: 1000, updatedAt: 1700000100 },
+      ],
+      '电影/动画电影/海贼王：被诅咒的圣剑 (2004) {tmdb-44728}'
+    );
+    db.replaceCloud115FolderSnapshot(
+      dragonCid,
+      [],
+      '动漫/国产动画/龙族 (2022) {tmdb-208763}'
+    );
+    db.replaceCloud115FolderSnapshot(
+      dragonSeasonCid,
+      [
+        { fid: 'f_dr_1', cid: dragonSeasonCid, pickCode: 'pc_dr1', name: '龙族.S01E01.1080p.mkv', size: 1000, updatedAt: 1700000100 },
+        { fid: 'f_dr_2', cid: dragonSeasonCid, pickCode: 'pc_dr2', name: '火影忍者疾风传.S01E01.1080p.mkv', size: 1000, updatedAt: 1700000100 },
+      ],
+      '动漫/国产动画/龙族 (2022) {tmdb-208763}/Season 01'
+    );
+
+    const mgr = new FunctionalAuditManager({
+      db,
+      getServerMode: () => 'proxy',
+      getLibraryItems: () => [],
+      getSubs: () => [],
+      getLlmConfig: () => ({
+        base: '',
+        model: '',
+        apiKey: '',
+        profileMode: 'auto',
+        webSearchEnable: false,
+        searchProvider: 'builtin',
+        searchUrl: '',
+        searchApiKey: '',
+      }),
+      getTmdbConfig: () => ({ base: '', apiKey: '', proxy: '' }),
+      predictRectifyTarget: () => ({
+        predictedCategory: '电影',
+        predictedCategoryFolder: '电影',
+        predictedSubCategory: '动画电影',
+        canonicalShowDir: '海贼王：被诅咒的圣剑 (2004) {tmdb-44728}',
+        targetPath: '/媒体库/电影/动画电影/海贼王：被诅咒的圣剑 (2004) {tmdb-44728}',
+      }),
+      addLog: () => {},
+    });
+
+    const waitAuditDone = async () => {
+      for (let i = 0; i < 200; i++) {
+        if (mgr.getState().progress.status !== 'running') return mgr.getState();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('FunctionalAuditManager did not finish in time');
+    };
+
+    mgr.start({ mode: 'full', aiEnabled: false });
+    const st1 = await waitAuditDone();
+    const fSword = st1.findings.find((f) => f.entityKey === `c115:${swordCid}`)!;
+    const fDragon = st1.findings.find((f) => f.entityKey === `c115:${dragonCid}`)!;
+    assert.ok(fSword && fDragon, 'Both 115 mixed_files findings must be detected');
+    assert.equal(fSword.category, 'mixed_files');
+    assert.equal(fDragon.category, 'mixed_files');
+
+    mgr.markFindingQueued(fSword.id);
+    mgr.markFindingQueued(fDragon.id);
+    assert.equal(mgr.getState().stats.queuedFindings, 2);
+
+    const makeCloudCtx = (database: CloudSubDatabase) => ({
+      db: database,
+      getConfig: () => ({
+        library_root_cid: '100',
+        library_root_path: '/媒体库',
+        cdir_cid: '',
+        cdir_path: '/中转待整理',
+        category_dirs: DEFAULT_CATEGORY_DIRS,
+        tmdb_base: 'https://api.themoviedb.org/3',
+        upgrade_delete_old: false,
+        strm_dir: '',
+        strm_base_url: 'http://127.0.0.1:3000',
+        strm_enable: false,
+        instant_temp_subdir: '_temp',
+        emby_auto_refresh: false,
+        emby_url: '',
+      }),
+      getSecrets: () => ({
+        cookie115: 'UID=test_uid; CID=test_cid; SEID=test_seid',
+        tmdb_api_key: '',
+        strm_secret: '',
+        emby_api_key: '',
+      }),
+      getSubs: () => [],
+      getPending: () => [],
+      getWordsReplaceText: () => '',
+      getProtected115Cids: () => new Set<string>(['100']),
+      applyRectifySubCorrections: () => 0,
+      reconcileAllSubscriptionsRealCounts: () => {},
+      addLog: () => {},
+      persist: () => {},
+    });
+
+    const svc1 = new LibraryRectifyService(makeCloudCtx(db));
+
+    // Queue finding 1 with explicit link, then push same folderCid with /媒体库 prefix -> must deduplicate & keep link
+    const q1 = await svc1.addManualItem({
+      scope: 'cloud_115',
+      folderCid: swordCid,
+      parentCid: '202',
+      folderPath: fSword.currentPath,
+      tmdbId: 44728,
+      mediaType: 'movie',
+      title: '海贼王：被诅咒的圣剑',
+      year: '2004',
+      genres: ['动画'],
+      findingId: fSword.id,
+      findingEntityKey: fSword.entityKey,
+    });
+    assert.equal(q1.ok, true);
+    assert.equal(q1.item?.findingId, fSword.id);
+
+    const q1WithRootPrefix = await svc1.addManualItem({
+      scope: 'cloud_115',
+      folderCid: swordCid,
+      parentCid: '202',
+      folderPath: `/媒体库${fSword.currentPath}`,
+      tmdbId: 44728,
+      mediaType: 'movie',
+      title: '海贼王：被诅咒的圣剑',
+      year: '2004',
+      genres: ['动画'],
+    });
+    assert.equal(q1WithRootPrefix.ok, true);
+    assert.equal(q1WithRootPrefix.scanId, q1.scanId);
+    assert.equal(q1WithRootPrefix.scanResult?.items.length, 1, 'Same folderCid with /媒体库 prefix must deduplicate');
+    assert.equal(q1WithRootPrefix.item?.findingId, fSword.id, 'Existing findingId must be preserved on dedup update');
+
+    // Simulate restart -> findingId & findingEntityKey persist in SQLite scan cache
+    const svc2 = new LibraryRectifyService(makeCloudCtx(db));
+    svc2.loadScanCacheFromDb();
+    const restoredItem = svc2.getTaskState().scanResult?.items.find((i) => i.id === q1.item!.id);
+    assert.equal(restoredItem?.findingId, fSword.id);
+    assert.equal(restoredItem?.findingEntityKey, `c115:${swordCid}`);
+
+    // Mock 115 API for move_or_merge_dir (rename in place inside targetSubCatCid '202') + trash_files
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('webapi.115.com/files') && url.includes('cid=100')) {
+        return new Response(
+          JSON.stringify({ state: true, data: [{ cid: '201', pid: '100', n: '电影' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('webapi.115.com/files') && url.includes('cid=201')) {
+        return new Response(
+          JSON.stringify({ state: true, data: [{ cid: '202', pid: '201', n: '动画电影' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('webapi.115.com/files/edit') || url.includes('webapi.115.com/rb/delete')) {
+        return new Response(JSON.stringify({ state: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ state: true, data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const applyCloud1 = await svc2.applyRectify(q1.scanId!, [q1.item!.id]);
+    assert.equal(applyCloud1.ok, true);
+    assert.equal(applyCloud1.succeeded, 1);
+
+    // Sword finding & watermark must be cleared; Dragon remains queued_rectify
+    assert.equal(mgr.getState().findings.some((f) => f.id === fSword.id), false, '115 applied finding must be cleared');
+    assert.equal(db.getAuditWatermarks().has(`c115:${swordCid}`), false, '115 applied watermark must be cleared');
+    assert.equal(mgr.getState().findings.some((f) => f.id === fDragon.id), true, 'Unapplied Dragon finding stays');
+
+    // Incremental audit on unchanged (still mixed) 115 index must re-detect Sword (NOT suppressed by old watermark!)
+    mgr.start({ mode: 'incremental', aiEnabled: false });
+    const stIncReReport = await waitAuditDone();
+    assert.equal(stIncReReport.progress.targetEntities, 1);
+    assert.equal(
+      stIncReReport.findings.some((f) => f.entityKey === `c115:${swordCid}` && f.status === 'open'),
+      true,
+      'Cleared watermark must allow incremental audit to re-report recurring/unfixed 115 issue'
+    );
+
+    // Now test Season-subfolder trash_files path-fallback on Dragon (parentCid is Season 01 CID != show CID!)
+    const scanCacheKey = 'rectify_scan_cache_v1';
+    const seasonTrashScanId = 'scan_season_trash_test';
+    db.setKv(scanCacheKey, [
+      {
+        scanId: seasonTrashScanId,
+        createdAt: Date.now(),
+        scope: 'cloud_115',
+        items: [
+          {
+            id: 'trash_dragon_bad_ep',
+            kind: 'mixed_wrong_video',
+            severity: 'high',
+            title: '火影忍者疾风传.S01E01.1080p.mkv',
+            currentPath: '/媒体库/动漫/国产动画/龙族 (2022) {tmdb-208763}/Season 01/火影忍者疾风传.S01E01.1080p.mkv',
+            targetPath: '移入 115 回收站',
+            actionLabel: '移入回收站',
+            reason: '混片清理',
+            selectedByDefault: true,
+          },
+        ],
+        plans: {
+          trash_dragon_bad_ep: {
+            op: 'trash_files',
+            fids: ['f_dr_2'],
+            parentCid: dragonSeasonCid,
+            primaryFileName: '火影忍者疾风传.S01E01.1080p.mkv',
+            folderPath: '/媒体库/动漫/国产动画/龙族 (2022) {tmdb-208763}/Season 01',
+          },
+        },
+      },
+    ]);
+    const svc3 = new LibraryRectifyService(makeCloudCtx(db));
+    svc3.loadScanCacheFromDb();
+    const applyDragonTrash = await svc3.applyRectify(seasonTrashScanId, ['trash_dragon_bad_ep']);
+    assert.equal(applyDragonTrash.ok, true);
+    assert.equal(applyDragonTrash.succeeded, 1);
+    assert.equal(
+      mgr.getState().findings.some((f) => f.id === fDragon.id),
+      false,
+      'Season-subfolder trash_files must clear parent show c115:<showCid> finding via normalized show path'
+    );
+    assert.equal(
+      db.getAuditWatermarks().has(`c115:${dragonCid}`),
+      false,
+      'Parent show watermark must also be cleared'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

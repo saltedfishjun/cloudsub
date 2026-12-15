@@ -1403,4 +1403,118 @@ export class CloudSubDatabase {
       console.warn('[CloudSub:db] 清理失效审计结果失败:', err);
     }
   }
+
+  /**
+   * Clears non-ignored audit findings and invalidates non-ignored watermarks for entities
+   * that were successfully rectified (either cloud_115 or local_strm), so UI queued/open
+   * entries clear immediately and the next incremental audit re-verifies them freshly.
+   */
+  clearAuditFindingsByRectifyTargets(params: {
+    findingIds?: Iterable<string>;
+    entityKeys?: Iterable<string>;
+    normalizedShowPaths?: Set<string>;
+    normalizeFindingPath?: (rawPath: string) => string;
+  }): {
+    deletedFindings: number;
+    clearedWatermarks: number;
+    matchedFindingIds: string[];
+    clearedEntityKeys: string[];
+  } {
+    const findingIdSet = new Set<string>();
+    if (params.findingIds) {
+      for (const id of params.findingIds) {
+        const clean = String(id || '').trim();
+        if (clean) findingIdSet.add(clean);
+      }
+    }
+    const entityKeySet = new Set<string>();
+    if (params.entityKeys) {
+      for (const ek of params.entityKeys) {
+        const clean = String(ek || '').trim();
+        if (clean) entityKeySet.add(clean);
+      }
+    }
+    const pathSet = params.normalizedShowPaths;
+    const hasPaths = Boolean(pathSet && pathSet.size > 0 && params.normalizeFindingPath);
+
+    if (findingIdSet.size === 0 && entityKeySet.size === 0 && !hasPaths) {
+      return { deletedFindings: 0, clearedWatermarks: 0, matchedFindingIds: [], clearedEntityKeys: [] };
+    }
+
+    try {
+      const rows = this.db
+        .prepare("SELECT id, entity_key, payload_json FROM audit_findings WHERE status != 'ignored'")
+        .all() as Array<{ id: string; entity_key: string; payload_json: string }>;
+
+      const matchedFindingIds: string[] = [];
+      const watermarksToClear = new Set<string>(entityKeySet);
+
+      for (const r of rows) {
+        const id = String(r.id || '');
+        const ek = String(r.entity_key || '');
+        let matched = findingIdSet.has(id) || entityKeySet.has(ek);
+        if (!matched && hasPaths && params.normalizeFindingPath) {
+          try {
+            const payload = JSON.parse(r.payload_json) as { currentPath?: string };
+            if (payload && typeof payload.currentPath === 'string') {
+              const norm = params.normalizeFindingPath(payload.currentPath);
+              if (norm && pathSet!.has(norm)) {
+                matched = true;
+              }
+            }
+          } catch {
+            // Skip malformed JSON rows; they will be cleaned on next audit run.
+          }
+        }
+        if (matched) {
+          if (id) matchedFindingIds.push(id);
+          if (ek) watermarksToClear.add(ek);
+        }
+      }
+
+      if (matchedFindingIds.length === 0 && watermarksToClear.size === 0) {
+        return { deletedFindings: 0, clearedWatermarks: 0, matchedFindingIds: [], clearedEntityKeys: [] };
+      }
+
+      let deletedFindings = 0;
+      let clearedWatermarks = 0;
+      const clearedEntityKeys: string[] = [];
+
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (matchedFindingIds.length > 0) {
+          const delFinding = this.db.prepare(
+            "DELETE FROM audit_findings WHERE id = ? AND status != 'ignored'"
+          );
+          for (const id of matchedFindingIds) {
+            const res = delFinding.run(id);
+            deletedFindings += Number(res.changes || 0);
+          }
+        }
+        if (watermarksToClear.size > 0) {
+          const delWatermark = this.db.prepare(
+            'DELETE FROM audit_watermarks WHERE entity_key = ? AND ignored = 0'
+          );
+          for (const ek of watermarksToClear) {
+            const res = delWatermark.run(ek);
+            const changed = Number(res.changes || 0);
+            if (changed > 0) {
+              clearedWatermarks += changed;
+              clearedEntityKeys.push(ek);
+            }
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+
+      return { deletedFindings, clearedWatermarks, matchedFindingIds, clearedEntityKeys };
+    } catch (err) {
+      // Non-fatal: rectify already succeeded on disk/cloud; audit findings can still be refreshed by re-running audit.
+      console.warn('[CloudSub:db] 清理已矫正审计异常与水位失败:', err);
+      return { deletedFindings: 0, clearedWatermarks: 0, matchedFindingIds: [], clearedEntityKeys: [] };
+    }
+  }
 }

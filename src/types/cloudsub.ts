@@ -1156,6 +1156,8 @@ export interface LibraryRectifyItem {
   canManualPick?: boolean;
   manualOverride?: LibraryRectifyManualOverride;
   isManualAdded?: boolean;
+  findingId?: string;
+  findingEntityKey?: string;
 }
 
 export interface LibraryRectifyScanResult {

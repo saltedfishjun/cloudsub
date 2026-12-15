@@ -94,6 +94,8 @@ export interface LibraryStoreMethods {
     region?: MediaRegion;
     poster?: string;
     overview?: string;
+    findingId?: string;
+    findingEntityKey?: string;
   }): Promise<{
     ok: boolean;
     scanId?: string;
@@ -385,6 +387,8 @@ export function applyLibraryMethods(Target: typeof CloudSubStore): void {
       region?: MediaRegion;
       poster?: string;
       overview?: string;
+      findingId?: string;
+      findingEntityKey?: string;
     }): Promise<{
       ok: boolean;
       scanId?: string;
