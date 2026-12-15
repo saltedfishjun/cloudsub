@@ -53,7 +53,7 @@ async function startServer() {
 
   const baseDeps: BaseRouteDeps = { store, embyProxyManager, port: PORT };
 
-  const { webAuthMiddleware } = registerAuthRoutes(app);
+  const { webAuthMiddleware } = registerAuthRoutes(app, { db: store.db });
   app.use('/api', webAuthMiddleware);
 
   registerExtRoutes(app, baseDeps);

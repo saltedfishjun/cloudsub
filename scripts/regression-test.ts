@@ -1,9 +1,29 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { apiRequest, resolveDefaultApiTimeoutMs, validateSettingsForm } from '../src/lib/api.ts';
+import {
+  clearStoredFallbackToken,
+  finalizeLoginCarrier,
+  readStoredFallbackToken,
+  resolveInitialAuthState,
+  WEB_AUTH_FALLBACK_TOKEN_KEY,
+  type StorageLike,
+} from '../src/lib/authStorage.ts';
+import { matchesRectifyTargetShow } from '../src/hooks/useRectifyTask.ts';
 import { CloudSubDatabase } from '../src/server/db.ts';
+import {
+  DEFAULT_SESSION_TTL_SEC,
+  loadOrCreateWebAuthSecret,
+  registerAuthRoutes,
+  REMEMBER_SESSION_TTL_SEC,
+  resolveLoginSessionPolicy,
+  resolveWebAuthKeyPath,
+  SHORT_SESSION_TTL_SEC,
+  SIGN_SECRET_KV_KEY,
+} from '../src/server/routes/auth.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
   extractTmdbEpisodeGroupId,
@@ -2407,6 +2427,646 @@ test('blocks S06E13–E38 when seasonMap lacks Season 6 (5 seasons 190 eps + tot
   ];
   assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '16', linglongEg, 28, 'Ended'), false);
   assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '17', linglongEg, 28, 'Ended'), true);
+});
+
+// ---------------------------------------------------------------------------
+// 29. Web Auth: Persistent HttpOnly Cookie + Bearer Compat + Restart Survival & Revocation
+// ---------------------------------------------------------------------------
+test('Web auth persists signing secret & revoked sessions in SQLite across restarts (Cookie + Bearer)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-auth-test-'));
+  const dbPath = path.join(tmpDir, 'auth.db');
+  const prevPassword = process.env.CLOUDSUB_WEB_PASSWORD;
+
+  type RouteHandler = (req: any, res: any, next?: any) => void;
+  const createMockApp = () => {
+    const routes = new Map<string, RouteHandler>();
+    const app: any = {
+      get: (p: string, h: RouteHandler) => routes.set(`GET ${p}`, h),
+      post: (p: string, h: RouteHandler) => routes.set(`POST ${p}`, h),
+    };
+    const invoke = (
+      method: 'GET' | 'POST',
+      urlPath: string,
+      opts: { headers?: Record<string, string>; body?: any; secure?: boolean } = {}
+    ) => {
+      const handler = routes.get(`${method} ${urlPath}`);
+      assert.ok(handler, `Route ${method} ${urlPath} not registered`);
+      let statusCode = 200;
+      let jsonBody: any = null;
+      const setCookies: string[] = [];
+      const req: any = {
+        method,
+        path: urlPath.replace(/^\/api/, ''),
+        ip: '127.0.0.1',
+        socket: { remoteAddress: '127.0.0.1' },
+        secure: Boolean(opts.secure),
+        headers: opts.headers || {},
+        body: opts.body || {},
+      };
+      const res: any = {
+        status(code: number) {
+          statusCode = code;
+          return res;
+        },
+        append(name: string, val: string) {
+          if (name.toLowerCase() === 'set-cookie') setCookies.push(val);
+          return res;
+        },
+        json(payload: any) {
+          jsonBody = payload;
+          return res;
+        },
+      };
+      handler(req, res);
+      return { statusCode, body: jsonBody, setCookies };
+    };
+    const invokeMiddleware = (
+      mw: RouteHandler,
+      apiSubPath: string,
+      opts: { method?: string; headers?: Record<string, string> } = {}
+    ) => {
+      let statusCode = 200;
+      let jsonBody: any = null;
+      let nextCalled = false;
+      const req: any = {
+        method: opts.method || 'GET',
+        path: apiSubPath,
+        headers: opts.headers || {},
+      };
+      const res: any = {
+        status(code: number) {
+          statusCode = code;
+          return res;
+        },
+        json(payload: any) {
+          jsonBody = payload;
+          return res;
+        },
+      };
+      mw(req, res, () => {
+        nextCalled = true;
+      });
+      return { statusCode, body: jsonBody, nextCalled };
+    };
+    return { app, invoke, invokeMiddleware };
+  };
+
+  try {
+    process.env.CLOUDSUB_WEB_PASSWORD = 'super-secret-pass-2026';
+
+    // Boot #1: Login issues both HttpOnly SameSite=Lax cookie AND Bearer token
+    const db1 = new CloudSubDatabase(dbPath);
+    const boot1 = createMockApp();
+    const { webAuthMiddleware: mw1 } = registerAuthRoutes(boot1.app, { db: db1, dataDir: tmpDir });
+
+    // Unauthenticated status & protected route fail
+    const stUnauth = boot1.invoke('GET', '/api/auth/status');
+    assert.deepEqual(stUnauth.body, { authRequired: true, authenticated: false });
+    const protUnauth = boot1.invokeMiddleware(mw1, '/state');
+    assert.equal(protUnauth.statusCode, 401);
+    assert.equal(protUnauth.nextCalled, false);
+
+    // Login over HTTPS proxy sets Secure + HttpOnly + SameSite=Lax + Max-Age=604800
+    const loginRes = boot1.invoke('POST', '/api/auth/login', {
+      body: { password: 'super-secret-pass-2026' },
+      headers: { 'x-forwarded-proto': 'https' },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    assert.equal(loginRes.body.ok, true);
+    assert.ok(typeof loginRes.body.token === 'string' && loginRes.body.token.includes('.'));
+    assert.equal(loginRes.setCookies.length, 1);
+    const cookieHeader = loginRes.setCookies[0];
+    assert.match(cookieHeader, /^cloudsub_session=/);
+    assert.match(cookieHeader, /HttpOnly/i);
+    assert.match(cookieHeader, /SameSite=Lax/i);
+    assert.match(cookieHeader, /Max-Age=604800/i);
+    assert.match(cookieHeader, /Secure/i);
+    const cookiePair = cookieHeader.split(';')[0];
+    const token = loginRes.body.token as string;
+
+    // Login over plain LAN HTTP omits Secure flag
+    const lanLogin = boot1.invoke('POST', '/api/auth/login', {
+      body: { password: 'super-secret-pass-2026' },
+    });
+    assert.equal(lanLogin.statusCode, 200);
+    assert.doesNotMatch(lanLogin.setCookies[0], /;\s*Secure/i);
+
+    db1.close();
+
+    // Boot #2 (simulated container restart): Cookie & Bearer from Boot #1 MUST remain valid
+    const db2 = new CloudSubDatabase(dbPath);
+    const boot2 = createMockApp();
+    const { webAuthMiddleware: mw2 } = registerAuthRoutes(boot2.app, { db: db2, dataDir: tmpDir });
+
+    const stCookie = boot2.invoke('GET', '/api/auth/status', { headers: { cookie: cookiePair } });
+    assert.deepEqual(stCookie.body, { authRequired: true, authenticated: true });
+    assert.equal(
+      boot2.invokeMiddleware(mw2, '/state', { headers: { cookie: cookiePair } }).nextCalled,
+      true
+    );
+
+    const stBearer = boot2.invoke('GET', '/api/auth/status', {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.deepEqual(stBearer.body, { authRequired: true, authenticated: true });
+    assert.equal(
+      boot2.invokeMiddleware(mw2, '/state', { headers: { authorization: `Bearer ${token}` } })
+        .nextCalled,
+      true
+    );
+
+    // Logout revokes token in SQLite & clears cookie
+    const logoutRes = boot2.invoke('POST', '/api/auth/logout', {
+      headers: { cookie: cookiePair },
+    });
+    assert.equal(logoutRes.statusCode, 200);
+    assert.match(logoutRes.setCookies[0], /Max-Age=0/i);
+    assert.equal(
+      boot2.invokeMiddleware(mw2, '/state', { headers: { cookie: cookiePair } }).statusCode,
+      401
+    );
+    assert.equal(
+      boot2.invokeMiddleware(mw2, '/state', { headers: { authorization: `Bearer ${token}` } })
+        .statusCode,
+      401
+    );
+
+    // Issue a second valid session before Boot #3 to verify password-change invalidation
+    const login2 = boot2.invoke('POST', '/api/auth/login', {
+      body: { password: 'super-secret-pass-2026' },
+    });
+    const token2 = login2.body.token as string;
+    db2.close();
+
+    // Boot #3 (another restart): revoked token stays revoked, active token2 stays valid
+    const db3 = new CloudSubDatabase(dbPath);
+    const boot3 = createMockApp();
+    const { webAuthMiddleware: mw3 } = registerAuthRoutes(boot3.app, { db: db3, dataDir: tmpDir });
+
+    assert.equal(
+      boot3.invokeMiddleware(mw3, '/state', { headers: { cookie: cookiePair } }).statusCode,
+      401,
+      'Revoked session must stay revoked across process restart'
+    );
+    assert.equal(
+      boot3.invokeMiddleware(mw3, '/state', { headers: { authorization: `Bearer ${token2}` } })
+        .nextCalled,
+      true,
+      'Unrevoked session must remain valid across process restart'
+    );
+
+    // Changing CLOUDSUB_WEB_PASSWORD immediately invalidates existing tokens
+    process.env.CLOUDSUB_WEB_PASSWORD = 'rotated-new-password-2026';
+    assert.equal(
+      boot3.invokeMiddleware(mw3, '/state', { headers: { authorization: `Bearer ${token2}` } })
+        .statusCode,
+      401,
+      'Changing CLOUDSUB_WEB_PASSWORD must invalidate previously issued tokens'
+    );
+    db3.close();
+  } finally {
+    if (prevPassword === undefined) delete process.env.CLOUDSUB_WEB_PASSWORD;
+    else process.env.CLOUDSUB_WEB_PASSWORD = prevPassword;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 30. Single-Show Rectify: targetShow metadata & SQLite cache isolation
+// ---------------------------------------------------------------------------
+test('startShowRectifyScan tags targetShow in live task & SQLite cache and matches target show accurately', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-show-rectify-test-'));
+  const dbPath = path.join(tmpDir, 'rectify.db');
+  const strmRoot = path.join(tmpDir, 'strm');
+  try {
+    const showDir = path.join(strmRoot, '剧集', '日韩剧', '航海王 (1999) {tmdb-37854}', 'Season 01');
+    fs.mkdirSync(showDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(showDir, '航海王 (1999) - S01E01.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pc30000000001\n',
+      'utf8'
+    );
+
+    const onePieceSub = makeOnePieceSub();
+    const makeCtx = (db: CloudSubDatabase) => ({
+      db,
+      getConfig: () => ({
+        library_root_cid: '0',
+        library_root_path: '/媒体库',
+        cdir_cid: '',
+        cdir_path: '/中转待整理',
+        category_dirs: DEFAULT_CATEGORY_DIRS,
+        tmdb_base: 'https://api.themoviedb.org/3',
+        upgrade_delete_old: false,
+        strm_dir: strmRoot,
+        strm_base_url: 'http://127.0.0.1:3000',
+        strm_enable: true,
+        instant_temp_subdir: '_temp',
+        emby_auto_refresh: false,
+        emby_url: '',
+      }),
+      getSecrets: () => ({
+        cookie115: '',
+        tmdb_api_key: '',
+        strm_secret: '',
+        emby_api_key: '',
+      }),
+      getSubs: () => [onePieceSub],
+      getPending: () => [],
+      getWordsReplaceText: () => '',
+      getProtected115Cids: () => new Set<string>(),
+      applyRectifySubCorrections: () => 0,
+      reconcileAllSubscriptionsRealCounts: () => {},
+      addLog: () => {},
+      persist: () => {},
+    });
+
+    const db1 = new CloudSubDatabase(dbPath);
+    const svc1 = new LibraryRectifyService(makeCtx(db1));
+    const started = await svc1.startShowRectifyScan({
+      tmdbId: 37854,
+      mediaType: 'tv',
+      title: '航海王',
+      year: '1999',
+      scope: 'local_strm',
+    });
+    assert.equal(started.ok, true);
+    assert.equal(started.started, true);
+    assert.equal(started.task.targetShow?.tmdbId, 37854);
+    assert.equal(started.task.targetShow?.mediaType, 'tv');
+    assert.equal(started.task.targetShow?.title, '航海王');
+
+    // Wait briefly for the local scan promise to settle
+    const deadline = Date.now() + 5000;
+    while (svc1.getTaskState().phase === 'scanning' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const doneTask = svc1.getTaskState();
+    assert.equal(doneTask.phase, 'done');
+    assert.equal(doneTask.scanResult?.targetShow?.tmdbId, 37854);
+    assert.ok((doneTask.scanResult?.items.length || 0) >= 1, 'Expected at least 1 issue for misclassified 航海王');
+    db1.close();
+
+    // Verify targetShow survives SQLite cache reload across restarts
+    const db2 = new CloudSubDatabase(dbPath);
+    const svc2 = new LibraryRectifyService(makeCtx(db2));
+    svc2.loadScanCacheFromDb();
+    const restored = svc2.getTaskState();
+    assert.equal(restored.targetShow?.tmdbId, 37854);
+    assert.equal(restored.scanResult?.targetShow?.tmdbId, 37854);
+    assert.equal(restored.scanResult?.targetShow?.title, '航海王');
+    db2.close();
+
+    // Verify modal scoping helper matches target show and isolates unrelated shows
+    assert.equal(
+      matchesRectifyTargetShow(restored.targetShow, { tmdbId: 37854, mediaType: 'tv', title: '航海王' }),
+      true
+    );
+    assert.equal(
+      matchesRectifyTargetShow(restored.targetShow, { tmdbId: 99999, mediaType: 'tv', title: '进击的巨人' }),
+      false
+    );
+    assert.equal(matchesRectifyTargetShow(restored.targetShow, undefined), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 31. Standalone Web Auth Key File (0600) + CLOUDSUB_DATA + Legacy KV Migration
+// ---------------------------------------------------------------------------
+test('Web auth signing secret uses standalone 0600 .web_auth_key file and migrates legacy kv without breaking sessions', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-auth-key-'));
+  const prevDataDir = process.env.CLOUDSUB_DATA;
+  const prevPassword = process.env.CLOUDSUB_WEB_PASSWORD;
+  try {
+    // 31a. CLOUDSUB_DATA resolution points to <CLOUDSUB_DATA>/.web_auth_key
+    process.env.CLOUDSUB_DATA = tmpDir;
+    const expectedKeyPath = path.join(tmpDir, '.web_auth_key');
+    assert.equal(resolveWebAuthKeyPath(), expectedKeyPath);
+
+    // 31b. First boot generates 32-byte hex key file with 0600 permissions
+    const fresh = loadOrCreateWebAuthSecret();
+    assert.equal(fresh.source, 'generated');
+    assert.equal(fresh.keyPath, expectedKeyPath);
+    assert.equal(fresh.secret.length, 32);
+    assert.equal(fs.existsSync(expectedKeyPath), true);
+    assert.equal(fs.readFileSync(expectedKeyPath, 'utf8').trim(), fresh.secret.toString('hex'));
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(expectedKeyPath).mode & 0o777;
+      assert.equal(mode, 0o600, `Expected .web_auth_key mode 0600, got ${mode.toString(8)}`);
+    }
+
+    // Subsequent boot reads the exact same key from file
+    const loaded = loadOrCreateWebAuthSecret();
+    assert.equal(loaded.source, 'file');
+    assert.equal(loaded.secret.toString('hex'), fresh.secret.toString('hex'));
+
+    // 31c. Seamless migration from legacy SQLite kv (web_auth_sign_secret_v1)
+    const migDir = path.join(tmpDir, 'mig');
+    fs.mkdirSync(migDir, { recursive: true });
+    const migDbPath = path.join(migDir, 'cloudsub.db');
+    const migKeyPath = path.join(migDir, '.web_auth_key');
+    const legacyHex = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    const dbMig = new CloudSubDatabase(migDbPath);
+    dbMig.setKv(SIGN_SECRET_KV_KEY, legacyHex);
+    assert.equal(fs.existsSync(migKeyPath), false);
+
+    // Pre-issue a session token signed with the legacy kv secret (simulating pre-upgrade cookie/token)
+    process.env.CLOUDSUB_WEB_PASSWORD = 'migrate-pass-2026';
+    const migrated = loadOrCreateWebAuthSecret({ db: dbMig, dataDir: migDir });
+    assert.equal(migrated.source, 'migrated_kv');
+    assert.equal(migrated.secret.toString('hex'), legacyHex);
+    assert.equal(fs.existsSync(migKeyPath), true);
+    assert.equal(fs.readFileSync(migKeyPath, 'utf8').trim(), legacyHex);
+    assert.equal(
+      dbMig.getKv<string>(SIGN_SECRET_KV_KEY),
+      null,
+      'Legacy kv entry should be removed after successful migration to .web_auth_key'
+    );
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(migKeyPath).mode & 0o777;
+      assert.equal(mode, 0o600, `Migrated .web_auth_key must have mode 0600, got ${mode.toString(8)}`);
+    }
+
+    // Booting registerAuthRoutes with the migrated key file keeps pre-upgrade sessions valid
+    const legacySignKey = crypto
+      .createHmac('sha256', Buffer.from(legacyHex, 'hex'))
+      .update('pwd:migrate-pass-2026', 'utf8')
+      .digest();
+    const legacyPayload = Buffer.from(
+      JSON.stringify({ jti: 'pre-upgrade-session-jti', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      'utf8'
+    ).toString('base64url');
+    const legacySig = crypto.createHmac('sha256', legacySignKey).update(legacyPayload).digest('base64url');
+    const preUpgradeToken = `${legacyPayload}.${legacySig}`;
+
+    const routes = new Map<string, (req: any, res: any) => void>();
+    const mockApp: any = {
+      get: (p: string, h: any) => routes.set(`GET ${p}`, h),
+      post: (p: string, h: any) => routes.set(`POST ${p}`, h),
+    };
+    const { webAuthMiddleware } = registerAuthRoutes(mockApp, { db: dbMig, dataDir: migDir });
+
+    let preUpgradeAccepted = false;
+    webAuthMiddleware(
+      { method: 'GET', path: '/state', headers: { authorization: `Bearer ${preUpgradeToken}` } } as any,
+      { status: () => ({ json: () => {} }) } as any,
+      () => {
+        preUpgradeAccepted = true;
+      }
+    );
+    assert.equal(
+      preUpgradeAccepted,
+      true,
+      'Session issued before kv->file migration must remain valid after upgrade'
+    );
+    dbMig.close();
+  } finally {
+    if (prevDataDir === undefined) delete process.env.CLOUDSUB_DATA;
+    else process.env.CLOUDSUB_DATA = prevDataDir;
+    if (prevPassword === undefined) delete process.env.CLOUDSUB_WEB_PASSWORD;
+    else process.env.CLOUDSUB_WEB_PASSWORD = prevPassword;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 32. Web Auth Remember-Me TTL & Cookie Max-Age Differentiation
+// ---------------------------------------------------------------------------
+test('Web auth login differentiates remember=true (30d Max-Age), remember=false (12h session cookie), and omitted (7d default)', () => {
+  assert.deepEqual(resolveLoginSessionPolicy(true), {
+    mode: 'remember',
+    ttlSec: REMEMBER_SESSION_TTL_SEC,
+    cookieMaxAgeSec: REMEMBER_SESSION_TTL_SEC,
+  });
+  assert.deepEqual(resolveLoginSessionPolicy(false), {
+    mode: 'session',
+    ttlSec: SHORT_SESSION_TTL_SEC,
+    cookieMaxAgeSec: null,
+  });
+  assert.deepEqual(resolveLoginSessionPolicy(undefined), {
+    mode: 'default',
+    ttlSec: DEFAULT_SESSION_TTL_SEC,
+    cookieMaxAgeSec: DEFAULT_SESSION_TTL_SEC,
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-auth-remember-'));
+  const prevPassword = process.env.CLOUDSUB_WEB_PASSWORD;
+  try {
+    process.env.CLOUDSUB_WEB_PASSWORD = 'remember-secret-2026';
+    const db = new CloudSubDatabase(path.join(tmpDir, 'auth.db'));
+    const routes = new Map<string, (req: any, res: any) => void>();
+    const mockApp: any = {
+      get: (p: string, h: any) => routes.set(`GET ${p}`, h),
+      post: (p: string, h: any) => routes.set(`POST ${p}`, h),
+    };
+    const { webAuthMiddleware } = registerAuthRoutes(mockApp, { db, dataDir: tmpDir });
+
+    const doLogin = (body: Record<string, unknown>) => {
+      let jsonBody: any = null;
+      const setCookies: string[] = [];
+      routes.get('POST /api/auth/login')!(
+        {
+          method: 'POST',
+          ip: '127.0.0.1',
+          socket: { remoteAddress: '127.0.0.1' },
+          secure: false,
+          headers: {},
+          body,
+        },
+        {
+          status: () => ({ json: (p: any) => (jsonBody = p) }),
+          append: (k: string, v: string) => {
+            if (k.toLowerCase() === 'set-cookie') setCookies.push(v);
+          },
+          json: (p: any) => {
+            jsonBody = p;
+          },
+        }
+      );
+      const [payloadB64] = String(jsonBody.token).split('.');
+      const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        jti: string;
+        exp: number;
+      };
+      return { body: jsonBody, cookie: setCookies[0] || '', payload };
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1) remember: true -> 30 days TTL + Max-Age=2592000
+    const remembered = doLogin({ password: 'remember-secret-2026', remember: true });
+    assert.equal(remembered.body.ok, true);
+    assert.equal(remembered.body.ttlSec, REMEMBER_SESSION_TTL_SEC);
+    assert.equal(remembered.body.remember, true);
+    assert.match(remembered.cookie, new RegExp(`Max-Age=${REMEMBER_SESSION_TTL_SEC}`, 'i'));
+    assert.ok(
+      Math.abs(remembered.payload.exp - (nowSec + REMEMBER_SESSION_TTL_SEC)) <= 5,
+      'remember=true token exp should be ~30 days'
+    );
+
+    // 2) remember: false -> 12 hours TTL + Session Cookie (NO Max-Age)
+    const sessionOnly = doLogin({ password: 'remember-secret-2026', remember: false });
+    assert.equal(sessionOnly.body.ok, true);
+    assert.equal(sessionOnly.body.ttlSec, SHORT_SESSION_TTL_SEC);
+    assert.equal(sessionOnly.body.remember, false);
+    assert.doesNotMatch(sessionOnly.cookie, /Max-Age=/i, 'remember=false must issue a session cookie without Max-Age');
+    assert.match(sessionOnly.cookie, /HttpOnly/i);
+    assert.match(sessionOnly.cookie, /SameSite=Lax/i);
+    assert.ok(
+      Math.abs(sessionOnly.payload.exp - (nowSec + SHORT_SESSION_TTL_SEC)) <= 5,
+      'remember=false token exp should be ~12 hours'
+    );
+
+    // 3) remember omitted -> 7 days default TTL + Max-Age=604800 (Bearer/legacy compatibility)
+    const legacy = doLogin({ password: 'remember-secret-2026' });
+    assert.equal(legacy.body.ok, true);
+    assert.equal(legacy.body.ttlSec, DEFAULT_SESSION_TTL_SEC);
+    assert.match(legacy.cookie, new RegExp(`Max-Age=${DEFAULT_SESSION_TTL_SEC}`, 'i'));
+    assert.ok(
+      Math.abs(legacy.payload.exp - (nowSec + DEFAULT_SESSION_TTL_SEC)) <= 5,
+      'omitted remember token exp should default to ~7 days'
+    );
+
+    // Verify all 3 issued tokens pass middleware
+    for (const tok of [remembered.body.token, sessionOnly.body.token, legacy.body.token]) {
+      let allowed = false;
+      webAuthMiddleware(
+        { method: 'GET', path: '/state', headers: { authorization: `Bearer ${tok}` } } as any,
+        { status: () => ({ json: () => {} }) } as any,
+        () => {
+          allowed = true;
+        }
+      );
+      assert.equal(allowed, true);
+    }
+
+    db.close();
+  } finally {
+    if (prevPassword === undefined) delete process.env.CLOUDSUB_WEB_PASSWORD;
+    else process.env.CLOUDSUB_WEB_PASSWORD = prevPassword;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 33. Client Auth Carrier Fallback Pure Logic (Cookie-first + localStorage/sessionStorage)
+// ---------------------------------------------------------------------------
+test('Client auth fallback never writes storage on same-origin Cookie success, and falls back cleanly when Cookie is unavailable', async () => {
+  const createMemoryStorage = (): StorageLike & { dump: () => Record<string, string> } => {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k, v) => {
+        map.set(k, v);
+      },
+      removeItem: (k) => {
+        map.delete(k);
+      },
+      dump: () => Object.fromEntries(map.entries()),
+    };
+  };
+
+  // 33a. Same-origin login: Cookie probe succeeds -> NEVER writes token to localStorage/sessionStorage
+  {
+    const local = createMemoryStorage();
+    const session = createMemoryStorage();
+    local.setItem(WEB_AUTH_FALLBACK_TOKEN_KEY, 'stale-old-token');
+    let activeBearer = 'stale-bearer';
+
+    const res = await finalizeLoginCarrier({
+      token: 'fresh-token-same-origin',
+      remember: true,
+      storage: { local, session },
+      setBearerToken: (t) => {
+        activeBearer = t;
+      },
+      checkStatus: async (bearer) => {
+        assert.equal(bearer, undefined, 'Cookie probe must NOT send Bearer header');
+        return { authRequired: true, authenticated: true };
+      },
+    });
+    assert.deepEqual(res, { mode: 'cookie', authenticated: true });
+    assert.equal(activeBearer, '', 'Same-origin Cookie mode must keep Bearer empty');
+    assert.equal(local.getItem(WEB_AUTH_FALLBACK_TOKEN_KEY), null, 'Same-origin must NOT store token in localStorage');
+    assert.equal(session.getItem(WEB_AUTH_FALLBACK_TOKEN_KEY), null, 'Same-origin must NOT store token in sessionStorage');
+  }
+
+  // 33b. Cross-origin login (Cookie blocked) + remember=true -> persists in localStorage & sets Bearer
+  {
+    const local = createMemoryStorage();
+    const session = createMemoryStorage();
+    let activeBearer = '';
+
+    const res = await finalizeLoginCarrier({
+      token: 'cross-origin-token-30d',
+      remember: true,
+      storage: { local, session },
+      setBearerToken: (t) => {
+        activeBearer = t;
+      },
+      checkStatus: async () => ({ authRequired: true, authenticated: false }),
+    });
+    assert.deepEqual(res, { mode: 'storage', authenticated: true });
+    assert.equal(activeBearer, 'cross-origin-token-30d');
+    assert.equal(local.getItem(WEB_AUTH_FALLBACK_TOKEN_KEY), 'cross-origin-token-30d');
+    assert.equal(session.getItem(WEB_AUTH_FALLBACK_TOKEN_KEY), null);
+
+    // Page reload restores Bearer token from localStorage when Cookie is still unavailable
+    activeBearer = '';
+    const booted = await resolveInitialAuthState({
+      storage: { local, session },
+      setBearerToken: (t) => {
+        activeBearer = t;
+      },
+      checkStatus: async (bearer) => ({
+        authRequired: true,
+        authenticated: bearer === 'cross-origin-token-30d',
+      }),
+    });
+    assert.deepEqual(booted, { authRequired: true, authenticated: true, mode: 'storage' });
+    assert.equal(activeBearer, 'cross-origin-token-30d');
+
+    // Revoked/expired stored token is scrubbed automatically on reload
+    activeBearer = 'cross-origin-token-30d';
+    const revokedBoot = await resolveInitialAuthState({
+      storage: { local, session },
+      setBearerToken: (t) => {
+        activeBearer = t;
+      },
+      checkStatus: async () => ({ authRequired: true, authenticated: false }),
+    });
+    assert.deepEqual(revokedBoot, { authRequired: true, authenticated: false, mode: 'cookie' });
+    assert.equal(activeBearer, '');
+    assert.equal(readStoredFallbackToken({ local, session }), null);
+  }
+
+  // 33c. Cross-origin login + remember=false -> stores in sessionStorage (NOT localStorage)
+  {
+    const local = createMemoryStorage();
+    const session = createMemoryStorage();
+    let activeBearer = '';
+
+    const res = await finalizeLoginCarrier({
+      token: 'cross-origin-token-12h',
+      remember: false,
+      storage: { local, session },
+      setBearerToken: (t) => {
+        activeBearer = t;
+      },
+      checkStatus: async () => ({ authRequired: true, authenticated: false }),
+    });
+    assert.deepEqual(res, { mode: 'storage', authenticated: true });
+    assert.equal(activeBearer, 'cross-origin-token-12h');
+    assert.equal(session.getItem(WEB_AUTH_FALLBACK_TOKEN_KEY), 'cross-origin-token-12h');
+    assert.equal(local.getItem(WEB_AUTH_FALLBACK_TOKEN_KEY), null);
+
+    // Explicit clear scrubs both storages
+    clearStoredFallbackToken({ local, session });
+    assert.equal(readStoredFallbackToken({ local, session }), null);
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -23,6 +23,12 @@ import { RankingsView } from './components/RankingsView';
 import type { SettingsTab } from './components/SettingsView';
 import type { WebPlayTarget } from './components/WebPlayerModal';
 import { apiRequest, setAuthToken } from './lib/api';
+import {
+  clearStoredFallbackToken,
+  finalizeLoginCarrier,
+  resolveInitialAuthState,
+  type AuthStatusPayload,
+} from './lib/authStorage';
 
 const InstantIngestView = lazy(() =>
   import('./components/InstantIngestView').then((m) => ({ default: m.InstantIngestView }))
@@ -141,6 +147,7 @@ export default function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [loginPwd, setLoginPwd] = useState('');
+  const [rememberDevice, setRememberDevice] = useState(true);
   const [loginErr, setLoginErr] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
 
@@ -152,9 +159,9 @@ export default function App() {
     poster?: string;
     overview?: string;
   } | null>(null);
-  const [detailInitialPanel, setDetailInitialPanel] = useState<'resources' | 'rules'>('resources');
+  const [detailInitialPanel, setDetailInitialPanel] = useState<'resources' | 'rules' | 'rectify'>('resources');
+  const [detailAutoRectifyNonce, setDetailAutoRectifyNonce] = useState(0);
   const [ingestInitialSubTab, setIngestInitialSubTab] = useState<'ingested' | 'rectify' | 'found'>('ingested');
-  const [rectifyTriggerNonce, setRectifyTriggerNonce] = useState(0);
   const [reviewInitialSubTab, setReviewInitialSubTab] = useState<'pending' | 'suspect'>('pending');
   const [reviewTabNonce, setReviewTabNonce] = useState(0);
   const [subAnomalyNonce, setSubAnomalyNonce] = useState(0);
@@ -205,6 +212,7 @@ export default function App() {
       } catch (err) {
         const status = (err as Error & { status?: number }).status;
         if (status === 401) {
+          clearStoredFallbackToken();
           setAuthToken('');
           setAuthRequired(true);
           setAuthenticated(false);
@@ -219,9 +227,22 @@ export default function App() {
     return task;
   }, [pushToast]);
 
+  const fetchAuthStatus = useCallback((bearerToken?: string): Promise<AuthStatusPayload> => {
+    if (bearerToken) {
+      return apiRequest<AuthStatusPayload>('/api/auth/status', {
+        skipAuthHeader: true,
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+    }
+    return apiRequest<AuthStatusPayload>('/api/auth/status', { skipAuthHeader: true });
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
-    apiRequest<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status')
+    resolveInitialAuthState({
+      checkStatus: fetchAuthStatus,
+      setBearerToken: setAuthToken,
+    })
       .then((res) => {
         if (cancelled) return;
         setAuthRequired(Boolean(res.authRequired));
@@ -240,7 +261,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshAll]);
+  }, [fetchAuthStatus, refreshAll]);
 
   const handleWebLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -251,11 +272,21 @@ export default function App() {
     setLoggingIn(true);
     setLoginErr('');
     try {
-      const res = await apiRequest<{ ok: boolean; token: string }>('/api/auth/login', {
+      const loginRes = await apiRequest<{ ok: boolean; token: string }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ password: loginPwd }),
+        skipAuthHeader: true,
+        body: JSON.stringify({ password: loginPwd, remember: rememberDevice }),
       });
-      setAuthToken(res.token || '');
+      const carrier = await finalizeLoginCarrier({
+        token: loginRes.token || '',
+        remember: rememberDevice,
+        checkStatus: fetchAuthStatus,
+        setBearerToken: setAuthToken,
+      });
+      if (!carrier.authenticated) {
+        setLoginErr('登录校验未通过，请确认浏览器允许 Cookie 或本地存储');
+        return;
+      }
       setLoginPwd('');
       setAuthenticated(true);
       await refreshAll();
@@ -272,6 +303,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    clearStoredFallbackToken();
     setAuthToken('');
     setAuthenticated(false);
     setState(null);
@@ -432,6 +464,7 @@ export default function App() {
     const target = subs.find((s) => s.id === subId);
     if (target) {
       setDetailInitialPanel('resources');
+      setDetailAutoRectifyNonce(0);
       setDetailTarget({
         tmdb_id: target.tmdb_id,
         media_type: target.media_type,
@@ -440,35 +473,6 @@ export default function App() {
         poster: target.poster,
         overview: target.overview,
       });
-    }
-  };
-
-  const handleRectifyShow = async (target: {
-    tmdb_id: number;
-    media_type: MediaType;
-    title: string;
-    year?: string;
-  }) => {
-    try {
-      const res = await apiRequest<{ ok: boolean; started?: boolean; msg: string }>(
-        '/api/library/rectify/scan-show',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            tmdbId: target.tmdb_id,
-            mediaType: target.media_type,
-            title: target.title,
-            year: target.year || '',
-          }),
-        }
-      );
-      pushToast(res.msg || `已启动《${target.title}》单剧纠错扫描`);
-      setDetailTarget(null);
-      setIngestInitialSubTab('rectify');
-      setRectifyTriggerNonce((n) => n + 1);
-      setTab('ingest_rectify');
-    } catch (err) {
-      pushToast((err as Error).message, 'error');
     }
   };
 
@@ -701,6 +705,7 @@ export default function App() {
             <span className="text-xs font-medium text-slate-700 dark:text-slate-300">管理密码</span>
             <input
               type="password"
+              autoComplete="current-password"
               autoFocus
               value={loginPwd}
               onChange={(e) => setLoginPwd(e.target.value)}
@@ -708,6 +713,20 @@ export default function App() {
               className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </label>
+          <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={rememberDevice}
+              onChange={(e) => setRememberDevice(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 dark:border-slate-600 dark:bg-slate-950"
+            />
+            <span>记住此设备（30 天免登录）</span>
+          </label>
+          <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+            {rememberDevice
+              ? '登录态优先通过 HttpOnly Cookie 在本设备保持 30 天（跨域 Cookie 受限时自动回退本地令牌），浏览器不保存明文密码。'
+              : '仅本次浏览器会话有效（最长 12 小时，关闭浏览器即失效），适合公用或临时设备。'}
+          </p>
 
           {loginErr && (
             <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300">
@@ -952,7 +971,9 @@ export default function App() {
           {tab === 'rank' && (
             <RankingsView
               subs={subs}
-              onOpenDetail={(item) =>
+              onOpenDetail={(item) => {
+                setDetailInitialPanel('resources');
+                setDetailAutoRectifyNonce(0);
                 setDetailTarget({
                   tmdb_id: item.tmdb_id,
                   media_type: item.media_type,
@@ -960,8 +981,8 @@ export default function App() {
                   year: item.year,
                   poster: item.poster,
                   overview: item.overview,
-                })
-              }
+                });
+              }}
               onQuickSubscribe={handleQuickSubscribe}
             />
           )}
@@ -990,10 +1011,12 @@ export default function App() {
               <SubscriptionsView
                 mode="active"
                 anomalyJumpNonce={subAnomalyNonce}
+                serverMode={state?.cfg?.emby_server_mode || 'proxy'}
                 subs={subs}
                 suspectSubIds={suspectSubIds}
                 onSelectSub={(sub) => {
                   setDetailInitialPanel('resources');
+                  setDetailAutoRectifyNonce(0);
                   setDetailTarget({
                     tmdb_id: sub.tmdb_id,
                     media_type: sub.media_type,
@@ -1005,6 +1028,7 @@ export default function App() {
                 }}
                 onSelectSubRules={(sub) => {
                   setDetailInitialPanel('rules');
+                  setDetailAutoRectifyNonce(0);
                   setDetailTarget({
                     tmdb_id: sub.tmdb_id,
                     media_type: sub.media_type,
@@ -1014,14 +1038,6 @@ export default function App() {
                     overview: sub.overview,
                   });
                 }}
-                onRectifySub={(sub) =>
-                  handleRectifyShow({
-                    tmdb_id: sub.tmdb_id,
-                    media_type: sub.media_type,
-                    title: sub.official || sub.title || `TMDB #${sub.tmdb_id}`,
-                    year: sub.year,
-                  })
-                }
                 onScrapeStrmSub={
                   state?.cfg?.emby_server_mode !== 'pure_standalone' && state?.cfg?.strm_enable
                     ? async (sub) => {
@@ -1086,13 +1102,14 @@ export default function App() {
                 initialServerMode={state?.cfg?.emby_server_mode || 'proxy'}
                 onOpenDetail={(media) => {
                   setDetailInitialPanel('resources');
+                  setDetailAutoRectifyNonce(0);
                   setDetailTarget(media);
                 }}
                 onOpenRules={(media) => {
                   setDetailInitialPanel('rules');
+                  setDetailAutoRectifyNonce(0);
                   setDetailTarget(media);
                 }}
-                onRectifyMedia={handleRectifyShow}
                 onPlayMedia={(item) => setPlayTarget(item)}
                 onSyncLibrary={handleSyncLibrary}
                 onRefreshEmby={handleRefreshEmby}
@@ -1120,7 +1137,6 @@ export default function App() {
                 foundItems={state?.found || []}
                 serverMode={state?.cfg?.emby_server_mode || 'proxy'}
                 initialSubTab={ingestInitialSubTab}
-                rectifyTriggerNonce={rectifyTriggerNonce}
                 onRefresh={refreshAll}
                 onToast={pushToast}
               />
@@ -1148,15 +1164,20 @@ export default function App() {
             media={detailTarget}
             subscription={selectedSubscription}
             initialPanel={detailInitialPanel}
+            autoRectifyNonce={detailAutoRectifyNonce}
+            serverMode={state?.cfg?.emby_server_mode || 'proxy'}
             showStrmScrape={
               state?.cfg?.emby_server_mode !== 'pure_standalone' && Boolean(state?.cfg?.strm_enable)
             }
-            onClose={() => setDetailTarget(null)}
+            onClose={() => {
+              setDetailTarget(null);
+              setDetailAutoRectifyNonce(0);
+            }}
             onPlayMedia={(target) => {
               setDetailTarget(null);
+              setDetailAutoRectifyNonce(0);
               setPlayTarget(target);
             }}
-            onRectifyMedia={handleRectifyShow}
             onRefresh={refreshAll}
             onToast={pushToast}
           />

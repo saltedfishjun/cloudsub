@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ExternalLink,
@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { apiRequest, isSafeHttpHref } from '../lib/api';
 import type {
+  EmbyServerMode,
+  LibraryRectifyTargetShow,
   MediaCategory,
   MediaRegion,
   MediaType,
@@ -24,6 +26,7 @@ import type {
   WebPlaybackContextPayload,
 } from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
+import { ShowRectifySection } from './RectifyWorkbench';
 import type { WebPlayTarget } from './WebPlayerModal';
 
 interface MediaDetailModalProps {
@@ -36,16 +39,12 @@ interface MediaDetailModalProps {
     overview?: string;
   } | null;
   subscription?: Subscription;
-  initialPanel?: 'resources' | 'rules';
+  initialPanel?: 'resources' | 'rules' | 'rectify';
+  autoRectifyNonce?: number;
+  serverMode?: EmbyServerMode;
   showStrmScrape?: boolean;
   onClose: () => void;
   onPlayMedia?: (target: WebPlayTarget) => void;
-  onRectifyMedia?: (target: {
-    tmdb_id: number;
-    media_type: MediaType;
-    title: string;
-    year?: string;
-  }) => Promise<void> | void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -54,10 +53,11 @@ export function MediaDetailModal({
   media,
   subscription,
   initialPanel = 'resources',
+  autoRectifyNonce = 0,
+  serverMode = 'proxy',
   showStrmScrape = false,
   onClose,
   onPlayMedia,
-  onRectifyMedia,
   onRefresh,
   onToast,
 }: MediaDetailModalProps) {
@@ -68,7 +68,9 @@ export function MediaDetailModal({
   const [loadingPs, setLoadingPs] = useState(false);
   const [showAllPs, setShowAllPs] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [activePanel, setActivePanel] = useState<'resources' | 'rules'>(initialPanel);
+  const [activePanel, setActivePanel] = useState<'resources' | 'rules' | 'rectify'>(initialPanel);
+  const [rectifyScanNonce, setRectifyScanNonce] = useState<number>(autoRectifyNonce);
+  const subPanelAnchorRef = useRef<HTMLDivElement | null>(null);
 
   // Filter form state for existing subscription
   const [alias, setAlias] = useState('');
@@ -84,7 +86,6 @@ export function MediaDetailModal({
 
   useEffect(() => {
     if (!media) return;
-    setActivePanel(initialPanel || 'resources');
     setDetail(null);
     setPlayCtx(null);
     apiRequest<{ item: RankingItem }>(`/api/tmdb?type=${media.media_type}&id=${media.tmdb_id}`)
@@ -99,7 +100,25 @@ export function MediaDetailModal({
     apiRequest<WebPlaybackContextPayload>(`/api/web-play/context?${qs.toString()}`)
       .then((res) => setPlayCtx(res))
       .catch(() => setPlayCtx(null));
-  }, [media, initialPanel]);
+  }, [media]);
+
+  useEffect(() => {
+    if (!media) return;
+    setActivePanel(initialPanel || 'resources');
+    setRectifyScanNonce(autoRectifyNonce || 0);
+  }, [media, initialPanel, autoRectifyNonce]);
+
+  const rectifyTarget = useMemo<LibraryRectifyTargetShow | null>(() => {
+    if (!media) return null;
+    const resolvedTitle =
+      detail?.title || subscription?.official || subscription?.title || media.title || `TMDB #${media.tmdb_id}`;
+    return {
+      tmdbId: media.tmdb_id,
+      mediaType: media.media_type,
+      title: resolvedTitle,
+      year: detail?.year || media.year || '',
+    };
+  }, [media, detail?.title, detail?.year, subscription?.official, subscription?.title]);
 
   const effectivePanSouKw =
     detail?.title || subscription?.official || subscription?.title || media?.title || '';
@@ -579,35 +598,29 @@ export function MediaDetailModal({
                     {busyAction === 'strm_nfo' ? '刮削中…' : 'STRM 刮削 NFO'}
                   </button>
                 )}
-                {onRectifyMedia && (
-                  <button
-                    type="button"
-                    disabled={busyAction === 'rectify'}
-                    onClick={async () => {
-                      setBusyAction('rectify');
-                      try {
-                        await onRectifyMedia({
-                          tmdb_id: media.tmdb_id,
-                          media_type: media.media_type,
-                          title,
-                          year: detail?.year || media.year,
-                        });
-                      } finally {
-                        setBusyAction(null);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
-                  >
-                    <ScanSearch className="h-3.5 w-3.5" />
-                    {busyAction === 'rectify' ? '正在定位目录…' : '单剧纠错扫描'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePanel('rectify');
+                    setRectifyScanNonce((n) => n + 1);
+                    requestAnimationFrame(() => {
+                      subPanelAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 whitespace-nowrap shrink-0 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                >
+                  <ScanSearch className="h-3.5 w-3.5" />
+                  单剧纠错扫描
+                </button>
               </div>
             </div>
           </div>
 
           {/* Sub-navigation inside modal */}
-          <div className="mt-6 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 pb-3 dark:border-slate-800">
+          <div
+            ref={subPanelAnchorRef}
+            className="mt-6 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 pb-3 dark:border-slate-800"
+          >
             <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
@@ -635,6 +648,18 @@ export function MediaDetailModal({
                   订阅筛选规则
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setActivePanel('rectify')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  activePanel === 'rectify'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <ScanSearch className="h-3.5 w-3.5" />
+                单剧纠错
+              </button>
             </div>
 
             {activePanel === 'resources' && (
@@ -733,6 +758,15 @@ export function MediaDetailModal({
                 ))
               )}
             </div>
+          ) : activePanel === 'rectify' && rectifyTarget ? (
+            <ShowRectifySection
+              key={`${media.media_type}:${media.tmdb_id}`}
+              target={rectifyTarget}
+              serverMode={serverMode}
+              autoScanNonce={rectifyScanNonce}
+              onRefresh={onRefresh}
+              onToast={onToast}
+            />
           ) : (
             <form onSubmit={handleSaveRules} className="mt-4 space-y-4">
               <div className="grid gap-4 sm:grid-cols-2">
