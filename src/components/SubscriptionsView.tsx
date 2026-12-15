@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronUp,
   FolderSearch,
   Layers,
   Link2,
@@ -17,17 +18,23 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, formatRelative } from '../lib/api';
-import type { ManualShareInspectResult, RankingItem, Subscription } from '../types/cloudsub';
+import type {
+  EmbyServerMode,
+  ManualShareInspectResult,
+  RankingItem,
+  Subscription,
+} from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
+import { ShowRectifySection } from './RectifyWorkbench';
 
 interface SubscriptionsViewProps {
   mode?: 'active' | 'done' | 'all';
   anomalyJumpNonce?: number;
+  serverMode?: EmbyServerMode;
   subs: Subscription[];
   suspectSubIds?: Set<number>;
   onSelectSub: (sub: Subscription) => void;
   onSelectSubRules?: (sub: Subscription) => void;
-  onRectifySub?: (sub: Subscription) => Promise<void> | void;
   onScrapeStrmSub?: (sub: Subscription) => Promise<void> | void;
   onPlaySub?: (sub: Subscription) => void;
   onPollSub: (id: number) => Promise<void>;
@@ -62,11 +69,11 @@ function parseSharePaste(raw: string): {
 export function SubscriptionsView({
   mode = 'active',
   anomalyJumpNonce = 0,
+  serverMode = 'proxy',
   subs,
   suspectSubIds,
   onSelectSub,
   onSelectSubRules,
-  onRectifySub,
   onScrapeStrmSub,
   onPlaySub,
   onPollSub,
@@ -82,7 +89,8 @@ export function SubscriptionsView({
   const [onlyAnomaly, setOnlyAnomaly] = useState(false);
   const [sortBy, setSortBy] = useState<'time_desc' | 'missing_desc' | 'title_asc'>('time_desc');
   const [pollingId, setPollingId] = useState<number | null>(null);
-  const [rectifyingId, setRectifyingId] = useState<number | null>(null);
+  const [expandedRectifySubId, setExpandedRectifySubId] = useState<number | null>(null);
+  const [rectifyAutoScanNonce, setRectifyAutoScanNonce] = useState(0);
   const [scrapingNfoId, setScrapingNfoId] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
 
@@ -304,15 +312,14 @@ export function SubscriptionsView({
     });
   }, [subs, statusTab, kw, sourceFilter, onlyAnomaly, sortBy, suspectSubIds]);
 
-  const handleRectify = async (e: React.MouseEvent, sub: Subscription) => {
+  const handleToggleInlineRectify = (e: React.MouseEvent, sub: Subscription) => {
     e.stopPropagation();
-    if (!onRectifySub) return;
-    setRectifyingId(sub.id);
-    try {
-      await onRectifySub(sub);
-    } finally {
-      setRectifyingId(null);
+    if (expandedRectifySubId === sub.id) {
+      setExpandedRectifySubId(null);
+      return;
     }
+    setExpandedRectifySubId(sub.id);
+    setRectifyAutoScanNonce((n) => n + 1);
   };
 
   const handlePoll = async (e: React.MouseEvent, id: number) => {
@@ -479,12 +486,17 @@ export function SubscriptionsView({
               const pct = sub.total_eps > 0 ? Math.min(100, Math.round((sub.have_eps / sub.total_eps) * 100)) : 0;
               const isOverflow = sub.media_type === 'tv' && sub.total_eps > 0 && sub.have_eps > sub.total_eps;
               const needsFix = (sub.state_detail || '').includes('整改') || isOverflow;
+              const isRectifyOpen = expandedRectifySubId === sub.id;
               return (
-                <div
-                  key={sub.id}
-                  onClick={() => onSelectSub(sub)}
-                  className="group flex cursor-pointer flex-col gap-4 p-4 transition-colors hover:bg-slate-50/80 sm:flex-row sm:items-center dark:hover:bg-slate-800/40"
-                >
+                <div key={sub.id}>
+                  <div
+                    onClick={() => onSelectSub(sub)}
+                    className={`group flex cursor-pointer flex-col gap-4 p-4 transition-colors sm:flex-row sm:items-center ${
+                      isRectifyOpen
+                        ? 'bg-amber-50/40 dark:bg-amber-500/5'
+                        : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                    }`}
+                  >
                   <PosterArtwork
                     src={sub.poster}
                     title={displayTitle}
@@ -643,22 +655,28 @@ export function SubscriptionsView({
                         刮削
                       </button>
                     )}
-                    {onRectifySub && (
-                      <button
-                        type="button"
-                        disabled={rectifyingId === sub.id}
-                        onClick={(e) => void handleRectify(e, sub)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
-                        title="单剧一键纠错扫描（自动定位目录并检测错集、重复集、季错位）"
-                      >
-                        {rectifyingId === sub.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <ScanSearch className="h-3.5 w-3.5" />
-                        )}
-                        纠错
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => handleToggleInlineRectify(e, sub)}
+                      aria-expanded={isRectifyOpen}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        isRectifyOpen
+                          ? 'border-amber-400 bg-amber-100 text-amber-800 dark:border-amber-500/60 dark:bg-amber-500/20 dark:text-amber-200'
+                          : 'border-amber-200 bg-amber-50/70 text-amber-700 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20'
+                      }`}
+                      title={
+                        isRectifyOpen
+                          ? '收起内联单剧纠错面板'
+                          : '在当前行展开单剧纠错扫描（自动定位目录并检测错集、重复集、季错位）'
+                      }
+                    >
+                      {isRectifyOpen ? (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      ) : (
+                        <ScanSearch className="h-3.5 w-3.5" />
+                      )}
+                      {isRectifyOpen ? '收起纠错' : '纠错'}
+                    </button>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -697,6 +715,29 @@ export function SubscriptionsView({
                       <SlidersHorizontal className="h-3.5 w-3.5" />
                     </button>
                   </div>
+                  </div>
+                  {isRectifyOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="border-t border-slate-200/80 bg-slate-50/70 px-4 py-3 dark:border-slate-800 dark:bg-slate-950/50"
+                    >
+                      <ShowRectifySection
+                        key={`sub-rectify-${sub.id}`}
+                        target={{
+                          tmdbId: sub.tmdb_id,
+                          mediaType: sub.media_type,
+                          title: displayTitle,
+                          year: sub.year,
+                        }}
+                        serverMode={serverMode}
+                        autoScanNonce={rectifyAutoScanNonce}
+                        inline
+                        onClose={() => setExpandedRectifySubId(null)}
+                        onRefresh={onRefresh}
+                        onToast={onToast}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}

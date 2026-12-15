@@ -12,6 +12,7 @@ export function getAuthToken(): string {
 
 export interface ApiRequestOptions extends RequestInit {
   timeoutMs?: number;
+  skipAuthHeader?: boolean;
 }
 
 const LONG_TASK_API_RE =
@@ -22,7 +23,7 @@ export function resolveDefaultApiTimeoutMs(url: string): number {
 }
 
 export async function apiRequest<T>(url: string, options?: ApiRequestOptions): Promise<T> {
-  const { timeoutMs, signal: externalSignal, ...restOptions } = options || {};
+  const { timeoutMs, skipAuthHeader, signal: externalSignal, ...restOptions } = options || {};
   const method = String(restOptions.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
     ...((restOptions.headers as Record<string, string>) || {}),
@@ -34,7 +35,7 @@ export async function apiRequest<T>(url: string, options?: ApiRequestOptions): P
   ) {
     headers['Content-Type'] = 'application/json';
   }
-  if (authBearerToken && !headers.Authorization) {
+  if (!skipAuthHeader && authBearerToken && !headers.Authorization) {
     headers.Authorization = `Bearer ${authBearerToken}`;
   }
 
@@ -61,6 +62,7 @@ export async function apiRequest<T>(url: string, options?: ApiRequestOptions): P
   let res: Response;
   try {
     res = await fetch(url, {
+      credentials: restOptions.credentials ?? 'same-origin',
       ...restOptions,
       headers,
       signal: controller.signal,

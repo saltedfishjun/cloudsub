@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   CheckSquare,
+  ChevronUp,
   Cloud,
   ExternalLink,
   FolderCog,
@@ -45,6 +46,7 @@ import type {
 import { LibraryManageModal } from './LibraryManageModal';
 import { LibraryRectifyPanel } from './LibraryRectifyPanel';
 import { PosterArtwork } from './PosterArtwork';
+import { ShowRectifySection } from './RectifyWorkbench';
 import type { WebPlayTarget } from './WebPlayerModal';
 
 interface FoundViewProps {
@@ -263,12 +265,6 @@ interface EmbyLibraryViewProps {
     poster?: string;
     overview?: string;
   }) => void;
-  onRectifyMedia?: (target: {
-    tmdb_id: number;
-    media_type: MediaType;
-    title: string;
-    year?: string;
-  }) => Promise<void> | void;
   onRefresh?: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -287,7 +283,6 @@ export function EmbyLibraryView({
   onOpenCoverStudio,
   onOpenIngestRectify,
   onOpenRules,
-  onRectifyMedia,
   onRefresh,
   onToast,
 }: EmbyLibraryViewProps) {
@@ -322,21 +317,22 @@ export function EmbyLibraryView({
   const [batchDelRecord, setBatchDelRecord] = useState(true);
   const [batchRefreshEmby, setBatchRefreshEmby] = useState(!isStandalone);
   const [batchBusy, setBatchBusy] = useState<null | 'delete' | 'regen'>(null);
-  const [rectifyingItemId, setRectifyingItemId] = useState<string | null>(null);
+  const [expandedRectifyItemId, setExpandedRectifyItemId] = useState<string | null>(null);
+  const [rectifyAutoScanNonce, setRectifyAutoScanNonce] = useState(0);
+  const posterRectifyPanelRef = useRef<HTMLDivElement | null>(null);
 
-  const handleRectifyItem = async (e: React.MouseEvent, item: LibraryItem) => {
+  const handleToggleRectifyItem = (e: React.MouseEvent, item: LibraryItem) => {
     e.stopPropagation();
-    if (!onRectifyMedia) return;
-    setRectifyingItemId(item.id);
-    try {
-      await onRectifyMedia({
-        tmdb_id: item.tmdb_id,
-        media_type: item.media_type,
-        title: item.title,
-        year: item.year,
+    if (expandedRectifyItemId === item.id) {
+      setExpandedRectifyItemId(null);
+      return;
+    }
+    setExpandedRectifyItemId(item.id);
+    setRectifyAutoScanNonce((n) => n + 1);
+    if (viewMode === 'poster') {
+      window.requestAnimationFrame(() => {
+        posterRectifyPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
-    } finally {
-      setRectifyingItemId(null);
     }
   };
 
@@ -449,6 +445,16 @@ export function EmbyLibraryView({
     }
     return list;
   }, [libraryItems, quality, sortMode]);
+
+  const expandedRectifyItem = useMemo(
+    () =>
+      expandedRectifyItemId
+        ? displayedItems.find((it) => it.id === expandedRectifyItemId) ||
+          libraryItems.find((it) => it.id === expandedRectifyItemId) ||
+          null
+        : null,
+    [displayedItems, libraryItems, expandedRectifyItemId]
+  );
 
   const allDisplayedSelected =
     displayedItems.length > 0 && displayedItems.every((it) => selectedIds.has(it.id));
@@ -1057,12 +1063,39 @@ export function EmbyLibraryView({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          <div className="space-y-4">
+            {expandedRectifyItem && (
+              <div
+                ref={posterRectifyPanelRef}
+                className="rounded-xl border border-amber-200/80 bg-slate-50/70 p-3 dark:border-amber-500/30 dark:bg-slate-950/50"
+              >
+                <ShowRectifySection
+                  key={`emby-poster-rectify-${expandedRectifyItem.id}`}
+                  target={{
+                    tmdbId: expandedRectifyItem.tmdb_id,
+                    mediaType: expandedRectifyItem.media_type,
+                    title: expandedRectifyItem.title,
+                    year: expandedRectifyItem.year,
+                  }}
+                  serverMode={embyServerMode}
+                  autoScanNonce={rectifyAutoScanNonce}
+                  inline
+                  onClose={() => setExpandedRectifyItemId(null)}
+                  onRefresh={async () => {
+                    await loadEmbyLibrary(true);
+                    if (onRefresh) await onRefresh();
+                  }}
+                  onToast={onToast}
+                />
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
             {displayedItems.map((item) => {
               const linkedSub = item.tmdb_id ? subByTmdb.get(item.tmdb_id) : undefined;
               const missing = Math.max(0, item.total_eps - item.have_eps);
               const overflow = item.media_type === 'tv' && item.total_eps > 0 && item.have_eps > item.total_eps;
               const isSelected = selectedIds.has(item.id);
+              const isRectifyOpen = expandedRectifyItemId === item.id;
               const compactQuality = /4K|2160/i.test(item.quality)
                 ? /Dolby|DV/i.test(item.quality)
                   ? '4K DV'
@@ -1094,7 +1127,9 @@ export function EmbyLibraryView({
                     className={`relative aspect-[2/3] w-full overflow-hidden rounded-lg border bg-slate-100 transition-colors dark:bg-slate-900 ${
                       isSelected
                         ? 'border-sky-500 ring-2 ring-sky-500/40'
-                        : 'border-slate-200 group-hover:border-sky-400/80 dark:border-slate-800 dark:group-hover:border-sky-500/70'
+                        : isRectifyOpen
+                          ? 'border-amber-400 ring-2 ring-amber-400/40'
+                          : 'border-slate-200 group-hover:border-sky-400/80 dark:border-slate-800 dark:group-hover:border-sky-500/70'
                     }`}
                   >
                     <PosterArtwork
@@ -1201,20 +1236,24 @@ export function EmbyLibraryView({
                       </h3>
                       {!batchMode && (
                         <div className="flex items-center gap-0.5 shrink-0">
-                          {onRectifyMedia && (
-                            <button
-                              type="button"
-                              disabled={rectifyingItemId === item.id}
-                              onClick={(e) => void handleRectifyItem(e, item)}
-                              aria-label={`纠错扫描 ${item.title}`}
-                              title="单剧纠错扫描（查错集/重集/分类）"
-                              className="rounded p-1 text-slate-400 transition-colors hover:bg-amber-50 hover:text-amber-600 disabled:opacity-50 dark:hover:bg-amber-950/60 dark:hover:text-amber-400"
-                            >
-                              <ScanSearch
-                                className={`h-3.5 w-3.5 ${rectifyingItemId === item.id ? 'animate-pulse text-amber-500' : ''}`}
-                              />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => handleToggleRectifyItem(e, item)}
+                            aria-expanded={isRectifyOpen}
+                            aria-label={isRectifyOpen ? `收起 ${item.title} 纠错` : `纠错扫描 ${item.title}`}
+                            title={isRectifyOpen ? '收起内联单剧纠错面板' : '单剧内联纠错扫描（查错集/重集/分类）'}
+                            className={`rounded p-1 transition-colors ${
+                              isRectifyOpen
+                                ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                                : 'text-slate-400 hover:bg-amber-50 hover:text-amber-600 dark:hover:bg-amber-950/60 dark:hover:text-amber-400'
+                            }`}
+                          >
+                            {isRectifyOpen ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ScanSearch className="h-3.5 w-3.5" />
+                            )}
+                          </button>
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1280,8 +1319,8 @@ export function EmbyLibraryView({
                                 year: item.year,
                                 poster: item.poster,
                               });
-                            } else if (onRectifyMedia) {
-                              void handleRectifyItem(e, item);
+                            } else {
+                              handleToggleRectifyItem(e, item);
                             }
                           }}
                           className="font-medium text-amber-600 hover:underline dark:text-amber-400"
@@ -1312,6 +1351,7 @@ export function EmbyLibraryView({
                 </article>
               );
             })}
+            </div>
           </div>
         )
       ) : (
@@ -1363,9 +1403,10 @@ export function EmbyLibraryView({
                   const missing = Math.max(0, item.total_eps - item.have_eps);
                   const overflow = item.media_type === 'tv' && item.total_eps > 0 && item.have_eps > item.total_eps;
                   const isSelected = selectedIds.has(item.id);
+                  const isRectifyOpen = expandedRectifyItemId === item.id;
                   return (
+                    <Fragment key={item.id}>
                     <tr
-                      key={item.id}
                       onClick={() => {
                         if (batchMode) {
                           toggleSelectItem(item.id);
@@ -1382,7 +1423,9 @@ export function EmbyLibraryView({
                       className={`cursor-pointer transition-colors ${
                         isSelected
                           ? 'bg-sky-50/70 dark:bg-sky-950/30'
-                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                          : isRectifyOpen
+                            ? 'bg-amber-50/40 dark:bg-amber-500/5'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
                       }`}
                     >
                       {batchMode && (
@@ -1479,17 +1522,23 @@ export function EmbyLibraryView({
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          {onRectifyMedia && (
-                            <button
-                              type="button"
-                              disabled={rectifyingItemId === item.id}
-                              onClick={(e) => void handleRectifyItem(e, item)}
-                              className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-1 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20"
-                            >
+                          <button
+                            type="button"
+                            onClick={(e) => handleToggleRectifyItem(e, item)}
+                            aria-expanded={isRectifyOpen}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              isRectifyOpen
+                                ? 'border-amber-400 bg-amber-100 text-amber-800 dark:border-amber-500/60 dark:bg-amber-500/20 dark:text-amber-200'
+                                : 'border-amber-200 bg-amber-50/80 text-amber-700 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 dark:hover:bg-amber-500/20'
+                            }`}
+                          >
+                            {isRectifyOpen ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
                               <ScanSearch className="h-3 w-3" />
-                              纠错
-                            </button>
-                          )}
+                            )}
+                            {isRectifyOpen ? '收起纠错' : '纠错'}
+                          </button>
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1525,6 +1574,35 @@ export function EmbyLibraryView({
                         </div>
                       </td>
                     </tr>
+                    {isRectifyOpen && (
+                      <tr className="bg-slate-50/70 dark:bg-slate-950/50">
+                        <td
+                          colSpan={batchMode ? 8 : 7}
+                          onClick={(e) => e.stopPropagation()}
+                          className="p-3 whitespace-normal"
+                        >
+                          <ShowRectifySection
+                            key={`emby-table-rectify-${item.id}`}
+                            target={{
+                              tmdbId: item.tmdb_id,
+                              mediaType: item.media_type,
+                              title: item.title,
+                              year: item.year,
+                            }}
+                            serverMode={embyServerMode}
+                            autoScanNonce={rectifyAutoScanNonce}
+                            inline
+                            onClose={() => setExpandedRectifyItemId(null)}
+                            onRefresh={async () => {
+                              await loadEmbyLibrary(true);
+                              if (onRefresh) await onRefresh();
+                            }}
+                            onToast={onToast}
+                          />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })
               )}

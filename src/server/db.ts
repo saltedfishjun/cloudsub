@@ -325,6 +325,11 @@ export class CloudSubDatabase {
     this.lastSavedDigests.delete(`kv:${key}`);
   }
 
+  deleteKv(key: string): void {
+    this.db.prepare('DELETE FROM kv WHERE k = ?').run(key);
+    this.lastSavedDigests.delete(`kv:${key}`);
+  }
+
   hasInitialized(): boolean {
     if (this.getKv<boolean>('initialized_v2') === true) return true;
     try {

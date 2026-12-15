@@ -1094,6 +1094,13 @@ export interface LibraryRectifyTargetRoot {
   path: string;
 }
 
+export interface LibraryRectifyTargetShow {
+  tmdbId: number;
+  mediaType: MediaType;
+  title: string;
+  year?: string;
+}
+
 export type LibraryRectifyKind =
   | 'misclassified_dir'
   | 'season_misaligned'
@@ -1155,6 +1162,7 @@ export interface LibraryRectifyScanResult {
   ok: boolean;
   scanId: string;
   scope?: 'cloud_115' | 'local_strm';
+  targetShow?: LibraryRectifyTargetShow;
   scannedRoots: LibraryRectifyTargetRoot[];
   scannedDirs: number;
   scannedShows: number;
@@ -1185,6 +1193,7 @@ export interface LibraryRectifyTaskState {
   phase: 'idle' | 'scanning' | 'applying' | 'done' | 'error' | 'cancelled';
   jobId: string;
   mode: 'full' | 'multi' | 'local_strm';
+  targetShow?: LibraryRectifyTargetShow;
   startedAt: number;
   updatedAt: number;
   stageLabel: string;

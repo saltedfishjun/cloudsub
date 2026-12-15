@@ -7,6 +7,7 @@ import type {
   LibraryRectifyItem,
   LibraryRectifyScanResult,
   LibraryRectifyTargetRoot,
+  LibraryRectifyTargetShow,
   LibraryRectifyTaskState,
   LogLevel,
   MediaCategory,
@@ -250,6 +251,7 @@ export class LibraryRectifyService {
           ...this.task,
           phase: 'done',
           mode: newest.scope === 'local_strm' ? 'local_strm' : 'full',
+          targetShow: restoredScanResult.targetShow,
           startedAt: tsSec,
           updatedAt: tsSec,
           stageLabel: '已恢复上次扫描结果（重启保留）',
@@ -306,7 +308,8 @@ export class LibraryRectifyService {
   }
 
   async scanLibraryRectify115(
-    targetRoots?: LibraryRectifyTargetRoot[]
+    targetRoots?: LibraryRectifyTargetRoot[],
+    targetShow?: LibraryRectifyTargetShow
   ): Promise<LibraryRectifyScanResult> {
     const cfg = this.ctx.getConfig();
     const secrets = this.ctx.getSecrets();
@@ -363,6 +366,7 @@ export class LibraryRectifyService {
       ok: res.ok,
       scanId,
       scope: 'cloud_115',
+      ...(targetShow ? { targetShow } : {}),
       scannedRoots: res.scannedRoots,
       scannedDirs: res.scannedDirs,
       scannedShows: res.scannedShows,
@@ -390,7 +394,8 @@ export class LibraryRectifyService {
   }
 
   async scanLibraryRectifyLocalStrm(
-    onlyShowRelDirs?: string[]
+    onlyShowRelDirs?: string[],
+    targetShow?: LibraryRectifyTargetShow
   ): Promise<LibraryRectifyScanResult> {
     const cfg = this.ctx.getConfig();
     const secrets = this.ctx.getSecrets();
@@ -434,6 +439,7 @@ export class LibraryRectifyService {
       ok: res.ok,
       scanId,
       scope: 'local_strm',
+      ...(targetShow ? { targetShow } : {}),
       scannedRoots: res.scannedRoots,
       scannedDirs: res.scannedDirs,
       scannedShows: res.scannedShows,
@@ -1352,7 +1358,8 @@ export class LibraryRectifyService {
   startScan(
     targetRoots?: LibraryRectifyTargetRoot[],
     scope: 'cloud_115' | 'local_strm' = 'cloud_115',
-    onlyLocalRelDirs?: string[]
+    onlyLocalRelDirs?: string[],
+    targetShow?: LibraryRectifyTargetShow
   ): {
     ok: boolean;
     started: boolean;
@@ -1382,6 +1389,7 @@ export class LibraryRectifyService {
       phase: 'scanning',
       jobId,
       mode,
+      targetShow,
       startedAt: now,
       updatedAt: now,
       stageLabel: isLocal
@@ -1425,8 +1433,8 @@ export class LibraryRectifyService {
     };
 
     const runPromise = isLocal
-      ? this.scanLibraryRectifyLocalStrm(onlyLocalRelDirs)
-      : this.scanLibraryRectify115(targetRoots);
+      ? this.scanLibraryRectifyLocalStrm(onlyLocalRelDirs, targetShow)
+      : this.scanLibraryRectify115(targetRoots, targetShow);
 
     void runPromise
       .then((scanResult) => {
@@ -1533,6 +1541,13 @@ export class LibraryRectifyService {
       return aliasNorms.some((a) => nf === a);
     };
 
+    const targetShow: LibraryRectifyTargetShow = {
+      tmdbId,
+      mediaType: params.mediaType,
+      title: title || params.title || `TMDB #${tmdbId}`,
+      year: sub?.year || params.year || '',
+    };
+
     const hasCookie = Boolean(secrets.cookie115.trim());
     const effectiveScope: 'cloud_115' | 'local_strm' =
       params.scope === 'local_strm' || !hasCookie ? 'local_strm' : 'cloud_115';
@@ -1575,7 +1590,7 @@ export class LibraryRectifyService {
           task: this.getTaskState(),
         };
       }
-      const started = this.startScan(undefined, 'local_strm', matchedRelDirs);
+      const started = this.startScan(undefined, 'local_strm', matchedRelDirs, targetShow);
       return {
         ok: started.ok,
         started: started.started,
@@ -1692,7 +1707,7 @@ export class LibraryRectifyService {
       };
     }
 
-    const started = this.startScan(matchedRoots, 'cloud_115');
+    const started = this.startScan(matchedRoots, 'cloud_115', undefined, targetShow);
     return {
       ok: started.ok,
       started: started.started,
