@@ -28,6 +28,7 @@ import {
   checkPerFileIngestSafety,
   classifyMediaCategory,
   computeTitleSimilarityFast,
+  detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
   isAdPollutedFileName,
   normalizeText,
@@ -2358,6 +2359,145 @@ export async function aliShareRapidTransferTo115Real(params: {
     return exact.length > 0 ? [...exact, ...rest] : shareFiles;
   })();
 
+  // Pre-evaluate all non-excluded files in memory so we can detect systematically overflowing season
+  // batches (e.g. a mis-numbered S06E13–E38 folder) BEFORE making any Aliyun/115 transfer API calls.
+  const preEvaluatedFiles = new Map<
+    string,
+    {
+      decision: ReturnType<typeof analyzeShareVideoOwnership>['decisions'] extends Map<string, infer V> ? V : never;
+      routedSub?: Subscription;
+      effTitle: string;
+      effYear: string;
+      effTmdbId: number;
+      effMediaType: MediaType;
+      effCls: ReturnType<typeof classifyMediaCategory>;
+      effShowDir: string;
+      effSeasonMap?: TmdbSeasonInfo[];
+      effTotalEps?: number;
+      effTmdbStatus?: string;
+      effExcludeWords: string;
+      cleanFileName: string;
+      cleanParentHint: string;
+      evaluated: ReturnType<typeof evaluateMatchAndNaming>;
+      batchSeasonKey: string;
+    }
+  >();
+  for (const srcFile of orderedFiles) {
+    const decision = ownership.decisions.get(srcFile.fileId) || { action: 'keep_target' as const };
+    if (decision.action === 'exclude_unrelated' || decision.action === 'discover_companion') continue;
+    const routedSub =
+      decision.action === 'route_other_sub'
+        ? (params.allSubs || []).find((s) => s.id === decision.matchedSubId)
+        : undefined;
+    const effTitle = routedSub ? routedSub.official || routedSub.title : params.title;
+    const effYear = routedSub ? routedSub.year : params.year;
+    const effTmdbId = routedSub ? routedSub.tmdb_id : params.tmdbId;
+    const effMediaType: MediaType = routedSub ? routedSub.media_type : params.mediaType;
+    const effGenres = routedSub ? routedSub.genres : params.genres;
+    const effRegion = routedSub ? routedSub.region : params.region;
+    const effCatOverride = routedSub ? routedSub.category_override : params.categoryOverride;
+    const effAlias = routedSub ? routedSub.alias : params.alias;
+    const effOverview = routedSub ? routedSub.overview : params.overview;
+    const effSeasonMap = routedSub ? routedSub.season_map : params.seasonMap;
+    const effCls = routedSub
+      ? classifyMediaCategory({
+          mediaType: effMediaType,
+          genres: effGenres,
+          region: effRegion,
+          categoryDirs: params.categoryDirs,
+          categoryOverride: effCatOverride,
+          title: effTitle,
+          alias: effAlias,
+          overview: effOverview,
+        })
+      : cls;
+    const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
+    const ext = srcFile.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+    const adPolluted = isAdPollutedFileName(srcFile.name);
+    const cleanFileName = adPolluted ? stripAdPromoSegments(srcFile.name) : srcFile.name;
+    const cleanParentHint = srcFile.relFolders
+      .filter((seg) => !(isAdPollutedFileName(seg) && stripAdPromoSegments(seg).length < 2))
+      .map((seg) => (isAdPollutedFileName(seg) ? stripAdPromoSegments(seg) : seg))
+      .filter(Boolean)
+      .join(' ');
+    const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
+      cleanFileName
+    );
+    const fileSim = computeTitleSimilarityFast(
+      cleanFileName || srcFile.name,
+      effTitle,
+      effAlias || '',
+      params.customReplaceRules
+    );
+    const preferParentContext =
+      adPolluted ||
+      (!hasOwnSeason && Boolean(cleanParentHint)) ||
+      (Boolean(cleanParentHint) && fileSim < 0.45);
+    const evalNote =
+      preferParentContext && cleanParentHint
+        ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
+        : cleanFileName || srcFile.name;
+
+    const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
+    const effTotalEps = routedSub ? routedSub.total_eps : (params.totalEps ?? effSourceSub?.total_eps);
+    const effTmdbStatus = routedSub ? routedSub.tmdb_status : (params.tmdbStatus ?? effSourceSub?.tmdb_status);
+    const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
+
+    const evaluated = evaluateMatchAndNaming({
+      subTitle: effTitle,
+      subYear: effYear,
+      tmdbId: effTmdbId,
+      mediaType: effMediaType,
+      genres: effGenres,
+      region: effRegion,
+      categoryOverride: effCatOverride,
+      alias: effAlias,
+      overview: effOverview,
+      categoryDirs: params.categoryDirs,
+      excludeWords: effExcludeWords,
+      noiseWords: params.noiseWords,
+      note: evalNote,
+      fileNameOnly: cleanFileName || srcFile.name,
+      seasonMap: effSeasonMap,
+      totalEps: effTotalEps,
+      tmdbStatus: effTmdbStatus,
+      customReplaceRules: params.customReplaceRules,
+      ext: ext.replace(/^\./, ''),
+    });
+    const effSubKey = routedSub ? routedSub.id : params.sourceSubId || effTmdbId || 0;
+    preEvaluatedFiles.set(srcFile.fileId, {
+      decision,
+      routedSub,
+      effTitle,
+      effYear,
+      effTmdbId,
+      effMediaType,
+      effCls,
+      effShowDir,
+      effSeasonMap,
+      effTotalEps,
+      effTmdbStatus,
+      effExcludeWords,
+      cleanFileName: cleanFileName || srcFile.name,
+      cleanParentHint,
+      evaluated,
+      batchSeasonKey: `${effSubKey}:${evaluated.season}`,
+    });
+  }
+
+  const batchOverflowMap = detectOverflowingSeasonBatches(
+    Array.from(preEvaluatedFiles.values()).map((p) => ({
+      key: p.batchSeasonKey,
+      season: p.evaluated.season,
+      episode: p.evaluated.episode,
+      isSpecial: p.evaluated.is_special,
+      mediaType: p.effMediaType,
+      seasonMap: p.effSeasonMap,
+      totalEps: p.effTotalEps,
+      tmdbStatus: p.effTmdbStatus,
+    }))
+  );
+
   try {
     for (const srcFile of orderedFiles) {
       if (params.trialMode && rapidCount >= 1) {
@@ -2380,93 +2520,28 @@ export async function aliShareRapidTransferTo115Real(params: {
         continue;
       }
 
-      const routedSub =
-        decision.action === 'route_other_sub'
-          ? (params.allSubs || []).find((s) => s.id === decision.matchedSubId)
-          : undefined;
-
-      const effTitle = routedSub ? routedSub.official || routedSub.title : params.title;
-      const effYear = routedSub ? routedSub.year : params.year;
-      const effTmdbId = routedSub ? routedSub.tmdb_id : params.tmdbId;
-      const effMediaType: MediaType = routedSub ? routedSub.media_type : params.mediaType;
-      const effGenres = routedSub ? routedSub.genres : params.genres;
-      const effRegion = routedSub ? routedSub.region : params.region;
-      const effCatOverride = routedSub ? routedSub.category_override : params.categoryOverride;
-      const effAlias = routedSub ? routedSub.alias : params.alias;
-      const effOverview = routedSub ? routedSub.overview : params.overview;
-      const effSeasonMap = routedSub ? routedSub.season_map : params.seasonMap;
-
-      const effCls = routedSub
-        ? classifyMediaCategory({
-            mediaType: effMediaType,
-            genres: effGenres,
-            region: effRegion,
-            categoryDirs: params.categoryDirs,
-            categoryOverride: effCatOverride,
-            title: effTitle,
-            alias: effAlias,
-            overview: effOverview,
-          })
-        : cls;
-      const effShowDir = `${effTitle}${effYear ? ` (${effYear})` : ''}${effTmdbId ? ` {tmdb-${effTmdbId}}` : ''}`;
-
-      // Compute canonical TMDB filename & 4-category 115 folder path BEFORE copying into Aliyun temp
-      // so already-archived episodes (equal or higher quality) can be skipped without wasting Aliyun quota!
-      const ext = srcFile.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
-      const adPolluted = isAdPollutedFileName(srcFile.name);
-      const cleanFileName = adPolluted ? stripAdPromoSegments(srcFile.name) : srcFile.name;
-      const cleanParentHint = srcFile.relFolders
-        .filter((seg) => !(isAdPollutedFileName(seg) && stripAdPromoSegments(seg).length < 2))
-        .map((seg) => (isAdPollutedFileName(seg) ? stripAdPromoSegments(seg) : seg))
-        .filter(Boolean)
-        .join(' ');
-      const hasOwnSeason = /\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*[季部]|年番\s*\d+/i.test(
-        cleanFileName
-      );
-      const fileSim = computeTitleSimilarityFast(
-        cleanFileName || srcFile.name,
+      const prep = preEvaluatedFiles.get(srcFile.fileId);
+      if (!prep) continue;
+      const {
+        routedSub,
         effTitle,
-        effAlias || '',
-        params.customReplaceRules
-      );
-      const preferParentContext =
-        adPolluted ||
-        (!hasOwnSeason && Boolean(cleanParentHint)) ||
-        (Boolean(cleanParentHint) && fileSim < 0.45);
-      const evalNote =
-        preferParentContext && cleanParentHint
-          ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
-          : cleanFileName || srcFile.name;
+        effYear,
+        effTmdbId,
+        effMediaType,
+        effCls,
+        effShowDir,
+        effSeasonMap,
+        effTotalEps,
+        effTmdbStatus,
+        effExcludeWords,
+        cleanFileName,
+        cleanParentHint,
+        evaluated,
+        batchSeasonKey,
+      } = prep;
 
-      const effSourceSub = routedSub || (params.allSubs || []).find((s) => s.id === params.sourceSubId);
-      const effTotalEps = routedSub ? routedSub.total_eps : (params.totalEps ?? effSourceSub?.total_eps);
-      const effTmdbStatus = routedSub ? routedSub.tmdb_status : (params.tmdbStatus ?? effSourceSub?.tmdb_status);
-      const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
-
-      const evaluated = evaluateMatchAndNaming({
-        subTitle: effTitle,
-        subYear: effYear,
-        tmdbId: effTmdbId,
-        mediaType: effMediaType,
-        genres: effGenres,
-        region: effRegion,
-        categoryOverride: effCatOverride,
-        alias: effAlias,
-        overview: effOverview,
-        categoryDirs: params.categoryDirs,
-        excludeWords: effExcludeWords,
-        noiseWords: params.noiseWords,
-        note: evalNote,
-        fileNameOnly: cleanFileName || srcFile.name,
-        seasonMap: effSeasonMap,
-        totalEps: effTotalEps,
-        tmdbStatus: effTmdbStatus,
-        customReplaceRules: params.customReplaceRules,
-        ext: ext.replace(/^\./, ''),
-      });
-
-      // Unified pre-ingest safety guard: reject out-of-range TV episodes, exclude/hard-junk files,
-      // movie trailers, and unnumbered non-special TV files inside multi-episode packs.
+      // Unified pre-ingest safety guard: reject out-of-range TV episodes, systematically overflowing season batches,
+      // exclude/hard-junk files, movie trailers, and unnumbered non-special TV files inside multi-episode packs.
       const hasNumberedSiblingInBatch =
         effMediaType === 'tv' &&
         orderedFiles.length > 1 &&
@@ -2478,7 +2553,7 @@ export async function aliShareRapidTransferTo115Real(params: {
             )
         );
       const safety = checkPerFileIngestSafety({
-        fileName: cleanFileName || srcFile.name,
+        fileName: cleanFileName,
         mediaType: effMediaType,
         season: evaluated.season,
         episode: evaluated.episode,
@@ -2488,6 +2563,7 @@ export async function aliShareRapidTransferTo115Real(params: {
         tmdbStatus: effTmdbStatus,
         excludeWords: effExcludeWords,
         hasNumberedSiblingInBatch,
+        batchOverflowReason: batchOverflowMap.get(batchSeasonKey),
       });
       if (!safety.ok) {
         excludedCount += 1;

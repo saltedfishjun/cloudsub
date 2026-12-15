@@ -264,11 +264,25 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         !sub.region ||
         sub.region === '其他' ||
         (sub.region === '华语' && (aliasLooksWestern || smartRegionCheck !== '华语'));
-      const needsSeasonMap = sub.media_type === 'tv' && (!Array.isArray(sub.season_map) || sub.season_map.length === 0);
       const lastStatusRefresh = this.tmdbStatusRefreshAt.get(sub.id) || 0;
       const statusRefreshCooldownMs = 6 * 60 * 60 * 1000;
+      const ongoingSeasonRefreshCooldownMs = 24 * 60 * 60 * 1000;
       const statusRefreshEligible =
         Boolean(opts?.forceRefreshStatus) || Date.now() - lastStatusRefresh > statusRefreshCooldownMs;
+      const hasBoundEpisodeGroup = Boolean((sub.tmdb_episode_group_id || '').trim());
+      const seasonMapSum = Array.isArray(sub.season_map)
+        ? sub.season_map
+            .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+            .reduce((acc, s) => acc + s.episode_count, 0)
+        : 0;
+      const needsSeasonMap =
+        sub.media_type === 'tv' &&
+        (!Array.isArray(sub.season_map) ||
+          sub.season_map.length === 0 ||
+          (!hasBoundEpisodeGroup && sub.total_eps > seasonMapSum && statusRefreshEligible) ||
+          (!hasBoundEpisodeGroup &&
+            this.isOngoingSeries(sub) &&
+            Date.now() - lastStatusRefresh > ongoingSeasonRefreshCooldownMs));
       const needsStatus =
         !sub.tmdb_status ||
         (this.isOngoingSeries(sub) &&

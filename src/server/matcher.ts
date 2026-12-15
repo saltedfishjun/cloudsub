@@ -478,6 +478,11 @@ export const SHORT_DRAMA_HINT_RE = /(短剧|微短剧|竖屏短?剧|动态漫|�
 export const MULTI_SEASON_HINT_RE =
   /(第\s*[2-9二三四五六七八九十]\s*[季部]|S0?[2-9]|S1\d|Season\s*[2-9]|年番|全\s*[2-9]\s*季|[12]\s*[-~至到]\s*[2-9]\s*季|全季|多季|全系列|系列合集)/i;
 
+// Matches explicit multi-season BUNDLES ("全6季 / 1-6季 / S01-S06 / 全季 / 多季") as opposed to
+// single continuation seasons ("S05 / 第六季 / Season 6"), so single-season packs still enforce per-season bounds.
+const MULTI_SEASON_BUNDLE_RE =
+  /(?:全\s*[2-9]\d?\s*季|(?:第\s*)?[1-9一二三四五六七八九十]\s*[-~–—至到]\s*(?:第\s*)?[2-9一二三四五六七八九十]\d?\s*[季部]|(?<![A-Za-z0-9])S0?\d{1,2}\s*[-~–—至到]\s*S0?\d{1,2}(?!\s*E)|全季|多季|全系列|系列合集|第一二季|一二季)/i;
+
 const KNOWN_DONGHUA_RE =
   /(凡人修仙传|斗破苍穹|斗罗大陆|完美世界|吞噬星空|遮天|仙逆|神印王座|沧元图|师兄啊师兄|牧神记|剑来|一念永恒|武动乾坤|星辰变|画江湖|不良人|一人之下|狐妖小红娘|雾山五行|灵笼|刺客伍六七|时光代理人|镇魂街|全职高手|魔道祖师|天官赐福|罗小黑|百炼成神|永生|炼气十万年|斩神|大主宰|西行纪|逆天邪神|眷思量|长歌行动画|诛仙动画|成何体统|诡秘之主动画)/i;
 
@@ -776,7 +781,12 @@ export function mapAbsoluteEpisodeToTmdbSeason(
   const totalRegularEps = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
   // Allow only a modest ongoing-series lag margin past TMDB total (e.g. weekly new episodes not yet on TMDB),
   // NEVER blindly remap wildly out-of-range foreign episodes (like E1050 inside a 200-ep show) into the last season!
-  const maxOngoingGrace = totalRegularEps >= 100 ? 12 : 2;
+  const lastSeasonEpCount = regularSeasons[regularSeasons.length - 1].episode_count;
+  const maxOngoingGrace = computeOngoingEpisodeGrace({
+    isEnded: false,
+    seasonEpCount: lastSeasonEpCount,
+    totalRegularEps,
+  });
   if (absInt > totalRegularEps + maxOngoingGrace) {
     return null;
   }
@@ -831,7 +841,12 @@ export function shouldRemapExplicitSeasonAsAbsolute(
   if (!Number.isFinite(epInt) || epInt <= 0) return false;
 
   const totalRegularEps = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
-  const maxOngoingGrace = totalRegularEps >= 100 ? 12 : 2;
+  const lastSeasonEpCount = regularSeasons[regularSeasons.length - 1].episode_count;
+  const maxOngoingGrace = computeOngoingEpisodeGrace({
+    isEnded: false,
+    seasonEpCount: lastSeasonEpCount,
+    totalRegularEps,
+  });
   if (epInt > totalRegularEps + maxOngoingGrace) {
     return false;
   }
@@ -962,11 +977,171 @@ function parseSeasonAndEpisode(
 }
 
 /**
- * Pre-ingest safety guard: returns true when a TV file's parsed season/episode clearly exceeds
- * the series' known TMDB season/total episode count (e.g. E35 in a 24-ep show, S01E20 in a 12-ep S01,
- * or E1050 inside a 200-ep show like《斗破苍穹》), preventing mis-bundled foreign videos from entering
- * the media library. Respects `tmdbStatus` (Ended/Canceled gets tight bounds; ongoing gets reasonable
- * airing-ahead slack).
+ * Unified ongoing-episode lag grace shared by candidate screening, per-file pre-ingest safety,
+ * absolute-episode remapping, and library rectification (`rectifyCore.ts`).
+ * - Ended/Canceled series get 0 grace (TMDB episode count is final).
+ * - Ongoing long-running single seasons (>=100 eps, e.g. 年番 S05=140) get +12 eps grace.
+ * - Ongoing regular seasons (<100 eps, e.g. 12/24/38 eps) scale modestly (+2..+6 eps) by THAT season's
+ *   count rather than the multi-season cumulative total, preventing a 24-ep Season 6 from getting +12 grace.
+ */
+export function computeOngoingEpisodeGrace(params: {
+  isEnded: boolean;
+  seasonEpCount?: number;
+  totalRegularEps: number;
+}): number {
+  if (params.isEnded) return 0;
+  const seasonCount = Number(params.seasonEpCount || 0);
+  if (seasonCount > 0) {
+    if (seasonCount >= 100) return 12;
+    return Math.max(2, Math.min(6, Math.ceil(seasonCount * 0.1)));
+  }
+  return params.totalRegularEps >= 100 ? 12 : 2;
+}
+
+export interface SeriesEpisodeBoundsResult {
+  outOfRange: boolean;
+  kind?:
+    | 'season_exceeded'
+    | 'earlier_season_overflow'
+    | 'last_season_overflow'
+    | 'unindexed_next_season_overflow'
+    | 'total_overflow';
+  limit?: number;
+  seasonEpCount?: number;
+  totalRegularEps: number;
+  reason?: string;
+}
+
+/**
+ * Evaluates whether a parsed TV season/episode exceeds the series' known TMDB season/total bounds.
+ * Aligned with `rectifyCore.ts` (`evaluateTvFileEpisodeBounds`) so earlier completed seasons use
+ * strict `episode_count` (+0), ended shows use +0, ongoing last seasons share `computeOngoingEpisodeGrace`,
+ * and unindexed next seasons (`maxSeasonNum + 1`) use either the implied delta (`totalEpsHint - totalFromMap`)
+ * + grace or a tight unindexed cap (12 eps) instead of scaling with cumulative multi-season total.
+ */
+export function evaluateSeriesEpisodeBounds(
+  season: number,
+  episodeStr: string | null | undefined,
+  seasonMap?: TmdbSeasonInfo[],
+  totalEpsHint?: number,
+  tmdbStatus?: string
+): SeriesEpisodeBoundsResult {
+  if (season === 0) return { outOfRange: false, totalRegularEps: 0 };
+  const epInt = parseInt(String(episodeStr || '').replace(/\.5$/, ''), 10);
+  if (!Number.isFinite(epInt) || epInt <= 0) return { outOfRange: false, totalRegularEps: 0 };
+
+  const regularSeasons = (seasonMap || [])
+    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+    .sort((a, b) => a.season_number - b.season_number);
+  const totalFromMap = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
+  const hintTotal = Number(totalEpsHint || 0);
+  const effectiveTotalEps = Math.max(totalFromMap, hintTotal);
+  if (effectiveTotalEps <= 0) return { outOfRange: false, totalRegularEps: 0 };
+
+  const isEnded = /^(ended|canceled|cancelled)$/i.test(String(tmdbStatus || '').trim());
+  const maxSeasonNum =
+    regularSeasons.length > 0 ? regularSeasons[regularSeasons.length - 1].season_number : 1;
+  const epTag = `S${String(season).padStart(2, '0')}E${String(epInt).padStart(2, '0')}`;
+
+  // 1. Season number upper bound check
+  if (regularSeasons.length > 0) {
+    if (isEnded ? season > maxSeasonNum : season > maxSeasonNum + 1) {
+      return {
+        outOfRange: true,
+        kind: 'season_exceeded',
+        totalRegularEps: effectiveTotalEps,
+        reason: `季号 ${epTag} 超出 TMDB 已知分季范围（共 ${maxSeasonNum} 季 / ${effectiveTotalEps} 集）`,
+      };
+    }
+
+    // 2. Per-season episode upper bound check
+    const seasonEntry = regularSeasons.find((s) => s.season_number === season);
+    if (seasonEntry) {
+      const isLastSeason = season === maxSeasonNum;
+      if (!isLastSeason) {
+        // Earlier completed season: episode count on TMDB is fixed (strict +0, aligned with rectifyCore.ts)
+        if (epInt > seasonEntry.episode_count) {
+          return {
+            outOfRange: true,
+            kind: 'earlier_season_overflow',
+            limit: seasonEntry.episode_count,
+            seasonEpCount: seasonEntry.episode_count,
+            totalRegularEps: effectiveTotalEps,
+            reason: `集号 ${epTag} 超出第 ${season} 季单季上限（TMDB 第 ${season} 季共 ${seasonEntry.episode_count} 集）`,
+          };
+        }
+      } else {
+        const lastSeasonGrace = computeOngoingEpisodeGrace({
+          isEnded,
+          seasonEpCount: seasonEntry.episode_count,
+          totalRegularEps: effectiveTotalEps,
+        });
+        const limit = seasonEntry.episode_count + lastSeasonGrace;
+        if (epInt > limit) {
+          return {
+            outOfRange: true,
+            kind: 'last_season_overflow',
+            limit,
+            seasonEpCount: seasonEntry.episode_count,
+            totalRegularEps: effectiveTotalEps,
+            reason: `集号 ${epTag} 超出第 ${season} 季单季上限（TMDB 第 ${season} 季共 ${seasonEntry.episode_count} 集${lastSeasonGrace > 0 ? `，连载宽限至 ${limit} 集` : ''}）`,
+          };
+        }
+      }
+    } else if (season === maxSeasonNum + 1) {
+      // Unindexed brand-new next season on an ongoing show:
+      // - If totalEpsHint > totalFromMap (e.g. 5-season map=190 while TMDB total=214 -> 24 implied eps),
+      //   derive the cap from the implied delta + standard ongoing grace.
+      // - Otherwise (TMDB has 0 known episodes in the unindexed next season), cap tightly at 12 eps
+      //   so newly-airing episodes pass without letting mis-numbered full seasons (e.g. S06E13-E38) through.
+      const impliedNextSeasonEps = hintTotal > totalFromMap ? hintTotal - totalFromMap : 0;
+      const nextSeasonCap =
+        impliedNextSeasonEps > 0
+          ? impliedNextSeasonEps +
+            computeOngoingEpisodeGrace({
+              isEnded: false,
+              seasonEpCount: impliedNextSeasonEps,
+              totalRegularEps: effectiveTotalEps,
+            })
+          : 12;
+      if (epInt > nextSeasonCap) {
+        return {
+          outOfRange: true,
+          kind: 'unindexed_next_season_overflow',
+          limit: nextSeasonCap,
+          totalRegularEps: effectiveTotalEps,
+          reason:
+            impliedNextSeasonEps > 0
+              ? `第 ${season} 季未在分季表中收录，集号 ${epTag} 超出推算单季上限（${impliedNextSeasonEps} 集，宽限至 ${nextSeasonCap} 集）`
+              : `第 ${season} 季尚未在 TMDB 分季表中收录（已知 ${maxSeasonNum} 季共 ${totalFromMap} 集），集号 ${epTag} 超出未索引新季单季上限（${nextSeasonCap} 集）`,
+        };
+      }
+    }
+  }
+
+  // 3. Total cumulative episode upper bound check
+  const totalAllowance = computeOngoingEpisodeGrace({
+    isEnded,
+    totalRegularEps: effectiveTotalEps,
+  });
+  const totalLimit = effectiveTotalEps + totalAllowance;
+  if (epInt > totalLimit || (epInt >= 500 && epInt > effectiveTotalEps * 1.5)) {
+    return {
+      outOfRange: true,
+      kind: 'total_overflow',
+      limit: totalLimit,
+      totalRegularEps: effectiveTotalEps,
+      reason: `集号 ${epTag} 超出订阅已知总集数上限（共 ${effectiveTotalEps} 集${totalAllowance > 0 ? `，连载宽限至 ${totalLimit} 集` : ''}）`,
+    };
+  }
+
+  return { outOfRange: false, totalRegularEps: effectiveTotalEps };
+}
+
+/**
+ * Pre-ingest safety guard: returns true when a TV file's parsed season/episode exceeds
+ * the series' known TMDB season/total episode count (aligned with `rectifyCore.ts`),
+ * preventing mis-bundled or mis-numbered videos from entering the media library.
  */
 export function isWildlyOutOfRangeEpisodeForSeries(
   season: number,
@@ -975,66 +1150,114 @@ export function isWildlyOutOfRangeEpisodeForSeries(
   totalEpsHint?: number,
   tmdbStatus?: string
 ): boolean {
-  if (season === 0) return false;
-  const epInt = parseInt(String(episodeStr || '').replace(/\.5$/, ''), 10);
-  if (!Number.isFinite(epInt) || epInt <= 0) return false;
+  return evaluateSeriesEpisodeBounds(season, episodeStr, seasonMap, totalEpsHint, tmdbStatus).outOfRange;
+}
 
-  const regularSeasons = (seasonMap || [])
-    .filter((s) => s.season_number >= 1 && s.episode_count > 0)
-    .sort((a, b) => a.season_number - b.season_number);
-  const totalFromMap = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
-  const totalRegularEps = totalFromMap > 0 ? totalFromMap : (totalEpsHint || 0);
-  if (totalRegularEps <= 0) return false;
+export interface BatchSeasonOverflowEntry {
+  key: string;
+  season: number;
+  episode: string | null;
+  isSpecial: boolean;
+  mediaType: 'movie' | 'tv';
+  seasonMap?: TmdbSeasonInfo[];
+  totalEps?: number;
+  tmdbStatus?: string;
+}
 
-  const isEnded = /^(ended|canceled|cancelled)$/i.test(String(tmdbStatus || '').trim());
-  const maxSeasonNum =
-    regularSeasons.length > 0 ? regularSeasons[regularSeasons.length - 1].season_number : 1;
-
-  // 1. Season number upper bound check
-  if (regularSeasons.length > 0) {
-    if (isEnded ? season > maxSeasonNum : season > maxSeasonNum + 1) {
-      return true;
+/**
+ * Inspects a batch of parsed TV files grouped by `(sub, season)` key to detect when an entire
+ * season folder is systematically mis-numbered against TMDB (e.g. a 38-ep Part 6 batch labeled S06
+ * when TMDB S06 is 24 eps or unindexed in a 5-season map with total=214).
+ *
+ * Returns `Map<key, reason>` ONLY for systematically overflowing season batches:
+ * - Never triggers on 1-3 stray files or wildly foreign outliers (e.g. E1050) — those are blocked individually.
+ * - Never triggers on minor 1-ep extras (e.g. S05E01..E38 + S05E39) — only S05E39 is blocked individually.
+ */
+export function detectOverflowingSeasonBatches(entries: BatchSeasonOverflowEntry[]): Map<string, string> {
+  const result = new Map<string, string>();
+  const groups = new Map<
+    string,
+    {
+      season: number;
+      seasonMap?: TmdbSeasonInfo[];
+      totalEps?: number;
+      tmdbStatus?: string;
+      epNums: number[];
     }
+  >();
 
-    // 2. Per-season episode upper bound check
-    const seasonEntry = regularSeasons.find((s) => s.season_number === season);
-    if (seasonEntry) {
-      const isLastSeason = season === maxSeasonNum;
-      if (!isLastSeason) {
-        // Earlier completed season: episode count is fixed (allow max +2 for minor platform split differences)
-        if (epInt > seasonEntry.episode_count + 2) {
-          return true;
-        }
-      } else {
-        const lastSeasonAllowance = isEnded
-          ? Math.max(2, Math.min(4, Math.ceil(seasonEntry.episode_count * 0.05)))
-          : seasonEntry.episode_count >= 100
-            ? 16
-            : Math.max(8, Math.min(14, Math.ceil(seasonEntry.episode_count * 0.25)));
-        if (epInt > seasonEntry.episode_count + lastSeasonAllowance) {
-          return true;
-        }
+  for (const e of entries) {
+    if (e.mediaType !== 'tv' || e.isSpecial || e.season <= 0 || !e.episode) continue;
+    const epInt = parseInt(String(e.episode).replace(/\.5$/, ''), 10);
+    if (!Number.isFinite(epInt) || epInt <= 0) continue;
+    let g = groups.get(e.key);
+    if (!g) {
+      g = {
+        season: e.season,
+        seasonMap: e.seasonMap,
+        totalEps: e.totalEps,
+        tmdbStatus: e.tmdbStatus,
+        epNums: [],
+      };
+      groups.set(e.key, g);
+    }
+    g.epNums.push(epInt);
+  }
+
+  for (const [key, g] of groups.entries()) {
+    const regularSeasons = (g.seasonMap || [])
+      .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+      .sort((a, b) => a.season_number - b.season_number);
+    if (regularSeasons.length === 0) continue;
+    const totalFromMap = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
+    const effectiveTotalEps = Math.max(totalFromMap, Number(g.totalEps || 0));
+    if (effectiveTotalEps <= 0) continue;
+
+    const maxSeasonNum = regularSeasons[regularSeasons.length - 1].season_number;
+    const seasonEntry = regularSeasons.find((s) => s.season_number === g.season);
+    const foreignCutoff = Math.max(effectiveTotalEps * 1.5, 500);
+
+    // Count unique episode numbers excluding wildly foreign outliers so stray E1000+ files don't poison valid siblings
+    const uniqueNonForeign = Array.from(new Set(g.epNums.filter((n) => n <= foreignCutoff)));
+    if (uniqueNonForeign.length < 2) continue;
+
+    let overflowCount = 0;
+    let maxEp = 0;
+    let sampleReason = '';
+    for (const ep of uniqueNonForeign) {
+      if (ep > maxEp) maxEp = ep;
+      const b = evaluateSeriesEpisodeBounds(g.season, String(ep), g.seasonMap, g.totalEps, g.tmdbStatus);
+      if (b.outOfRange) {
+        overflowCount += 1;
+        sampleReason = b.reason || sampleReason;
       }
-    } else if (season === maxSeasonNum + 1) {
-      // Unindexed brand-new next season on an ongoing show: still block absurd episode numbers
-      const nextSeasonCap = Math.max(32, Math.ceil(totalRegularEps * 0.5));
-      if (epInt > nextSeasonCap) {
-        return true;
+    }
+    if (overflowCount === 0) continue;
+
+    const overflowRatio = overflowCount / uniqueNonForeign.length;
+    const sTag = `S${String(g.season).padStart(2, '0')}`;
+
+    if (!seasonEntry && g.season === maxSeasonNum + 1) {
+      // Unindexed next season whose batch clearly overflows the cap -> block the whole mis-numbered batch
+      if (overflowCount >= 4 || (overflowCount >= 2 && overflowRatio >= 0.25)) {
+        result.set(
+          key,
+          `批次内 ${sTag} 共 ${uniqueNonForeign.length} 集（最高至第 ${maxEp} 集，其中 ${overflowCount} 集超限）：${sampleReason || '疑似整季分季错位，已整批拦截'}`
+        );
+      }
+    } else if (seasonEntry) {
+      // Known season: only block the whole season batch when a large tail systematically exceeds the season count
+      const massiveOverflowFloor = seasonEntry.episode_count + Math.max(8, Math.ceil(seasonEntry.episode_count * 0.35));
+      if (overflowCount >= 6 && overflowRatio >= 0.25 && maxEp >= massiveOverflowFloor) {
+        result.set(
+          key,
+          `批次内 ${sTag} 共 ${uniqueNonForeign.length} 集（最高至第 ${maxEp} 集，超出 TMDB 第 ${g.season} 季 ${seasonEntry.episode_count} 集上限且有 ${overflowCount} 集超限），疑似整季分季错位，已整批拦截`
+        );
       }
     }
   }
 
-  // 3. Total cumulative episode upper bound check
-  const totalAllowance = isEnded
-    ? Math.max(2, Math.min(5, Math.ceil(totalRegularEps * 0.05)))
-    : totalRegularEps >= 100
-      ? 16
-      : Math.max(8, Math.min(14, Math.ceil(totalRegularEps * 0.2)));
-
-  return (
-    epInt > totalRegularEps + totalAllowance ||
-    (epInt >= 500 && epInt > totalRegularEps * 1.5)
-  );
+  return result;
 }
 
 const HARD_JUNK_FILE_RE =
@@ -1064,6 +1287,7 @@ export function checkPerFileIngestSafety(params: {
   tmdbStatus?: string;
   excludeWords?: string;
   hasNumberedSiblingInBatch?: boolean;
+  batchOverflowReason?: string;
 }): { ok: boolean; reason?: string } {
   const {
     fileName,
@@ -1076,6 +1300,7 @@ export function checkPerFileIngestSafety(params: {
     tmdbStatus,
     excludeWords = '',
     hasNumberedSiblingInBatch = false,
+    batchOverflowReason,
   } = params;
 
   const lower = String(fileName || '').toLowerCase();
@@ -1099,11 +1324,18 @@ export function checkPerFileIngestSafety(params: {
     return { ok: false, reason: `电影目录中跳过预告/花絮/试看片段（${fileName}）` };
   }
 
-  // 3. TV episode upper-bound guard (blocks episodes clearly beyond total/season count)
+  // 3. TV episode upper-bound guard (blocks episodes exceeding season/total count or systematically overflowing season batches)
   if (mediaType === 'tv' && !isSpecial) {
-    if (isWildlyOutOfRangeEpisodeForSeries(season, episode, seasonMap, totalEps, tmdbStatus)) {
+    if (batchOverflowReason) {
+      return { ok: false, reason: batchOverflowReason };
+    }
+    const bounds = evaluateSeriesEpisodeBounds(season, episode, seasonMap, totalEps, tmdbStatus);
+    if (bounds.outOfRange) {
       const epTag = `S${String(season).padStart(2, '0')}E${String(episode || '').padStart(2, '0')}`;
-      return { ok: false, reason: `集号 ${epTag} 超出订阅已知总集数范围，疑似异剧混包` };
+      return {
+        ok: false,
+        reason: bounds.reason || `集号 ${epTag} 超出订阅已知总集数范围，疑似分季错位或异剧混包`,
+      };
     }
     // 4. Prevent unnumbered non-special files in a multi-episode TV pack (or promo clips) from silently becoming S01E01
     if (!episode && (hasNumberedSiblingInBatch || BONUS_EXTRA_CLIP_RE.test(lowerNoExt))) {
@@ -1356,29 +1588,38 @@ export function evaluateMatchAndNaming(params: {
   });
 
   // Candidate-level episode upper-bound sanity guard (applies to ALL TV/Anime subscriptions — both
-  // pack candidates like "全80集 / 更新至120集 / 01-100集" and single-episode notes like "S01E85").
+  // pack candidates like "全80集 / 更新至120集 / S05E01-E39 / S06E13–E38" and single-episode notes like "S05E39").
   let episodeOutOfRange = '';
   if (mediaType === 'tv' && !isSpecial) {
     const regularSeasons = (seasonMap || [])
       .filter((s) => s.season_number >= 1 && s.episode_count > 0)
       .sort((a, b) => a.season_number - b.season_number);
     const totalFromMap = regularSeasons.reduce((sum, s) => sum + s.episode_count, 0);
-    const effectiveTotalEps = totalFromMap > 0 ? totalFromMap : (totalEps || 0);
+    const effectiveTotalEps = Math.max(totalFromMap, totalEps || 0);
     if (effectiveTotalEps > 0) {
+      const noteIsMultiSeasonBundle = MULTI_SEASON_BUNDLE_RE.test(note);
       const cov = parseCandidateEpisodeRange(note, mediaType);
       if (cov.kind === 'pack' && cov.maxEp) {
-        // If the candidate explicitly specifies a single season (and NOT multi-season), check against that season;
-        // otherwise check against the series total episode count.
-        const useSeasonBound = hasExplicitSeason && !noteHasMultiSeason && regularSeasons.length > 0;
-        const outOfRange = useSeasonBound
-          ? isWildlyOutOfRangeEpisodeForSeries(season, String(cov.maxEp), seasonMap, effectiveTotalEps, tmdbStatus)
-          : isWildlyOutOfRangeEpisodeForSeries(1, String(cov.maxEp), undefined, effectiveTotalEps, tmdbStatus);
-        if (outOfRange) {
-          episodeOutOfRange = `候选标注集数上限（第 ${cov.maxEp} 集）明显超出订阅已知总集数（${effectiveTotalEps} 集），疑似同名异剧或错误合集`;
+        // Use per-season bounds whenever the pack explicitly targets a single season (including S02+/S05/S06)
+        // and is NOT a multi-season bundle ("全6季 / 1-6季 / S01-S06"). Note: require `cov.season` (not an
+        // unrelated single-file SxxEyy in a cumulative folder like "1-200集 S05E100.mkv") for pack range bounds.
+        const useSeasonBound = cov.season !== undefined && !noteIsMultiSeasonBundle && regularSeasons.length > 0;
+        const bounds = useSeasonBound
+          ? evaluateSeriesEpisodeBounds(cov.season!, String(cov.maxEp), seasonMap, totalEps, tmdbStatus)
+          : evaluateSeriesEpisodeBounds(1, String(cov.maxEp), undefined, effectiveTotalEps, tmdbStatus);
+        if (bounds.outOfRange) {
+          episodeOutOfRange = bounds.reason
+            ? `候选标注集数上限异常：${bounds.reason}，疑似同名异剧、分季错位或错误合集`
+            : `候选标注集数上限（第 ${cov.maxEp} 集）明显超出订阅已知总集数（${effectiveTotalEps} 集），疑似同名异剧或错误合集`;
         }
       }
-      if (!episodeOutOfRange && episode && isWildlyOutOfRangeEpisodeForSeries(season, episode, seasonMap, effectiveTotalEps, tmdbStatus)) {
-        episodeOutOfRange = `候选集号（S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}）明显超出订阅已知总集数（${effectiveTotalEps} 集），已拦截防止误入库`;
+      if (!episodeOutOfRange && episode) {
+        const bounds = evaluateSeriesEpisodeBounds(season, episode, seasonMap, totalEps, tmdbStatus);
+        if (bounds.outOfRange) {
+          episodeOutOfRange = bounds.reason
+            ? `候选集号异常：${bounds.reason}，已拦截防止误入库`
+            : `候选集号（S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}）明显超出订阅已知总集数（${effectiveTotalEps} 集），已拦截防止误入库`;
+        }
       }
     }
   }
@@ -1545,9 +1786,9 @@ export function parseCandidateEpisodeRange(note: string, mediaType: 'movie' | 't
   if (mediaType === 'movie') return { kind: 'unknown' };
   const text = String(note || '');
 
-  // Detect explicit single-season marker (e.g. "第二季 / S02 / Season 2") when NOT a multi-season bundle ("全2季 / 1-2季 / 全季")
+  // Detect explicit single-season marker (e.g. "第二季 / S02 / Season 2") when NOT a multi-season bundle ("全2季 / 1-6季 / S01-S06 / 全季")
   const explicitSingleSeason = (() => {
-    if (/(?:全\s*[2-9]\s*季|[12]\s*[-~至到]\s*[2-9]\s*季|全季|多季|全系列|系列合集|第一二季|一二季)/i.test(text)) {
+    if (MULTI_SEASON_BUNDLE_RE.test(text)) {
       return undefined;
     }
     const sm =
@@ -1577,12 +1818,41 @@ export function parseCandidateEpisodeRange(note: string, mediaType: 'movie' | 't
     }
   }
 
-  // Strip ISO/slash dates (e.g. 2025-05-12) and year spans (e.g. 2019-2025) so they are never misparsed as episode ranges
+  // Explicit SxxEyy-Ezz / SxxEyy–Ezz / SxxEyy-SxxEzz range (handles hyphen, en-dash, em-dash, ~, 至/到)
+  const seRangeMatch = text.match(
+    /(?<![A-Za-z0-9])S(\d{1,2})\s*E(?:P)?(\d{1,5})\s*[-~–—至到]\s*(?:S(\d{1,2})\s*)?E(?:P)?(\d{1,5})(?!\d)/i
+  );
+  if (seRangeMatch) {
+    const s1 = parseInt(seRangeMatch[1], 10);
+    const start = parseInt(seRangeMatch[2], 10);
+    const s2 = seRangeMatch[3] ? parseInt(seRangeMatch[3], 10) : s1;
+    const end = parseInt(seRangeMatch[4], 10);
+    if (Number.isFinite(s1) && Number.isFinite(start) && Number.isFinite(end) && end <= 5000) {
+      if (s1 === s2 && end > start) {
+        return {
+          kind: 'pack',
+          season: s1 >= 1 ? s1 : explicitSingleSeason,
+          maxEp: end,
+          isComplete: /完结|全集/.test(text),
+        };
+      }
+      if (s2 > s1) {
+        return { kind: 'pack', season: undefined, isComplete: /完结|全集/.test(text) };
+      }
+    }
+  }
+
+  // Strip ISO/slash dates (e.g. 2025-05-12), year spans (e.g. 2019-2025), and season spans (e.g. 1-6季 / S01-S06)
+  // so they are never misparsed as episode ranges
   const rangeSafeText = text
     .replace(/(?:^|[^\d])(?:19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}(?!\d)/g, ' ')
-    .replace(/(?:^|[^\d])(?:19|20)\d{2}\s*[-~至到]\s*(?:19|20)\d{2}(?!\d)/g, ' ')
+    .replace(/(?:^|[^\d])(?:19|20)\d{2}\s*[-~–—至到]\s*(?:19|20)\d{2}(?!\d)/g, ' ')
+    .replace(/(?:第\s*)?\d{1,2}\s*[-~–—至到]\s*(?:第\s*)?\d{1,2}\s*[季部卷]/g, ' ')
+    .replace(/(?<![A-Za-z0-9])S0?\d{1,2}\s*[-~–—至到]\s*S0?\d{1,2}(?!\s*E)/gi, ' ')
     .replace(/\b\d{3,4}[pPkK]\b/g, ' ');
-  const rangeMatch = rangeSafeText.match(/(?:EP?|第)?\s*(\d{1,5})\s*[-~至到]\s*(?:EP?)?\s*(\d{1,5})\s*[集话]?/i);
+  const rangeMatch = rangeSafeText.match(
+    /(?:EP?|第)?\s*(\d{1,5})\s*[-~–—至到]\s*(?:EP?)?\s*(\d{1,5})\s*[集话]?(?!\s*[季部卷年月])/i
+  );
   if (rangeMatch) {
     const start = parseInt(rangeMatch[1], 10);
     const end = parseInt(rangeMatch[2], 10);

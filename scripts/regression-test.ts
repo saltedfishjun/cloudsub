@@ -16,6 +16,7 @@ import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server
 import {
   checkPerFileIngestSafety,
   computeTitleSimilarityFast,
+  detectOverflowingSeasonBatches,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   extractBareEpisodeFromFileName,
@@ -28,6 +29,7 @@ import {
 } from '../src/server/matcher.ts';
 import {
   createRectifyShowResolver,
+  evaluateTvFileEpisodeBounds,
   evaluateTvFileSeasonMisalignment,
   parseSeasonFolderNumber,
   sanitizeSeasonMap,
@@ -2142,6 +2144,269 @@ test('enforces smart API timeouts with friendly Chinese errors and validates Set
     /HH:MM/,
     'Invalid HH:MM schedule must be rejected'
   );
+});
+
+// ---------------------------------------------------------------------------
+// 27. JOJO 6-season overflow parity between screening, pre-ingest, and rectify
+// ---------------------------------------------------------------------------
+test('aligns screening, pre-ingest safety, and rectify on JOJO 6-season bounds (S05E39 & S06E37/E38 rejected, S06E24 allowed)', () => {
+  const jojo6Seasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 26 },
+    { season_number: 2, episode_count: 48 },
+    { season_number: 3, episode_count: 39 },
+    { season_number: 4, episode_count: 39 },
+    { season_number: 5, episode_count: 38 },
+    { season_number: 6, episode_count: 24, air_date: '2026-03-19' },
+  ];
+  const jojoMeta = {
+    title: 'JOJO的奇妙冒险',
+    alias: "JoJo's Bizarre Adventure",
+    year: '2012',
+    tmdbId: 45790,
+    mediaType: 'tv' as const,
+    genres: ['动画'],
+    region: '日韩' as const,
+    overview: '',
+    seasonMap: jojo6Seasons,
+    totalEps: 214,
+    tmdbStatus: 'Returning Series',
+    source: '订阅 #115',
+  };
+
+  // 1) Shared bounds guard matches rectifyCore on earlier completed S05 and ongoing last S06
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '38', jojo6Seasons, 214, 'Returning Series'), false, 'S05E38 must be allowed');
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(5, '39', jojo6Seasons, 214, 'Returning Series'), true, 'S05E39 must be rejected (S05=38)');
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(6, '24', jojo6Seasons, 214, 'Returning Series'), false, 'S06E24 must be allowed');
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(6, '37', jojo6Seasons, 214, 'Returning Series'), true, 'S06E37 must be rejected (S06=24)');
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(6, '38', jojo6Seasons, 214, 'Returning Series'), true, 'S06E38 must be rejected (S06=24)');
+
+  // RectifyCore parity check across all five episodes
+  const checkRectify = (season: number, fileName: string) =>
+    evaluateTvFileEpisodeBounds({
+      meta: jojoMeta,
+      fileName,
+      isSeasonSubdir: true,
+      currentSeasonNum: season,
+    });
+  assert.equal(checkRectify(5, 'JOJO的奇妙冒险 (2012) - S05E38.mp4'), null);
+  assert.equal(checkRectify(5, 'JOJO的奇妙冒险 (2012) - S05E39.2160P.WEB-DL.AVC.AAC.mp4')?.anomaly, 'episode_overflow');
+  assert.equal(checkRectify(6, 'JOJO的奇妙冒险 (2012) - S06E24.mp4'), null);
+  assert.equal(checkRectify(6, 'JOJO的奇妙冒险 (2012) - S06E37.mp4')?.anomaly, 'episode_overflow');
+  assert.equal(checkRectify(6, 'JOJO的奇妙冒险 (2012) - S06E38.mp4')?.anomaly, 'episode_overflow');
+
+  // 2) Candidate screening (evaluateMatchAndNaming) must enforce per-season bounds on S02+ single-season packs & singles
+  const evalJojo = (note: string, fileNameOnly?: string) =>
+    evaluateMatchAndNaming({
+      subTitle: 'JOJO的奇妙冒险',
+      subYear: '2012',
+      tmdbId: 45790,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      note,
+      fileNameOnly,
+      seasonMap: jojo6Seasons,
+      totalEps: 214,
+      tmdbStatus: 'Returning Series',
+    });
+
+  assert.equal(evalJojo('JOJO的奇妙冒险 (2012) - S05E39.2160P.WEB-DL.AVC.AAC.mp4', 'JOJO的奇妙冒险 (2012) - S05E39.2160P.WEB-DL.AVC.AAC.mp4').verdict, 'rejected');
+  assert.equal(evalJojo('JOJO的奇妙冒险 S05E01-E39 2160P WEB-DL').verdict, 'rejected', 'S05E01-E39 pack must not bypass per-season bound');
+  assert.equal(evalJojo('JOJO的奇妙冒险 (2012) - S06E37.mp4', 'JOJO的奇妙冒险 (2012) - S06E37.mp4').verdict, 'rejected');
+  assert.equal(evalJojo('JOJO的奇妙冒险 (2012) - S06E38.mp4', 'JOJO的奇妙冒险 (2012) - S06E38.mp4').verdict, 'rejected');
+  assert.equal(evalJojo('JOJO的奇妙冒险 S06E13–E38 4K HEVC').verdict, 'rejected', 'S06E13–E38 (en-dash) pack must be rejected');
+  assert.equal(evalJojo('JOJO的奇妙冒险 (2012) - S06E24.mp4', 'JOJO的奇妙冒险 (2012) - S06E24.mp4').verdict, 'auto_transfer', 'S06E24 must pass');
+
+  // 3) Per-file safety + batch overflow guard:
+  //    - S05E01..E39: only S05E39 blocked; valid S05E01..E38 remain allowed
+  const s5Batch = Array.from({ length: 39 }, (_, i) => ({
+    key: '115:5',
+    season: 5,
+    episode: String(i + 1).padStart(2, '0'),
+    isSpecial: false,
+    mediaType: 'tv' as const,
+    seasonMap: jojo6Seasons,
+    totalEps: 214,
+    tmdbStatus: 'Returning Series',
+  }));
+  const s5BatchOverflow = detectOverflowingSeasonBatches(s5Batch);
+  assert.equal(s5BatchOverflow.has('115:5'), false, 'Single extra S05E39 must not block valid S05E01..E38');
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: 'JOJO的奇妙冒险 (2012) - S05E38.mp4',
+      mediaType: 'tv',
+      season: 5,
+      episode: '38',
+      isSpecial: false,
+      seasonMap: jojo6Seasons,
+      totalEps: 214,
+      tmdbStatus: 'Returning Series',
+      batchOverflowReason: s5BatchOverflow.get('115:5'),
+    }).ok,
+    true
+  );
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: 'JOJO的奇妙冒险 (2012) - S05E39.2160P.WEB-DL.AVC.AAC.mp4',
+      mediaType: 'tv',
+      season: 5,
+      episode: '39',
+      isSpecial: false,
+      seasonMap: jojo6Seasons,
+      totalEps: 214,
+      tmdbStatus: 'Returning Series',
+      batchOverflowReason: s5BatchOverflow.get('115:5'),
+    }).ok,
+    false
+  );
+
+  //    - S06E13..E38 (26 bare files 13.mp4..38.mp4): systematically overflows S06(24), whole batch blocked
+  const s6Batch = Array.from({ length: 26 }, (_, i) => ({
+    key: '115:6',
+    season: 6,
+    episode: String(13 + i),
+    isSpecial: false,
+    mediaType: 'tv' as const,
+    seasonMap: jojo6Seasons,
+    totalEps: 214,
+    tmdbStatus: 'Returning Series',
+  }));
+  const s6BatchOverflow = detectOverflowingSeasonBatches(s6Batch);
+  assert.equal(s6BatchOverflow.has('115:6'), true, 'Systematically overflowing S06E13..E38 batch must be flagged as a whole');
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '13.mp4',
+      mediaType: 'tv',
+      season: 6,
+      episode: '13',
+      isSpecial: false,
+      seasonMap: jojo6Seasons,
+      totalEps: 214,
+      tmdbStatus: 'Returning Series',
+      batchOverflowReason: s6BatchOverflow.get('115:6'),
+    }).ok,
+    false,
+    'Even E13 inside an overflowing S06E13..E38 batch must be blocked to prevent wrong-season pollution'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 28. Stale 5-season map (190 eps) + total 214 blocks S06E13–E38 without harming valid ongoing S06
+// ---------------------------------------------------------------------------
+test('blocks S06E13–E38 when seasonMap lacks Season 6 (5 seasons 190 eps + total 214) while preserving valid ongoing next season & cumulative packs', () => {
+  const jojo5Seasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 26 },
+    { season_number: 2, episode_count: 48 },
+    { season_number: 3, episode_count: 39 },
+    { season_number: 4, episode_count: 39 },
+    { season_number: 5, episode_count: 38 },
+  ];
+
+  // 1) Candidate-level screening: parseCandidateEpisodeRange + evaluateMatchAndNaming
+  const cov = parseCandidateEpisodeRange('JOJO的奇妙冒险 S06E13–E38 4K HEVC', 'tv');
+  assert.equal(cov.kind, 'pack');
+  assert.equal(cov.season, 6);
+  assert.equal(cov.maxEp, 38);
+
+  const evalJojo5 = (note: string, totalEps = 214) =>
+    evaluateMatchAndNaming({
+      subTitle: 'JOJO的奇妙冒险',
+      subYear: '2012',
+      tmdbId: 45790,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      note,
+      seasonMap: jojo5Seasons,
+      totalEps,
+      tmdbStatus: 'Returning Series',
+    });
+
+  // S06E13–E38 / 第六季 13-38集 rejected under BOTH totalEps=214 (implied S06=24, cap 27) and totalEps=190 (unindexed cap 12)
+  assert.equal(evalJojo5('JOJO的奇妙冒险 S06E13–E38 4K HEVC', 214).verdict, 'rejected');
+  assert.equal(evalJojo5('JOJO的奇妙冒险 S06E13-S06E38 4K HEVC', 214).verdict, 'rejected');
+  assert.equal(evalJojo5('JOJO的奇妙冒险 第六季 13-38集 4K', 214).verdict, 'rejected');
+  assert.equal(evalJojo5('JOJO的奇妙冒险 S06E13–E38 4K HEVC', 190).verdict, 'rejected');
+
+  // 2) Per-file + batch ingest (bare 13.mp4..38.mp4 under Season 06 folder) with 5-season map + total=214
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(6, '38', jojo5Seasons, 214, 'Returning Series'), true);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(6, '37', jojo5Seasons, 214, 'Returning Series'), true);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(6, '24', jojo5Seasons, 214, 'Returning Series'), false);
+
+  const s6MissingBatch = Array.from({ length: 26 }, (_, i) => ({
+    key: '115:6',
+    season: 6,
+    episode: String(13 + i),
+    isSpecial: false,
+    mediaType: 'tv' as const,
+    seasonMap: jojo5Seasons,
+    totalEps: 214,
+    tmdbStatus: 'Returning Series',
+  }));
+  const overflowMap = detectOverflowingSeasonBatches(s6MissingBatch);
+  assert.equal(overflowMap.has('115:6'), true, 'S06E13..E38 batch must be blocked when seasonMap lacks S06');
+  for (let ep = 13; ep <= 38; ep++) {
+    const res = checkPerFileIngestSafety({
+      fileName: `${ep}.mp4`,
+      mediaType: 'tv',
+      season: 6,
+      episode: String(ep),
+      isSpecial: false,
+      seasonMap: jojo5Seasons,
+      totalEps: 214,
+      tmdbStatus: 'Returning Series',
+      batchOverflowReason: overflowMap.get('115:6'),
+    });
+    assert.equal(res.ok, false, `Expected ${ep}.mp4 in overflowing S06E13..E38 batch to be blocked`);
+  }
+
+  // 3) Non-regression: legitimate newly-airing unindexed next season, multi-season bundles, cumulative folder + SxxEyy, and Episode Groups
+  assert.equal(
+    evalJojo5('JOJO的奇妙冒险 第六季 更新至06集 4K', 190).verdict,
+    'auto_transfer',
+    'Brand-new unindexed ongoing S06E01..E06 must remain allowed'
+  );
+  assert.equal(
+    evalJojo5('JOJO的奇妙冒险 S06E01-E24 4K', 214).verdict,
+    'auto_transfer',
+    'Valid S06E01-E24 matching implied 24-ep delta must remain allowed'
+  );
+  assert.equal(
+    evalJojo5('JOJO的奇妙冒险 第1-6季 全214集 4K', 214).verdict,
+    'auto_transfer',
+    'Multi-season bundle 全214集 must check against series total, not single season'
+  );
+
+  // Valid S05E100 inside cumulative "1-200集" folder must NOT be falsely rejected as S05E200
+  const doupoSeasons: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 12 },
+    { season_number: 2, episode_count: 12 },
+    { season_number: 3, episode_count: 12 },
+    { season_number: 4, episode_count: 24 },
+    { season_number: 5, episode_count: 140 },
+  ];
+  const validInCumFolder = evaluateMatchAndNaming({
+    subTitle: '斗破苍穹',
+    subYear: '2017',
+    tmdbId: 70515,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '斗破苍穹 1-200集 斗破苍穹 - S05E100.mkv',
+    fileNameOnly: '斗破苍穹 - S05E100.mkv',
+    seasonMap: doupoSeasons,
+    totalEps: 200,
+    tmdbStatus: 'Returning Series',
+  });
+  assert.equal(validInCumFolder.verdict, 'auto_transfer', 'Valid S05E100 inside 1-200集 folder must remain allowed');
+
+  // Bound TMDB Episode Group (灵笼 S01=16, S02=12, total=28) must allow S01E16
+  const linglongEg: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 16 },
+    { season_number: 2, episode_count: 12 },
+  ];
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '16', linglongEg, 28, 'Ended'), false);
+  assert.equal(isWildlyOutOfRangeEpisodeForSeries(1, '17', linglongEg, 28, 'Ended'), true);
 });
 
 // ---------------------------------------------------------------------------

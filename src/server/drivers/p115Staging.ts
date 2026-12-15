@@ -8,6 +8,7 @@ import {
   checkPerFileIngestSafety,
   classifyMediaCategory,
   cleanTitleForDiscovery,
+  detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
   isAdPollutedFileName,
   normalizeText,
@@ -1109,7 +1110,8 @@ export async function archivePendingStagedItem115Real(params: {
     groupKey: string;
   }> = [];
 
-  for (const entry of videos) {
+  const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
+  const preparedStaged = videos.map((entry) => {
     const ext = entry.file.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
     const adPolluted = isAdPollutedFileName(entry.file.name);
     const cleanFileName = adPolluted ? stripAdPromoSegments(entry.file.name) : entry.file.name;
@@ -1121,7 +1123,6 @@ export async function archivePendingStagedItem115Real(params: {
       ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
       : cleanFileName || entry.file.name;
 
-    const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
     const ev = evaluateMatchAndNaming({
       subTitle: displayTitle,
       alias: sub.alias,
@@ -1143,7 +1144,28 @@ export async function archivePendingStagedItem115Real(params: {
       ext: ext.replace(/^\./, ''),
       customReplaceRules: params.customReplaceRules,
     });
+    return {
+      entry,
+      cleanFileName: cleanFileName || entry.file.name,
+      ev,
+      batchSeasonKey: `${sub.id}:${ev.season}`,
+    };
+  });
 
+  const batchOverflowMap = detectOverflowingSeasonBatches(
+    preparedStaged.map((p) => ({
+      key: p.batchSeasonKey,
+      season: p.ev.season,
+      episode: p.ev.episode,
+      isSpecial: p.ev.is_special,
+      mediaType: sub.media_type,
+      seasonMap: sub.season_map,
+      totalEps: sub.total_eps,
+      tmdbStatus: sub.tmdb_status,
+    }))
+  );
+
+  for (const { entry, cleanFileName, ev, batchSeasonKey } of preparedStaged) {
     const hasNumberedSibling =
       sub.media_type === 'tv' &&
       videos.length > 1 &&
@@ -1155,7 +1177,7 @@ export async function archivePendingStagedItem115Real(params: {
           )
       );
     const safety = checkPerFileIngestSafety({
-      fileName: cleanFileName || entry.file.name,
+      fileName: cleanFileName,
       mediaType: sub.media_type,
       season: ev.season,
       episode: ev.episode,
@@ -1165,6 +1187,7 @@ export async function archivePendingStagedItem115Real(params: {
       tmdbStatus: sub.tmdb_status,
       excludeWords: subExclude,
       hasNumberedSiblingInBatch: hasNumberedSibling,
+      batchOverflowReason: batchOverflowMap.get(batchSeasonKey),
     });
     if (!safety.ok) {
       continue;
