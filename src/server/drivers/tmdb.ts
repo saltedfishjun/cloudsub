@@ -274,8 +274,143 @@ export function countAiredEpisodesFromTmdbSeasonPayload(
   return { ok: true, airedCount: Math.min(regular.length, airedCount), totalCount: regular.length };
 }
 
+export interface TmdbSeasonEpisodeScheduleItem {
+  season_number: number;
+  episode_number: number;
+  air_date: string;
+  name: string;
+  still_path: string;
+}
+
 const TMDB_SEASON_AIRED_TTL_MS = 6 * 60 * 60 * 1000;
 const tmdbSeasonAiredCache = new Map<string, { expiresAt: number; airedCount: number }>();
+const tmdbSeasonEpisodesCache = new Map<
+  string,
+  { expiresAt: number; episodes: TmdbSeasonEpisodeScheduleItem[] }
+>();
+
+export async function fetchTmdbSeasonEpisodes(params: {
+  base: string;
+  apiKey: string;
+  tmdbId: number;
+  seasonNumber: number;
+}): Promise<{ ok: boolean; episodes: TmdbSeasonEpisodeScheduleItem[]; error?: string }> {
+  const apiKey = String(params.apiKey || '').trim();
+  const id = Number(params.tmdbId || 0);
+  const sn = Math.floor(Number(params.seasonNumber || 0));
+  if (!apiKey || !id || id >= 9000000 || sn < 1) {
+    return { ok: false, episodes: [], error: '无效的 TMDB 季数查询参数' };
+  }
+  const cacheKey = `${id}:${sn}`;
+  const now = Date.now();
+  const cached = tmdbSeasonEpisodesCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return { ok: true, episodes: cached.episodes };
+  }
+  try {
+    const req = buildTmdbRequest(
+      params.base || 'https://api.themoviedb.org/3',
+      apiKey,
+      `/tv/${id}/season/${sn}`,
+      {}
+    );
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 12000 });
+    if (!res.ok) return { ok: false, episodes: [], error: `TMDB HTTP ${res.status}` };
+    const json = (await res.json()) as {
+      episodes?: Array<{
+        episode_number?: unknown;
+        air_date?: unknown;
+        name?: unknown;
+        still_path?: unknown;
+      }>;
+    };
+    const rawEps = Array.isArray(json.episodes) ? json.episodes : [];
+    const episodes: TmdbSeasonEpisodeScheduleItem[] = [];
+    for (const e of rawEps) {
+      const en = Math.floor(Number(e?.episode_number ?? 0));
+      if (!Number.isFinite(en) || en < 1) continue;
+      const airDate = typeof e.air_date === 'string' && YMD_DATE_RE.test(e.air_date.trim()) ? e.air_date.trim() : '';
+      const stillPath = typeof e.still_path === 'string' && e.still_path.trim()
+        ? buildTmdbImageUrl('w300', e.still_path.trim())
+        : '';
+      episodes.push({
+        season_number: sn,
+        episode_number: en,
+        air_date: airDate,
+        name: typeof e.name === 'string' ? e.name.trim() : '',
+        still_path: stillPath,
+      });
+    }
+    tmdbSeasonEpisodesCache.set(cacheKey, { expiresAt: now + TMDB_SEASON_AIRED_TTL_MS, episodes });
+    if (tmdbSeasonEpisodesCache.size > 500) {
+      const oldest = tmdbSeasonEpisodesCache.keys().next().value;
+      if (oldest) tmdbSeasonEpisodesCache.delete(oldest);
+    }
+    return { ok: true, episodes };
+  } catch (err) {
+    return { ok: false, episodes: [], error: (err as Error).message };
+  }
+}
+
+export async function fetchTmdbMovieDigitalReleaseDate(params: {
+  base: string;
+  apiKey: string;
+  tmdbId: number;
+  fallbackReleaseDate?: string;
+}): Promise<{ ok: boolean; releaseDate?: string; isDigital?: boolean; error?: string }> {
+  const apiKey = String(params.apiKey || '').trim();
+  const id = Number(params.tmdbId || 0);
+  const fallback =
+    typeof params.fallbackReleaseDate === 'string' && YMD_DATE_RE.test(params.fallbackReleaseDate.trim())
+      ? params.fallbackReleaseDate.trim()
+      : undefined;
+  if (!apiKey || !id || id >= 9000000) {
+    return { ok: Boolean(fallback), releaseDate: fallback, isDigital: false };
+  }
+  try {
+    const req = buildTmdbRequest(
+      params.base || 'https://api.themoviedb.org/3',
+      apiKey,
+      `/movie/${id}/release_dates`,
+      {}
+    );
+    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 10000 });
+    if (!res.ok) return { ok: Boolean(fallback), releaseDate: fallback, isDigital: false, error: `TMDB HTTP ${res.status}` };
+    const json = (await res.json()) as {
+      results?: Array<{
+        iso_3166_1?: string;
+        release_dates?: Array<{ type?: number; release_date?: string }>;
+      }>;
+    };
+    const digitalDates: string[] = [];
+    const theatricalDates: string[] = [];
+    for (const country of json.results || []) {
+      for (const rd of country.release_dates || []) {
+        const ymd = typeof rd.release_date === 'string' ? rd.release_date.slice(0, 10) : '';
+        if (!YMD_DATE_RE.test(ymd)) continue;
+        if (Number(rd.type) === 4) {
+          digitalDates.push(ymd);
+        } else if (Number(rd.type) === 3 || Number(rd.type) === 2) {
+          theatricalDates.push(ymd);
+        }
+      }
+    }
+    if (digitalDates.length > 0) {
+      digitalDates.sort();
+      return { ok: true, releaseDate: digitalDates[0], isDigital: true };
+    }
+    if (fallback) {
+      return { ok: true, releaseDate: fallback, isDigital: false };
+    }
+    if (theatricalDates.length > 0) {
+      theatricalDates.sort();
+      return { ok: true, releaseDate: theatricalDates[0], isDigital: false };
+    }
+    return { ok: false };
+  } catch (err) {
+    return { ok: Boolean(fallback), releaseDate: fallback, isDigital: false, error: (err as Error).message };
+  }
+}
 
 export async function fetchTmdbSeasonAiredCount(params: {
   base: string;
@@ -297,32 +432,25 @@ export async function fetchTmdbSeasonAiredCount(params: {
   if (cached && cached.expiresAt > now) {
     return { ok: true, airedCount: cached.airedCount };
   }
-  try {
-    const req = buildTmdbRequest(
-      params.base || 'https://api.themoviedb.org/3',
-      apiKey,
-      `/tv/${id}/season/${sn}`,
-      {}
-    );
-    const res = await tmdbFetch(req.url, { headers: req.headers, timeoutMs: 12000 });
-    if (!res.ok) return { ok: false, error: `TMDB HTTP ${res.status}` };
-    const json = (await res.json()) as {
-      episodes?: Array<{ episode_number?: unknown; air_date?: unknown }>;
-    };
-    const eps = Array.isArray(json.episodes) ? json.episodes : [];
-    const counted = countAiredEpisodesFromTmdbSeasonPayload(eps, todayYmd);
-    if (!counted.ok) {
-      return { ok: false, error: '该季剧集缺少有效播出日期' };
-    }
-    tmdbSeasonAiredCache.set(cacheKey, { expiresAt: now + TMDB_SEASON_AIRED_TTL_MS, airedCount: counted.airedCount });
-    if (tmdbSeasonAiredCache.size > 500) {
-      const oldest = tmdbSeasonAiredCache.keys().next().value;
-      if (oldest) tmdbSeasonAiredCache.delete(oldest);
-    }
-    return { ok: true, airedCount: counted.airedCount };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+  const seasonRes = await fetchTmdbSeasonEpisodes({
+    base: params.base,
+    apiKey,
+    tmdbId: id,
+    seasonNumber: sn,
+  });
+  if (!seasonRes.ok) {
+    return { ok: false, error: seasonRes.error };
   }
+  const counted = countAiredEpisodesFromTmdbSeasonPayload(seasonRes.episodes, todayYmd);
+  if (!counted.ok) {
+    return { ok: false, error: '该季剧集缺少有效播出日期' };
+  }
+  tmdbSeasonAiredCache.set(cacheKey, { expiresAt: now + TMDB_SEASON_AIRED_TTL_MS, airedCount: counted.airedCount });
+  if (tmdbSeasonAiredCache.size > 500) {
+    const oldest = tmdbSeasonAiredCache.keys().next().value;
+    if (oldest) tmdbSeasonAiredCache.delete(oldest);
+  }
+  return { ok: true, airedCount: counted.airedCount };
 }
 
 function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, todayYmd?: string): RankingItem {
@@ -408,6 +536,7 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, toda
     aired_episodes: airedEpisodes,
     season_map: seasonMap && seasonMap.length > 0 ? seasonMap : undefined,
     tmdb_status: tmdbStatus,
+    release_date: YMD_DATE_RE.test(dateStr.trim()) ? dateStr.trim() : undefined,
     last_episode_to_air: lastEpisodeToAir,
     next_episode_to_air: nextEpisodeToAir,
     res: { total: 0, by: { '115': 0, aliyun: 0 } },
@@ -642,6 +771,7 @@ export async function fetchTmdbEpisodeGroupDetail(params: {
   groupName?: string;
   seasonMap?: TmdbSeasonInfo[];
   totalEps?: number;
+  episodes?: TmdbSeasonEpisodeScheduleItem[];
   error?: string;
 }> {
   const apiKey = String(params.apiKey || '').trim();
@@ -664,19 +794,26 @@ export async function fetchTmdbEpisodeGroupDetail(params: {
         id?: string;
         name?: string;
         order?: number;
-        episodes?: Array<{ air_date?: string }>;
+        episodes?: Array<{
+          air_date?: string;
+          name?: string;
+          still_path?: string;
+          order?: number;
+        }>;
       }>;
     };
     const rawGroups = Array.isArray(json.groups) ? json.groups.slice() : [];
     rawGroups.sort((a, b) => Number(a.order ?? 999) - Number(b.order ?? 999));
 
     const seasonMap: TmdbSeasonInfo[] = [];
+    const mappedEpisodes: TmdbSeasonEpisodeScheduleItem[] = [];
     let nextRegularSeason = 1;
     let totalEps = 0;
 
     for (const g of rawGroups) {
-      const epList = Array.isArray(g.episodes) ? g.episodes : [];
+      const epList = Array.isArray(g.episodes) ? g.episodes.slice() : [];
       if (epList.length === 0) continue;
+      epList.sort((a, b) => Number(a.order ?? 0) - Number(b.order ?? 0));
       const gName = String(g.name || '').trim();
       const orderNum = Number(g.order);
       const isSpecialGroup =
@@ -698,6 +835,24 @@ export async function fetchTmdbEpisodeGroupDetail(params: {
           air_date: epList[0]?.air_date,
         });
         totalEps += epList.length;
+        epList.forEach((ep, idx) => {
+          const airDate =
+            typeof ep.air_date === 'string' && YMD_DATE_RE.test(ep.air_date.trim())
+              ? ep.air_date.trim()
+              : '';
+          if (airDate) {
+            mappedEpisodes.push({
+              season_number: sn,
+              episode_number: idx + 1,
+              air_date: airDate,
+              name: typeof ep.name === 'string' ? ep.name.trim() : '',
+              still_path:
+                typeof ep.still_path === 'string' && ep.still_path.trim()
+                  ? buildTmdbImageUrl('w300', ep.still_path.trim())
+                  : '',
+            });
+          }
+        });
       }
     }
 
@@ -711,6 +866,7 @@ export async function fetchTmdbEpisodeGroupDetail(params: {
       groupName: String(json.name || cleanId).trim(),
       seasonMap,
       totalEps,
+      episodes: mappedEpisodes,
     };
   } catch (err) {
     return { ok: false, error: (err as Error).message };

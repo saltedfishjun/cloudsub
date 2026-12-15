@@ -214,6 +214,13 @@ export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
     }
   }
 
+  if (form.done_upgrade_max_days !== undefined) {
+    const days = Number(form.done_upgrade_max_days);
+    if (!Number.isFinite(days) || days < 0 || days > 3650) {
+      return '完结洗版最长生命周期需在 0–3650 天之间（0 表示不限）';
+    }
+  }
+
   if (form.strm_cache_min !== undefined) {
     const cacheMin = Number(form.strm_cache_min);
     if (!Number.isFinite(cacheMin) || cacheMin < 1 || cacheMin > 1440) {

@@ -9,6 +9,10 @@ import type {
   TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
 import {
+  computeUnifiedMatcherRank,
+  parseQualityProfile,
+} from '../lib/qualityProfile.ts';
+import {
   computeOngoingEpisodeGrace,
   resolveEffectiveSeriesBounds,
 } from '../lib/subscriptionAnomaly.ts';
@@ -455,22 +459,8 @@ export function extractReleaseTags(text: string): Record<string, string[]> {
 }
 
 export function computeQualityRank(tags: Record<string, string[]>): number {
-  let rank = 10;
   const flat = Object.values(tags).flat().join(' ');
-  if (/8K|4320P/.test(flat)) rank += 45;
-  else if (/4K|2160P/.test(flat)) rank += 35;
-  else if (/1080P/.test(flat)) rank += 20;
-  else if (/720P/.test(flat)) rank += 10;
-
-  if (/REMUX|BDMV/.test(flat)) rank += 25;
-  else if (/BLURAY|BLU-RAY|BD25|BD50/.test(flat)) rank += 18;
-  else if (/WEB-DL|WEBDL/.test(flat)) rank += 12;
-
-  if (/DOLBYVISION|DOVI|杜比视界|DV/.test(flat)) rank += 10;
-  if (/HDR10\+|HDR10|HDR/.test(flat)) rank += 6;
-  if (/TRUEHD|ATMOS|DTS-HD|DTSX|全景声/.test(flat)) rank += 8;
-  if (/60FPS|60帧/.test(flat)) rank += 4;
-  return Math.min(100, rank);
+  return computeUnifiedMatcherRank(parseQualityProfile(flat));
 }
 
 export const ANIME_TEXT_HINT_RE =

@@ -1,4 +1,10 @@
-import type { MediaType } from '../../types/cloudsub.ts';
+import type { MediaCategory, MediaType, QualityCeiling } from '../../types/cloudsub.ts';
+import {
+  meetsQualityCeiling,
+  parseQualityProfile,
+  shouldRejectRemuxAboveCeiling,
+  type QualityProfile,
+} from '../../lib/qualityProfile.ts';
 import {
   computeQualityRank,
   extractReleaseTags,
@@ -303,17 +309,26 @@ export function select115DuplicateEpisodeDeletions(
  * sitting in the target 115 folder so already-archived episodes/identical SHA-1 files are
  * never moved in to trigger 115 "(1)" "(2)" filename collisions.
  */
+export interface ClassifyIncoming115Options {
+  /** Optional quality ceiling: already-archived episodes that already meet this ceiling are NEVER overwritten. */
+  qualityCeiling?: QualityCeiling;
+  /** Optional hard protection: reject REMUX/BDMV incoming files for TV/Anime when above ceiling. */
+  rejectAboveCeilingRemux?: boolean;
+  category?: MediaCategory;
+}
+
 export function classifyIncomingAgainstExisting115Folder<
   T extends { file: P115FileEntry; finalName: string; isVideo: boolean },
 >(
   incomingItems: T[],
   existingFiles: P115FileEntry[],
-  mediaType: MediaType
+  mediaType: MediaType,
+  opts?: ClassifyIncoming115Options
 ): { keepItems: T[]; skipItems: T[]; skippedVideoCount: number } {
   const existingVideos = existingFiles.filter((f) => !f.isDir && VIDEO_EXT_RE.test(f.name));
   const seenSha1 = new Set<string>();
   const seenStemMaxSize = new Map<string, { size: number; sha1: string }>();
-  const seenEpBest = new Map<string, { rank: number; size: number; sha1: string }>();
+  const seenEpBest = new Map<string, { rank: number; size: number; sha1: string; profile: QualityProfile }>();
 
   const registerVideo = (name: string, size: number, sha1Raw?: string) => {
     const sha1 = (sha1Raw || '').trim().toUpperCase();
@@ -326,9 +341,10 @@ export function classifyIncomingAgainstExisting115Folder<
     const epKey = extractEpisodeKeyFromFile(name, mediaType);
     if (epKey) {
       const rank = computeQualityRank(extractReleaseTags(name));
+      const profile = parseQualityProfile(name);
       const prev = seenEpBest.get(epKey);
       if (!prev || rank > prev.rank || (rank === prev.rank && size > prev.size)) {
-        seenEpBest.set(epKey, { rank, size, sha1 });
+        seenEpBest.set(epKey, { rank, size, sha1, profile });
       }
     }
   };
@@ -350,11 +366,26 @@ export function classifyIncomingAgainstExisting115Folder<
     const stem = stripFileDuplicateSuffix(item.finalName).canonicalStem;
     const epKey = extractEpisodeKeyFromFile(item.finalName, mediaType);
     const rank = computeQualityRank(extractReleaseTags(item.finalName));
+    const incomingProfile = parseQualityProfile(`${item.finalName} ${item.file.name}`);
     const size = item.file.size || 0;
 
     let shouldSkip = false;
+    // 0. Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling
+    if (
+      opts?.rejectAboveCeilingRemux &&
+      opts.qualityCeiling &&
+      opts.category &&
+      shouldRejectRemuxAboveCeiling({
+        profile: incomingProfile,
+        ceiling: opts.qualityCeiling,
+        category: opts.category,
+        rejectAboveCeilingRemux: true,
+      })
+    ) {
+      shouldSkip = true;
+    }
     // 1. Exact same content SHA-1 already present in target folder (or earlier in this batch)
-    if (sha1 && seenSha1.has(sha1)) {
+    if (!shouldSkip && sha1 && seenSha1.has(sha1)) {
       shouldSkip = true;
     }
     // 2. Exact same target filename stem already present (unless strictly larger >1.15x different-content upgrade)
@@ -368,11 +399,15 @@ export function classifyIncomingAgainstExisting115Folder<
         }
       }
     }
-    // 3. Same episode already present at equal or higher quality (still allows strictly higher quality / >1.15x upgrade)
+    // 3. Same episode already present:
+    //    (a) If existing episode already meets the quality ceiling, NEVER overwrite it (B2 half-graduated protection!)
+    //    (b) Otherwise skip at equal or higher quality (still allows strictly higher quality / >1.15x upgrade)
     if (!shouldSkip && epKey) {
       const prevEp = seenEpBest.get(epKey);
       if (prevEp) {
-        if (rank < prevEp.rank) {
+        if (opts?.qualityCeiling && meetsQualityCeiling(prevEp.profile, opts.qualityCeiling)) {
+          shouldSkip = true;
+        } else if (rank < prevEp.rank) {
           shouldSkip = true;
         } else if (rank === prevEp.rank) {
           const isSignificantUpgrade =

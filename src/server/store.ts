@@ -23,6 +23,7 @@ import type {
   PanSouItem,
   PendingItem,
   PosterDeliveryMode,
+  QualityCeilingDefaults,
   RankingItem,
   SafeConfig,
   StandaloneWatchState,
@@ -53,6 +54,10 @@ import {
   normalizeVirtualViewKeys,
   type VirtualPlayOutcome,
 } from './embyVirtual.ts';
+import {
+  DEFAULT_QUALITY_CEILING_DEFAULTS,
+  normalizeQualityCeilingDefaults,
+} from '../lib/qualityProfile.ts';
 import { countStrmFiles } from './strm.ts';
 import { maskProxyUrlForDisplay, setTmdbNetworkConfig } from './tmdbHttp.ts';
 import { sendWecomRichReal, type WecomRichNotice } from './wecom.ts';
@@ -84,10 +89,14 @@ interface InternalSecrets {
 
 export interface InternalConfig {
   poll_interval_min: number;
+  smart_polling_enable: boolean;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
   done_poll_hours: number;
+  done_upgrade_max_days: number;
+  quality_ceiling_defaults: QualityCeilingDefaults;
+  upgrade_reject_above_ceiling_remux: boolean;
   cdir_cid: string;
   cdir_path: string;
   library_root_cid: string;
@@ -367,10 +376,14 @@ export class CloudSubStore {
 
     this.cfg = {
       poll_interval_min: 30,
+      smart_polling_enable: true,
       min_score: 0.72,
       auto_transfer: true,
       done_action: 'keep',
       done_poll_hours: 480,
+      done_upgrade_max_days: 180,
+      quality_ceiling_defaults: { ...DEFAULT_QUALITY_CEILING_DEFAULTS },
+      upgrade_reject_above_ceiling_remux: false,
       cdir_cid: '2901847561928374002',
       cdir_path: '根目录/CloudSub接收暂存',
       library_root_cid: '2901847561928374001',
@@ -1538,6 +1551,15 @@ export class CloudSubStore {
           strm_nfo_download_images: rawSnapCfg.strm_nfo_download_images !== false,
           strm_nfo_lockdata: rawSnapCfg.strm_nfo_lockdata !== false,
           strm_nfo_overwrite: Boolean(rawSnapCfg.strm_nfo_overwrite),
+          smart_polling_enable: rawSnapCfg.smart_polling_enable !== false,
+          quality_ceiling_defaults: normalizeQualityCeilingDefaults(rawSnapCfg.quality_ceiling_defaults),
+          upgrade_reject_above_ceiling_remux: Boolean(rawSnapCfg.upgrade_reject_above_ceiling_remux),
+          done_upgrade_max_days:
+            typeof rawSnapCfg.done_upgrade_max_days === 'number' &&
+            Number.isFinite(rawSnapCfg.done_upgrade_max_days) &&
+            rawSnapCfg.done_upgrade_max_days >= 0
+              ? Math.min(3650, Math.floor(rawSnapCfg.done_upgrade_max_days))
+              : 180,
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(
@@ -1624,6 +1646,8 @@ export class CloudSubStore {
         }
       }
       this.reconcileAllSubscriptionsRealCounts({ silent: false });
+      this.recomputeAllDoneGraduations({ silent: true });
+      this.refreshAllSubscriptionPollingTiers();
       this.getLibraryRectifyService().loadScanCacheFromDb();
       if (healedRegions > 0 || this.suspects.length !== beforeSuspects || clearedNonActiveRounds) {
         this.persist();
@@ -1869,6 +1893,7 @@ export class CloudSubStore {
       tmdb_proxy: maskProxyUrlForDisplay(this.cfg.tmdb_proxy || ''),
       instant_virtual_libs: normalizeVirtualViewKeys(this.cfg.instant_virtual_libs),
       category_dirs: { ...this.cfg.category_dirs },
+      quality_ceiling_defaults: normalizeQualityCeilingDefaults(this.cfg.quality_ceiling_defaults),
       cloud_scan_extra_roots: (this.cfg.cloud_scan_extra_roots || []).map((r) => ({ ...r })),
       has_115cookie: Boolean(this.secrets.cookie115),
       p115_login_app: this.cfg.p115_login_app,

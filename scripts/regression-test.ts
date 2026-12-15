@@ -19,6 +19,24 @@ import {
   resolveEffectiveSeriesBounds,
 } from '../src/lib/subscriptionAnomaly.ts';
 import {
+  evaluateSubscriptionPollingTier,
+  inferAirCadenceDays,
+  shanghaiMidnightUnixSec,
+} from '../src/lib/pollingTier.ts';
+import {
+  compareQualityProfiles,
+  DEFAULT_QUALITY_CEILING_DEFAULTS,
+  evaluateSubscriptionGraduation,
+  meetsQualityCeiling,
+  parseQualityProfile,
+  resolveEffectiveQualityCeiling,
+  shouldRejectRemuxAboveCeiling,
+} from '../src/lib/qualityProfile.ts';
+import {
+  buildCalendarIcsFeed,
+  buildSubscriptionCalendar,
+} from '../src/server/calendar.ts';
+import {
   countAiredEpisodesFromTmdbSeasonPayload,
   deriveAiredSeasonsFromTmdbDetail,
 } from '../src/server/drivers/tmdb.ts';
@@ -38,6 +56,7 @@ import { registerPendingRoutes } from '../src/server/routes/pending.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
+  classifyIncomingAgainstExisting115Folder,
   extractTmdbEpisodeGroupId,
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
@@ -4586,6 +4605,688 @@ test('four-way consistency on aired cap (JOJO 202/214, explicit airedEps distrib
     assert.equal(loadedZero?.aired_eps, 0, 'SQLite 0 aired_eps must deserialize to 0 (not undefined)');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// 42. B1: T1-T5 tiered smart polling & air cadence inference
+// ===========================================================================
+test('B1 evaluateSubscriptionPollingTier classifies T1-T5, pauses PanSou in T3 until air_date-1d, and supports flat fallback', () => {
+  const todayYmd = '2026-12-15';
+  const nowSec = shanghaiMidnightUnixSec(todayYmd) + 12 * 3600; // 2026-12-15 12:00 UTC+8
+  const stalePoll = nowSec - 3600;
+
+  // T1: have_eps < aired_eps -> full speed PanSou
+  const t1 = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 11,
+      missing_eps: 13,
+      tmdb_status: 'Returning Series',
+      next_air_date: '2026-12-22',
+      last_poll_at: stalePoll,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t1.tier, 'T1');
+  assert.equal(t1.shouldPollPanSou, true);
+  assert.equal(t1.panSouIntervalSec, 1800);
+
+  // T2: caught up, next_air_date within [today-2d, today+1d] -> full speed PanSou
+  const t2Tomorrow = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 12,
+      missing_eps: 12,
+      tmdb_status: 'Returning Series',
+      next_air_date: '2026-12-16',
+      next_air_ep: 'S01E13',
+      last_poll_at: stalePoll,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t2Tomorrow.tier, 'T2');
+  assert.equal(t2Tomorrow.shouldPollPanSou, true);
+  assert.equal(t2Tomorrow.panSouIntervalSec, 1800);
+
+  // T3: caught up, next_air_date in [today+2d, today+14d] -> STOP PanSou completely until air_date - 1d
+  const t3 = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 12,
+      missing_eps: 12,
+      tmdb_status: 'Returning Series',
+      next_air_date: '2026-12-20',
+      next_air_ep: 'S01E13',
+      last_poll_at: stalePoll,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t3.tier, 'T3');
+  assert.equal(t3.shouldPollPanSou, false, 'T3 must completely stop PanSou');
+  assert.equal(t3.panSouIntervalSec, null);
+  assert.equal(t3.nextPollDueAt, shanghaiMidnightUnixSec('2026-12-19'), 'T3 wakes at air_date - 1d (UTC+8)');
+
+  // T4a: In Production with aired_eps === 0 and > 1d away -> skip PanSou, daily TMDB
+  const t4Unaired = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 12,
+      aired_eps: 0,
+      have_eps: 0,
+      missing_eps: 12,
+      tmdb_status: 'In Production',
+      next_air_date: '2027-04-01',
+      last_poll_at: stalePoll,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t4Unaired.tier, 'T4');
+  assert.equal(t4Unaired.shouldPollPanSou, false);
+  assert.equal(t4Unaired.tmdbIntervalSec, 86400);
+
+  // T4b: Hiatus > 14d away -> skip PanSou
+  const t4Hiatus = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 12,
+      missing_eps: 12,
+      tmdb_status: 'Returning Series',
+      next_air_date: '2027-01-10',
+      last_poll_at: stalePoll,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t4Hiatus.tier, 'T4');
+  assert.equal(t4Hiatus.shouldPollPanSou, false);
+
+  // T5: Missing next_air_date -> last_air_date within 14d uses 2h/4h, else 24h
+  const t5Recent = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 12,
+      missing_eps: 12,
+      tmdb_status: 'Returning Series',
+      last_air_date: '2026-12-10',
+      air_cadence_days: 7,
+      last_poll_at: nowSec - 2 * 3600,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t5Recent.tier, 'T5');
+  assert.equal(t5Recent.panSouIntervalSec, 4 * 3600);
+  assert.equal(t5Recent.shouldPollPanSou, false);
+
+  const t5Stale = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 12,
+      missing_eps: 12,
+      tmdb_status: 'Returning Series',
+      last_air_date: '2026-11-01',
+      last_poll_at: nowSec - 12 * 3600,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+  });
+  assert.equal(t5Stale.tier, 'T5');
+  assert.equal(t5Stale.panSouIntervalSec, 24 * 3600);
+  assert.equal(t5Stale.shouldPollPanSou, false);
+
+  // Global disable switch falls back to flat polling even for T3
+  const flatFallback = evaluateSubscriptionPollingTier({
+    sub: {
+      media_type: 'tv',
+      status: 'active',
+      total_eps: 24,
+      aired_eps: 12,
+      have_eps: 12,
+      missing_eps: 12,
+      tmdb_status: 'Returning Series',
+      next_air_date: '2026-12-20',
+      last_poll_at: stalePoll,
+    },
+    pollIntervalMin: 30,
+    nowSec,
+    todayYmd,
+    smartPollingEnabled: false,
+  });
+  assert.equal(flatFallback.shouldPollPanSou, true);
+
+  // Cadence inference
+  assert.equal(inferAirCadenceDays(['2026-12-01', '2026-12-08', '2026-12-15', '2026-12-22']), 7);
+  assert.equal(inferAirCadenceDays(['2026-12-01', '2026-12-02', '2026-12-03']), 1);
+});
+
+// ===========================================================================
+// 43. B1: Calendar 4-state badges, same-day folding, .ics feed & SQLite cache
+// ===========================================================================
+test('B1 calendar builds 4-state badges, folds same-day drops, generates valid .ics, and persists SQLite schedule cache', () => {
+  const todayYmd = '2026-12-15';
+  const nowSec = shanghaiMidnightUnixSec(todayYmd) + 10 * 3600;
+  const subAnime = makeOnePieceSub({
+    id: 201,
+    tmdb_id: 37854,
+    title: '航海王',
+    official: '航海王',
+    genres: ['动画'],
+    region: '日韩',
+    status: 'active',
+    have_eps: 1,
+    total_eps: 20,
+    aired_eps: 2,
+    missing_eps: 19,
+    tmdb_status: 'Returning Series',
+  });
+  const subNetflix = makeOnePieceSub({
+    id: 202,
+    tmdb_id: 99001,
+    title: '怪奇物语',
+    official: '怪奇物语',
+    genres: ['剧情', '科幻'],
+    region: '欧美',
+    status: 'active',
+    have_eps: 0,
+    total_eps: 8,
+    aired_eps: 0,
+    missing_eps: 8,
+    tmdb_status: 'Returning Series',
+    next_air_date: '2026-12-18',
+    next_air_ep: 'S02E01',
+  });
+
+  const rows = [
+    { tmdb_id: 37854, media_type: 'tv' as const, season_number: 1, episode_number: 1, air_date: '2026-12-13', title: '第一话', still_path: '', updated_at: nowSec },
+    { tmdb_id: 37854, media_type: 'tv' as const, season_number: 1, episode_number: 2, air_date: '2026-12-14', title: '第二话', still_path: '', updated_at: nowSec },
+    { tmdb_id: 37854, media_type: 'tv' as const, season_number: 1, episode_number: 3, air_date: '2026-12-15', title: '今日更新集', still_path: '', updated_at: nowSec },
+    // Same-day Netflix drop (3 episodes) -> should fold to S02E01–E03（共 3 集）
+    { tmdb_id: 99001, media_type: 'tv' as const, season_number: 2, episode_number: 1, air_date: '2026-12-18', title: 'Chapter One', still_path: '', updated_at: nowSec },
+    { tmdb_id: 99001, media_type: 'tv' as const, season_number: 2, episode_number: 2, air_date: '2026-12-18', title: 'Chapter Two', still_path: '', updated_at: nowSec },
+    { tmdb_id: 99001, media_type: 'tv' as const, season_number: 2, episode_number: 3, air_date: '2026-12-18', title: 'Chapter Three', still_path: '', updated_at: nowSec },
+  ];
+
+  const cal = buildSubscriptionCalendar({
+    subs: [subAnime, subNetflix],
+    scheduleRows: rows,
+    library: [],
+    categoryDirs: DEFAULT_CATEGORY_DIRS,
+    pollIntervalMin: 30,
+    smartPollingEnabled: true,
+    fromYmd: '2026-12-12',
+    toYmd: '2026-12-25',
+    todayYmd,
+    nowSec,
+    getLocalArchivedKeys: (sub) => (sub.id === 201 ? new Set(['S01E01']) : new Set()),
+  });
+
+  assert.equal(cal.items.length, 4, '3 single episodes + 1 folded Netflix drop');
+  assert.equal(cal.items.find((i) => i.ep_label === 'S01E01')?.status, 'archived');
+  assert.equal(cal.items.find((i) => i.ep_label === 'S01E02')?.status, 'aired_missing');
+  assert.equal(cal.items.find((i) => i.ep_label === 'S01E03')?.status, 'today');
+  const folded = cal.items.find((i) => i.sub_id === 202);
+  assert.equal(folded?.status, 'upcoming');
+  assert.equal(folded?.ep_label, 'S02E01–E03（共 3 集）');
+  assert.equal(folded?.episode_count, 3);
+
+  // RFC 5545 .ics export
+  const ics = buildCalendarIcsFeed(cal.items, { nowMs: nowSec * 1000 });
+  assert.ok(ics.startsWith('BEGIN:VCALENDAR\r\n'));
+  assert.ok(ics.includes('DTSTART;VALUE=DATE:20261215\r\n'));
+  assert.ok(ics.includes('SUMMARY:航海王 S01E03 · 今日更新集\r\n'));
+  assert.ok(ics.includes('END:VCALENDAR\r\n'));
+
+  // SQLite episode_schedule_cache + subs B1/B2 columns persistence
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-b1b2-db-'));
+  try {
+    const dbPath = path.join(tmpDir, 'b1b2.db');
+    const db1 = new CloudSubDatabase(dbPath);
+    db1.upsertEpisodeScheduleRows(37854, 'tv', 1, [
+      { episode_number: 3, air_date: '2026-12-15', title: '今日更新集' },
+    ], nowSec);
+    const b1b2Sub = makeOnePieceSub({
+      id: 210,
+      tmdb_id: 37854,
+      next_air_date: '2026-12-20',
+      next_air_ep: 'S01E04',
+      last_air_date: '2026-12-13',
+      air_cadence_days: 7,
+      next_poll_due_at: nowSec + 3600,
+      quality_ceiling: '1080p_bluray',
+      upgrade_graduated: true,
+      upgrade_graduated_reason: '已达 1080P 蓝光 上限',
+      completed_at: nowSec - 86400 * 30,
+    });
+    db1.saveAll({
+      cfg: {},
+      secrets: {},
+      wordsReplaceText: '',
+      subs: [b1b2Sub],
+      found: [],
+      pending: [],
+      suspects: [],
+      library: [],
+      ingested: [],
+      archiveLedger: [],
+      instantTasks: [],
+      logs: [],
+      jobs: [],
+    });
+    db1.close();
+
+    const db2 = new CloudSubDatabase(dbPath);
+    const sched = db2.listEpisodeScheduleRows({ tmdbId: 37854, fromYmd: '2026-12-01', toYmd: '2026-12-31' });
+    assert.equal(sched.length, 1);
+    assert.equal(sched[0].air_date, '2026-12-15');
+    const snap = db2.loadSnapshot();
+    db2.close();
+    const restored = (snap.subs || []).find((s) => s.id === 210);
+    assert.equal(restored?.next_air_date, '2026-12-20');
+    assert.equal(restored?.next_air_ep, 'S01E04');
+    assert.equal(restored?.last_air_date, '2026-12-13');
+    assert.equal(restored?.air_cadence_days, 7);
+    assert.equal(restored?.next_poll_due_at, nowSec + 3600);
+    assert.equal(restored?.quality_ceiling, '1080p_bluray');
+    assert.equal(restored?.upgrade_graduated, true);
+    assert.equal(restored?.upgrade_graduated_reason, '已达 1080P 蓝光 上限');
+    assert.equal(restored?.completed_at, nowSec - 86400 * 30);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// 44. B2: qualityProfile parsing, structured comparison, ceilings & REMUX guard
+// ===========================================================================
+test('B2 qualityProfile parses tags, ranks 4K WEB-DL above 1080P REMUX+DV+Atmos, and enforces ceilings + REMUX guard', () => {
+  const p4kWeb = parseQualityProfile('三体 S01E01 2160p 4K WEB-DL HEVC.mkv');
+  const p1080RemuxAll = parseQualityProfile('三体 S01E01 1080p BluRay REMUX DoVi HDR10+ TrueHD Atmos 60fps.mkv');
+  const p4kHdrDv = parseQualityProfile('三体 S01E01 2160p WEB-DL DoVi HDR10+.mkv');
+  const p4kBluray = parseQualityProfile('沙丘 2160p UHD BluRay x265.mkv');
+  const p4kRemux = parseQualityProfile('沙丘 2160p UHD BluRay REMUX TrueHD Atmos.mkv');
+  const p1080Bluray = parseQualityProfile('葬送的芙莉莲 S01E01 1080p BDRip HEVC.mkv');
+  const p1080Web = parseQualityProfile('葬送的芙莉莲 S01E01 1080p WEB-DL.mkv');
+
+  // Structured comparison: 4K WEB-DL strictly beats 1080P REMUX+DV+HDR+Atmos+60FPS
+  assert.ok(compareQualityProfiles(p4kWeb, p1080RemuxAll) > 0, '4K WEB-DL must outrank 1080P REMUX+DV+Atmos+60fps');
+  assert.ok(compareQualityProfiles(p4kRemux, p4kBluray) > 0);
+  assert.ok(compareQualityProfiles(p4kBluray, p4kHdrDv) > 0);
+  assert.ok(compareQualityProfiles(p4kHdrDv, p4kWeb) > 0);
+
+  // Ceiling checks
+  assert.equal(meetsQualityCeiling(p1080Web, 'none'), true);
+  assert.equal(meetsQualityCeiling(p4kRemux, 'unlimited'), false);
+  assert.equal(meetsQualityCeiling(p1080Web, '1080p_web'), true);
+  assert.equal(meetsQualityCeiling(p1080Web, '1080p_bluray'), false);
+  assert.equal(meetsQualityCeiling(p1080Bluray, '1080p_bluray'), true);
+  assert.equal(meetsQualityCeiling(p4kWeb, '1080p_bluray'), true, '4K exceeds 1080P BluRay ceiling');
+  assert.equal(meetsQualityCeiling(p4kWeb, '4k_web'), true);
+  assert.equal(meetsQualityCeiling(p4kWeb, '4k_hdr_dv'), false);
+  assert.equal(meetsQualityCeiling(p4kHdrDv, '4k_hdr_dv'), true);
+  assert.equal(meetsQualityCeiling(p4kHdrDv, '4k_bluray'), false);
+  assert.equal(meetsQualityCeiling(p4kBluray, '4k_bluray'), true);
+  assert.equal(meetsQualityCeiling(p4kBluray, '4k_remux'), false);
+  assert.equal(meetsQualityCeiling(p4kRemux, '4k_remux'), true);
+
+  // Confirmed default ceilings
+  assert.equal(resolveEffectiveQualityCeiling({ category: '电影' }), '4k_remux');
+  assert.equal(resolveEffectiveQualityCeiling({ category: '剧集' }), '4k_web');
+  assert.equal(resolveEffectiveQualityCeiling({ category: '动漫' }), '1080p_bluray');
+  assert.equal(resolveEffectiveQualityCeiling({ category: '纪录片' }), '4k_web');
+  assert.equal(resolveEffectiveQualityCeiling({ subCeiling: '4k_hdr_dv', category: '剧集' }), '4k_hdr_dv');
+  assert.deepEqual(DEFAULT_QUALITY_CEILING_DEFAULTS, {
+    movie: '4k_remux',
+    tv: '4k_web',
+    anime: '1080p_bluray',
+    documentary: '4k_web',
+  });
+
+  // Hard REMUX/BDMV protection switch for TV/Anime only
+  assert.equal(
+    shouldRejectRemuxAboveCeiling({ profile: p4kRemux, ceiling: '4k_web', category: '剧集', rejectAboveCeilingRemux: true }),
+    true
+  );
+  assert.equal(
+    shouldRejectRemuxAboveCeiling({ profile: p4kRemux, ceiling: '1080p_bluray', category: '动漫', rejectAboveCeilingRemux: true }),
+    true
+  );
+  assert.equal(
+    shouldRejectRemuxAboveCeiling({ profile: p4kRemux, ceiling: '4k_web', category: '电影', rejectAboveCeilingRemux: true }),
+    false,
+    'Hard REMUX switch applies to TV/Anime, not Movies'
+  );
+  assert.equal(
+    shouldRejectRemuxAboveCeiling({ profile: p4kRemux, ceiling: '4k_remux', category: '剧集', rejectAboveCeilingRemux: true }),
+    false,
+    'Allowed when TV ceiling is explicitly 4k_remux'
+  );
+  assert.equal(
+    shouldRejectRemuxAboveCeiling({ profile: p4kWeb, ceiling: '4k_web', category: '剧集', rejectAboveCeilingRemux: true }),
+    false
+  );
+});
+
+// ===========================================================================
+// 45. B2: Graduation (movie/TV 100%/half-graduated protection), TTL & done_action isolation
+// ===========================================================================
+test('B2 graduation requires 100% TV reach, protects graduated episodes during half-upgrade, enforces TTL & isolates stop/remove', () => {
+  const nowSec = 1_800_000_000;
+
+  // 1. Movie graduates once reaching 4k_remux
+  const movieGrad = evaluateSubscriptionGraduation({
+    mediaType: 'movie',
+    status: 'done',
+    isOngoing: false,
+    haveEps: 1,
+    totalEps: 1,
+    missingEps: 0,
+    effectiveCeiling: '4k_remux',
+    doneAction: 'keep',
+    doneUpgradeMaxDays: 180,
+    completedAt: nowSec - 86400 * 5,
+    nowSec,
+    localEpisodeProfiles: new Map([['__MOVIE__', parseQualityProfile('沙丘 2160p UHD REMUX.mkv')]]),
+  });
+  assert.equal(movieGrad.graduated, true);
+  assert.equal(movieGrad.timedOut, false);
+
+  // 2. TV half-graduated (3/4 at 4K, 1 at 1080P) does NOT graduate
+  const tvHalf = evaluateSubscriptionGraduation({
+    mediaType: 'tv',
+    status: 'done',
+    isOngoing: false,
+    haveEps: 4,
+    totalEps: 4,
+    missingEps: 0,
+    effectiveCeiling: '4k_web',
+    doneAction: 'keep',
+    doneUpgradeMaxDays: 180,
+    completedAt: nowSec - 86400 * 10,
+    nowSec,
+    localEpisodeProfiles: new Map([
+      ['S01E01', parseQualityProfile('剧 S01E01 2160p WEB-DL.mkv')],
+      ['S01E02', parseQualityProfile('剧 S01E02 2160p WEB-DL.mkv')],
+      ['S01E03', parseQualityProfile('剧 S01E03 2160p WEB-DL.mkv')],
+      ['S01E04', parseQualityProfile('剧 S01E04 1080p WEB-DL.mkv')],
+    ]),
+  });
+  assert.equal(tvHalf.graduated, false);
+  assert.equal(tvHalf.reachedCount, 3);
+  assert.equal(tvHalf.totalCount, 4);
+  assert.deepEqual(tvHalf.missingCeilingKeys, ['S01E04']);
+
+  // 3. Per-episode protection in classifyIncomingAgainstExisting115Folder:
+  //    Already-graduated S01E01 (4K WEB-DL) MUST NOT be overwritten by 4K BluRay when ceiling is 4k_web,
+  //    while ungraduated S01E04 (1080P) MUST be kept for upgrade!
+  const existing115 = [
+    { fid: 'e1', cid: 'c1', pickCode: 'p1', name: '三体 - S01E01 - 2160P WEB-DL.mkv', isDir: false, size: 3_000_000_000 },
+    { fid: 'e4', cid: 'c1', pickCode: 'p4', name: '三体 - S01E04 - 1080P WEB-DL.mkv', isDir: false, size: 1_200_000_000 },
+  ];
+  const incoming115 = [
+    {
+      file: { fid: 'in1', cid: 's1', pickCode: 'pi1', name: 'ThreeBody.S01E01.2160p.BluRay.mkv', isDir: false, size: 8_000_000_000 },
+      finalName: '三体 - S01E01 - 2160P BLURAY.mkv',
+      isVideo: true,
+    },
+    {
+      file: { fid: 'in4', cid: 's1', pickCode: 'pi4', name: 'ThreeBody.S01E04.2160p.WEB-DL.mkv', isDir: false, size: 3_200_000_000 },
+      finalName: '三体 - S01E04 - 2160P WEB-DL.mkv',
+      isVideo: true,
+    },
+    {
+      file: { fid: 'in4r', cid: 's1', pickCode: 'pi4r', name: 'ThreeBody.S01E04.2160p.REMUX.mkv', isDir: false, size: 15_000_000_000 },
+      finalName: '三体 - S01E04 - 2160P REMUX.mkv',
+      isVideo: true,
+    },
+  ];
+  const dedup = classifyIncomingAgainstExisting115Folder(incoming115, existing115, 'tv', {
+    qualityCeiling: '4k_web',
+    rejectAboveCeilingRemux: true,
+    category: '剧集',
+  });
+  assert.deepEqual(
+    dedup.keepItems.map((x) => x.file.fid),
+    ['in4'],
+    'Must skip already-graduated S01E01 and REMUX S01E04, keeping only 4K WEB-DL upgrade for S01E04'
+  );
+
+  // 4. TTL expiration after 180 days marks timedOut & graduated
+  const tvExpired = evaluateSubscriptionGraduation({
+    mediaType: 'tv',
+    status: 'done',
+    isOngoing: false,
+    haveEps: 4,
+    totalEps: 4,
+    missingEps: 0,
+    effectiveCeiling: '4k_web',
+    doneAction: 'keep',
+    doneUpgradeMaxDays: 180,
+    completedAt: nowSec - 86400 * 181,
+    nowSec,
+    localEpisodeProfiles: new Map([
+      ['S01E01', parseQualityProfile('剧 S01E01 1080p WEB-DL.mkv')],
+      ['S01E02', parseQualityProfile('剧 S01E02 1080p WEB-DL.mkv')],
+      ['S01E03', parseQualityProfile('剧 S01E03 1080p WEB-DL.mkv')],
+      ['S01E04', parseQualityProfile('剧 S01E04 1080p WEB-DL.mkv')],
+    ]),
+  });
+  assert.equal(tvExpired.graduated, true);
+  assert.equal(tvExpired.timedOut, true);
+  assert.ok(tvExpired.graduatedReason.includes('180 天'));
+
+  // 5. done_action !== 'keep' -> unaffected (eligible === false)
+  const stopMode = evaluateSubscriptionGraduation({
+    mediaType: 'movie',
+    status: 'done',
+    isOngoing: false,
+    haveEps: 1,
+    totalEps: 1,
+    missingEps: 0,
+    effectiveCeiling: '1080p_web',
+    doneAction: 'stop',
+    doneUpgradeMaxDays: 180,
+    completedAt: nowSec - 86400 * 300,
+    nowSec,
+    libraryQualityText: '4K REMUX',
+  });
+  assert.equal(stopMode.eligible, false);
+  assert.equal(stopMode.graduated, false);
+});
+
+// ===========================================================================
+// 46. B1 + B2 Scheduler watchdog integration (skips T3 & graduated done subs)
+// ===========================================================================
+test('scheduler watchdog skips T3 waiting subs & graduated done subs, and wakes sub when ceiling is raised', async () => {
+  const origSubs = store.subs;
+  const origLib = store.library;
+  const origCfg = { ...store.cfg, quality_ceiling_defaults: { ...store.cfg.quality_ceiling_defaults } };
+  const origPoll = store.pollSubscriptionReal;
+  const origEnrich = store.enrichSubscriptionMetadata;
+  const origPersist = store.persist;
+
+  try {
+    resetSchedulerStateForTest();
+    const todayYmd = '2026-12-15';
+    const fixedNow = shanghaiMidnightUnixSec(todayYmd) + 12 * 3600;
+    const polledIds: number[] = [];
+
+    store.cfg.jobs_enable = true;
+    store.cfg.pansou_url = 'http://127.0.0.1:9999';
+    store.cfg.poll_interval_min = 30;
+    store.cfg.smart_polling_enable = true;
+    store.cfg.done_action = 'keep';
+    store.cfg.done_poll_hours = 24;
+    store.cfg.done_upgrade_max_days = 180;
+    store.cfg.strm_enable = false;
+    store.cfg.quality_ceiling_defaults = { ...DEFAULT_QUALITY_CEILING_DEFAULTS };
+
+    // Set other jobs' last_run_at so only watchdog runs during this tick
+    for (const j of store.jobs) {
+      j.last_run_at = j.key === 'watchdog' ? 0 : fixedNow;
+    }
+
+    const subT1 = makeOnePieceSub({
+      id: 901,
+      tmdb_id: 90101,
+      title: '缺集热更剧',
+      official: '缺集热更剧',
+      status: 'active',
+      total_eps: 20,
+      aired_eps: 10,
+      have_eps: 9,
+      missing_eps: 11,
+      tmdb_status: 'Returning Series',
+      last_poll_at: fixedNow - 3600,
+    });
+    const subT3 = makeOnePieceSub({
+      id: 902,
+      tmdb_id: 90102,
+      title: '常规等更剧',
+      official: '常规等更剧',
+      status: 'active',
+      total_eps: 20,
+      aired_eps: 10,
+      have_eps: 10,
+      missing_eps: 10,
+      tmdb_status: 'Returning Series',
+      next_air_date: '2026-12-20',
+      next_air_ep: 'S01E11',
+      last_poll_at: fixedNow - 3600,
+    });
+    const subDoneGraduated = makeOnePieceSub({
+      id: 903,
+      tmdb_id: 90103,
+      title: '已毕业完结剧',
+      official: '已毕业完结剧',
+      genres: ['剧情'],
+      region: '华语',
+      status: 'done',
+      total_eps: 12,
+      have_eps: 12,
+      missing_eps: 0,
+      tmdb_status: 'Ended',
+      completed_at: fixedNow - 86400 * 5,
+      last_poll_at: fixedNow - 86400 * 10,
+    });
+    const subDoneNotGrad = makeOnePieceSub({
+      id: 904,
+      tmdb_id: 90104,
+      title: '待洗版完结剧',
+      official: '待洗版完结剧',
+      genres: ['剧情'],
+      region: '华语',
+      status: 'done',
+      total_eps: 12,
+      have_eps: 12,
+      missing_eps: 0,
+      tmdb_status: 'Ended',
+      completed_at: fixedNow - 86400 * 5,
+      last_poll_at: fixedNow - 86400 * 10,
+    });
+
+    store.subs = [subT1, subT3, subDoneGraduated, subDoneNotGrad];
+    store.library = [
+      {
+        id: 'lib_90103',
+        tmdb_id: 90103,
+        title: '已毕业完结剧',
+        year: '2024',
+        media_type: 'tv',
+        category: '剧集',
+        sub_category: '国产剧',
+        poster: '',
+        library_path: '',
+        quality: '2160p WEB-DL',
+        have_eps: 12,
+        total_eps: 12,
+        special_eps: 0,
+        file_count: 12,
+        size_gb: 30,
+        emby_item_id: 'e903',
+        updated_at: fixedNow,
+      },
+      {
+        id: 'lib_90104',
+        tmdb_id: 90104,
+        title: '待洗版完结剧',
+        year: '2024',
+        media_type: 'tv',
+        category: '剧集',
+        sub_category: '国产剧',
+        poster: '',
+        library_path: '',
+        quality: '1080p WEB-DL',
+        have_eps: 12,
+        total_eps: 12,
+        special_eps: 0,
+        file_count: 12,
+        size_gb: 15,
+        emby_item_id: 'e904',
+        updated_at: fixedNow,
+      },
+    ];
+
+    store.persist = () => {};
+    store.enrichSubscriptionMetadata = async () => {};
+    store.pollSubscriptionReal = async (id: number) => {
+      polledIds.push(id);
+      return { ok: true, msg: 'mocked' };
+    };
+
+    const launched = await runScheduledTick({ awaitAll: true, nowSecOverride: fixedNow });
+    assert.ok(launched.includes('watchdog'));
+    assert.deepEqual(
+      polledIds.sort((a, b) => a - b),
+      [901, 904],
+      'Watchdog must poll T1 (#901) & ungraduated done (#904), skipping T3 (#902) & graduated done (#903)'
+    );
+    assert.equal(subDoneGraduated.upgrade_graduated, true);
+    assert.equal(subDoneNotGrad.upgrade_graduated, false);
+
+    // Raising TV default ceiling from 4k_web -> 4k_hdr_dv must un-graduate #903
+    store.cfg.quality_ceiling_defaults.tv = '4k_hdr_dv';
+    const recomp = store.recomputeAllDoneGraduations({ silent: true, nowSec: fixedNow });
+    assert.equal(recomp.reopened, 1);
+    assert.equal(subDoneGraduated.upgrade_graduated, false);
+  } finally {
+    store.subs = origSubs;
+    store.library = origLib;
+    store.cfg = origCfg;
+    store.pollSubscriptionReal = origPoll;
+    store.enrichSubscriptionMetadata = origEnrich;
+    store.persist = origPersist;
+    resetSchedulerStateForTest();
   }
 });
 

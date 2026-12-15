@@ -30,6 +30,11 @@ import {
   scoreCompanionTmdbCandidate,
   splitAliasList,
 } from '../matcher.ts';
+import {
+  formatQualityCeilingLabel,
+  parseQualityProfile,
+  shouldRejectRemuxAboveCeiling,
+} from '../../lib/qualityProfile.ts';
 import { computeSimpleQualityRank, listExistingLocalEpisodeRanks } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
@@ -204,6 +209,9 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           if (!allowExistingSubs) return { allow: false, isWashUpgrade: false };
           if (sub.status === 'active') return { allow: true, isWashUpgrade: false };
           if (sub.status === 'done' && allowUpgradeDoneSubs) {
+            if (sub.upgrade_graduated) {
+              return { allow: false, isWashUpgrade: false };
+            }
             const sampleTexts = [
               cand.rawFolderName,
               cand.relationReason,
@@ -651,6 +659,8 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       const effectiveHaveEps = existingLib ? Math.max(sub.have_eps, existingLib.have_eps) : sub.have_eps;
       const effectiveMissingEps =
         sub.total_eps > 0 ? Math.max(0, sub.total_eps - effectiveHaveEps) : sub.missing_eps;
+      const { ceiling: effectiveCeiling } = this.getEffectiveQualityCeilingForSub(sub);
+      const rejectRemuxGuard = Boolean(this.cfg.upgrade_reject_above_ceiling_remux);
 
       interface RankedCandidate {
         cand: PanSouItem;
@@ -671,6 +681,36 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       for (const cand of mergedItems) {
         if (cand.valid === 'dead' || seenUrls.has(cand.url)) continue;
+        // B2 Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling
+        if (
+          rejectRemuxGuard &&
+          shouldRejectRemuxAboveCeiling({
+            profile: parseQualityProfile(cand.note),
+            ceiling: effectiveCeiling,
+            category: subCls.category,
+            rejectAboveCeilingRemux: true,
+          })
+        ) {
+          skippedByLib += 1;
+          seenUrls.add(cand.url);
+          this.found.unshift({
+            id: ++this.nextFoundId,
+            sub_id: sub.id,
+            sub_title: displayTitle,
+            cloud: cand.cloud,
+            url: cand.url,
+            pw: cand.pw,
+            note: cand.note,
+            score: cand.score || 0,
+            matched: false,
+            transferred: false,
+            msg: `已开启剧集/动漫拒收超大原盘保护（候选含 REMUX/BDMV，高于封顶 ${formatQualityCeilingLabel(effectiveCeiling)}）`,
+            created_at: nowSec(),
+            updated_at: nowSec(),
+          });
+          if (this.found.length > 300) this.found.length = 300;
+          continue;
+        }
         const evalRes = evaluateMatchAndNaming({
           subTitle: displayTitle,
           alias: effectiveAlias,
@@ -934,6 +974,10 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);
       const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';
       const msg = `《${displayTitle}》PanSou 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条，待确认 ${queuedPending} 条${suffix}`;
+      if (sub.status === 'done') {
+        this.evaluateAndApplySubscriptionGraduation(sub, { preserveManual: true });
+      }
+      this.refreshSubscriptionPollingTier(sub);
       this.addLog('INFO', '单条轮询', msg);
       this.persist();
       return { ok: true, msg };

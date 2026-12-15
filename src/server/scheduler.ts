@@ -1,4 +1,5 @@
 import { clean115EmptyDirsReal, hasActive115Receive } from './drivers.ts';
+import { evaluateSubscriptionPollingTier } from '../lib/pollingTier.ts';
 import { store } from './store.ts';
 
 const SCHEDULER_TICK_MS = 30_000;
@@ -248,7 +249,7 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     }
   );
 
-  // 2. Periodic Active Subscription Polling + Done-Action Long-Cycle Upgrade Polling
+  // 2. Periodic Active Subscription Polling (B1 Tiered Smart Cadence) + Done-Action Long-Cycle Upgrade Polling (B2 Ceiling/Graduation)
   const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
   scheduleIfDue(
     'watchdog',
@@ -256,10 +257,38 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     Boolean(store.cfg.pansou_url.trim()) && now - getEffectiveLastRun('watchdog') >= pollInterval,
     async () => {
       const activeSubs = store.subs.filter((s) => s.status === 'active');
+      const smartEnabled = store.cfg.smart_polling_enable !== false;
+      const tickNow = opts?.nowSecOverride ?? nowSecNow();
       let failedCount = 0;
+      let polledActive = 0;
+      let skippedPanSouCount = 0;
+      let tmdbOnlyRefreshed = 0;
+      const MAX_TMDB_ONLY_PER_TICK = 10;
+
       for (const sub of activeSubs) {
         try {
-          await store.pollSubscriptionReal(sub.id);
+          const decision = evaluateSubscriptionPollingTier({
+            sub,
+            pollIntervalMin: store.cfg.poll_interval_min || 30,
+            nowSec: tickNow,
+            lastTmdbRefreshSec: store.getLastTmdbRefreshSec(sub.id),
+            smartPollingEnabled: smartEnabled,
+          });
+          sub.polling_tier = decision.tier;
+          sub.next_poll_due_at = decision.nextPollDueAt;
+
+          if (!smartEnabled || decision.shouldPollPanSou) {
+            await store.pollSubscriptionReal(sub.id);
+            polledActive += 1;
+            store.refreshSubscriptionPollingTier(sub, nowSecNow());
+          } else {
+            skippedPanSouCount += 1;
+            if (decision.shouldRefreshTmdb && tmdbOnlyRefreshed < MAX_TMDB_ONLY_PER_TICK) {
+              await store.enrichSubscriptionMetadata(sub);
+              tmdbOnlyRefreshed += 1;
+              store.refreshSubscriptionPollingTier(sub, nowSecNow());
+            }
+          }
         } catch (err) {
           failedCount += 1;
           store.addLog(
@@ -271,15 +300,24 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
       }
 
       let donePolled = 0;
+      let doneGraduatedSkipped = 0;
       if (store.cfg.done_action === 'keep') {
         const doneIntervalSec = Math.max(24, store.cfg.done_poll_hours || 480) * 3600;
-        const nowPoll = nowSecNow();
-        const dueDoneSubs = store.subs.filter(
-          (s) => s.status === 'done' && nowPoll - (s.last_poll_at || 0) >= doneIntervalSec
+        const nowPoll = opts?.nowSecOverride ?? nowSecNow();
+        const doneSubs = store.subs.filter((s) => s.status === 'done');
+        for (const sub of doneSubs) {
+          store.evaluateAndApplySubscriptionGraduation(sub, { nowSec: nowPoll, preserveManual: true });
+          if (sub.upgrade_graduated) {
+            doneGraduatedSkipped += 1;
+          }
+        }
+        const dueDoneSubs = doneSubs.filter(
+          (s) => !s.upgrade_graduated && nowPoll - (s.last_poll_at || 0) >= doneIntervalSec
         );
         for (const sub of dueDoneSubs.slice(0, 3)) {
           try {
             await store.pollSubscriptionReal(sub.id);
+            store.evaluateAndApplySubscriptionGraduation(sub, { nowSec: nowSecNow(), preserveManual: true });
             donePolled += 1;
           } catch (err) {
             failedCount += 1;
@@ -297,9 +335,19 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
       if (job) {
         job.last_run_at = doneAt;
         job.last_status = failedCount > 0 ? 'warn' : 'ok';
-        job.last_summary = `后台自动轮询完成：已检查 ${activeSubs.length} 个追更中订阅${
-          donePolled > 0 ? `、${donePolled} 个完结洗版订阅` : ''
-        }${failedCount > 0 ? `（${failedCount} 个异常已记录）` : ''}`;
+        const parts: string[] = [`已轮询 ${polledActive}/${activeSubs.length} 个追更中订阅`];
+        if (skippedPanSouCount > 0) {
+          parts.push(`智能跳过 ${skippedPanSouCount} 个（仅刷 TMDB ${tmdbOnlyRefreshed} 个）`);
+        }
+        if (donePolled > 0) {
+          parts.push(`完结洗版 ${donePolled} 个`);
+        }
+        if (doneGraduatedSkipped > 0) {
+          parts.push(`已毕业免洗 ${doneGraduatedSkipped} 个`);
+        }
+        job.last_summary = `后台自动轮询完成：${parts.join('，')}${
+          failedCount > 0 ? `（${failedCount} 个异常已记录）` : ''
+        }`;
       }
     }
   );

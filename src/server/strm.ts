@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  compareQualityProfiles,
+  computeUnifiedQualityScore,
+  parseQualityProfile,
+  type QualityProfile,
+} from '../lib/qualityProfile.ts';
+import {
   delete115Real,
   list115AllFilesReal,
   saveCloud115FolderSnapshot,
@@ -1879,26 +1885,10 @@ export function extractEpisodeKeyFromMediaName(
 /**
  * Computes a deterministic media quality score from filename tags so duplicate-skipping
  * never blocks genuine quality upgrades (e.g. 1080P WEB-DL -> 4K HDR REMUX).
+ * Delegates to unified `src/lib/qualityProfile.ts`.
  */
 export function computeSimpleQualityRank(fileName: string): number {
-  const s = String(fileName || '');
-  let score = 0;
-  if (/2160p|4k|uhd/i.test(s)) score += 400;
-  else if (/1080p|fhd/i.test(s)) score += 200;
-  else if (/720p/i.test(s)) score += 100;
-
-  if (/remux/i.test(s)) score += 180;
-  else if (/blu-?ray|bdrip|bdmv|bd25|bd50|蓝光|原盘/i.test(s)) score += 140;
-  else if (/web-?dl/i.test(s)) score += 90;
-  else if (/webrip/i.test(s)) score += 70;
-  else if (/hdtv/i.test(s)) score += 40;
-
-  if (/dv|dovi|dolby\.?vision|杜比视界/i.test(s)) score += 40;
-  if (/hdr10\+|hdr10|hdr|hlg/i.test(s)) score += 25;
-  if (/atmos|truehd|dts-?hd|ma\.?7\.1|dts-?x|全景声/i.test(s)) score += 20;
-  if (/60fps|120fps|高帧率/i.test(s)) score += 15;
-  if (/高码|hq/i.test(s)) score += 10;
-  return score;
+  return computeUnifiedQualityScore(parseQualityProfile(fileName));
 }
 
 /**
@@ -1964,6 +1954,7 @@ export interface LocalShowArchiveCount {
   regularKeys: string[];
   specialKeys: string[];
   matchedDirs: string[];
+  regularProfiles?: Map<string, QualityProfile>;
 }
 
 /**
@@ -2086,7 +2077,16 @@ export function countLocalArchivedEpisodesForShow(params: {
 
   const regularSet = new Set<string>();
   const specialSet = new Set<string>();
+  const regularProfiles = new Map<string, QualityProfile>();
   let totalFiles = 0;
+
+  const recordBestProfile = (key: string, fileName: string) => {
+    const prof = parseQualityProfile(fileName);
+    const prev = regularProfiles.get(key);
+    if (!prev || compareQualityProfiles(prof, prev) > 0) {
+      regularProfiles.set(key, prof);
+    }
+  };
 
   const walkShowDir = (dir: string, depth: number) => {
     if (depth > 4) return;
@@ -2107,16 +2107,24 @@ export function countLocalArchivedEpisodesForShow(params: {
         totalFiles += 1;
         if (params.mediaType === 'movie') {
           regularSet.add('MOVIE');
+          recordBestProfile('__MOVIE__', ent.name);
         } else {
           const parsed = extractEpisodeKeyFromMediaName(ent.name, parentName);
           if (parsed) {
             if (parsed.isSpecial) specialSet.add(parsed.key);
-            else regularSet.add(parsed.key);
+            else {
+              regularSet.add(parsed.key);
+              recordBestProfile(parsed.key, ent.name);
+            }
           } else {
             const isSpecialDir = /^(?:season\s*0*0|specials|ova|oad|sp|特典|特别篇)$/i.test(parentName.trim());
             const stem = ent.name.replace(/\.strm$/i, '').replace(VIDEO_EXT_RE, '').toLowerCase();
             if (isSpecialDir) specialSet.add(`RAW:${stem}`);
-            else regularSet.add(`RAW:${stem}`);
+            else {
+              const rawKey = `RAW:${stem}`;
+              regularSet.add(rawKey);
+              recordBestProfile(rawKey, ent.name);
+            }
           }
         }
       }
@@ -2135,7 +2143,53 @@ export function countLocalArchivedEpisodesForShow(params: {
     regularKeys: Array.from(regularSet).sort(),
     specialKeys: Array.from(specialSet).sort(),
     matchedDirs: matchedDirs.map((d) => path.relative(rootResolved, d).split(path.sep).join('/')),
+    regularProfiles,
   };
+}
+
+/**
+ * Lists local episode (or `__MOVIE__`) best QualityProfile inside a specific target directory under `strmRoot`.
+ */
+export function listExistingLocalEpisodeProfiles(
+  strmRoot: string,
+  relativeSegments: string[],
+  mediaType: 'movie' | 'tv'
+): Map<string, QualityProfile> {
+  const map = new Map<string, QualityProfile>();
+  const rootResolved = getStrmRootResolved(strmRoot);
+  if (!fs.existsSync(rootResolved)) return map;
+  const safeSegments = relativeSegments.filter((s) => s.trim() !== '').map(sanitizeFsSegment);
+  const targetDir = path.resolve(rootResolved, ...safeSegments);
+  if (!targetDir.startsWith(rootResolved + path.sep) || !fs.existsSync(targetDir)) {
+    return map;
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(targetDir, { withFileTypes: true });
+  } catch {
+    return map;
+  }
+
+  const parentDirName = safeSegments[safeSegments.length - 1] || '';
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const isMedia = ent.name.toLowerCase().endsWith('.strm') || VIDEO_EXT_RE.test(ent.name);
+    if (!isMedia) continue;
+    const prof = parseQualityProfile(ent.name);
+    if (mediaType === 'movie') {
+      const prev = map.get('__MOVIE__');
+      if (!prev || compareQualityProfiles(prof, prev) > 0) map.set('__MOVIE__', prof);
+    } else {
+      const parsed = extractEpisodeKeyFromMediaName(ent.name, parentDirName);
+      const key = parsed
+        ? parsed.key
+        : `RAW:${ent.name.replace(/\.strm$/i, '').replace(VIDEO_EXT_RE, '').toLowerCase()}`;
+      const prev = map.get(key);
+      if (!prev || compareQualityProfiles(prof, prev) > 0) map.set(key, prof);
+    }
+  }
+  return map;
 }
 
 /**

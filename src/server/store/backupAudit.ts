@@ -31,6 +31,7 @@ import {
 } from '../drivers.ts';
 import { sanitizeSeasonMap } from '../rectifyCore.ts';
 import { normalizeVirtualViewKeys } from '../embyVirtual.ts';
+import { normalizeQualityCeilingDefaults } from '../../lib/qualityProfile.ts';
 import { countStrmFiles } from '../strm.ts';
 import {
   maskProxyUrlForDisplay,
@@ -322,6 +323,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'poll_interval_min',
           'min_score',
           'done_poll_hours',
+          'done_upgrade_max_days',
           'ali_temp_keep_hours',
           'clean_115_days',
           'clean_ali_days',
@@ -352,6 +354,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
 
         const boolKeys = [
           'auto_transfer',
+          'smart_polling_enable',
           'lib_check',
           'emby_truth',
           'emby_auto_refresh',
@@ -371,6 +374,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'cloud_auto_enrich',
           'cloud_scan_read_nfo',
           'upgrade_delete_old',
+          'upgrade_reject_above_ceiling_remux',
           'checkin_115_enable',
           'jobs_enable',
           'cover_auto_enable',
@@ -391,6 +395,9 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
         // Safety guardrail: restoring a backup NEVER enables destructive cloud deletion automatically
         this.cfg.strm_delete_cloud_on_missing = false;
 
+        if (incomingCfg.quality_ceiling_defaults && typeof incomingCfg.quality_ceiling_defaults === 'object') {
+          this.cfg.quality_ceiling_defaults = normalizeQualityCeilingDefaults(incomingCfg.quality_ceiling_defaults);
+        }
         if (Array.isArray(incomingCfg.instant_virtual_libs)) {
           this.cfg.instant_virtual_libs = normalizeVirtualViewKeys(incomingCfg.instant_virtual_libs);
         }

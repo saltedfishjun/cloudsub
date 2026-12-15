@@ -1008,6 +1008,10 @@ export default function App() {
                 mode="active"
                 anomalyJumpNonce={subAnomalyNonce}
                 serverMode={state?.cfg?.emby_server_mode || 'proxy'}
+                doneAction={state?.cfg?.done_action || 'keep'}
+                pollIntervalMin={state?.cfg?.poll_interval_min || 30}
+                publicUrl={state?.cfg?.public_url || ''}
+                extTokenCount={state?.cfg?.ext_token_count || 0}
                 subs={subs}
                 suspectSubIds={suspectSubIds}
                 onSelectSub={(sub) => {

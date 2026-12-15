@@ -15,6 +15,7 @@ import {
 import { pruneExpiredShareProbeSnapshots } from '../shareProbeCache.ts';
 import { pruneExpiredVirtualCaches } from '../embyVirtual.ts';
 import { prunePosterHotMemCache } from '../posterCache.ts';
+import { addYmdDays } from '../../lib/pollingTier.ts';
 import { countStrmFiles, pruneExpiredStreamCaches } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
@@ -325,10 +326,25 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
       if (aliRl.backoffRemainingSec > 0) rlNotes.push(`阿里限流退避剩余 ${aliRl.backoffRemainingSec}s`);
 
       const visibleLibCount = this.getVisibleLibraryItems().length;
+      const calYesterday = addYmdDays(today, -1);
+      const calPayload = this.buildCalendarPayload({ fromYmd: calYesterday, toYmd: today });
+      const todayAiring = calPayload.items.filter((i) => i.air_date === today);
+      const yesterdayMissing = calPayload.items.filter(
+        (i) => i.air_date === calYesterday && i.status === 'aired_missing'
+      );
+      const calSummaryLine = `今日待播：${todayAiring.length} 部${
+        todayAiring.length > 0
+          ? `（${todayAiring
+              .slice(0, 3)
+              .map((i) => `${i.title} ${i.ep_label}`)
+              .join('、')}${todayAiring.length > 3 ? ' 等' : ''}）`
+          : ''
+      }${yesterdayMissing.length > 0 ? ` · 昨日已播未入库 ${yesterdayMissing.length} 部` : ''}`;
       const lines = [
         `统计日期：${today}`,
         `近 24h 自动归档：${Math.max(archived24h, transferred24h)} 次`,
         `追更中订阅：${activeCount} 条 · 已完结：${doneCount} 条 · 待确认：${waitPending} 条`,
+        calSummaryLine,
         `Emby 片库：${visibleLibCount} 部（${this.getLibraryFileTotal()} 文件）· 本地 STRM：${strmCount} 个`,
         `115 签到状态：${this.cfg.checkin_115_last_date === today ? `今日已签（${this.cfg.checkin_115_last_msg || '成功'}）` : this.cfg.checkin_115_last_msg || '今日未签'}`,
         `近 24h 告警/错误日志：${warnErr24h} 条${rlNotes.length > 0 ? ` · ${rlNotes.join(' · ')}` : ''}`,
@@ -347,6 +363,7 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
           btnText: '进面板',
           fields: [
             { label: '订阅状态', value: `追更中 ${activeCount} · 已完结 ${doneCount} · 待确认 ${waitPending}`, icon: '📌', highlight: true },
+            { label: '追更排期', value: calSummaryLine, icon: '📅' },
             { label: '媒体片库', value: `Emby ${visibleLibCount} 部（${this.getLibraryFileTotal()} 文件）· STRM ${strmCount} 个`, icon: '🎬' },
             {
               label: '115 签到',

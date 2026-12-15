@@ -481,6 +481,7 @@ export function registerAuthRoutes(
       p === '/health' ||
       p.startsWith('/auth/') ||
       p.startsWith('/ext') ||
+      p === '/calendar.ics' ||
       p === '/strm/play' ||
       p === '/strm/hls' ||
       p === '/web-play/subtitle' ||
