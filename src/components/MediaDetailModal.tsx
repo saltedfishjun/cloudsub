@@ -472,22 +472,19 @@ export function MediaDetailModal({
                     >
                       <span>
                         {subscription.have_eps} / {subscription.total_eps} 集
+                        {subOverflow.usedAiredCap &&
+                        subOverflow.airedEps !== undefined &&
+                        subOverflow.airedEps !== subscription.total_eps
+                          ? `（已上线 ${subOverflow.airedEps} 集）`
+                          : ''}
                       </span>
-                      {subOverflow.withinOngoingGrace && (
-                        <span
-                          title={`TMDB 当前收录 ${subscription.total_eps} 集，连载宽限上限 ${subOverflow.allowedMaxEps} 集（+${subOverflow.ongoingGrace} 集）`}
-                          className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-sans text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
-                        >
-                          连载宽限 +{subOverflow.extraEps}
-                        </span>
-                      )}
                       {subOverflow.isOverflow && (
                           <button
                             type="button"
                             onClick={() => setActivePanel('rules')}
                             className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200"
                           >
-                            超集 · 去绑剧集组
+                            超集 +{subOverflow.extraEps} · 去绑剧集组
                           </button>
                         )}
                     </div>

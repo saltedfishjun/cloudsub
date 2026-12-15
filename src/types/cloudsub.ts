@@ -291,9 +291,18 @@ export interface PanCounts {
   by: Record<string, number>;
 }
 
+export interface TmdbEpisodeAirRef {
+  season_number: number;
+  episode_number: number;
+  air_date?: string;
+  name?: string;
+}
+
 export interface TmdbSeasonInfo {
   season_number: number;
   episode_count: number;
+  /** Number of regular episodes in this season already aired on TMDB (air_date <= today). */
+  aired_episode_count?: number;
   name?: string;
   air_date?: string;
 }
@@ -313,8 +322,11 @@ export interface RankingItem {
   runtime?: number;
   seasons?: number;
   episodes?: number;
+  aired_episodes?: number;
   season_map?: TmdbSeasonInfo[];
   tmdb_status?: string;
+  last_episode_to_air?: TmdbEpisodeAirRef;
+  next_episode_to_air?: TmdbEpisodeAirRef;
   cast?: string[];
   source?: RankingSource;
   external_id?: string;
@@ -342,6 +354,8 @@ export interface Subscription {
   exclude_words: string;
   year_strict: boolean;
   total_eps: number;
+  /** Confirmed TMDB aired regular episode total for ongoing TV series (undefined = unknown / not yet fetched). */
+  aired_eps?: number;
   have_eps: number;
   missing_eps: number;
   special_eps: number;

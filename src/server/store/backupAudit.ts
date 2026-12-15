@@ -560,6 +560,10 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
             exclude_words: String(s.exclude_words || '').slice(0, 200),
             year_strict: Boolean(s.year_strict),
             total_eps: Math.max(0, Number(s.total_eps || (mediaType === 'movie' ? 1 : 0))),
+            aired_eps:
+              typeof s.aired_eps === 'number' && Number.isFinite(s.aired_eps) && s.aired_eps >= 0
+                ? Math.floor(s.aired_eps)
+                : undefined,
             have_eps: Math.max(0, Number(s.have_eps || 0)),
             missing_eps: Math.max(0, Number(s.missing_eps || 0)),
             special_eps: Math.max(0, Number(s.special_eps || 0)),

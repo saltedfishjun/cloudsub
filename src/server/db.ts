@@ -103,6 +103,7 @@ export class CloudSubDatabase {
         exclude_words TEXT NOT NULL DEFAULT '',
         year_strict INTEGER NOT NULL DEFAULT 0,
         total_eps INTEGER NOT NULL DEFAULT 1,
+        aired_eps INTEGER NOT NULL DEFAULT -1,
         have_eps INTEGER NOT NULL DEFAULT 0,
         missing_eps INTEGER NOT NULL DEFAULT 1,
         special_eps INTEGER NOT NULL DEFAULT 0,
@@ -235,6 +236,7 @@ export class CloudSubDatabase {
       ['exclude_words', "TEXT NOT NULL DEFAULT ''"],
       ['year_strict', 'INTEGER NOT NULL DEFAULT 0'],
       ['total_eps', 'INTEGER NOT NULL DEFAULT 1'],
+      ['aired_eps', 'INTEGER NOT NULL DEFAULT -1'],
       ['have_eps', 'INTEGER NOT NULL DEFAULT 0'],
       ['missing_eps', 'INTEGER NOT NULL DEFAULT 1'],
       ['special_eps', 'INTEGER NOT NULL DEFAULT 0'],
@@ -405,6 +407,10 @@ export class CloudSubDatabase {
         exclude_words: String(r.exclude_words || ''),
         year_strict: Boolean(r.year_strict),
         total_eps: Number(r.total_eps || 1),
+        aired_eps:
+          r.aired_eps !== undefined && r.aired_eps !== null && Number(r.aired_eps) >= 0
+            ? Math.floor(Number(r.aired_eps))
+            : undefined,
         have_eps: Number(r.have_eps || 0),
         missing_eps: Number(r.missing_eps || 0),
         special_eps: Number(r.special_eps || 0),
@@ -564,14 +570,18 @@ export class CloudSubDatabase {
         INSERT INTO subs (
           id, tmdb_id, media_type, title, official, year, poster, overview,
           genres_json, region, category_override, status, state, state_detail, alias,
-          include_words, exclude_words, year_strict, total_eps, have_eps,
+          include_words, exclude_words, year_strict, total_eps, aired_eps, have_eps,
           missing_eps, special_eps, extra_json, season_map_json, tmdb_episode_group_id, tmdb_episode_group_name,
           tmdb_status, skip_rounds, miss_rounds, py, pyi, sub_source, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
         const safeOfficial = (s.official || s.title || '').trim() || safeTitle;
+        const safeAiredEps =
+          typeof s.aired_eps === 'number' && Number.isFinite(s.aired_eps) && s.aired_eps >= 0
+            ? Math.floor(s.aired_eps)
+            : -1;
         insSub.run(
           s.id,
           s.tmdb_id,
@@ -592,6 +602,7 @@ export class CloudSubDatabase {
           s.exclude_words || '',
           s.year_strict ? 1 : 0,
           s.total_eps,
+          safeAiredEps,
           s.have_eps,
           s.missing_eps,
           s.special_eps,

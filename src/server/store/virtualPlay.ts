@@ -412,6 +412,7 @@ export function applyVirtualPlayMethods(Target: typeof CloudSubStore): void {
           let totalEps = mediaType === 'movie' ? 1 : 0;
           let seasonMap: Subscription['season_map'] = undefined;
           let tmdbStatus = '';
+          let airedEps: number | undefined = undefined;
 
           const cachedRich = await fetchTmdbRichDetailCached({
             base: this.cfg.tmdb_base,
@@ -430,6 +431,7 @@ export function applyVirtualPlayMethods(Target: typeof CloudSubStore): void {
             totalEps = cachedRich.item.episodes || totalEps;
             seasonMap = cachedRich.item.season_map;
             tmdbStatus = cachedRich.item.tmdb_status || '';
+            airedEps = cachedRich.item.aired_episodes;
           }
 
           let effectiveTmdbId = tmdbId;
@@ -460,6 +462,7 @@ export function applyVirtualPlayMethods(Target: typeof CloudSubStore): void {
               apiKey: this.secrets.tmdb_api_key,
               mediaType,
               tmdbId: effectiveTmdbId,
+              includeAiredSeasonCounts: mediaType === 'tv',
             });
             if (d.ok && d.item) {
               title = d.item.title || title;
@@ -472,6 +475,7 @@ export function applyVirtualPlayMethods(Target: typeof CloudSubStore): void {
               totalEps = d.item.episodes || totalEps;
               seasonMap = d.item.season_map;
               tmdbStatus = d.item.tmdb_status || '';
+              airedEps = d.item.aired_episodes;
             }
           }
 
@@ -500,6 +504,9 @@ export function applyVirtualPlayMethods(Target: typeof CloudSubStore): void {
             }
             if (seasonMap && seasonMap.length > 0) existingSub.season_map = seasonMap;
             if (tmdbStatus) existingSub.tmdb_status = tmdbStatus;
+            if (typeof airedEps === 'number' && Number.isFinite(airedEps) && airedEps >= 0) {
+              existingSub.aired_eps = Math.floor(airedEps);
+            }
             existingSub.status = 'active';
             existingSub.state = 'tracking';
             existingSub.state_detail =
