@@ -255,8 +255,10 @@ export class CloudSubDatabase {
       if (!existingSubCols.has(col)) {
         try {
           this.db.exec(`ALTER TABLE subs ADD COLUMN ${col} ${def}`);
-        } catch {
-          // Ignore if column already exists
+        } catch (err) {
+          // Column existence was already ruled out via PRAGMA table_info above, so this is a real
+          // migration failure; a missing column breaks later subs reads/writes.
+          console.warn(`[CloudSub:db] subs 表迁移新增列 ${col} 失败:`, err);
         }
       }
     }
@@ -274,8 +276,10 @@ export class CloudSubDatabase {
       if (!existingFoundCols.has(col)) {
         try {
           this.db.exec(`ALTER TABLE found ADD COLUMN ${col} ${def}`);
-        } catch {
-          // Ignore if column already exists
+        } catch (err) {
+          // Column existence was already ruled out via PRAGMA table_info above, so this is a real
+          // migration failure; a missing column breaks later found reads/writes.
+          console.warn(`[CloudSub:db] found 表迁移新增列 ${col} 失败:`, err);
         }
       }
     }
@@ -288,15 +292,18 @@ export class CloudSubDatabase {
     if (!existingCloudFolderCols.has('rel_path')) {
       try {
         this.db.exec("ALTER TABLE cloud115_folders ADD COLUMN rel_path TEXT NOT NULL DEFAULT ''");
-      } catch {
-        // Ignore if column already exists
+      } catch (err) {
+        // Column existence was already ruled out via PRAGMA table_info above, so this is a real
+        // migration failure; later cloud115_folders upserts referencing rel_path will fail.
+        console.warn('[CloudSub:db] cloud115_folders 表迁移新增列 rel_path 失败:', err);
       }
     }
 
     try {
       this.db.exec("UPDATE subs SET official = title WHERE official IS NULL OR official = ''");
-    } catch {
-      // Safe fallback
+    } catch (err) {
+      // Startup can continue (loadSnapshot falls back to title), but a failed data backfill must be visible.
+      console.warn('[CloudSub:db] 回填 subs.official 字段失败:', err);
     }
   }
 
@@ -326,8 +333,11 @@ export class CloudSubDatabase {
         this.markInitialized();
         return true;
       }
-    } catch {
-      // Ignore if table not ready
+    } catch (err) {
+      // Must NOT swallow: subs is created in initSchema(), so a failure here is a real DB error
+      // (or markInitialized() failed). Returning false would make the store treat an existing
+      // database as fresh and persist() default state over real data. Fail fast instead.
+      throw new Error('[CloudSub:db] 检查数据库初始化状态失败', { cause: err });
     }
     return false;
   }
@@ -443,8 +453,10 @@ export class CloudSubDatabase {
       for (const r of rows) {
         try {
           out.push(JSON.parse(r.payload_json) as T);
-        } catch {
-          // Skip malformed rows
+        } catch (err) {
+          // Skipping keeps startup alive, but the row is dropped from memory and will be erased by the
+          // next saveSnapshot() (DELETE + reinsert), so data loss must be logged.
+          console.warn(`[CloudSub:db] ${table} 表存在无法解析的 payload_json 行，已跳过:`, err);
         }
       }
       return out;
@@ -713,13 +725,16 @@ export class CloudSubDatabase {
     this.closed = true;
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // non-fatal during shutdown
+    } catch (err) {
+      // Committed data stays safe in the WAL and is replayed on next open, so shutdown proceeds,
+      // but a failed checkpoint usually signals I/O or lock problems worth surfacing.
+      console.warn('[CloudSub:db] 关闭前 WAL checkpoint 失败:', err);
     }
     try {
       this.db.close();
     } catch {
-      // already closed
+      // Safe to ignore: DatabaseSync.close() only throws when the handle is already closed, and the
+      // `closed` guard above prevents double-close via this method. Nothing to recover at shutdown.
     }
   }
 
@@ -818,8 +833,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal index persistence failure
+    } catch (err) {
+      // Index is a cache, so callers proceed, but a stale/missing folder snapshot must be visible.
+      console.warn(`[CloudSub:db] 写入 115 目录快照失败 (cid=${cleanCid}):`, err);
     }
   }
 
@@ -876,8 +892,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal index update failure
+    } catch (err) {
+      // Index is a cache, so callers proceed, but missed upserts leave the SHA-1/file index stale.
+      console.warn(`[CloudSub:db] 增量更新 115 文件索引失败 (cid=${cleanCid}):`, err);
     }
   }
 
@@ -900,8 +917,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal for the caller, but the index will keep listing files already deleted on 115.
+      console.warn(`[CloudSub:db] 从 115 索引删除文件失败 (${clean.length} 个 fid):`, err);
     }
   }
 
@@ -923,8 +941,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal for the caller, but the index keeps the old names.
+      console.warn(`[CloudSub:db] 更新 115 索引文件名失败 (${entries.length} 条):`, err);
     }
   }
 
@@ -945,8 +964,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal for the caller, but the index keeps the old parent cid.
+      console.warn(`[CloudSub:db] 更新 115 索引文件所在目录失败 (target=${cleanTarget}):`, err);
     }
   }
 
@@ -961,8 +981,10 @@ export class CloudSubDatabase {
       if (prev !== cleanUid) {
         this.setKv('cloud115_index_uid', cleanUid);
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal: if clearing the old account's index failed, the uid is intentionally NOT updated,
+      // so the next call retries the reset instead of serving another account's index.
+      console.warn(`[CloudSub:db] 115 账号切换时重置索引失败 (uid=${cleanUid}):`, err);
     }
   }
 
@@ -979,8 +1001,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal for the caller, but the stale folder snapshot will keep being served.
+      console.warn(`[CloudSub:db] 使 115 目录索引失效失败 (cid=${cleanCid}):`, err);
     }
   }
 
@@ -994,8 +1017,10 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Must propagate: the only caller (ensureCloud115AccountUid) records the new account uid right
+      // after this; swallowing would mark the previous account's index as belonging to the new one.
+      throw new Error('[CloudSub:db] 清空 115 文件索引失败', { cause: err });
     }
   }
 
@@ -1180,8 +1205,9 @@ export class CloudSubDatabase {
           aiCheckedAt: Number(r.ai_checked_at || 0),
         });
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Returning an empty map keeps audits running, but every entity would be re-checked from scratch.
+      console.warn('[CloudSub:db] 读取审计水位失败:', err);
     }
     return out;
   }
@@ -1226,8 +1252,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal, but lost watermarks cause redundant re-audits next round.
+      console.warn(`[CloudSub:db] 写入审计水位失败 (${rows.length} 条):`, err);
     }
   }
 
@@ -1249,16 +1276,18 @@ export class CloudSubDatabase {
           ignored ? fingerprint : '',
           Math.floor(Date.now() / 1000)
         );
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // User-initiated ignore/unignore silently not persisting would resurface or hide findings.
+      console.warn(`[CloudSub:db] 更新审计忽略状态失败 (${entityKey}):`, err);
     }
   }
 
   clearAuditWatermarks(): void {
     try {
       this.db.exec('DELETE FROM audit_watermarks; DELETE FROM audit_findings;');
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal, but old audit state would survive a requested reset.
+      console.warn('[CloudSub:db] 清空审计水位与审计结果失败:', err);
     }
   }
 
@@ -1284,7 +1313,8 @@ export class CloudSubDatabase {
         try {
           out.push(JSON.parse(r.payload_json) as T);
         } catch {
-          // skip corrupt row
+          // Safe to skip: audit findings are derived data regenerated by the next audit run
+          // (INSERT OR REPLACE by id), so a corrupt row only hides one stale finding until then.
         }
       }
       return out;
@@ -1318,8 +1348,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal, but this round's audit results are lost.
+      console.warn(`[CloudSub:db] 写入审计结果失败 (${entityKeys.length} 个实体):`, err);
     }
   }
 
@@ -1340,8 +1371,9 @@ export class CloudSubDatabase {
           finding.updatedAt,
           JSON.stringify(finding)
         );
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal, but the finding update (e.g. status change) is lost.
+      console.warn(`[CloudSub:db] 写入单条审计结果失败 (${finding.id}):`, err);
     }
   }
 
@@ -1361,8 +1393,9 @@ export class CloudSubDatabase {
         this.db.exec('ROLLBACK');
         throw err;
       }
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      // Non-fatal, but findings for removed entities will linger.
+      console.warn('[CloudSub:db] 清理失效审计结果失败:', err);
     }
   }
 }
