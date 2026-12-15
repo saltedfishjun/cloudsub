@@ -23,6 +23,7 @@ import {
   splitAliasList,
 } from '../matcher.ts';
 import { isSyntheticExternalId, resolveExternalToTmdb } from '../externalRankings.ts';
+import { isOngoingTmdbStatus } from '../../lib/subscriptionAnomaly.ts';
 import { countLocalArchivedEpisodesForShow } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
@@ -74,6 +75,7 @@ export interface SubscriptionStoreMethods {
     tmdbAltTitles: string[];
   }>;
   isOngoingSeries(sub: Subscription): boolean;
+  clearSubscriptionSuspect(subId: number, resetRounds?: boolean): void;
   getRealLocalArchivedCounts(
     sub: Pick<Subscription, 'tmdb_id' | 'title' | 'official' | 'alias' | 'year' | 'media_type'>
   ): ReturnType<typeof countLocalArchivedEpisodesForShow> | null;
@@ -166,12 +168,24 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       category_override?: MediaCategory | '';
       sub_source?: SubSource;
     }): Subscription {
-      const existing = this.subs.find((s) => s.tmdb_id === input.tmdb_id);
+      const existing = this.subs.find(
+        (s) => s.tmdb_id === input.tmdb_id && s.media_type === input.media_type
+      );
       if (existing) {
         if (!existing.official && existing.title) existing.official = existing.title;
         if (existing.status === 'paused') {
           existing.status = 'active';
-          existing.state_detail = '追更中 · 已恢复';
+          existing.state =
+            existing.missing_eps > 0 || this.isOngoingSeries(existing) ? 'tracking' : 'complete';
+          existing.state_detail =
+            existing.missing_eps > 0
+              ? existing.media_type === 'movie'
+                ? '追更中 · 待入库'
+                : `追更中 · 缺 ${existing.missing_eps} 集`
+              : this.isOngoingSeries(existing)
+                ? `连载中 · 已追平 (${existing.have_eps}/${existing.total_eps})`
+                : '追更中 · 已恢复';
+          this.clearSubscriptionSuspect(existing.id, true);
         }
         this.persist();
         return existing;
@@ -348,6 +362,9 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           if (!sub.alias && detail.item.original_title) {
             sub.alias = detail.item.original_title;
           }
+          const prevTotalEps = sub.total_eps;
+          const prevMissingEps = sub.missing_eps;
+          const prevTmdbStatus = (sub.tmdb_status || '').trim();
           const nextStatus = (detail.item.tmdb_status || '').trim();
           const isNowEnded = /^(?:ended|canceled|cancelled)$/i.test(nextStatus);
           const hasBoundEpisodeGroup = Boolean((sub.tmdb_episode_group_id || '').trim());
@@ -378,6 +395,13 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           }
           if (nextStatus) {
             sub.tmdb_status = nextStatus;
+          }
+          if (
+            sub.total_eps !== prevTotalEps ||
+            sub.missing_eps !== prevMissingEps ||
+            (sub.tmdb_status || '').trim() !== prevTmdbStatus
+          ) {
+            this.applyCompletionPolicy(sub);
           }
           if (!sub.poster && detail.item.poster) {
             sub.poster = detail.item.poster;
@@ -496,18 +520,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           }
         }
         sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
-        if (sub.status === 'done' && sub.missing_eps > 0) {
-          sub.status = 'active';
-          sub.state = 'tracking';
-        }
-        if (sub.status !== 'paused') {
-          sub.state_detail =
-            sub.missing_eps > 0
-              ? `追更中 · 缺 ${sub.missing_eps} 集`
-              : this.isOngoingSeries(sub)
-                ? `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`
-                : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
-        }
+        this.applyCompletionPolicy(sub);
         const libMatch = this.library.find((l) => l.tmdb_id === sub.tmdb_id && l.media_type === 'tv');
         if (libMatch && sub.total_eps > 0) {
           libMatch.total_eps = sub.total_eps;
@@ -546,18 +559,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       sub.season_map = eg.seasonMap;
       sub.total_eps = eg.totalEps;
       sub.missing_eps = Math.max(0, sub.total_eps - sub.have_eps);
-      if (sub.status === 'done' && sub.missing_eps > 0) {
-        sub.status = 'active';
-        sub.state = 'tracking';
-      }
-      if (sub.status !== 'paused') {
-        sub.state_detail =
-          sub.missing_eps > 0
-            ? `追更中 · 缺 ${sub.missing_eps} 集`
-            : this.isOngoingSeries(sub)
-              ? `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`
-              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
-      }
+      this.applyCompletionPolicy(sub);
       const libMatch = this.library.find((l) => l.tmdb_id === sub.tmdb_id && l.media_type === 'tv');
       if (libMatch && sub.total_eps > 0) {
         libMatch.total_eps = sub.total_eps;
@@ -679,8 +681,23 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
      */
     isOngoingSeries(sub: Subscription): boolean {
       if (sub.media_type !== 'tv') return false;
-      const st = (sub.tmdb_status || '').trim().toLowerCase();
-      return st === 'returning series' || st === 'in production' || st === 'planned';
+      return isOngoingTmdbStatus(sub.tmdb_status);
+    }
+
+    /**
+     * Removes any active suspect record for `subId` and optionally resets `skip_rounds` / `miss_rounds`
+     * on the linked subscription so scheduled `runSkipWatchReal` does not resurrect a cleared suspect.
+     */
+    clearSubscriptionSuspect(subId: number, resetRounds = true): void {
+      if (!subId) return;
+      this.suspects = this.suspects.filter((sp) => sp.sub_id !== subId);
+      if (resetRounds) {
+        const target = this.subs.find((s) => s.id === subId);
+        if (target) {
+          target.skip_rounds = 0;
+          target.miss_rounds = 0;
+        }
+      }
     }
 
     /**
@@ -726,6 +743,10 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       const nextSpecial = local.specialCount;
       const nextMissing = effTotal > 0 ? Math.max(0, effTotal - nextHave) : 0;
 
+      const prevStatus = sub.status;
+      const prevState = sub.state;
+      const prevStateDetail = sub.state_detail;
+
       const changed =
         sub.have_eps !== nextHave ||
         sub.special_eps !== nextSpecial ||
@@ -736,7 +757,16 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       sub.special_eps = nextSpecial;
       sub.missing_eps = nextMissing;
       const pol = this.applyCompletionPolicy(sub);
-      return { updated: changed || Boolean(pol.reopened), reopened: Boolean(pol.reopened), localFound: true };
+      const stateChanged =
+        prevStatus !== sub.status ||
+        prevState !== sub.state ||
+        prevStateDetail !== sub.state_detail ||
+        Boolean(pol.removed);
+      return {
+        updated: changed || stateChanged || Boolean(pol.reopened),
+        reopened: Boolean(pol.reopened),
+        localFound: true,
+      };
     }
 
     /**
@@ -791,32 +821,56 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
           sub.status = 'active';
           reopened = true;
         }
+        sub.state = 'tracking';
         if (sub.status === 'active') {
-          sub.state = 'tracking';
           sub.state_detail =
             sub.media_type === 'movie'
               ? '追更中 · 待入库'
               : `追更中 · 缺 ${sub.missing_eps} 集`;
         } else {
-          sub.state = 'tracking';
+          sub.state_detail =
+            sub.media_type === 'movie'
+              ? '已暂停 · 待入库'
+              : `已暂停 · 缺 ${sub.missing_eps} 集`;
+          this.clearSubscriptionSuspect(sub.id, true);
         }
         return { removed: false, reopened };
       }
 
       if (this.isOngoingSeries(sub)) {
-        if (sub.status !== 'paused') {
+        sub.state = 'tracking';
+        if (sub.status === 'paused') {
+          sub.state_detail = `已暂停 · 连载已追平 (${sub.have_eps}/${sub.total_eps})`;
+          this.clearSubscriptionSuspect(sub.id, true);
+        } else {
           sub.status = 'active';
-          sub.state = 'tracking';
           sub.state_detail = `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`;
         }
         return { removed: false };
       }
 
       sub.state = 'complete';
+      this.clearSubscriptionSuspect(sub.id, true);
+      if (sub.status === 'paused') {
+        if ((sub.state_detail || '').includes('已完结')) {
+          sub.state_detail =
+            sub.media_type === 'movie'
+              ? '已完结 · 停止轮询'
+              : `已完结 · 停止轮询 (${sub.have_eps}/${sub.total_eps})`;
+        } else {
+          sub.state_detail =
+            sub.media_type === 'movie'
+              ? '已暂停 · 已入库'
+              : `已暂停 · 已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+        }
+        return { removed: false };
+      }
       if (sub.status !== 'active') {
         sub.state_detail =
           sub.media_type === 'movie'
-            ? '已入库 · 电影齐集'
+            ? this.cfg.done_action === 'keep'
+              ? '已入库 · 长周期洗版'
+              : '已入库 · 电影齐集'
             : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
         return { removed: false };
       }
@@ -834,7 +888,10 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         }
       } else if (this.cfg.done_action === 'stop') {
         sub.status = 'paused';
-        sub.state_detail = '已完结 · 停止轮询';
+        sub.state_detail =
+          sub.media_type === 'movie'
+            ? '已完结 · 停止轮询'
+            : `已完结 · 停止轮询 (${sub.have_eps}/${sub.total_eps})`;
       } else {
         sub.status = 'done';
         sub.state_detail =

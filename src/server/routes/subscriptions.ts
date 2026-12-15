@@ -80,21 +80,40 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       res.status(404).json({ ok: false, msg: '订阅不存在' });
       return;
     }
+    let matchingRulesChanged = false;
     if (typeof req.body.title === 'string' && req.body.title.trim()) {
-      sub.title = req.body.title.trim();
-      sub.official = req.body.title.trim();
+      const nextTitle = req.body.title.trim();
+      if (nextTitle !== (sub.official || sub.title)) matchingRulesChanged = true;
+      sub.title = nextTitle;
+      sub.official = nextTitle;
     }
     if (typeof req.body.alias === 'string') {
       const nextAlias = req.body.alias.trim();
       if (nextAlias !== (sub.alias || '').trim()) {
         store.markSubscriptionAliasManuallyEdited(sub.id);
+        matchingRulesChanged = true;
       }
       sub.alias = nextAlias;
     }
-    if (typeof req.body.include_words === 'string') sub.include_words = req.body.include_words.trim();
-    if (typeof req.body.exclude_words === 'string') sub.exclude_words = req.body.exclude_words.trim();
-    if (typeof req.body.year === 'string') sub.year = req.body.year.trim();
-    if (typeof req.body.year_strict === 'boolean') sub.year_strict = req.body.year_strict;
+    if (typeof req.body.include_words === 'string') {
+      const nextInc = req.body.include_words.trim();
+      if (nextInc !== (sub.include_words || '').trim()) matchingRulesChanged = true;
+      sub.include_words = nextInc;
+    }
+    if (typeof req.body.exclude_words === 'string') {
+      const nextExc = req.body.exclude_words.trim();
+      if (nextExc !== (sub.exclude_words || '').trim()) matchingRulesChanged = true;
+      sub.exclude_words = nextExc;
+    }
+    if (typeof req.body.year === 'string') {
+      const nextYear = req.body.year.trim();
+      if (nextYear !== (sub.year || '').trim()) matchingRulesChanged = true;
+      sub.year = nextYear;
+    }
+    if (typeof req.body.year_strict === 'boolean') {
+      if (req.body.year_strict !== Boolean(sub.year_strict)) matchingRulesChanged = true;
+      sub.year_strict = req.body.year_strict;
+    }
     if (
       req.body.region === '华语' ||
       req.body.region === '日韩' ||
@@ -113,10 +132,46 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       sub.category_override = req.body.category_override as MediaCategory | '';
     }
     if (req.body.status === 'active' || req.body.status === 'paused' || req.body.status === 'done') {
+      const prevStatus = sub.status;
       sub.status = req.body.status;
-      if (sub.status === 'paused') sub.state_detail = '已暂停轮询';
-      else if (sub.status === 'active') {
-        sub.state_detail = sub.missing_eps > 0 ? `追更中 · 缺 ${sub.missing_eps} 集` : '追更中 · 已追平';
+      const isOngoing = store.isOngoingSeries(sub);
+      if (sub.status === 'paused') {
+        sub.state = sub.missing_eps > 0 || isOngoing ? 'tracking' : 'complete';
+        sub.state_detail =
+          sub.missing_eps > 0
+            ? sub.media_type === 'movie'
+              ? '已暂停 · 待入库'
+              : `已暂停 · 缺 ${sub.missing_eps} 集`
+            : isOngoing
+              ? `已暂停 · 连载已追平 (${sub.have_eps}/${sub.total_eps})`
+              : sub.media_type === 'movie'
+                ? '已暂停 · 已入库'
+                : `已暂停 · 已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+        store.clearSubscriptionSuspect(sub.id, true);
+      } else if (sub.status === 'done') {
+        sub.state = 'complete';
+        sub.state_detail =
+          sub.media_type === 'movie'
+            ? store.cfg.done_action === 'keep'
+              ? '已入库 · 长周期洗版'
+              : '已入库 · 电影齐集'
+            : sub.missing_eps > 0
+              ? `已标记完结 (${sub.have_eps}/${sub.total_eps})`
+              : `已齐 ${sub.have_eps}/${sub.total_eps} 集`;
+        store.clearSubscriptionSuspect(sub.id, true);
+      } else if (sub.status === 'active') {
+        sub.state = sub.missing_eps > 0 || isOngoing ? 'tracking' : 'complete';
+        sub.state_detail =
+          sub.missing_eps > 0
+            ? sub.media_type === 'movie'
+              ? '追更中 · 待入库'
+              : `追更中 · 缺 ${sub.missing_eps} 集`
+            : isOngoing
+              ? `连载中 · 已追平 (${sub.have_eps}/${sub.total_eps})`
+              : `追更中 · 已追平 (${sub.have_eps}/${sub.total_eps})`;
+        if (prevStatus !== 'active') {
+          store.clearSubscriptionSuspect(sub.id, true);
+        }
       }
     }
     let epGroupMsg = '';
@@ -129,8 +184,12 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
           res.status(400).json({ ok: false, msg: bindRes.msg, item: sub });
           return;
         }
+        matchingRulesChanged = true;
         epGroupMsg = bindRes.msg;
       }
+    }
+    if (matchingRulesChanged) {
+      store.clearSubscriptionSuspect(sub.id, true);
     }
     if (!sub.official && sub.title) sub.official = sub.title;
     store.addLog('INFO', '更新订阅', `[#${sub.id} ${sub.official || sub.title}] ${epGroupMsg || '筛选规则或分区已更新'}`);
@@ -146,6 +205,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       return;
     }
     const [removed] = store.subs.splice(idx, 1);
+    store.clearSubscriptionSuspect(removed.id, false);
     store.addLog('INFO', '删除订阅', `已移除订阅《${removed.official || removed.title}》(#${removed.id})`);
     store.persist();
     res.json({ ok: true });

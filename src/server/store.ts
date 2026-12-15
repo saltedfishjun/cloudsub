@@ -1610,9 +1610,24 @@ export class CloudSubStore {
         }
       }
       this.syncSequenceCounters();
+      const activeSubIdsOnBoot = new Set(
+        this.subs.filter((s) => s.status === 'active').map((s) => s.id)
+      );
+      const beforeSuspects = this.suspects.length;
+      this.suspects = this.suspects.filter((sp) => activeSubIdsOnBoot.has(sp.sub_id));
+      let clearedNonActiveRounds = false;
+      for (const s of this.subs) {
+        if (s.status !== 'active' && (s.skip_rounds || s.miss_rounds)) {
+          s.skip_rounds = 0;
+          s.miss_rounds = 0;
+          clearedNonActiveRounds = true;
+        }
+      }
       this.reconcileAllSubscriptionsRealCounts({ silent: false });
       this.getLibraryRectifyService().loadScanCacheFromDb();
-      if (healedRegions > 0) this.persist();
+      if (healedRegions > 0 || this.suspects.length !== beforeSuspects || clearedNonActiveRounds) {
+        this.persist();
+      }
     } else {
       const cleanStart = String(process.env.CLOUDSUB_CLEAN_START || '').toLowerCase() === 'true';
       if (cleanStart) {

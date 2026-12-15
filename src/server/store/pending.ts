@@ -947,7 +947,13 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
       this.suspects = this.suspects.filter((sp) => activeIds.has(sp.sub_id));
 
       for (const sub of this.subs) {
-        if (sub.status !== 'active') continue;
+        if (sub.status !== 'active') {
+          if (sub.skip_rounds || sub.miss_rounds) {
+            sub.skip_rounds = 0;
+            sub.miss_rounds = 0;
+          }
+          continue;
+        }
         if ((sub.skip_rounds || 0) >= 2) {
           this.upsertSuspect(
             sub,

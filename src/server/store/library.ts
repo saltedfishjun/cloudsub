@@ -216,11 +216,46 @@ export function applyLibraryMethods(Target: typeof CloudSubStore): void {
     }
 
     async deleteLibraryResourcesReal(params: DeleteLibraryResourcesParams): Promise<DeleteLibraryResourcesResult> {
+      const targetIdSet = new Set((params.itemIds || []).filter(Boolean));
+      const beforeTargets = this.library
+        .filter((l) => targetIdSet.has(l.id))
+        .map((l) => ({ id: l.id, tmdb_id: l.tmdb_id, media_type: l.media_type, title: l.title }));
       const ctx = this.getLibraryManageCtx();
       const res = await deleteLibraryResourcesReal(ctx, params);
       this.library = ctx.library;
       if (this.standaloneCloudTitlesCache) {
         this.saveStandaloneCloudTitles(ctx.cloudLibrary);
+      }
+      if (
+        res.deletedCloudCount > 0 ||
+        res.deletedStrmCount > 0 ||
+        res.removedLibraryItems > 0 ||
+        res.updatedLibraryItems > 0
+      ) {
+        for (const target of beforeTargets) {
+          const matchedSubs = this.subs.filter(
+            (s) =>
+              (target.tmdb_id > 0 && s.tmdb_id === target.tmdb_id && s.media_type === target.media_type) ||
+              (s.media_type === target.media_type &&
+                (s.official || s.title).trim().toLowerCase() === target.title.trim().toLowerCase())
+          );
+          const remainingLib = this.library.find((l) => l.id === target.id);
+          for (const sub of matchedSubs) {
+            const diskRes = this.reconcileSubscriptionCountsFromLocalDisk(sub);
+            if (diskRes.localFound) continue;
+            const effTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
+            if (remainingLib) {
+              sub.have_eps = remainingLib.have_eps;
+              sub.special_eps = remainingLib.special_eps;
+              sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - sub.have_eps) : 0;
+            } else {
+              sub.have_eps = 0;
+              sub.special_eps = 0;
+              sub.missing_eps = effTotal > 0 ? effTotal : 1;
+            }
+            this.applyCompletionPolicy(sub);
+          }
+        }
       }
       this.persist();
       return res;

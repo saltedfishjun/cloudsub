@@ -603,7 +603,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           // record URL as seen/deduped and do NOT inflate have_eps or send duplicate notifications!
           if (realRes.receivedCount === 0 && (realRes.skippedExistingCount || 0) > 0) {
             recordDeadOrDuplicateLink(realRes.msg, true);
-            if (sub) this.reconcileSubscriptionCountsFromLocalDisk(sub);
+            if (sub) {
+              this.clearSubscriptionSuspect(sub.id, true);
+              this.reconcileSubscriptionCountsFromLocalDisk(sub);
+            }
             this.persist();
             return { ok: true, skippedDuplicate: true, msg: realRes.msg };
           }
@@ -690,7 +693,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           // do NOT record a duplicate transfer or inflate have_eps — just reconcile from disk!
           if (rapid.rapidCount === 0 && (rapid.skippedExistingCount || 0) > 0) {
             recordDeadOrDuplicateLink(rapid.msg, true);
-            if (sub) this.reconcileSubscriptionCountsFromLocalDisk(sub);
+            if (sub) {
+              this.clearSubscriptionSuspect(sub.id, true);
+              this.reconcileSubscriptionCountsFromLocalDisk(sub);
+            }
             this.persist();
             return { ok: true, skippedDuplicate: true, msg: rapid.msg };
           }

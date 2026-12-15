@@ -29,6 +29,7 @@ import {
   resolveInitialAuthState,
   type AuthStatusPayload,
 } from './lib/authStorage';
+import { isSubscriptionAnomaly } from './lib/subscriptionAnomaly';
 
 const InstantIngestView = lazy(() =>
   import('./components/InstantIngestView').then((m) => ({ default: m.InstantIngestView }))
@@ -335,12 +336,7 @@ export default function App() {
   }, [suspectItems]);
 
   const anomalySubsCount = useMemo(() => {
-    return subs.filter((s) => {
-      const isOverflow = s.media_type === 'tv' && s.total_eps > 0 && s.have_eps > s.total_eps;
-      const isSuspect = suspectSubIds.has(s.id);
-      const hasAnomalyState = /整改|无源|异常|疑似误判|超集/.test(s.state_detail || '');
-      return isOverflow || isSuspect || hasAnomalyState;
-    }).length;
+    return subs.filter((s) => isSubscriptionAnomaly(s, suspectSubIds)).length;
   }, [subs, suspectSubIds]);
 
   const reviewTodoCount = pendingItems.length + suspectItems.length;

@@ -925,16 +925,45 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
         });
         if (this.ingested.length > 500) this.ingested.length = 500;
 
-        // 5. Optional: Auto-add as Completed Subscription for future 4K/REMUX upgrading
+        // 5. Reconcile any existing subscription (even when auto-subscribe is off, e.g. virtual-play promotion
+        // or emby_no_source), or optionally auto-add a Completed Subscription for future 4K/REMUX upgrading.
         const shouldAutoSub =
           autoSubscribeOverride !== undefined ? autoSubscribeOverride : Boolean(this.cfg.instant_auto_subscribe);
         let linkedSubId: number | undefined;
         let subCreated = false;
-        if (shouldAutoSub && tmdbId > 0) {
+        if (tmdbId > 0) {
           const existingSub = this.subs.find((s) => s.tmdb_id === tmdbId && s.media_type === mediaType);
+          const syncArchivedSubCounts = (target: Subscription) => {
+            if (seasonMap && seasonMap.length > 0 && (!target.season_map || target.season_map.length === 0)) {
+              target.season_map = seasonMap;
+            }
+            if (tmdbStatus && !target.tmdb_status) target.tmdb_status = tmdbStatus;
+            if (totalEps > 0) target.total_eps = Math.max(target.total_eps, totalEps);
+            const localReal = this.getRealLocalArchivedCounts(target);
+            const effTotal = target.media_type === 'movie' ? Math.max(1, target.total_eps) : target.total_eps;
+            if (localReal) {
+              target.have_eps = localReal.regularCount;
+              target.special_eps = localReal.specialCount;
+            } else {
+              target.have_eps =
+                target.media_type === 'movie'
+                  ? receivedCount > 0
+                    ? 1
+                    : target.have_eps
+                  : effTotal > 0
+                    ? Math.min(effTotal, Math.max(target.have_eps, receivedCount))
+                    : Math.max(target.have_eps, receivedCount);
+            }
+            target.missing_eps = effTotal > 0 ? Math.max(0, effTotal - target.have_eps) : 0;
+            target.last_poll_at = doneAt;
+            this.clearSubscriptionSuspect(target.id, true);
+            this.applyCompletionPolicy(target);
+          };
+
           if (existingSub) {
+            syncArchivedSubCounts(existingSub);
             linkedSubId = existingSub.id;
-          } else {
+          } else if (shouldAutoSub) {
             const added = this.addSubscription({
               tmdb_id: tmdbId,
               media_type: mediaType,
@@ -947,27 +976,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
               region,
               sub_source: 'instant',
             });
-            if (seasonMap && seasonMap.length > 0) added.season_map = seasonMap;
-            if (tmdbStatus) added.tmdb_status = tmdbStatus;
-            if (totalEps > 0) added.total_eps = Math.max(added.total_eps, totalEps);
-            const localReal = this.getRealLocalArchivedCounts(added);
-            const effTotal = added.media_type === 'movie' ? Math.max(1, added.total_eps) : added.total_eps;
-            if (localReal) {
-              added.have_eps = localReal.regularCount;
-              added.special_eps = localReal.specialCount;
-            } else {
-              added.have_eps =
-                added.media_type === 'movie'
-                  ? receivedCount > 0
-                    ? 1
-                    : 0
-                  : effTotal > 0
-                    ? Math.min(effTotal, Math.max(0, receivedCount))
-                    : Math.max(0, receivedCount);
-            }
-            added.missing_eps = effTotal > 0 ? Math.max(0, effTotal - added.have_eps) : 0;
-            added.last_poll_at = doneAt;
-            this.applyCompletionPolicy(added);
+            syncArchivedSubCounts(added);
             if (added.missing_eps === 0 && added.status === 'done') {
               added.state_detail =
                 this.cfg.done_action === 'keep'

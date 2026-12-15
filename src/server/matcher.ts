@@ -8,6 +8,9 @@ import type {
   SubStatus,
   TmdbSeasonInfo,
 } from '../types/cloudsub.ts';
+import { computeOngoingEpisodeGrace } from '../lib/subscriptionAnomaly.ts';
+
+export { computeOngoingEpisodeGrace };
 
 /**
  * CloudSub End-to-End Matching, Naming & Automatic Classification Engine (no ttd).
@@ -977,26 +980,9 @@ function parseSeasonAndEpisode(
 }
 
 /**
- * Unified ongoing-episode lag grace shared by candidate screening, per-file pre-ingest safety,
- * absolute-episode remapping, and library rectification (`rectifyCore.ts`).
- * - Ended/Canceled series get 0 grace (TMDB episode count is final).
- * - Ongoing long-running single seasons (>=100 eps, e.g. 年番 S05=140) get +12 eps grace.
- * - Ongoing regular seasons (<100 eps, e.g. 12/24/38 eps) scale modestly (+2..+6 eps) by THAT season's
- *   count rather than the multi-season cumulative total, preventing a 24-ep Season 6 from getting +12 grace.
+ * Re-exported from `src/lib/subscriptionAnomaly.ts` so candidate screening, per-file pre-ingest
+ * safety, library rectification, and UI overflow detection share one identical grace formula.
  */
-export function computeOngoingEpisodeGrace(params: {
-  isEnded: boolean;
-  seasonEpCount?: number;
-  totalRegularEps: number;
-}): number {
-  if (params.isEnded) return 0;
-  const seasonCount = Number(params.seasonEpCount || 0);
-  if (seasonCount > 0) {
-    if (seasonCount >= 100) return 12;
-    return Math.max(2, Math.min(6, Math.ceil(seasonCount * 0.1)));
-  }
-  return params.totalRegularEps >= 100 ? 12 : 2;
-}
 
 export interface SeriesEpisodeBoundsResult {
   outOfRange: boolean;
