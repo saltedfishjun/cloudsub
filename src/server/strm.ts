@@ -394,8 +394,9 @@ export function removeCompanionSidecarsForStrm(strmRoot: string, strmAbs: string
     try {
       fs.unlinkSync(targetAbs);
       removed += 1;
-    } catch {
-      // ignore sidecar unlink failure
+    } catch (err) {
+      // Leaves an orphan .nfo/subtitle/thumb next to a deleted .strm; keep going with other sidecars.
+      console.warn(`[CloudSub:strm] 删除伴生文件失败 (${targetAbs}):`, err);
     }
   }
   return removed;
@@ -450,8 +451,9 @@ export function moveCompanionSidecarsForStrm(
         moveFn(subSrc, subDst);
         moved += 1;
       }
-    } catch {
-      // best-effort companion sidecar migration
+    } catch (err) {
+      // Best-effort per sidecar, but a failed move leaves it orphaned under the old name.
+      console.warn(`[CloudSub:strm] 迁移伴生文件失败 (${subSrc} -> ${subDst}):`, err);
     }
   }
   return moved;
@@ -490,8 +492,9 @@ export function removeStrmFilesInFolder(params: {
         delete manifest[rel];
         manifestDirty = true;
       }
-    } catch {
-      // Ignore path errors for safety
+    } catch (err) {
+      // Covers both the path-escape guard and unlink failures; either way this .strm was NOT removed.
+      console.warn(`[CloudSub:strm] 删除 115 已删文件对应的 STRM 失败 (${name}):`, err);
     }
   }
 
@@ -505,8 +508,10 @@ export function removeStrmFilesInFolder(params: {
           removed += 1;
           removeCompanionSidecarsForStrm(root, abs);
           touchedDirs.add(path.dirname(abs));
-        } catch {
-          // ignore
+        } catch (err) {
+          // The manifest entry is still dropped below, so log the dead .strm left on disk
+          // (a later full sync's orphan prune will catch it).
+          console.warn(`[CloudSub:strm] 按 fid 删除 STRM 失败 (${rel}):`, err);
         }
       }
       delete manifest[rel];
@@ -570,8 +575,9 @@ export function recordStrmManifestEntry(params: {
       syncedAt: Math.floor(Date.now() / 1000),
     };
     saveStrmManifest(root, manifest);
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    // The .strm itself is already written, but without a manifest entry fid-based cleanup will miss it.
+    console.warn(`[CloudSub:strm] 写入 STRM manifest 失败 (${params.strmPath}):`, err);
   }
 }
 
@@ -633,7 +639,8 @@ function pruneEmptyLocalDirs(dir: string, root: string, depth = 0): void {
       const after = fs.readdirSync(dir);
       if (after.length === 0) fs.rmdirSync(dir);
     } catch {
-      // ignore
+      // Safe to ignore: pruning empty dirs is cosmetic; a race with a concurrent writer (ENOTEMPTY)
+      // or an already-removed dir (ENOENT) is expected, and the next prune pass retries.
     }
   }
 }
@@ -654,8 +661,9 @@ export function deleteLocalStrmRelPaths(strmRoot: string, relPaths: string[]): n
           removeCompanionSidecarsForStrm(rootResolved, full);
         }
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      // Requested deletion did not happen; the returned count already excludes it.
+      console.warn(`[CloudSub:strm] 删除本地 STRM 失败 (${cleanRel}):`, err);
     }
   }
   if (removed > 0) {
@@ -689,8 +697,9 @@ export function cleanupTempStrmSubdir(params: {
           fs.unlinkSync(full);
           removedFiles += 1;
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        // Leftover temp file would accumulate under the temp subdir.
+        console.warn(`[CloudSub:strm] 清理临时 STRM 文件失败 (${cleanRel}):`, err);
       }
     }
   }
@@ -715,14 +724,16 @@ export function cleanupTempStrmSubdir(params: {
               try {
                 fs.rmdirSync(p);
               } catch {
-                // ignore
+                // Safe to ignore: removeTree only deletes .strm files, so dirs that still hold other
+                // files (nfo/subtitles) are expected to fail with ENOTEMPTY and are kept on purpose.
               }
             } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.strm')) {
               try {
                 fs.unlinkSync(p);
                 removedFiles += 1;
-              } catch {
-                // ignore
+              } catch (err) {
+                // Leftover temp .strm would accumulate under the temp subdir.
+                console.warn(`[CloudSub:strm] 清理临时目录中的 STRM 失败 (${p}):`, err);
               }
             }
           }
@@ -731,7 +742,8 @@ export function cleanupTempStrmSubdir(params: {
         try {
           if (fs.readdirSync(fullDir).length === 0) fs.rmdirSync(fullDir);
         } catch {
-          // ignore
+          // Safe to ignore: same as above, a non-empty dir is intentionally kept, and
+          // pruneEmptyLocalDirs(tempRoot) below performs a final sweep.
         }
       }
     }
@@ -921,7 +933,8 @@ export function resolvePickCodeFromEmbyMediaPath(params: {
           if (pc) return { pickCode: pc, source: 'local_strm' };
         }
       } catch {
-        // continue
+        // Safe to ignore: this is a read-only probe over several candidate paths on the playback hot
+        // path; an unreadable candidate just falls through to the next one / the manifest lookup.
       }
     }
   }
@@ -1082,7 +1095,8 @@ export async function resolve115ProDirectUrlReal(params: {
         ttlMs = Math.min(ttlMs, safeRemainingMs);
       }
     } catch {
-      // ignore
+      // Safe to ignore: chosenUrl already passed isSafeRedirectCdnUrl(); if the optional `t=` expiry
+      // can't be read we simply keep the configured default TTL.
     }
 
     const entry: DirectLinkCacheEntry = {
@@ -1461,7 +1475,8 @@ export async function sync115LibraryToStrmReal(params: {
           const relPath = path.relative(rootResolved, fullStrm).split(path.sep).join('/');
           discoveredVideos.push({ relPath, relSegments, item });
         } catch {
-          // Skip invalid path
+          // Safe to ignore: sanitizeFsSegment() already neutralizes separators and dot-segments, so
+          // resolveSafeStrmPath() throwing is a defensive path-escape guard; skipping is the intent.
         }
       } else if (syncSubtitles && SUBTITLE_EXT_RE.test(item.name) && item.pickCode && item.size <= 5 * 1024 * 1024) {
         discoveredSubs.push({ relSegments, item });
@@ -1594,8 +1609,9 @@ export async function sync115LibraryToStrmReal(params: {
           syncedSubtitles += 1;
           downloadedThisRun += 1;
         }
-      } catch {
-        // Non-fatal subtitle sync error
+      } catch (err) {
+        // Non-fatal per subtitle (network/CDN or disk write failure); the next sync retries it.
+        console.warn(`[CloudSub:strm] 同步外挂字幕失败 (${sub.item.name}):`, err);
       }
     }
   }
@@ -1611,8 +1627,9 @@ export async function sync115LibraryToStrmReal(params: {
             fs.unlinkSync(full);
             prunedOrphans += 1;
             removeCompanionSidecarsForStrm(rootResolved, full);
-          } catch {
-            // ignore
+          } catch (err) {
+            // Dead-link .strm stays visible in Emby until a later prune succeeds.
+            console.warn(`[CloudSub:strm] 清理孤立 STRM 失败 (${rel}):`, err);
           }
         }
       }
@@ -1726,7 +1743,8 @@ export function reconcileStrmFromCloud115DbReal(params: {
         });
       }
     } catch {
-      // Skip invalid path
+      // Safe to ignore: sanitizeFsSegment() already neutralizes separators and dot-segments, so
+      // resolveSafeStrmPath() throwing is a defensive path-escape guard; skipping is the intent.
     }
   }
 
@@ -2197,7 +2215,8 @@ export function findLocalPickCodeForShowEpisode(params: {
             bestMatch = { pickCode: pc, fileName: ent.name, rank };
           }
         } catch {
-          // continue
+          // Safe to ignore: read-only best-match search; an unreadable .strm is skipped and the
+          // remaining candidates are still ranked.
         }
       }
     }
@@ -2315,7 +2334,8 @@ export function listLocalStrmEpisodesForMedia(params: {
             break;
           }
         } catch {
-          // ignore
+          // Safe to ignore: existsSync/statSync race on a lookup probe; the next suffix slice or the
+          // directory scan fallback below is tried instead.
         }
       }
     }
@@ -2421,7 +2441,8 @@ export function listLocalStrmEpisodesForMedia(params: {
         epKey,
       });
     } catch {
-      // ignore unreadable strm
+      // Safe to ignore: read-only episode listing; an unreadable .strm is omitted from this
+      // response only, nothing is persisted.
     }
   };
 
@@ -2550,7 +2571,8 @@ function safeMoveFileSync(srcPath: string, dstPath: string): void {
     try {
       fs.unlinkSync(dstPath);
     } catch {
-      // ignore
+      // Safe to ignore: renameSync/copyFileSync below overwrite dstPath anyway, and if dstPath truly
+      // blocks the move, renameSync throws and that error propagates to the caller.
     }
   }
   try {
@@ -2667,7 +2689,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
           try {
             if (fs.readdirSync(sPath).length === 0) fs.rmdirSync(sPath);
           } catch {
-            // ignore
+            // Safe to ignore: removing the emptied source dir is cosmetic; leftovers are swept by
+            // pruneEmptyAncestorDirs() after the walk.
           }
         } else if (ent.isFile()) {
           const oldRel = toRel(sPath);
@@ -2692,7 +2715,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
         fs.rmdirSync(srcAbs);
       }
     } catch {
-      // ignore
+      // Safe to ignore: removing the emptied source dir is cosmetic; pruneEmptyAncestorDirs()
+      // below retries the cleanup.
     }
     pruneEmptyAncestorDirs(path.dirname(srcAbs), rootResolved);
     return count;
@@ -2784,7 +2808,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
           try {
             fs.rmdirSync(p);
           } catch {
-            // ignore
+            // Safe to ignore: walkDel removes every file first, so rmdir only fails if a file unlink
+            // failed (already logged below) or on a benign race.
           }
         } else if (ent.isFile()) {
           const rel = toRel(p);
@@ -2795,8 +2820,9 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
               delete manifest[rel];
               manifestDirty = true;
             }
-          } catch {
-            // ignore
+          } catch (err) {
+            // File stays on disk and its manifest entry is kept (delete happens after unlink).
+            console.warn(`[CloudSub:strm] 整理时删除本地文件失败 (${rel}):`, err);
           }
         }
       }
@@ -2807,7 +2833,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
         fs.rmdirSync(absDir);
       }
     } catch {
-      // ignore
+      // Safe to ignore: only fails when a file unlink above failed (already logged) or on a benign
+      // race; pruneEmptyAncestorDirs() below retries.
     }
     pruneEmptyAncestorDirs(path.dirname(absDir), rootResolved);
     return count;
@@ -2873,7 +2900,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
                 origFileName = rawFile;
               }
             } catch {
-              // ignore
+              // Safe to ignore: defensive path-escape guard on a fallback probe; the fid then goes to
+              // missingFids and is re-synced from 115 below.
             }
           }
         }
@@ -2925,8 +2953,10 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
             fs.unlinkSync(strmAbs);
             removed += 1;
             removedPaths.add(strmAbs);
-          } catch {
-            // ignore
+          } catch (err) {
+            // The manifest entry is still dropped below, so log the dead .strm left on disk
+            // (pointing at a file already trashed on 115).
+            console.warn(`[CloudSub:strm] 删除已入回收站文件对应的 STRM 失败 (${strmAbs}):`, err);
           }
         }
         const rel = toRel(strmAbs);
@@ -2959,7 +2989,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
               const strmAbs = resolveSafeStrmPath(rootResolved, folderSegs, fn);
               unlinkStrmAndCompanionSubs(strmAbs);
             } catch {
-              // ignore
+              // Safe to ignore: unlinkStrmAndCompanionSubs() handles/logs its own I/O errors, so only
+              // the defensive path-escape guard of resolveSafeStrmPath() can land here.
             }
           }
         }
@@ -2973,7 +3004,8 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
             const strmAbs = resolveSafeStrmPath(rootResolved, curSegs.slice(0, -1), last);
             unlinkStrmAndCompanionSubs(strmAbs);
           } catch {
-            // ignore
+            // Safe to ignore: unlinkStrmAndCompanionSubs() handles/logs its own I/O errors, so only
+            // the defensive path-escape guard of resolveSafeStrmPath() can land here.
           }
         } else {
           const dirOrFileAbs = resolveSafeLocalDir(rootResolved, curSegs);
@@ -2991,8 +3023,9 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
                 }
                 pruneEmptyAncestorDirs(path.dirname(dirOrFileAbs), rootResolved);
               }
-            } catch {
-              // ignore
+            } catch (err) {
+              // Rectify plan already trashed this on 115; the local file/dir was NOT removed.
+              console.warn(`[CloudSub:strm] 整理时清理本地路径失败 (${dirOrFileAbs}):`, err);
             }
           }
         }

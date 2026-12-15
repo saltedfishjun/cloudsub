@@ -1,0 +1,941 @@
+import type {
+  DiscoveredSeriesCandidate,
+  PanSouItem,
+  PendingItem,
+  PendingStagedFileRef,
+  RankingItem,
+  Subscription,
+  SuspectCandidateSample,
+} from '../../types/cloudsub.ts';
+import {
+  detectTmdbCrossFormatConflictReal,
+  get115RateLimitState,
+  getAliRateLimitState,
+  isValidCloudShareUrl,
+  searchPanSouReal,
+  searchTmdb,
+  verifyShareLinkAliveReal,
+} from '../drivers.ts';
+import {
+  buildCompanionTmdbQueries,
+  classifyMediaCategory,
+  evaluateCandidatePriorityAndDedup,
+  evaluateMatchAndNaming,
+  extractSafeTmdbAliases,
+  isGenericCompanionContainerFolder,
+  isNoiseOrEpisodeRangeTitle,
+  mergeAliasStrings,
+  normalizeText,
+  parseWordsReplaceText,
+  scoreCompanionTmdbCandidate,
+  splitAliasList,
+} from '../matcher.ts';
+import { computeSimpleQualityRank, listExistingLocalEpisodeRanks } from '../strm.ts';
+import type { CloudSubStore } from '../store.ts';
+import { mountPrototypeMethods, nowSec } from './helpers.ts';
+
+export interface SubscriptionPollStoreMethods {
+  handleDiscoveredCompanionSeries(
+    discovered: DiscoveredSeriesCandidate[],
+    opts?: { allowExistingSubs?: boolean }
+  ): Promise<number>;
+  pollSubscriptionReal(subId: number): Promise<{ ok: boolean; msg: string }>;
+}
+
+declare module '../store.ts' {
+  interface CloudSubStore extends SubscriptionPollStoreMethods {}
+}
+
+export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void {
+  class SubscriptionPollStoreMixin extends Target {
+    /**
+     * Registers newly discovered companion/franchise/theatrical series found inside a share
+     * into the Pending queue (sub_id: null) with optional TMDB lookup + WeCom prompt.
+     */
+    async handleDiscoveredCompanionSeries(
+      discovered: DiscoveredSeriesCandidate[],
+      opts?: { allowExistingSubs?: boolean }
+    ): Promise<number> {
+      if (!discovered.length) return 0;
+      let added = 0;
+      const allowExistingSubs = Boolean(opts?.allowExistingSubs);
+      const allowUpgradeDoneSubs = this.cfg.done_action === 'keep';
+      const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const linkCheckCache = new Map<
+        string,
+        { status: 'ok' | 'dead' | 'unknown'; msg: string; checkedAt: number }
+      >();
+
+      const mergeStagedFilesIntoPending = (
+        existing: PendingItem,
+        incoming?: PendingStagedFileRef[]
+      ): boolean => {
+        if (!incoming || incoming.length === 0) return false;
+        const cur = existing.staging_files ? [...existing.staging_files] : [];
+        const seenFid = new Set(cur.map((f) => f.fid));
+        let addedFiles = 0;
+        for (const f of incoming) {
+          if (!f.fid || seenFid.has(f.fid)) continue;
+          seenFid.add(f.fid);
+          cur.push(f);
+          addedFiles += 1;
+        }
+        if (addedFiles > 0) {
+          existing.staging_files = cur;
+          const videoCount = cur.filter((f) => !f.isSubtitle).length || cur.length;
+          existing.note = existing.note.replace(/共\s*\d+\s*个视频/, `共 ${videoCount} 个视频`);
+          return true;
+        }
+        return false;
+      };
+
+      for (const cand of discovered) {
+        const normSourceTitle = normalizeText(cand.sourceSubTitle || '');
+        const sourceSub = this.subs.find(
+          (s) =>
+            normalizeText(s.official || s.title) === normSourceTitle ||
+            normalizeText(s.title) === normSourceTitle
+        );
+        const sourceAliases: string[] = [];
+        if (sourceSub) {
+          if (sourceSub.official && sourceSub.official !== cand.sourceSubTitle) {
+            sourceAliases.push(sourceSub.official);
+          }
+          if (sourceSub.title && sourceSub.title !== cand.sourceSubTitle) {
+            sourceAliases.push(sourceSub.title);
+          }
+          if (sourceSub.alias) {
+            for (const part of sourceSub.alias.split(/[,，/｜|;\n]+/)) {
+              const p = part.trim();
+              if (p) sourceAliases.push(p);
+            }
+          }
+        }
+        const franchiseHints = [cand.sourceSubTitle, ...sourceAliases].filter(Boolean);
+
+        // Guard 1: Reject pure episode-range / quality / noise / generic movie container folder names
+        // (e.g. "1-80", "1-110", "！电影+最新2023大电影", "剧场版", "ONE PIECE 剧场版-内嵌字幕")
+        if (
+          isNoiseOrEpisodeRangeTitle(cand.cleanedTitle) ||
+          isGenericCompanionContainerFolder(cand.cleanedTitle, franchiseHints) ||
+          (!cand.rawFolderName.includes(' / ') &&
+            (isNoiseOrEpisodeRangeTitle(cand.rawFolderName) ||
+              isGenericCompanionContainerFolder(cand.rawFolderName, franchiseHints)))
+        ) {
+          continue;
+        }
+
+        const normClean = normalizeText(cand.cleanedTitle);
+        if (!normClean || normClean.length < 2) continue;
+
+        // Guard 2: Must have a valid cloud share URL (never themoviedb.org or dead links) unless held in 115 staging
+        let linkStatus: 'ok' | 'dead' | 'unknown' = 'unknown';
+        let linkCheckMsg = '';
+        let linkCheckedAt: number | undefined;
+        if (!cand.fromStaging) {
+          if (!isValidCloudShareUrl(cand.shareUrl)) {
+            this.addLog(
+              'DEBUG',
+              '发现同系列拦截',
+              `忽略「${cand.rawFolderName}」：来源链接非有效网盘分享地址`
+            );
+            continue;
+          }
+          const cacheKey = `${cand.cloud}:${cand.shareUrl}:${cand.sharePw || ''}`;
+          let cached = linkCheckCache.get(cacheKey);
+          if (!cached) {
+            const chk = await verifyShareLinkAliveReal({
+              url: cand.shareUrl,
+              pw: cand.sharePw,
+              cloud: cand.cloud,
+              cookie115: this.secrets.cookie115,
+              pansouUrl: this.cfg.pansou_url,
+            });
+            cached = { status: chk.status, msg: chk.msg, checkedAt: nowSec() };
+            linkCheckCache.set(cacheKey, cached);
+          }
+          linkStatus = cached.status;
+          linkCheckMsg = cached.msg;
+          linkCheckedAt = cached.checkedAt;
+          if (cached.status === 'dead') {
+            this.addLog(
+              'DEBUG',
+              '发现同系列验活',
+              `跳过已失效链接「${cand.rawFolderName}」：${cached.msg}`
+            );
+            continue;
+          }
+        } else {
+          linkStatus = 'ok';
+          linkCheckMsg = '已安全保留在 115 暂存目录';
+          linkCheckedAt = nowSec();
+        }
+
+        // Skip if already subscribed or already waiting in pending queue (pre-TMDB check)
+        const queryPlan = buildCompanionTmdbQueries({
+          cleanedTitle: cand.cleanedTitle,
+          sourceSubTitle: cand.sourceSubTitle,
+          sourceAliases,
+          year: cand.year,
+        });
+        const normSource = normalizeText(cand.sourceSubTitle || '');
+        const needsFranchisePrefix = queryPlan.needsFranchisePrefix;
+
+        const findMatchingExistingSub = (normName: string, tmdbId?: number): Subscription | undefined =>
+          this.subs.find((s) => {
+            if (tmdbId && s.tmdb_id === tmdbId) return true;
+            const normSub = normalizeText(s.official || s.title);
+            if (normSub === normName) return true;
+            if (
+              needsFranchisePrefix &&
+              normSub.includes(normSource) &&
+              normSub.includes(normClean) &&
+              normClean.length >= 3
+            ) {
+              return true;
+            }
+            return normalizeText(s.alias).includes(normName);
+          });
+
+        const canRouteExistingSubForSplit = (
+          sub: Subscription,
+          candFiles?: PendingStagedFileRef[]
+        ): { allow: boolean; isWashUpgrade: boolean } => {
+          if (!allowExistingSubs) return { allow: false, isWashUpgrade: false };
+          if (sub.status === 'active') return { allow: true, isWashUpgrade: false };
+          if (sub.status === 'done' && allowUpgradeDoneSubs) {
+            const sampleTexts = [
+              cand.rawFolderName,
+              cand.relationReason,
+              ...(candFiles || []).map((f) => `${f.parentHint || ''} ${f.name}`),
+            ];
+            let incomingRank = 0;
+            for (const txt of sampleTexts) {
+              const r = computeSimpleQualityRank(txt);
+              if (r > incomingRank) incomingRank = r;
+            }
+            let existingRank: number | undefined;
+            if (this.cfg.strm_enable && this.cfg.strm_dir) {
+              const subCls = classifyMediaCategory({
+                mediaType: sub.media_type,
+                genres: sub.genres,
+                region: sub.region,
+                categoryDirs: this.cfg.category_dirs,
+                categoryOverride: sub.category_override,
+                title: sub.official || sub.title,
+                alias: sub.alias,
+                overview: sub.overview,
+              });
+              const showDir = `${sub.official || sub.title}${sub.year ? ` (${sub.year})` : ''}${sub.tmdb_id ? ` {tmdb-${sub.tmdb_id}}` : ''}`;
+              const localRanks = listExistingLocalEpisodeRanks(
+                this.cfg.strm_dir,
+                [subCls.categoryFolder, subCls.subCategory, showDir],
+                sub.media_type
+              );
+              if (sub.media_type === 'movie') {
+                const mr = localRanks.get('__MOVIE__');
+                if (mr !== undefined) existingRank = mr;
+              } else if (localRanks.size > 0) {
+                existingRank = Math.min(...Array.from(localRanks.values()));
+              }
+            }
+            if (existingRank === undefined) {
+              const lib = this.library.find(
+                (l) => l.tmdb_id === sub.tmdb_id && l.media_type === sub.media_type
+              );
+              if (lib?.quality) {
+                const lr = computeSimpleQualityRank(lib.quality);
+                if (lr > 0) existingRank = lr;
+              }
+            }
+            if (existingRank !== undefined && existingRank >= incomingRank) {
+              return { allow: false, isWashUpgrade: false };
+            }
+            return { allow: true, isWashUpgrade: true };
+          }
+          return { allow: false, isWashUpgrade: false };
+        };
+
+        let matchedExistingSub = findMatchingExistingSub(normClean);
+        let matchedRouteCheck = matchedExistingSub
+          ? canRouteExistingSubForSplit(matchedExistingSub, cand.stagingFiles)
+          : { allow: true, isWashUpgrade: false };
+        if (matchedExistingSub && !matchedRouteCheck.allow) continue;
+
+        const existingPendingPre = this.pending.find(
+          (p) =>
+            p.state === 'wait' &&
+            ((matchedExistingSub && p.sub_id === matchedExistingSub.id && p.url === cand.shareUrl) ||
+              normalizeText(p.title) === normClean ||
+              (p.sub_id === null && p.note.includes(cand.rawFolderName)))
+        );
+        if (existingPendingPre) {
+          mergeStagedFilesIntoPending(existingPendingPre, cand.stagingFiles);
+          continue;
+        }
+
+        let resolvedTitle = matchedExistingSub ? matchedExistingSub.official || matchedExistingSub.title : cand.cleanedTitle;
+        let resolvedYear = matchedExistingSub?.year || cand.year || '';
+        let resolvedPoster = matchedExistingSub?.poster || '';
+        let resolvedTmdbId: number | undefined = matchedExistingSub?.tmdb_id || undefined;
+        let resolvedMediaType = matchedExistingSub?.media_type || cand.mediaTypeGuess;
+        let tmdbMatched = Boolean(matchedExistingSub && matchedExistingSub.tmdb_id > 0);
+
+        if (!tmdbMatched && this.secrets.tmdb_api_key.trim()) {
+          const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
+          const seenTmdb = new Set<string>();
+          let bestHit: RankingItem | null = null;
+          let bestSim = 0;
+
+          for (const qObj of queryPlan.queries) {
+            let sr = await searchTmdb({
+              base: this.cfg.tmdb_base,
+              apiKey: this.secrets.tmdb_api_key,
+              kw: qObj.kw,
+              kind: searchKind,
+              year: qObj.year,
+            });
+            if ((!sr.ok || sr.items.length === 0) && qObj.year) {
+              sr = await searchTmdb({
+                base: this.cfg.tmdb_base,
+                apiKey: this.secrets.tmdb_api_key,
+                kw: qObj.kw,
+                kind: searchKind,
+              });
+            }
+            if ((!sr.ok || sr.items.length === 0) && searchKind !== 'multi') {
+              sr = await searchTmdb({
+                base: this.cfg.tmdb_base,
+                apiKey: this.secrets.tmdb_api_key,
+                kw: qObj.kw,
+                kind: 'multi',
+              });
+            }
+            if (sr.ok && sr.items.length > 0) {
+              for (const item of sr.items.slice(0, 8)) {
+                const dedupKey = `${item.media_type}:${item.tmdb_id}`;
+                if (!seenTmdb.has(dedupKey)) {
+                  seenTmdb.add(dedupKey);
+                  const sim = scoreCompanionTmdbCandidate({
+                    cleanedTitle: cand.cleanedTitle,
+                    year: cand.year,
+                    sourceSubTitle: cand.sourceSubTitle,
+                    plan: queryPlan,
+                    candidate: item,
+                    customRules,
+                  });
+                  if (sim > bestSim) {
+                    bestSim = sim;
+                    bestHit = item;
+                  }
+                }
+              }
+            }
+            // Stop querying early once we have a high-confidence match
+            if (bestHit && bestSim >= 0.85) {
+              break;
+            }
+          }
+
+          if (bestHit && bestSim >= 0.58) {
+            resolvedTitle = bestHit.title;
+            resolvedYear = bestHit.year || resolvedYear;
+            resolvedPoster = bestHit.poster;
+            resolvedTmdbId = bestHit.tmdb_id;
+            resolvedMediaType = bestHit.media_type;
+            tmdbMatched = true;
+          }
+        }
+
+        // Guard 3: Never push unmatched multi-file movie folders (e.g. "ONE PIECE 剧场版-内嵌字幕" with 14 files)
+        // into Pending — without a real TMDB movie match, subscribing them creates bogus 700000+ entries.
+        if (!tmdbMatched && resolvedMediaType === 'movie' && cand.fileCount >= 3) {
+          this.addLog(
+            'WARN',
+            '发现同系列拦截',
+            `跳过未命中 TMDB 的多文件电影目录「${cand.rawFolderName}」（${cand.fileCount} 个视频，疑似合集容器），防止创建无效订阅`
+          );
+          continue;
+        }
+
+        // Post-TMDB dedup check: merge staging_files when two variants (e.g. 黄金岛大冒险 & 黄金岛冒险) resolve to the same TMDB movie
+        const normResolved = normalizeText(resolvedTitle);
+        if (!matchedExistingSub) {
+          matchedExistingSub = findMatchingExistingSub(normResolved, resolvedTmdbId);
+          if (matchedExistingSub) {
+            matchedRouteCheck = canRouteExistingSubForSplit(matchedExistingSub, cand.stagingFiles);
+            if (!matchedRouteCheck.allow) continue;
+            resolvedTitle = matchedExistingSub.official || matchedExistingSub.title;
+            resolvedYear = matchedExistingSub.year || resolvedYear;
+            resolvedPoster = matchedExistingSub.poster || resolvedPoster;
+            resolvedTmdbId = matchedExistingSub.tmdb_id || resolvedTmdbId;
+            resolvedMediaType = matchedExistingSub.media_type;
+            tmdbMatched = Boolean(resolvedTmdbId);
+          }
+        }
+        const existingPendingPost = this.pending.find(
+          (p) =>
+            p.state === 'wait' &&
+            ((matchedExistingSub && p.sub_id === matchedExistingSub.id && p.url === cand.shareUrl) ||
+              (resolvedTmdbId && p.tmdb_id === resolvedTmdbId && p.url === cand.shareUrl) ||
+              normalizeText(p.title) === normResolved)
+        );
+        if (existingPendingPost) {
+          mergeStagedFilesIntoPending(existingPendingPost, cand.stagingFiles);
+          continue;
+        }
+
+        const isBoundExisting = Boolean(matchedExistingSub);
+        const isWashUpgrade = isBoundExisting && matchedRouteCheck.isWashUpgrade;
+        const item: PendingItem = {
+          id: ++this.nextPendingId,
+          sub_id: matchedExistingSub ? matchedExistingSub.id : null,
+          tmdb_id: resolvedTmdbId,
+          media_type: resolvedMediaType,
+          title: resolvedTitle,
+          year: resolvedYear,
+          poster: resolvedPoster,
+          cloud: cand.cloud,
+          url: cand.shareUrl,
+          pw: cand.sharePw,
+          note: `【同系列发现】${cand.rawFolderName}（共 ${cand.fileCount} 个视频，来自《${cand.sourceSubTitle}》分享包）`,
+          score: tmdbMatched ? 0.88 : 0.72,
+          reason: isWashUpgrade
+            ? `${cand.relationReason} · 命中已完成订阅（洗版升级候选）`
+            : isBoundExisting
+              ? `${cand.relationReason} · 命中已有追更订阅`
+              : cand.relationReason,
+          ai_verdict: isWashUpgrade
+            ? '已绑定已完成订阅，确认后将按洗版策略比对画质并升级入库'
+            : isBoundExisting
+              ? '已绑定现有订阅并记录包内文件清单，确认后直接归档入库'
+              : cand.fromStaging
+                ? tmdbMatched
+                  ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
+                  : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+                : cand.stagingFiles && cand.stagingFiles.length > 0
+                  ? tmdbMatched
+                    ? '已记录阿里分享文件清单（含 SHA1），确认后免扫目录直接秒传入库'
+                    : '已记录阿里分享文件清单（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+                  : tmdbMatched
+                    ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
+                    : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
+          state: 'wait',
+          from_staging: cand.fromStaging,
+          source_sub_title: cand.sourceSubTitle,
+          staging_rx_cid: cand.stagingRxCid,
+          staging_folder_cids: cand.stagingFolderCids,
+          staging_files: cand.stagingFiles,
+          link_status: linkStatus,
+          link_check_msg: linkCheckMsg,
+          link_checked_at: linkCheckedAt,
+          created_at: nowSec(),
+        };
+        this.pending.unshift(item);
+        added += 1;
+
+        this.addLog(
+          'INFO',
+          isWashUpgrade ? '合集拆分洗版' : '发现同系列剧',
+          isWashUpgrade
+            ? `从《${cand.sourceSubTitle}》资源包拆分出已完成订阅《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》的洗版候选，已加入待确认队列`
+            : isBoundExisting
+              ? `从《${cand.sourceSubTitle}》资源包拆分出已有订阅《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》，已加入待确认队列`
+              : `在《${cand.sourceSubTitle}》资源包中发现未订阅的同系列/剧场版「${cand.rawFolderName}」→ 识别为《${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}》，已加入待确认队列`
+        );
+
+        if (this.cfg.wecom_corpid && this.secrets.wecom_secret) {
+          await this.sendWecomNotice({
+            kind: 'companion',
+            badge: '发现同系列',
+            title: `${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''}`,
+            subtitle: `是否添加到订阅并自动归档？（来自《${cand.sourceSubTitle}》资源包）`,
+            posterUrl: resolvedPoster,
+            jumpUrl:
+              this.cfg.public_url ||
+              (resolvedTmdbId ? `https://www.themoviedb.org/${resolvedMediaType}/${resolvedTmdbId}` : ''),
+            btnText: '去确认',
+            fields: [
+              { label: '原目录名', value: cand.rawFolderName, icon: '📁', highlight: true },
+              { label: '视频数量', value: `${cand.fileCount} 个视频`, icon: '🎬' },
+              {
+                label: '当前状态',
+                value: cand.fromStaging
+                  ? '已安全保留在 115 暂存区，前往「待确认」可一键订阅归档'
+                  : '已加入「待确认」队列，可一键决定是否订阅',
+                icon: '⏳',
+              },
+            ],
+            overview: cand.relationReason,
+            footer: `${new Date().toLocaleString('zh-CN', { hour12: false })} · CloudSub`,
+          });
+        }
+      }
+
+      if (added > 0) this.persist();
+      return added;
+    }
+
+    async pollSubscriptionReal(subId: number): Promise<{ ok: boolean; msg: string }> {
+      const sub = this.subs.find((s) => s.id === subId);
+      if (!sub) return { ok: false, msg: '订阅不存在' };
+      const displayTitle = (sub.official || sub.title || '').trim();
+      sub.last_poll_at = nowSec();
+
+      if (!this.cfg.pansou_url.trim()) {
+        const msg = `已记录《${displayTitle}》轮询时间（未配置 PanSou 地址，请在「系统设置」填写 PanSou 服务地址以启用实时搜源）`;
+        this.addLog('INFO', '单条轮询', msg);
+        this.persist();
+        return { ok: true, msg };
+      }
+
+      // Enrich metadata & official TMDB alternative_titles BEFORE PanSou search so alternate uploader names (e.g. 航海王 <-> 海贼王) are queried on the very first poll
+      await this.enrichSubscriptionMetadata(sub);
+
+      const multiPs = await this.searchPanSouMultiKeywords({
+        primaryTitle: displayTitle,
+        alias: sub.alias,
+        tmdbId: sub.tmdb_id,
+        mediaType: sub.media_type,
+        region: sub.region,
+        checkLinks: true,
+        maxKeywords: 3,
+      });
+      if (!multiPs.ok) {
+        const msg = `《${displayTitle}》PanSou 搜索失败：${multiPs.error}`;
+        this.addLog('WARN', 'PanSou搜源', msg);
+        this.persist();
+        return { ok: false, msg };
+      }
+
+      const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const seenUrls = new Set([
+        ...this.found.map((f) => f.url),
+        ...this.pending
+          .filter((p) => p.sub_id === sub.id && p.state === 'ignored')
+          .map((p) => p.url),
+      ]);
+
+      // Merge primary + Chinese/alias PanSou results (already deduplicated by URL)
+      const mergedItems: PanSouItem[] = [...multiPs.items];
+      const queriedKeywords: string[] = [...multiPs.keywords];
+      const effectiveAlias = mergeAliasStrings(
+        sub.alias,
+        extractSafeTmdbAliases({
+          primaryTitle: displayTitle,
+          tmdbAltTitles: multiPs.tmdbAltTitles,
+          existingAlias: sub.alias,
+          maxAutoAliases: 6,
+        }),
+        10
+      );
+
+      // Secondary English/Latin alias fallback ONLY if primary + Chinese alias queries returned very few usable unseen items
+      const usableUnseenCount = mergedItems.filter(
+        (c) => c.valid !== 'dead' && !seenUrls.has(c.url)
+      ).length;
+      if (usableUnseenCount < 3 && sub.region !== '华语') {
+        const queriedNorms = new Set(queriedKeywords.map((k) => normalizeText(k)));
+        const englishFallback = splitAliasList(effectiveAlias).find(
+          (a) =>
+            !/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(a) &&
+            (a.match(/[A-Za-z]/g) || []).length >= 5 &&
+            !queriedNorms.has(normalizeText(a))
+        );
+        if (englishFallback) {
+          const engPs = await searchPanSouReal({
+            pansouUrl: this.cfg.pansou_url,
+            kw: englishFallback,
+            checkLinks: true,
+          });
+          queriedKeywords.push(englishFallback);
+          if (engPs.ok && engPs.items.length > 0) {
+            const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+            for (const item of engPs.items) {
+              if (!existingUrlSet.has(item.url)) {
+                existingUrlSet.add(item.url);
+                mergedItems.push(item);
+              }
+            }
+          }
+        }
+      }
+
+      const subCls = classifyMediaCategory({
+        mediaType: sub.media_type,
+        genres: sub.genres,
+        region: sub.region,
+        categoryOverride: sub.category_override,
+        title: displayTitle,
+        alias: effectiveAlias,
+        overview: sub.overview,
+      });
+
+      const crossConflict = await detectTmdbCrossFormatConflictReal({
+        base: this.cfg.tmdb_base,
+        apiKey: this.secrets.tmdb_api_key,
+        title: displayTitle,
+        tmdbId: sub.tmdb_id,
+        mediaType: sub.media_type,
+        subCategory: subCls.category,
+        subYear: sub.year,
+      });
+      if (crossConflict.hasConflict) {
+        this.addLog(
+          'INFO',
+          '跨类型冲突防护',
+          `[#${sub.id} ${displayTitle}] 检测到 TMDB 同名${crossConflict.conflictCategory || '异类'}条目「${crossConflict.conflictTitle || displayTitle}${crossConflict.conflictYear ? ` (${crossConflict.conflictYear})` : ''}」(TMDB:${crossConflict.conflictTmdbId})，已自动启用跨类型严格防混入闸口`
+        );
+      }
+
+      // For anime subscriptions, also query "<title> 动漫" when there is a same-name live-action drama conflict or sparse candidates
+      const preferredCjkKw =
+        queriedKeywords.find((k) => k !== displayTitle && /[\u4e00-\u9fff]/.test(k)) || displayTitle;
+      if (
+        subCls.category === '动漫' &&
+        !/动漫|动画|国漫|番剧/.test(preferredCjkKw) &&
+        (crossConflict.hasConflict || mergedItems.length < 15)
+      ) {
+        const animeSuffixKw = crossConflict.hasConflict ? `${displayTitle} 动漫` : `${preferredCjkKw} 动漫`;
+        const animePs = await searchPanSouReal({
+          pansouUrl: this.cfg.pansou_url,
+          kw: animeSuffixKw,
+          checkLinks: true,
+        });
+        if (animePs.ok && animePs.items.length > 0) {
+          const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+          for (const item of animePs.items) {
+            if (!existingUrlSet.has(item.url)) {
+              existingUrlSet.add(item.url);
+              mergedItems.push(item);
+            }
+          }
+        }
+      } else if (subCls.category === '剧集' && crossConflict.hasConflict && !/电视剧|真人/.test(displayTitle)) {
+        const dramaPs = await searchPanSouReal({
+          pansouUrl: this.cfg.pansou_url,
+          kw: `${displayTitle} 电视剧`,
+          checkLinks: true,
+        });
+        if (dramaPs.ok && dramaPs.items.length > 0) {
+          const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+          for (const item of dramaPs.items) {
+            if (!existingUrlSet.has(item.url)) {
+              existingUrlSet.add(item.url);
+              mergedItems.push(item);
+            }
+          }
+        }
+      }
+
+      // Match existing Emby library entry for episode dedup & quality upgrade (洗版) checks
+      // Never cross-match two different works sharing the same title (e.g. anime vs live-action TV drama)
+      // Reconcile local STRM disk counts BEFORE candidate dedup so recently archived episodes
+      // are immediately reflected even before Emby finishes scanning (prevents double-transfer races).
+      this.reconcileSubscriptionCountsFromLocalDisk(sub);
+
+      const existingLib =
+        this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
+        this.library.find(
+          (l) =>
+            (!l.tmdb_id || !sub.tmdb_id) &&
+            l.media_type === sub.media_type &&
+            l.category === subCls.category &&
+            l.title.trim().toLowerCase() === displayTitle.toLowerCase()
+        );
+      const effectiveHaveEps = existingLib ? Math.max(sub.have_eps, existingLib.have_eps) : sub.have_eps;
+      const effectiveMissingEps =
+        sub.total_eps > 0 ? Math.max(0, sub.total_eps - effectiveHaveEps) : sub.missing_eps;
+
+      interface RankedCandidate {
+        cand: PanSouItem;
+        evalRes: ReturnType<typeof evaluateMatchAndNaming>;
+        priorityScore: number;
+        isUpgrade: boolean;
+      }
+
+      const autoCandidates: RankedCandidate[] = [];
+      const pendingCandidates: RankedCandidate[] = [];
+      let skippedByLib = 0;
+      let skippedByRuleCount = 0;
+      let lastRuleSkipNote = '';
+      let lastRuleSkipReason = '';
+      let lastMissNote = '';
+      const ruleSkipSamples: SuspectCandidateSample[] = [];
+      const missSamples: SuspectCandidateSample[] = [];
+
+      for (const cand of mergedItems) {
+        if (cand.valid === 'dead' || seenUrls.has(cand.url)) continue;
+        const evalRes = evaluateMatchAndNaming({
+          subTitle: displayTitle,
+          alias: effectiveAlias,
+          subYear: sub.year,
+          yearStrict: sub.year_strict,
+          tmdbId: sub.tmdb_id,
+          mediaType: sub.media_type,
+          genres: sub.genres,
+          region: sub.region,
+          categoryOverride: sub.category_override,
+          overview: sub.overview,
+          includeWords: sub.include_words,
+          excludeWords: [sub.exclude_words, this.cfg.exclude_words].filter(Boolean).join(','),
+          noiseWords: this.cfg.noise_words,
+          minScore: this.cfg.min_score,
+          note: cand.note,
+          seasonMap: sub.season_map,
+          totalEps: sub.total_eps,
+          tmdbStatus: sub.tmdb_status,
+          customReplaceRules: customRules,
+          libraryRootPath: this.cfg.library_root_path,
+          categoryDirs: this.cfg.category_dirs,
+          hasCrossFormatCounterpart: crossConflict.hasConflict,
+          counterpartYear: crossConflict.conflictYear,
+        });
+
+        const decision = evaluateCandidatePriorityAndDedup({
+          cloud: cand.cloud,
+          valid: cand.valid,
+          note: cand.note,
+          mediaType: sub.media_type,
+          evalRes,
+          libCheck: Boolean(this.cfg.lib_check),
+          haveEps: effectiveHaveEps,
+          missingEps: effectiveMissingEps,
+          existingQualityText: existingLib?.quality,
+        });
+
+        if (evalRes.verdict === 'auto_transfer') {
+          if (!decision.allow) {
+            skippedByLib += 1;
+            seenUrls.add(cand.url);
+            this.found.unshift({
+              id: ++this.nextFoundId,
+              sub_id: sub.id,
+              sub_title: displayTitle,
+              cloud: cand.cloud,
+              url: cand.url,
+              pw: cand.pw,
+              note: cand.note,
+              score: evalRes.score,
+              matched: false,
+              transferred: false,
+              msg: decision.skipReason || 'Emby 库已存在，跳过重复转存',
+              created_at: nowSec(),
+              updated_at: nowSec(),
+            });
+            if (this.found.length > 300) this.found.length = 300;
+            continue;
+          }
+          autoCandidates.push({
+            cand,
+            evalRes,
+            priorityScore: decision.priorityScore,
+            isUpgrade: decision.isUpgrade,
+          });
+        } else if (evalRes.verdict === 'pending_review') {
+          if (!decision.allow) {
+            skippedByLib += 1;
+            continue;
+          }
+          pendingCandidates.push({
+            cand,
+            evalRes,
+            priorityScore: decision.priorityScore,
+            isUpgrade: decision.isUpgrade,
+          });
+        } else if (evalRes.verdict === 'rejected') {
+          const failedGate = evalRes.gates.find((g) => !g.passed);
+          const failDetail = failedGate ? `${failedGate.name}：${failedGate.detail}` : '';
+          const sample: SuspectCandidateSample = {
+            cloud: cand.cloud,
+            url: cand.url,
+            pw: cand.pw,
+            note: cand.note,
+            datetime: cand.datetime,
+            valid: cand.valid,
+            score: evalRes.score,
+            failed_gate: failedGate?.name || '规则未命中',
+            failed_detail: failedGate?.detail || failDetail,
+            gates: evalRes.gates,
+          };
+          if (/必含词|排除词|噪声|年份|跨类型|冲突|总集数|单季上限|短剧|真人|动漫|电影|剧集/.test(failDetail)) {
+            skippedByRuleCount += 1;
+            lastRuleSkipNote = cand.note;
+            lastRuleSkipReason = failDetail;
+            if (ruleSkipSamples.length < 8 && !ruleSkipSamples.some((x) => x.url === sample.url)) {
+              ruleSkipSamples.push(sample);
+            }
+          } else {
+            if (!lastMissNote) lastMissNote = cand.note;
+            if (missSamples.length < 8 && !missSamples.some((x) => x.url === sample.url)) {
+              missSamples.push(sample);
+            }
+          }
+        }
+      }
+
+      // Sort by composite priority (quality_rank + 115 bonus + alive bonus + new-ep bonus + match score), then newest datetime
+      const sortByPriority = (a: RankedCandidate, b: RankedCandidate) => {
+        if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+        return String(b.cand.datetime || '').localeCompare(String(a.cand.datetime || ''));
+      };
+      autoCandidates.sort(sortByPriority);
+      pendingCandidates.sort(sortByPriority);
+
+      let transferred = 0;
+      let upgradedCount = 0;
+      let queuedPending = 0;
+
+      if (this.cfg.auto_transfer) {
+        let failedAttempts = 0;
+        const MAX_FAILED_ATTEMPTS_PER_POLL = 6;
+        for (const item of autoCandidates) {
+          if (transferred >= 2 || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
+          const p115BackedOff = get115RateLimitState().backoffRemainingSec > 0;
+          const aliBlocked = this.cfg.ali_auth_circuit_open || getAliRateLimitState().backoffRemainingSec > 0;
+          if (p115BackedOff) break; // Both 115 direct transfer and Aliyun->115 rapid transfer require 115
+          if (item.cand.cloud === 'aliyun' && aliBlocked) continue;
+          const xfer = await this.executeTransferReal({
+            subId: sub.id,
+            tmdbId: sub.tmdb_id,
+            mediaType: sub.media_type,
+            subTitle: displayTitle,
+            year: sub.year,
+            genres: sub.genres,
+            region: sub.region,
+            cloud: item.cand.cloud,
+            url: item.cand.url,
+            pw: item.cand.pw,
+            note: item.cand.note,
+            score: item.evalRes.score,
+          });
+          seenUrls.add(item.cand.url);
+          if (xfer.ok) {
+            if (xfer.skippedDuplicate) {
+              skippedByLib += 1;
+              continue;
+            }
+            transferred += 1;
+            if (item.isUpgrade) upgradedCount += 1;
+            this.reconcileSubscriptionCountsFromLocalDisk(sub);
+            // Once a movie is archived or a TV series reaches total_eps, stop immediately instead of pulling a 2nd share in the same poll
+            if (sub.media_type === 'movie' || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)) {
+              break;
+            }
+          } else if (!xfer.skippedDuplicate) {
+            failedAttempts += 1;
+          }
+        }
+      }
+
+      let droppedDeadPending = 0;
+      for (const item of pendingCandidates) {
+        if (queuedPending >= 2) break;
+        if (this.pending.some((p) => p.url === item.cand.url)) continue;
+        if (!isValidCloudShareUrl(item.cand.url)) {
+          droppedDeadPending += 1;
+          continue;
+        }
+
+        // Live verify share link before enqueueing into 待确认 so dead links never pollute the queue
+        let linkStatus: 'ok' | 'dead' | 'unknown' = item.cand.valid || 'unknown';
+        let linkCheckMsg = item.cand.vmsg || '';
+        let linkCheckedAt: number | undefined;
+        if (linkStatus !== 'ok') {
+          const chk = await verifyShareLinkAliveReal({
+            url: item.cand.url,
+            pw: item.cand.pw,
+            cloud: item.cand.cloud,
+            cookie115: this.secrets.cookie115,
+            pansouUrl: this.cfg.pansou_url,
+          });
+          linkStatus = chk.status;
+          linkCheckMsg = chk.msg;
+          linkCheckedAt = nowSec();
+          if (chk.status === 'dead') {
+            droppedDeadPending += 1;
+            seenUrls.add(item.cand.url);
+            continue;
+          }
+        } else {
+          linkCheckedAt = nowSec();
+        }
+
+        this.pending.unshift({
+          id: ++this.nextPendingId,
+          sub_id: sub.id,
+          tmdb_id: sub.tmdb_id,
+          media_type: sub.media_type,
+          title: displayTitle,
+          year: sub.year,
+          poster: sub.poster,
+          cloud: item.cand.cloud,
+          url: item.cand.url,
+          pw: item.cand.pw,
+          note: item.cand.note,
+          score: item.evalRes.score,
+          reason: item.isUpgrade
+            ? `高画质洗版候选（规格分 ${item.evalRes.quality_rank}）· 待人工核验`
+            : `分数擦边（规格分 ${item.evalRes.quality_rank}）· 待人工核验`,
+          ai_verdict: '待核验',
+          state: 'wait',
+          link_status: linkStatus,
+          link_check_msg: linkCheckMsg || (linkStatus === 'ok' ? '入队验活有效' : '待验活'),
+          link_checked_at: linkCheckedAt,
+          created_at: nowSec(),
+        });
+        queuedPending += 1;
+      }
+
+      // Dynamic skipwatch / suspects tracking (with full original URLs & gate samples)
+      if (transferred > 0) {
+        sub.skip_rounds = 0;
+        sub.miss_rounds = 0;
+        this.suspects = this.suspects.filter((sp) => sp.sub_id !== sub.id);
+      } else if (sub.status === 'active') {
+        if (skippedByRuleCount > 0 && autoCandidates.length === 0) {
+          sub.skip_rounds = (sub.skip_rounds || 0) + 1;
+          if (sub.skip_rounds >= 2) {
+            this.upsertSuspect(
+              sub,
+              'skip',
+              sub.skip_rounds,
+              `连续 ${sub.skip_rounds} 轮因筛选规则跳过候选（${lastRuleSkipReason || '必含词/排除词偏严'}）`,
+              lastRuleSkipNote || displayTitle,
+              ruleSkipSamples
+            );
+          }
+        } else if (
+          mergedItems.length > 0 &&
+          autoCandidates.length === 0 &&
+          pendingCandidates.length === 0 &&
+          skippedByLib === 0
+        ) {
+          sub.miss_rounds = (sub.miss_rounds || 0) + 1;
+          if (sub.miss_rounds >= 3) {
+            this.upsertSuspect(
+              sub,
+              'miss',
+              sub.miss_rounds,
+              `连续 ${sub.miss_rounds} 轮 PanSou 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
+              lastMissNote || mergedItems[0]?.note || displayTitle,
+              missSamples
+            );
+          }
+        }
+      }
+
+      const extraNotes: string[] = [];
+      if (queriedKeywords.length > 1) extraNotes.push(`多译名搜源「${queriedKeywords.join(' / ')}」`);
+      if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
+      if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
+      if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);
+      const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';
+      const msg = `《${displayTitle}》PanSou 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条，待确认 ${queuedPending} 条${suffix}`;
+      this.addLog('INFO', '单条轮询', msg);
+      this.persist();
+      return { ok: true, msg };
+    }
+  }
+  mountPrototypeMethods(Target, SubscriptionPollStoreMixin);
+}
