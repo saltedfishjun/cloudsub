@@ -331,6 +331,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           score: item.score,
           prelistedAliFiles,
           targetFolderHint: aliTargetFolderHint,
+          allowDeadRetry: true,
         });
         if (!result.ok) {
           if (isDeadTransferError(result.msg || '')) {
@@ -387,6 +388,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
         score: item.score,
         prelistedAliFiles,
         targetFolderHint: aliTargetFolderHint,
+        allowDeadRetry: true,
       });
       if (!result.ok) {
         if (isDeadTransferError(result.msg || '')) {

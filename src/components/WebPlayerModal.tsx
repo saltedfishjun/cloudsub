@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import type {
   MediaType,
   PanSouItem,
@@ -721,13 +722,13 @@ export function WebPlayerModal({ target, onClose, onToast }: WebPlayerModalProps
 
   const handleCopyDirectUrl = async () => {
     if (!stream?.directPlayUrl) return;
-    try {
-      await navigator.clipboard.writeText(stream.directPlayUrl);
+    const res = await copyTextToClipboard(stream.directPlayUrl);
+    if (res.ok) {
       setCopiedDirect(true);
       onToast('已复制 115 原画直链，可粘贴至 Infuse / IINA / PotPlayer / VLC 播放');
       setTimeout(() => setCopiedDirect(false), 2000);
-    } catch {
-      onToast('复制失败，请手动复制地址', 'error');
+    } else {
+      onToast('复制失败，请手动选中复制地址', 'error');
     }
   };
 

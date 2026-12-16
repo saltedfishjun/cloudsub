@@ -332,6 +332,8 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'poll_max_shares_per_run',
           'poll_max_offline_per_run',
           'poll_max_pending_per_run',
+          'offline_dead_timeout_sec',
+          'dead_magnet_ttl_days',
           'min_score',
           'done_poll_hours',
           'done_upgrade_max_days',

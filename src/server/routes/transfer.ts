@@ -319,6 +319,7 @@ export function registerTransferRoutes(app: Express, deps: BaseRouteDeps): void 
         pw,
         note: rawNote || `${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''} 手动喂链`,
         score: Number(req.body?.score || 0.96),
+        allowDeadRetry: true,
       })
     );
     if (!result.ok) {

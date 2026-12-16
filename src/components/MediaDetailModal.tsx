@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, isSafeHttpHref } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   formatQualityCeilingLabel,
   QUALITY_CEILING_OPTIONS,
@@ -587,11 +588,11 @@ export function MediaDetailModal({
   };
 
   const handleCopyMagnet = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
+    const res = await copyTextToClipboard(url);
+    if (res.ok) {
       onToast('已复制磁力链接');
-    } catch {
-      onToast('复制失败，请检查浏览器剪贴板权限', 'error');
+    } else {
+      onToast('复制失败，请手动选中复制', 'error');
     }
   };
 

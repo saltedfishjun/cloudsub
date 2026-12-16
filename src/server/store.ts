@@ -9,6 +9,7 @@ import type {
   CloudMediaTitle,
   CloudScanExtraRoot,
   CloudScanReport,
+  DeadMagnetRecord,
   EmbyCoverPosterSort,
   EmbyServerMode,
   FoundRecord,
@@ -100,6 +101,8 @@ export interface InternalConfig {
   poll_max_offline_per_run: number;
   poll_max_pending_per_run: number;
   poll_dedup_episode_per_run: boolean;
+  offline_dead_timeout_sec: number;
+  dead_magnet_ttl_days: number;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
@@ -403,6 +406,8 @@ export class CloudSubStore {
       poll_max_offline_per_run: 12,
       poll_max_pending_per_run: 2,
       poll_dedup_episode_per_run: true,
+      offline_dead_timeout_sec: 60,
+      dead_magnet_ttl_days: 30,
       min_score: 0.72,
       auto_transfer: true,
       done_action: 'keep',
@@ -1349,11 +1354,11 @@ export class CloudSubStore {
       {
         key: 'offline_sync',
         name: '115 云下载状态巡检',
-        interval_label: '每 5 分钟',
+        interval_label: '每 1 分钟',
         enabled: false,
         last_run_at: 0,
         last_status: 'idle',
-        last_summary: '跟踪 Mikan / 磁力 115 离线下载进度，完成后自动触发中转暂存归档',
+        last_summary: '跟踪 Mikan / 磁力 115 离线下载进度，超时死链自动移除并换源重试，完成后自动归档',
       },
       {
         key: 'strm_sync',
@@ -1620,6 +1625,18 @@ export class CloudSubStore {
               ? Math.max(1, Math.min(10, Math.floor(rawSnapCfg.poll_max_pending_per_run)))
               : 2,
           poll_dedup_episode_per_run: rawSnapCfg.poll_dedup_episode_per_run !== false,
+          offline_dead_timeout_sec:
+            typeof rawSnapCfg.offline_dead_timeout_sec === 'number' &&
+            Number.isFinite(rawSnapCfg.offline_dead_timeout_sec) &&
+            rawSnapCfg.offline_dead_timeout_sec >= 15
+              ? Math.max(15, Math.min(86400, Math.floor(rawSnapCfg.offline_dead_timeout_sec)))
+              : 60,
+          dead_magnet_ttl_days:
+            typeof rawSnapCfg.dead_magnet_ttl_days === 'number' &&
+            Number.isFinite(rawSnapCfg.dead_magnet_ttl_days) &&
+            rawSnapCfg.dead_magnet_ttl_days >= 1
+              ? Math.max(1, Math.min(365, Math.floor(rawSnapCfg.dead_magnet_ttl_days)))
+              : 30,
           quality_ceiling_defaults: normalizeQualityCeilingDefaults(rawSnapCfg.quality_ceiling_defaults),
           upgrade_reject_above_ceiling_remux: Boolean(rawSnapCfg.upgrade_reject_above_ceiling_remux),
           done_upgrade_max_days:
@@ -2061,6 +2078,65 @@ export class CloudSubStore {
     this.secrets.ext_tokens = [];
     this.addLog('INFO', '对外API令牌', '已清空全部对外 API Token，外部 /api/ext/* 接口已禁用');
     this.persist();
+  }
+
+  recordDeadMagnetHash(params: {
+    infoHash: string;
+    reason: string;
+    subId?: number;
+    note?: string;
+    ttlDays?: number;
+    nowEpochSec?: number;
+  }): DeadMagnetRecord | null {
+    const hash = String(params.infoHash || '').trim().toLowerCase();
+    if (!hash) return null;
+    const now = params.nowEpochSec ?? nowSec();
+    const ttlDays = Math.max(
+      1,
+      Math.min(365, Math.round(Number(params.ttlDays ?? this.cfg.dead_magnet_ttl_days ?? 30) || 30))
+    );
+    const rec: DeadMagnetRecord = {
+      info_hash: hash,
+      reason: String(params.reason || '磁力云下载超时或失败').trim().slice(0, 300),
+      sub_id: Math.floor(Number(params.subId || 0)),
+      note: String(params.note || '').trim().slice(0, 500),
+      created_at: now,
+      expires_at: now + ttlDays * 86400,
+    };
+    this.db.upsertDeadMagnetHash(rec);
+    // Also mark any matching waiting pending item as dead_link so it cannot be accidentally re-confirmed
+    for (const p of this.pending) {
+      if (p.state !== 'wait') continue;
+      if (isValidMagnetUrl(p.url) && extractMagnetInfoHash(p.url).toLowerCase() === hash) {
+        p.state = 'ignored';
+        p.reviewed_by = 'dead_link';
+        p.reviewed_at = now;
+        p.link_status = 'dead';
+        p.link_check_msg = `磁力死链已拉黑：${rec.reason}`;
+        p.link_checked_at = now;
+      }
+    }
+    return rec;
+  }
+
+  removeDeadMagnetHash(infoHash: string): boolean {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    return this.db.removeDeadMagnetHash(hash);
+  }
+
+  isDeadMagnetHash(infoHash: string, nowEpochSec = nowSec()): boolean {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    return Boolean(this.db.getDeadMagnetHash(hash, nowEpochSec));
+  }
+
+  getDeadMagnetHashSet(nowEpochSec = nowSec()): Set<string> {
+    return this.db.getActiveDeadMagnetHashes(nowEpochSec);
+  }
+
+  listDeadMagnetHashes(limit = 200): DeadMagnetRecord[] {
+    return this.db.listDeadMagnetHashes({ nowEpochSec: nowSec(), limit });
   }
 
 }

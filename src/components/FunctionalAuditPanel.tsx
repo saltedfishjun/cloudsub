@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, formatDateTime } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import type {
   FunctionalAuditAiScope,
   FunctionalAuditFinding,
@@ -333,12 +334,12 @@ export function FunctionalAuditPanel({
 
   const handleCopyReportMarkdown = async () => {
     if (!reportData?.markdown) return;
-    try {
-      await navigator.clipboard.writeText(reportData.markdown);
+    const res = await copyTextToClipboard(reportData.markdown);
+    if (res.ok) {
       setReportCopied(true);
       onToast('已复制脱敏 Markdown 自检报告，可直接粘贴用于排障');
       window.setTimeout(() => setReportCopied(false), 2000);
-    } catch {
+    } else {
       onToast('复制失败，请手动选中文本框复制或直接下载 .md 文档', 'error');
     }
   };

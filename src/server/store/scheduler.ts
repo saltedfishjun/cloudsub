@@ -177,9 +177,9 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
             const hasActiveOffline = this.offlineTasks.some(
               (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
             );
-            job.interval_label = '每 5 分钟';
+            job.interval_label = '每 1 分钟';
             job.enabled = Boolean(this.secrets.cookie115.trim() && (this.cfg.mikan_enable || hasActiveOffline));
-            job.next_run_at = nextInterval(job.last_run_at, 300, job.enabled, isRunning);
+            job.next_run_at = nextInterval(job.last_run_at, 60, job.enabled, isRunning);
             break;
           }
           case 'strm_sync': {

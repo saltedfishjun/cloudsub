@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   ArchiveLedgerEntry,
+  DeadMagnetRecord,
   EpisodeScheduleCacheRow,
   FoundRecord,
   FoundRecordSource,
@@ -196,6 +197,17 @@ export class CloudSubDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_offline_tasks_hash ON offline_tasks(info_hash);
       CREATE INDEX IF NOT EXISTS idx_offline_tasks_status ON offline_tasks(status);
+
+      CREATE TABLE IF NOT EXISTS dead_magnet_hashes (
+        info_hash TEXT PRIMARY KEY,
+        reason TEXT NOT NULL DEFAULT '',
+        sub_id INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dead_magnet_expires ON dead_magnet_hashes(expires_at);
 
       CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY,
@@ -1879,6 +1891,136 @@ export class CloudSubDatabase {
       const res = this.db
         .prepare("DELETE FROM episode_schedule_cache WHERE air_date != '' AND air_date < ?")
         .run(olderThanYmd);
+      return Number(res.changes || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  upsertDeadMagnetHash(rec: DeadMagnetRecord): void {
+    if (this.closed) return;
+    const hash = String(rec.info_hash || '').trim().toLowerCase();
+    if (!hash) return;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO dead_magnet_hashes (info_hash, reason, sub_id, note, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(info_hash) DO UPDATE SET
+             reason = excluded.reason,
+             sub_id = excluded.sub_id,
+             note = excluded.note,
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at`
+        )
+        .run(
+          hash,
+          String(rec.reason || '').slice(0, 300),
+          Math.floor(Number(rec.sub_id || 0)),
+          String(rec.note || '').slice(0, 500),
+          Math.floor(Number(rec.created_at || 0)),
+          Math.floor(Number(rec.expires_at || 0))
+        );
+    } catch (err) {
+      console.warn(`[CloudSub:db] 写入 dead_magnet_hashes 失败 (${hash.slice(0, 12)}):`, err);
+    }
+  }
+
+  removeDeadMagnetHash(infoHash: string): boolean {
+    if (this.closed) return false;
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    try {
+      const res = this.db.prepare('DELETE FROM dead_magnet_hashes WHERE info_hash = ?').run(hash);
+      return Number(res.changes || 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  getDeadMagnetHash(infoHash: string, nowEpochSec = Math.floor(Date.now() / 1000)): DeadMagnetRecord | null {
+    if (this.closed) return null;
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return null;
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT info_hash, reason, sub_id, note, created_at, expires_at
+           FROM dead_magnet_hashes
+           WHERE info_hash = ? AND (expires_at = 0 OR expires_at > ?)`
+        )
+        .get(hash, nowEpochSec) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        info_hash: String(row.info_hash || ''),
+        reason: String(row.reason || ''),
+        sub_id: Number(row.sub_id || 0),
+        note: String(row.note || ''),
+        created_at: Number(row.created_at || 0),
+        expires_at: Number(row.expires_at || 0),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getActiveDeadMagnetHashes(nowEpochSec = Math.floor(Date.now() / 1000)): Set<string> {
+    const out = new Set<string>();
+    if (this.closed) return out;
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT info_hash FROM dead_magnet_hashes WHERE expires_at = 0 OR expires_at > ?`
+        )
+        .all(nowEpochSec) as Array<{ info_hash: string }>;
+      for (const r of rows) {
+        const h = String(r.info_hash || '').trim().toLowerCase();
+        if (h) out.add(h);
+      }
+    } catch (err) {
+      console.warn('[CloudSub:db] 读取 dead_magnet_hashes 失败:', err);
+    }
+    return out;
+  }
+
+  listDeadMagnetHashes(opts?: {
+    includeExpired?: boolean;
+    nowEpochSec?: number;
+    limit?: number;
+  }): DeadMagnetRecord[] {
+    if (this.closed) return [];
+    const now = opts?.nowEpochSec ?? Math.floor(Date.now() / 1000);
+    const limit = Math.max(1, Math.min(2000, Math.floor(opts?.limit ?? 500)));
+    try {
+      const sql = opts?.includeExpired
+        ? `SELECT info_hash, reason, sub_id, note, created_at, expires_at
+           FROM dead_magnet_hashes ORDER BY created_at DESC LIMIT ?`
+        : `SELECT info_hash, reason, sub_id, note, created_at, expires_at
+           FROM dead_magnet_hashes WHERE expires_at = 0 OR expires_at > ? ORDER BY created_at DESC LIMIT ?`;
+      const rows = (
+        opts?.includeExpired
+          ? this.db.prepare(sql).all(limit)
+          : this.db.prepare(sql).all(now, limit)
+      ) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        info_hash: String(r.info_hash || ''),
+        reason: String(r.reason || ''),
+        sub_id: Number(r.sub_id || 0),
+        note: String(r.note || ''),
+        created_at: Number(r.created_at || 0),
+        expires_at: Number(r.expires_at || 0),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  pruneExpiredDeadMagnetHashes(nowEpochSec = Math.floor(Date.now() / 1000)): number {
+    if (this.closed) return 0;
+    try {
+      const res = this.db
+        .prepare('DELETE FROM dead_magnet_hashes WHERE expires_at > 0 AND expires_at <= ?')
+        .run(nowEpochSec);
       return Number(res.changes || 0);
     } catch {
       return 0;

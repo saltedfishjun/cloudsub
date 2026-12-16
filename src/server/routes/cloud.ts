@@ -192,6 +192,7 @@ export function registerCloudRoutes(app: Express, deps: BaseRouteDeps): void {
       completed: items.filter((t) => t.status === 'completed').length,
       archived: items.filter((t) => t.status === 'archived').length,
       failed: items.filter((t) => t.status === 'failed').length,
+      dead_magnet_count: store.getDeadMagnetHashSet().size,
     };
     res.json({ ok: true, items, summary });
   });

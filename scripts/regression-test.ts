@@ -92,6 +92,7 @@ import {
   MIKAN_DEFAULT_MAX_RESULTS,
   MIKAN_MAX_RESULTS_CAP,
   parse115OfflineAddResponse,
+  parse115OfflineDeleteResponse,
   parse115OfflineTaskListResponse,
   parseMikanBangumiIdInput,
   parseMikanBangumiSearchHtml,
@@ -104,6 +105,8 @@ import {
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
 import { reconcileOfflineTaskWithRemote } from '../src/server/store/transfer.ts';
+import { findDuplicatePendingForCandidate } from '../src/server/store/subscriptionPoll.ts';
+import { copyTextToClipboard } from '../src/lib/clipboard.ts';
 import { matchStandaloneVideoSubtitles } from '../src/server/embyStandalone.ts';
 import { FunctionalAuditManager } from '../src/server/functionalAudit.ts';
 import { collectProtected115Cids } from '../src/server/libraryManage.ts';
@@ -155,6 +158,7 @@ import type {
   CategoryDirConfig,
   LibraryItem,
   OfflineDownloadTask,
+  PendingItem,
   Subscription,
   TmdbSeasonInfo,
 } from '../src/types/cloudsub.ts';
@@ -8186,6 +8190,826 @@ test('FX-7: SQLite legacy schema auto-migration (missing subs.mikan_* & found.so
     if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('FX-8: 115 offline dead-link removal (>60s timeout / status=-1 / missing), task_del call, log & immediate same-ep subgroup fallback', async () => {
+  // 1) Pure delete response parser checks
+  assert.equal(parse115OfflineDeleteResponse({ state: true, errtype: 'suc', errcode: 0 }).ok, true);
+  assert.equal(parse115OfflineDeleteResponse({ state: false, errcode: 99, error_msg: '请重新登录' }).ok, false);
+  assert.equal(parse115OfflineDeleteResponse(null).ok, false);
+
+  // 2) Pure reconcileOfflineTaskWithRemote 60s dead-link rules
+  const baseTask: OfflineDownloadTask = {
+    id: 1,
+    sub_id: 10,
+    sub_title: '测试新番',
+    source: 'mikan' as const,
+    magnet: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    info_hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    note: '[GroupA] 测试新番 - 05 [1080P]',
+    target_cid: '998877',
+    status: 'submitted' as const,
+    percent: 0,
+    msg: 'submitted',
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+    last_checked_at: 0,
+  };
+
+  // Exactly 60s -> still downloading (not > 60s)
+  const t60 = { ...baseTask };
+  const r60 = reconcileOfflineTaskWithRemote(
+    t60,
+    {
+      infoHash: baseTask.info_hash,
+      name: baseTask.note,
+      size: 100,
+      status: 1,
+      percentDone: 45,
+      fileId: '',
+      deleteFileId: '',
+      wpPathId: '998877',
+      addTime: 1_700_000_000,
+      lastUpdate: 1_700_000_060,
+      url: baseTask.magnet,
+    },
+    1_700_000_060
+  );
+  assert.equal(t60.status, 'downloading');
+  assert.equal(r60.shouldDeleteRemote, false);
+
+  // 61s and still <100% -> dead link!
+  const t61 = { ...baseTask };
+  const r61 = reconcileOfflineTaskWithRemote(
+    t61,
+    {
+      infoHash: baseTask.info_hash,
+      name: baseTask.note,
+      size: 100,
+      status: 1,
+      percentDone: 45,
+      fileId: '',
+      deleteFileId: '',
+      wpPathId: '998877',
+      addTime: 1_700_000_000,
+      lastUpdate: 1_700_000_061,
+      url: baseTask.magnet,
+    },
+    1_700_000_061
+  );
+  assert.equal(t61.status, 'failed');
+  assert.equal(r61.newlyFailed, true);
+  assert.equal(r61.shouldDeleteRemote, true);
+  assert.ok(t61.dead_removed_at === 1_700_000_061);
+
+  // 61s and missing from 115 task_lists -> dead link!
+  const tMiss = { ...baseTask };
+  const rMiss = reconcileOfflineTaskWithRemote(tMiss, undefined, 1_700_000_061);
+  assert.equal(tMiss.status, 'failed');
+  assert.equal(rMiss.newlyFailed, true);
+  assert.equal(rMiss.shouldDeleteRemote, true);
+
+  // 90s but completed (status=2 / percentDone=100) -> completed, NOT dead!
+  const tDone = { ...baseTask };
+  const rDone = reconcileOfflineTaskWithRemote(
+    tDone,
+    {
+      infoHash: baseTask.info_hash,
+      name: baseTask.note,
+      size: 500,
+      status: 2,
+      percentDone: 100,
+      fileId: 'fid_ok',
+      deleteFileId: '',
+      wpPathId: '998877',
+      addTime: 1_700_000_000,
+      lastUpdate: 1_700_000_090,
+      url: baseTask.magnet,
+    },
+    1_700_000_090
+  );
+  assert.equal(tDone.status, 'completed');
+  assert.equal(rDone.newlyCompleted, true);
+  assert.equal(rDone.shouldDeleteRemote, false);
+
+  // status=-1 at 10s -> immediately failed + shouldDeleteRemote
+  const tErr = { ...baseTask };
+  const rErr = reconcileOfflineTaskWithRemote(
+    tErr,
+    {
+      infoHash: baseTask.info_hash,
+      name: baseTask.note,
+      size: 0,
+      status: -1,
+      percentDone: 0,
+      fileId: '',
+      deleteFileId: '',
+      wpPathId: '998877',
+      addTime: 1_700_000_000,
+      lastUpdate: 1_700_000_010,
+      url: baseTask.magnet,
+    },
+    1_700_000_010
+  );
+  assert.equal(tErr.status, 'failed');
+  assert.equal(rErr.newlyFailed, true);
+  assert.equal(rErr.shouldDeleteRemote, true);
+
+  // 3) Full mocked store E2E: pollSubscriptionReal -> dead-link timeout -> task_del -> immediate fallback to GroupB
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx8-deadlink-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=9001_A1_1; CID=cid1; SEID=seid1';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+    st.cfg.pansou_url = 'http://mock-pansou.local';
+    st.cfg.mikan_enable = false;
+    st.cfg.auto_transfer = true;
+    st.cfg.min_score = 0.7;
+    st.cfg.offline_dead_timeout_sec = 60;
+
+    const hashA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const hashB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const hashNeg = 'cccccccccccccccccccccccccccccccccccccccc';
+    const addedHashes: string[] = [];
+    const deletedPayloads: Array<{ body: string; cookie: string; referer: string }> = [];
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('mock-pansou.local/api/search')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              merged_by_type: {
+                magnet: [
+                  {
+                    url: `magnet:?xt=urn:btih:${hashA}`,
+                    note: '[LoliHouse] 葬送的芙莉莲 - 05 [WebRip 2160p HEVC 10bit 简繁内封]',
+                    datetime: '2026-05-01 12:00:00',
+                  },
+                  {
+                    url: `magnet:?xt=urn:btih:${hashB}`,
+                    note: '[ANi] 葬送的芙莉莲 - 05 [1080P][Baha][WEB-DL][AAC AVC][CHT]',
+                    datetime: '2026-05-01 11:00:00',
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('ct=offline&ac=space')) {
+        return new Response(JSON.stringify({ state: true, sign: 's1', time: 1700000100, uid: '9001' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const decoded = decodeURIComponent(String(init?.body || ''));
+        const m = decoded.match(/btih:([0-9a-f]{40})/i);
+        const h = m ? m[1].toLowerCase() : '';
+        addedHashes.push(h);
+        return new Response(JSON.stringify({ state: true, info_hash: h, name: `ep05_${h.slice(0, 6)}.mkv` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=task_lists')) {
+        return new Response(
+          JSON.stringify({
+            state: true,
+            count: 2,
+            page_count: 1,
+            tasks: [
+              { info_hash: hashA, name: 'ep05_aaaaaa.mkv', status: 1, percentDone: 15, size: 1000 },
+              { info_hash: hashNeg, name: 'ep04_cccccc.mkv', status: -1, percentDone: 0, size: 0 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=task_del')) {
+        const hdrs = init?.headers || {};
+        deletedPayloads.push({
+          body: String(init?.body || ''),
+          cookie: String(hdrs.Cookie || ''),
+          referer: String(hdrs.Referer || ''),
+        });
+        return new Response(JSON.stringify({ state: true, errtype: 'suc', errcode: 0 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const sub = st.addSubscription({
+      tmdb_id: 209867,
+      media_type: 'tv',
+      title: '葬送的芙莉莲',
+      year: '2023',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    sub.total_eps = 28;
+    sub.have_eps = 0;
+
+    // Poll picks GroupA (4K) as winner and attaches GroupB (1080P) as fallback
+    await st.pollSubscriptionReal(sub.id);
+    assert.deepEqual(addedHashes, [hashA], 'initial poll must submit only winning GroupA for EP05');
+    const taskA = st.offlineTasks.find((t) => t.info_hash === hashA)!;
+    assert.ok(taskA);
+    assert.equal(taskA.fallback_candidates?.length, 1, 'GroupB must be attached as same-episode fallback');
+
+    // Also add a status=-1 task to confirm it gets deleted on 115 too
+    st.offlineTasks.push({
+      id: 99,
+      sub_id: sub.id,
+      tmdb_id: sub.tmdb_id,
+      media_type: 'tv',
+      sub_title: sub.title,
+      source: 'pansou',
+      magnet: `magnet:?xt=urn:btih:${hashNeg}`,
+      info_hash: hashNeg,
+      note: '[BadGroup] 葬送的芙莉莲 - 04 [1080P]',
+      target_cid: '998877',
+      status: 'submitted',
+      percent: 0,
+      msg: 'submitted',
+      created_at: taskA.created_at,
+      updated_at: taskA.created_at,
+      last_checked_at: 0,
+    });
+
+    // Advance clock +65s -> hashA times out (>60s) & hashNeg has status=-1 -> both deleted on 115, GroupB retried immediately!
+    const pollRes = await st.pollOfflineTasksReal({
+      triggerArchive: false,
+      nowSecOverride: taskA.created_at + 65,
+    });
+    assert.equal(pollRes.ok, true);
+    assert.equal(pollRes.deadRemoved, 2, 'both timed-out hashA and status=-1 hashNeg must be dead-removed');
+    assert.equal(pollRes.fallbackRetried, 1, 'GroupB fallback must be retried immediately');
+    assert.equal(deletedPayloads.length, 1, 'batch task_del must be invoked');
+    const delBody = decodeURIComponent(deletedPayloads[0].body);
+    assert.ok(delBody.includes(`hash[0]=${hashA}`) || delBody.includes(`hash[1]=${hashA}`), 'task_del must include hashA');
+    assert.ok(delBody.includes(`hash[0]=${hashNeg}`) || delBody.includes(`hash[1]=${hashNeg}`), 'task_del must include status=-1 hashNeg');
+    assert.equal(deletedPayloads[0].cookie, st.secrets.cookie115);
+    assert.equal(deletedPayloads[0].referer, 'https://115.com/');
+
+    assert.equal(taskA.status, 'failed');
+    assert.ok(st.logs.some((l) => l.stage === '死链移除' && l.msg.includes(hashA.slice(0, 12))), 'must log 死链移除');
+    assert.equal(st.isDeadMagnetHash(hashA, taskA.created_at + 65), true, 'hashA must be persisted in dead blacklist');
+    assert.equal(st.isDeadMagnetHash(hashNeg, taskA.created_at + 65), true, 'hashNeg must be persisted in dead blacklist');
+    assert.deepEqual(addedHashes, [hashA, hashB], 'GroupB must be submitted right after GroupA removal');
+    const taskB = st.offlineTasks.find((t) => t.info_hash === hashB);
+    assert.equal(taskB?.status, 'submitted');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-9: Dead-magnet SQLite blacklist persistence (TTL), auto-poll/pending exclusion (without blocking other groups) & manual retry override', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx9-deadlist-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st1: CloudSubStore | null = null;
+  let st2: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+
+    const deadHash = '1111111111111111111111111111111111111111';
+    const expiredHash = '2222222222222222222222222222222222222222';
+    const aliveHash = '3333333333333333333333333333333333333333';
+
+    st1 = new CloudSubStore();
+    st1.secrets.cookie115 = 'UID=9002_A1_1; CID=cid2; SEID=seid2';
+    st1.cfg.cdir_cid = '998877';
+    st1.cfg.library_root_cid = '112233';
+    st1.cfg.pansou_url = 'http://mock-pansou.local';
+    st1.cfg.mikan_enable = false;
+    st1.cfg.auto_transfer = true;
+    st1.cfg.min_score = 0.7;
+
+    const sub = st1.addSubscription({
+      tmdb_id: 209867,
+      media_type: 'tv',
+      title: '葬送的芙莉莲',
+      year: '2023',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    sub.total_eps = 28;
+
+    // Place a waiting pending item with deadHash -> recordDeadMagnetHash must mark it dead_link
+    st1.pending.unshift({
+      id: 501,
+      sub_id: sub.id,
+      tmdb_id: sub.tmdb_id,
+      media_type: 'tv',
+      title: sub.title,
+      year: '2023',
+      poster: '',
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${deadHash}`,
+      pw: '',
+      note: '[DeadGroup] 葬送的芙莉莲 - 06 [1080P]',
+      score: 0.65,
+      reason: '分数擦边',
+      ai_verdict: '待核验',
+      state: 'wait',
+      created_at: 1_700_000_000,
+    });
+
+    const nowTs = Math.floor(Date.now() / 1000);
+    st1.recordDeadMagnetHash({
+      infoHash: deadHash,
+      reason: '超过 60 秒未完成',
+      subId: sub.id,
+      note: '[DeadGroup] 葬送的芙莉莲 - 06 [1080P]',
+      ttlDays: 30,
+      nowEpochSec: nowTs,
+    });
+    assert.equal(st1.pending[0].state, 'ignored', 'waiting pending with deadHash must be auto-ignored');
+    assert.equal(st1.pending[0].reviewed_by, 'dead_link');
+
+    // Insert an already-expired dead hash directly to verify TTL pruning
+    st1.db.upsertDeadMagnetHash({
+      info_hash: expiredHash,
+      reason: 'old',
+      sub_id: sub.id,
+      note: 'old',
+      created_at: nowTs - 40 * 86400,
+      expires_at: nowTs - 10,
+    });
+    assert.equal(st1.isDeadMagnetHash(expiredHash, nowTs), false, 'expired dead hash must not be active');
+    assert.equal(st1.db.pruneExpiredDeadMagnetHashes(nowTs), 1, 'expired dead hash must be pruned');
+
+    // Clear offlineTasks & found, flush & reopen fresh CloudSubStore to prove SQLite persistence across restarts
+    st1.offlineTasks = [];
+    st1.found = [];
+    st1.flushPersist();
+    st1.db.close();
+    st1 = null;
+
+    delete process.env.CLOUDSUB_CLEAN_START;
+    st2 = new CloudSubStore();
+    assert.equal(st2.isDeadMagnetHash(deadHash), true, 'deadHash must persist across restarts');
+
+    const submittedHashes: string[] = [];
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('mock-pansou.local/api/search')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              merged_by_type: {
+                magnet: [
+                  {
+                    url: `magnet:?xt=urn:btih:${deadHash}`,
+                    note: '[DeadGroup] 葬送的芙莉莲 - 06 [2160P][4K]',
+                    datetime: '2026-05-02 12:00:00',
+                  },
+                  {
+                    url: `magnet:?xt=urn:btih:${aliveHash}`,
+                    note: '[AliveGroup] 葬送的芙莉莲 - 06 [1080P][WEB-DL]',
+                    datetime: '2026-05-02 11:00:00',
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('ct=offline&ac=space')) {
+        return new Response(JSON.stringify({ state: true, sign: 's2', time: 1700000200, uid: '9002' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const decoded = decodeURIComponent(String(init?.body || ''));
+        const m = decoded.match(/btih:([0-9a-f]{40})/i);
+        const h = m ? m[1].toLowerCase() : '';
+        submittedHashes.push(h);
+        return new Response(JSON.stringify({ state: true, info_hash: h, name: `ep06_${h.slice(0, 6)}.mkv` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const sub2 = st2.subs[0];
+    // Poll must skip deadHash even though offlineTasks & found were empty, and submit aliveHash (other group unaffected!)
+    await st2.pollSubscriptionReal(sub2.id);
+    assert.deepEqual(submittedHashes, [aliveHash], 'poll must skip deadHash and still submit other group aliveHash');
+    assert.equal(
+      st2.pending.filter((p) => p.state === 'wait').length,
+      0,
+      'deadHash must NOT be re-queued into pending'
+    );
+
+    // Automated executeTransferReal (without allowDeadRetry) must block deadHash
+    const blockedRes = await st2.executeTransferReal({
+      subId: sub2.id,
+      tmdbId: sub2.tmdb_id,
+      mediaType: 'tv',
+      subTitle: sub2.title,
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${deadHash}`,
+      pw: '',
+      note: '[DeadGroup] 葬送的芙莉莲 - 06 [2160P]',
+      score: 0.9,
+    });
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.skippedDuplicate, true);
+
+    // Manual retry (/api/offline/retry -> retryOfflineTaskReal) overrides & clears deadHash from blacklist
+    st2.offlineTasks.push({
+      id: 777,
+      sub_id: sub2.id,
+      tmdb_id: sub2.tmdb_id,
+      media_type: 'tv',
+      sub_title: sub2.title,
+      source: 'pansou',
+      magnet: `magnet:?xt=urn:btih:${deadHash}`,
+      info_hash: deadHash,
+      note: '[DeadGroup] 葬送的芙莉莲 - 06 [2160P]',
+      target_cid: '998877',
+      status: 'failed',
+      percent: 0,
+      msg: '死链移除',
+      created_at: nowTs - 3600,
+      updated_at: nowTs - 3500,
+      last_checked_at: nowTs - 3500,
+    });
+    const retryRes = await st2.retryOfflineTaskReal(777);
+    assert.equal(retryRes.ok, true, 'manual retry must succeed and override dead blacklist');
+    assert.equal(st2.isDeadMagnetHash(deadHash), false, 'manual retry must remove hash from dead blacklist');
+    assert.equal(retryRes.task?.status, 'submitted');
+    assert.ok((retryRes.task?.created_at || 0) >= nowTs, 'manual retry must reset created_at for fresh timeout window');
+    assert.deepEqual(submittedHashes, [aliveHash, deadHash]);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st1) st1.db?.close?.();
+    if (st2) st2.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-10: Pending queue deduplication blocks dual-hash identical note (完美世界 EP287), picks best subgroup & respects user confirm/ignore', async () => {
+  const hash223 = 'ce930ce979c814523608322a1165533558bc9cce';
+  const hash224 = 'a11368972d3464ef4e334682e45647b145aa763b';
+  const hashOtherSub = 'd22479083e4575fa5f445793f56758c256bb874c';
+  const hashEp288 = 'e33580194f56860b60556804067869d367cc985d';
+  const hashEp288Dup = 'f44691205067971c71667915178970e478dd096e';
+  const notePw287 = '[Shridhuu][4K] Perfect World / 完美世界 / Wanmei Shijie - EP287';
+
+  // 1) Pure findDuplicatePendingForCandidate checks mirroring prod sub_id=26 rows 223 & 224
+  const existing223: PendingItem = {
+    id: 223,
+    sub_id: 26,
+    tmdb_id: 124101,
+    media_type: 'tv',
+    title: '完美世界',
+    year: '2021',
+    poster: '',
+    cloud: '115',
+    source: 'pansou',
+    url: `magnet:?xt=urn:btih:${hash223}`,
+    pw: '',
+    note: notePw287,
+    score: 0.64,
+    reason: '分数擦边（规格分 45）· 待人工核验',
+    ai_verdict: '待核验',
+    state: 'wait',
+    created_at: 1_700_000_000,
+  };
+
+  // Same note, different info_hash -> blocked by same_note!
+  const dup224 = findDuplicatePendingForCandidate({
+    pendingList: [existing223],
+    subId: 26,
+    mediaType: 'tv',
+    cloud: '115',
+    source: 'pansou',
+    url: `magnet:?xt=urn:btih:${hash224}`,
+    note: notePw287,
+  });
+  assert.equal(dup224.duplicate, true);
+  assert.equal(dup224.reason, 'same_note');
+
+  // Different subgroup for same EP287 while 223 is waiting -> blocked by same_episode!
+  const dupOtherSub = findDuplicatePendingForCandidate({
+    pendingList: [existing223],
+    subId: 26,
+    mediaType: 'tv',
+    cloud: '115',
+    source: 'pansou',
+    url: `magnet:?xt=urn:btih:${hashOtherSub}`,
+    note: '[OtherSub][1080P] 完美世界 - EP287',
+  });
+  assert.equal(dupOtherSub.duplicate, true);
+  assert.equal(dupOtherSub.reason, 'same_episode');
+
+  // User manually ignored 223 -> same note with hash224 is still blocked, while different subgroup is allowed
+  const ignored223: PendingItem = { ...existing223, state: 'ignored', reviewed_by: 'user' };
+  assert.equal(
+    findDuplicatePendingForCandidate({
+      pendingList: [ignored223],
+      subId: 26,
+      mediaType: 'tv',
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${hash224}`,
+      note: notePw287,
+    }).duplicate,
+    true,
+    'user-ignored release must not re-enter via alternate hash'
+  );
+  assert.equal(
+    findDuplicatePendingForCandidate({
+      pendingList: [ignored223],
+      subId: 26,
+      mediaType: 'tv',
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${hashOtherSub}`,
+      note: '[OtherSub][1080P] 完美世界 - EP287',
+    }).duplicate,
+    false,
+    'user ignoring one subgroup should not block a different subgroup'
+  );
+
+  // Dead-link auto-pruned row -> blocks exact hash, does NOT block a different alive hash for same episode
+  const deadPruned223: PendingItem = { ...existing223, state: 'ignored', reviewed_by: 'dead_link' };
+  assert.equal(
+    findDuplicatePendingForCandidate({
+      pendingList: [deadPruned223],
+      subId: 26,
+      mediaType: 'tv',
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${hash223}`,
+      note: notePw287,
+    }).duplicate,
+    true
+  );
+  assert.equal(
+    findDuplicatePendingForCandidate({
+      pendingList: [deadPruned223],
+      subId: 26,
+      mediaType: 'tv',
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${hash224}`,
+      note: notePw287,
+    }).duplicate,
+    false
+  );
+
+  // User manually confirmed 223 (state=done) -> blocks duplicate hash for EP287 (non-upgrade)
+  const done223: PendingItem = { ...existing223, state: 'done', reviewed_by: 'user' };
+  assert.equal(
+    findDuplicatePendingForCandidate({
+      pendingList: [done223],
+      subId: 26,
+      mediaType: 'tv',
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${hash224}`,
+      note: notePw287,
+      isUpgrade: false,
+    }).duplicate,
+    true
+  );
+
+  // 2) Full pollSubscriptionReal E2E: two hashes for EP287 + lower-quality subgroup + EP288 -> queues 1 for EP287 (4K) + 1 for EP288
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx10-pending-dedup-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+
+    st = new CloudSubStore();
+    st.cfg.pansou_url = 'http://mock-pansou.local';
+    st.cfg.mikan_enable = false;
+    st.cfg.auto_transfer = true;
+    // Set min_score = 0.85 so score ~0.81 lands squarely in pending_review (borderline)
+    st.cfg.min_score = 0.85;
+    st.cfg.poll_max_pending_per_run = 2;
+
+    const sub = st.addSubscription({
+      tmdb_id: 124101,
+      media_type: 'tv',
+      title: '完美世界',
+      year: '2021',
+      genres: ['动画'],
+      region: '华语',
+    });
+    sub.total_eps = 300;
+    sub.have_eps = 280;
+
+    let round = 1;
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('mock-pansou.local/api/search')) {
+        const magnets =
+          round === 1
+            ? [
+                {
+                  url: `magnet:?xt=urn:btih:${hashOtherSub}`,
+                  note: '[LowSub][1080P] Perfect World / 完美世界 / Wanmei Shijie - EP287',
+                  datetime: '2026-05-03 10:00:00',
+                },
+                { url: `magnet:?xt=urn:btih:${hash223}`, note: notePw287, datetime: '2026-05-03 12:00:00' },
+                { url: `magnet:?xt=urn:btih:${hash224}`, note: notePw287, datetime: '2026-05-03 11:00:00' },
+                {
+                  url: `magnet:?xt=urn:btih:${hashEp288}`,
+                  note: '[Shridhuu][4K] Perfect World / 完美世界 / Wanmei Shijie - EP288',
+                  datetime: '2026-05-03 12:30:00',
+                },
+              ]
+            : [
+                { url: `magnet:?xt=urn:btih:${hash224}`, note: notePw287, datetime: '2026-05-03 11:00:00' },
+                {
+                  url: `magnet:?xt=urn:btih:${hashEp288Dup}`,
+                  note: '[Shridhuu][4K] Perfect World / 完美世界 / Wanmei Shijie - EP288',
+                  datetime: '2026-05-03 12:35:00',
+                },
+              ];
+        return new Response(
+          JSON.stringify({ data: { merged_by_type: { magnet: magnets } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    await st.pollSubscriptionReal(sub.id);
+    const waitRound1 = st.pending.filter((p) => p.state === 'wait');
+    assert.equal(waitRound1.length, 2, 'must enqueue exactly 1 for EP287 and 1 for EP288');
+    const ep287Item = waitRound1.find((p) => p.note.includes('EP287'))!;
+    const ep288Item = waitRound1.find((p) => p.note.includes('EP288'))!;
+    assert.ok(ep287Item, 'EP287 must be queued');
+    assert.ok(ep287Item.note.includes('4K'), 'higher-quality 4K candidate must win over 1080P for EP287');
+    assert.ok(ep288Item, 'EP288 must also fit into maxPendingPerRun without duplicate EP287 consuming quota');
+
+    // Simulate user ignoring EP287 and confirming EP288, then re-poll with alternate hashes
+    ep287Item.state = 'ignored';
+    ep287Item.reviewed_by = 'user';
+    ep288Item.state = 'done';
+    ep288Item.reviewed_by = 'user';
+
+    round = 2;
+    await st.pollSubscriptionReal(sub.id);
+    const waitRound2 = st.pending.filter((p) => p.state === 'wait');
+    assert.equal(waitRound2.length, 0, 'neither user-ignored EP287 nor user-confirmed EP288 may re-enter pending via alternate hash');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-11: copyTextToClipboard handles HTTPS clipboard API, HTTP non-secure textarea+execCommand fallback, permission errors & failure', async () => {
+  // 1) Empty string -> fails cleanly
+  assert.deepEqual(await copyTextToClipboard(''), { ok: false, method: 'none' });
+
+  // 2) Secure HTTPS context -> uses navigator.clipboard.writeText
+  let written = '';
+  const rSecure = await copyTextToClipboard('magnet:?xt=urn:btih:abc', {
+    window: { isSecureContext: true },
+    navigator: {
+      clipboard: {
+        writeText: async (t) => {
+          written = t;
+        },
+      },
+    },
+  });
+  assert.deepEqual(rSecure, { ok: true, method: 'clipboard' });
+  assert.equal(written, 'magnet:?xt=urn:btih:abc');
+
+  // Helper to build a lightweight mock DOM for execCommand tests
+  const makeMockDom = (execResult: boolean) => {
+    let appended: any = null;
+    let removed = false;
+    let selected = false;
+    let rangeStart = -1;
+    let rangeEnd = -1;
+    let prevFocused = false;
+    const attrs: Record<string, string> = {};
+    const node = {
+      value: '',
+      tabIndex: 0,
+      style: {} as Record<string, string>,
+      setAttribute: (k: string, v: string) => {
+        attrs[k] = v;
+      },
+      focus: () => {},
+      select: () => {
+        selected = true;
+      },
+      setSelectionRange: (s: number, e: number) => {
+        rangeStart = s;
+        rangeEnd = e;
+      },
+      remove: () => {
+        removed = true;
+      },
+    };
+    const doc = {
+      body: {
+        appendChild: (el: any) => {
+          appended = el;
+          return el;
+        },
+      },
+      activeElement: {
+        focus: () => {
+          prevFocused = true;
+        },
+      },
+      createElement: () => node,
+      getSelection: () => null,
+      execCommand: (cmd: string) => cmd === 'copy' && execResult,
+    };
+    return { doc, node, attrs, getState: () => ({ appended, removed, selected, rangeStart, rangeEnd, prevFocused }) };
+  };
+
+  // 3) HTTP NAS non-secure context (navigator.clipboard undefined) -> falls back to textarea + execCommand('copy')
+  const domHttp = makeMockDom(true);
+  const magText = 'magnet:?xt=urn:btih:ce930ce979c814523608322a1165533558bc9cce';
+  const rHttp = await copyTextToClipboard(magText, {
+    window: { isSecureContext: false },
+    navigator: {},
+    document: domHttp.doc,
+  });
+  assert.deepEqual(rHttp, { ok: true, method: 'execCommand' });
+  assert.equal(domHttp.node.value, magText);
+  assert.equal(domHttp.attrs.readonly, '');
+  assert.equal(domHttp.getState().selected, true);
+  assert.equal(domHttp.getState().rangeStart, 0);
+  assert.equal(domHttp.getState().rangeEnd, magText.length);
+  assert.equal(domHttp.getState().removed, true, 'temporary textarea must be cleaned up from DOM');
+  assert.equal(domHttp.getState().prevFocused, true, 'previous activeElement focus must be restored');
+
+  // 4) navigator.clipboard.writeText rejects (e.g. NotAllowedError) -> falls back to execCommand
+  const domReject = makeMockDom(true);
+  const rReject = await copyTextToClipboard('https://115cdn.com/s/sw123', {
+    window: { isSecureContext: true },
+    navigator: {
+      clipboard: {
+        writeText: async () => {
+          throw new Error('NotAllowedError');
+        },
+      },
+    },
+    document: domReject.doc,
+  });
+  assert.deepEqual(rReject, { ok: true, method: 'execCommand' });
+  assert.equal(domReject.getState().removed, true);
+
+  // 5) Both clipboard & execCommand fail -> returns ok:false so UI shows manual-copy toast
+  const domFail = makeMockDom(false);
+  const rFail = await copyTextToClipboard('https://115cdn.com/s/sw123', {
+    window: { isSecureContext: false },
+    navigator: {},
+    document: domFail.doc,
+  });
+  assert.deepEqual(rFail, { ok: false, method: 'none' });
+  assert.equal(domFail.getState().removed, true);
 });
 
 // ---------------------------------------------------------------------------

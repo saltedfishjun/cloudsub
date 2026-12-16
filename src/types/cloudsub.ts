@@ -480,6 +480,15 @@ export type OfflineTaskStatus =
   | 'archived'
   | 'failed';
 
+export interface OfflineFallbackCandidate {
+  cloud: CloudKind;
+  source?: CandidateSource;
+  url: string;
+  pw: string;
+  note: string;
+  score: number;
+}
+
 export interface OfflineDownloadTask {
   id: number;
   sub_id: number;
@@ -503,7 +512,19 @@ export interface OfflineDownloadTask {
   last_checked_at: number;
   completed_at?: number;
   archived_at?: number;
+  dead_removed_at?: number;
   retry_count?: number;
+  /** Same-episode backup magnet candidates from other subgroups, tried automatically if this task is removed as dead. */
+  fallback_candidates?: OfflineFallbackCandidate[];
+}
+
+export interface DeadMagnetRecord {
+  info_hash: string;
+  reason: string;
+  sub_id: number;
+  note: string;
+  created_at: number;
+  expires_at: number;
 }
 
 export type CandidateLinkType = 'share' | 'magnet';
@@ -879,6 +900,8 @@ export interface SafeConfig {
   poll_max_offline_per_run: number;
   poll_max_pending_per_run: number;
   poll_dedup_episode_per_run: boolean;
+  offline_dead_timeout_sec: number;
+  dead_magnet_ttl_days: number;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';

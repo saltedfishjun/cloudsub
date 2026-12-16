@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest, formatRelative, isSafeHttpHref } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   countPendingItemsBySource,
   countSuspectItemsBySource,
@@ -185,10 +186,10 @@ export function PendingView({
   }, [filteredWaitItems]);
 
   const copyText = async (text: string, label = '分享链接') => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const res = await copyTextToClipboard(text);
+    if (res.ok) {
       onToast(`已复制${label}`);
-    } catch {
+    } else {
       onToast('复制失败，请手动选中复制', 'error');
     }
   };
@@ -673,7 +674,12 @@ export function PendingView({
                           <span className="break-all font-mono">{item.url}</span>
                           <button
                             type="button"
-                            onClick={() => void copyText(item.pw ? `${item.url} 提取码: ${item.pw}` : item.url)}
+                            onClick={() =>
+                              void copyText(
+                                item.pw ? `${item.url} 提取码: ${item.pw}` : item.url,
+                                isMagnetLikeUrl(item.url) ? '磁力链接' : '分享链接'
+                              )
+                            }
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-600 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-500/10"
                           >
                             <Copy className="h-3 w-3" />
@@ -837,7 +843,12 @@ export function PendingView({
                       <span className="break-all font-mono">{item.url}</span>
                       <button
                         type="button"
-                        onClick={() => void copyText(item.pw ? `${item.url} 提取码: ${item.pw}` : item.url)}
+                        onClick={() =>
+                              void copyText(
+                                item.pw ? `${item.url} 提取码: ${item.pw}` : item.url,
+                                isMagnetLikeUrl(item.url) ? '磁力链接' : '分享链接'
+                              )
+                            }
                         className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-600 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-500/10"
                       >
                         <Copy className="h-3 w-3" />
@@ -1163,11 +1174,11 @@ export function SuspectView({
   };
 
   const copyLink = async (url: string, pw?: string) => {
-    try {
-      await navigator.clipboard.writeText(pw ? `${url} 提取码: ${pw}` : url);
-      onToast('已复制原分享链接');
-    } catch {
-      onToast('复制失败，请手动复制', 'error');
+    const res = await copyTextToClipboard(pw ? `${url} 提取码: ${pw}` : url);
+    if (res.ok) {
+      onToast(isMagnetLikeUrl(url) ? '已复制磁力链接' : '已复制原分享链接');
+    } else {
+      onToast('复制失败，请手动选中复制', 'error');
     }
   };
 

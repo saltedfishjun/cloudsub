@@ -389,7 +389,7 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     }
   );
 
-  // 2c-bis. Periodic 115 Offline Cloud Download Status Poller (every 5 min; 0 API calls when no active tasks)
+  // 2c-bis. Periodic 115 Offline Cloud Download Status Poller (every 1 min when active; 0 API calls when idle)
   const hasActiveOfflineTasks = store.offlineTasks.some(
     (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
   );
@@ -399,7 +399,7 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     Boolean(store.secrets.cookie115.trim()) &&
       hasActiveOfflineTasks &&
       !hasActive115Receive() &&
-      now - getEffectiveLastRun('offline_sync') >= 300,
+      now - getEffectiveLastRun('offline_sync') >= 60,
     async () => {
       const offRes = await store.pollOfflineTasksReal({ triggerArchive: true });
       const doneAt = nowSecNow();

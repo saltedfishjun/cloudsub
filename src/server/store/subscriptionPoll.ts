@@ -1,5 +1,7 @@
 import type {
+  CandidateSource,
   DiscoveredSeriesCandidate,
+  OfflineFallbackCandidate,
   PanSouItem,
   PendingItem,
   PendingStagedFileRef,
@@ -47,9 +49,97 @@ import {
   parseQualityProfile,
   shouldRejectRemuxAboveCeiling,
 } from '../../lib/qualityProfile.ts';
+import { resolvePendingItemSource } from '../../lib/reviewSource.ts';
 import { computeSimpleQualityRank, listExistingLocalEpisodeRanks } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
+
+export function extractPendingEpisodeKey(note: string, mediaType: 'movie' | 'tv'): string {
+  if (mediaType !== 'tv') return '';
+  const cov = parseCandidateEpisodeRange(note, 'tv');
+  if (cov.kind === 'single' && cov.episodeNum !== undefined) {
+    return `S${String(cov.season || 1).padStart(2, '0')}E${String(cov.episodeNum).padStart(2, '0')}`;
+  }
+  return '';
+}
+
+/**
+ * Checks whether a candidate about to enter the `pending` queue duplicates an existing
+ * pending record by URL, normalized BTIH hash, normalized note (same sub + cloud/source or
+ * active/done), or same TV single episode (keeping the highest-priority candidate).
+ *
+ * Dead-link auto-pruned rows (`state === 'ignored' && reviewed_by === 'dead_link'`) only
+ * block their own exact URL/hash, never preventing a different alive URL/hash for the same episode.
+ */
+export function findDuplicatePendingForCandidate(params: {
+  pendingList: PendingItem[];
+  subId: number;
+  mediaType: 'movie' | 'tv';
+  cloud: '115' | 'aliyun';
+  source: CandidateSource;
+  url: string;
+  note: string;
+  isUpgrade?: boolean;
+}): {
+  duplicate: boolean;
+  reason?: 'url' | 'magnet_hash' | 'same_note' | 'same_episode';
+  matchedItem?: PendingItem;
+} {
+  const { pendingList, subId, mediaType, cloud, source, url, note, isUpgrade } = params;
+  const isMagnet = isValidMagnetUrl(url);
+  const magnetHash = isMagnet ? extractMagnetInfoHash(url).toLowerCase() : '';
+  const normNote = normalizeText(note);
+  const epKey = extractPendingEpisodeKey(note, mediaType);
+  const candGroup = normalizeText(extractFansubGroupFromTitle(note));
+
+  for (const p of pendingList) {
+    if (p.url === url) {
+      return { duplicate: true, reason: 'url', matchedItem: p };
+    }
+    if (magnetHash && isValidMagnetUrl(p.url) && extractMagnetInfoHash(p.url).toLowerCase() === magnetHash) {
+      return { duplicate: true, reason: 'magnet_hash', matchedItem: p };
+    }
+
+    if (p.sub_id !== subId) continue;
+    if (p.state === 'failed') continue;
+    if (p.state === 'ignored' && p.reviewed_by === 'dead_link') continue;
+
+    const pSource = resolvePendingItemSource(p);
+    const sameChannelSource = p.cloud === cloud && pSource === source;
+    const pNormNote = normalizeText(p.note);
+
+    // 1) Same normalized note under the same subscription (blocks duplicate hashes for identical release note)
+    if (normNote && pNormNote && pNormNote === normNote) {
+      if (sameChannelSource || p.state === 'wait' || p.state === 'done') {
+        return { duplicate: true, reason: 'same_note', matchedItem: p };
+      }
+    }
+
+    // 2) Same TV single episode under the same subscription
+    if (epKey) {
+      const pEpKey = extractPendingEpisodeKey(p.note, mediaType);
+      if (pEpKey && pEpKey === epKey) {
+        // Only keep one waiting entry per episode (pendingCandidates is sorted best-first)
+        if (p.state === 'wait') {
+          return { duplicate: true, reason: 'same_episode', matchedItem: p };
+        }
+        // Already confirmed/transferred by user or AI -> don't re-queue unless wash-upgrade
+        if (p.state === 'done' && !isUpgrade) {
+          return { duplicate: true, reason: 'same_episode', matchedItem: p };
+        }
+        // User/AI explicitly ignored this episode from the same cloud/source & subgroup -> avoid re-entry via alternate hash
+        if (p.state === 'ignored' && sameChannelSource) {
+          const pGroup = normalizeText(extractFansubGroupFromTitle(p.note));
+          if ((candGroup && pGroup && candGroup === pGroup) || (!candGroup && !pGroup)) {
+            return { duplicate: true, reason: 'same_episode', matchedItem: p };
+          }
+        }
+      }
+    }
+  }
+
+  return { duplicate: false };
+}
 
 export interface SubscriptionPollStoreMethods {
   handleDiscoveredCompanionSeries(
@@ -572,13 +662,14 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       }
 
       const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const deadMagnetHashes = this.getDeadMagnetHashSet();
       const seenUrls = new Set([
         ...this.found.map((f) => f.url),
         ...this.pending
-          .filter((p) => p.sub_id === sub.id && p.state === 'ignored')
+          .filter((p) => p.sub_id === sub.id && (p.state === 'ignored' || p.state === 'done'))
           .map((p) => p.url),
       ]);
-      const seenMagnetHashes = new Set<string>();
+      const seenMagnetHashes = new Set<string>(deadMagnetHashes);
       for (const u of seenUrls) {
         if (isValidMagnetUrl(u)) {
           const h = extractMagnetInfoHash(u);
@@ -586,13 +677,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         }
       }
       for (const task of this.offlineTasks) {
-        if (
-          task.info_hash &&
-          (task.status === 'submitted' ||
-            task.status === 'downloading' ||
-            task.status === 'completed' ||
-            task.status === 'archived')
-        ) {
+        if (task.info_hash) {
           seenMagnetHashes.add(task.info_hash.toLowerCase());
         }
       }
@@ -1234,7 +1319,8 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
         const tryExecuteAutoItem = async (
           item: RankedCandidate,
-          epKey?: string
+          epKey?: string,
+          fallbackCandidates?: OfflineFallbackCandidate[]
         ): Promise<'ok' | 'dup' | 'failed' | 'skip_channel' | 'break_all'> => {
           const isMagnet = isValidMagnetUrl(item.cand.url);
           if (isMagnet) {
@@ -1282,6 +1368,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             pw: item.cand.pw,
             note: item.cand.note,
             score: item.evalRes.score,
+            fallbackCandidates: isMagnet ? fallbackCandidates : undefined,
           });
           markCandidateSeen(item.cand.url);
           if (xfer.ok) {
@@ -1307,22 +1394,45 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           return 'failed';
         };
 
+        const toOfflineFallbackList = (list: RankedCandidate[]): OfflineFallbackCandidate[] =>
+          list
+            .filter((x) => isValidMagnetUrl(x.cand.url))
+            .slice(0, 6)
+            .map((x) => ({
+              cloud: x.cand.cloud,
+              source: x.cand.source || 'mikan',
+              url: x.cand.url,
+              pw: x.cand.pw,
+              note: x.cand.note,
+              score: x.evalRes.score,
+            }));
+
         for (const entry of primaryAutoCandidates) {
           const shareFull = transferred >= maxSharesPerRun;
           const offlineFull = offlineQueued >= maxOfflinePerRun || globalOfflineCapHit;
           if ((shareFull && offlineFull) || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
 
-          const outcome = await tryExecuteAutoItem(entry.item, entry.epKey);
+          const backups = entry.epKey ? sameEpFallbacks.get(entry.epKey) || [] : [];
+          const outcome = await tryExecuteAutoItem(
+            entry.item,
+            entry.epKey,
+            backups.length > 0 ? toOfflineFallbackList(backups) : undefined
+          );
           if (outcome === 'break_all') break;
 
           // If the winning subgroup for an episode failed to submit (e.g. 115 offline error),
           // immediately try suboptimal fallback subgroup(s) for that episode while leaving un-tried ones unseen.
           if (outcome === 'failed' && entry.epKey) {
-            const backups = sameEpFallbacks.get(entry.epKey) || [];
-            for (const backup of backups) {
+            for (let bIdx = 0; bIdx < backups.length; bIdx += 1) {
               if (failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
               if (get115RateLimitState().backoffRemainingSec > 0) break;
-              const fbOutcome = await tryExecuteAutoItem(backup, entry.epKey);
+              const backup = backups[bIdx];
+              const remaining = backups.slice(bIdx + 1);
+              const fbOutcome = await tryExecuteAutoItem(
+                backup,
+                entry.epKey,
+                remaining.length > 0 ? toOfflineFallbackList(remaining) : undefined
+              );
               if (fbOutcome === 'ok' || fbOutcome === 'dup' || fbOutcome === 'break_all' || fbOutcome === 'skip_channel') {
                 if (fbOutcome === 'break_all') {
                   failedAttempts = MAX_FAILED_ATTEMPTS_PER_POLL;
@@ -1339,13 +1449,21 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         if (queuedPending >= maxPendingPerRun) break;
         const isMagnet = isValidMagnetUrl(item.cand.url);
         const magnetHash = isMagnet ? extractMagnetInfoHash(item.cand.url) : '';
-        if (
-          this.pending.some(
-            (p) =>
-              p.url === item.cand.url ||
-              (magnetHash && isValidMagnetUrl(p.url) && extractMagnetInfoHash(p.url) === magnetHash)
-          )
-        ) {
+        if (magnetHash && deadMagnetHashes.has(magnetHash)) {
+          continue;
+        }
+        const resolvedCandSource = item.cand.source || (isMagnet ? 'mikan' : 'pansou');
+        const dupPending = findDuplicatePendingForCandidate({
+          pendingList: this.pending,
+          subId: sub.id,
+          mediaType: sub.media_type,
+          cloud: item.cand.cloud,
+          source: resolvedCandSource,
+          url: item.cand.url,
+          note: item.cand.note,
+          isUpgrade: item.isUpgrade,
+        });
+        if (dupPending.duplicate) {
           continue;
         }
         if (!isValidTransferSourceUrl(item.cand.url)) {
@@ -1355,7 +1473,6 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
         // Live verify share link before enqueueing into 待确认 so dead links never pollute the queue
         // Magnet links cannot be verified via cloud share APIs; mark valid as 115 offline source.
-        const resolvedCandSource = item.cand.source || (isMagnet ? 'mikan' : 'pansou');
         let linkStatus: 'ok' | 'dead' | 'unknown' = isMagnet ? 'ok' : item.cand.valid || 'unknown';
         let linkCheckMsg = isMagnet
           ? resolvedCandSource === 'mikan'

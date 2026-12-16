@@ -8,6 +8,7 @@ import type {
   MediaRegion,
   MediaType,
   OfflineDownloadTask,
+  OfflineFallbackCandidate,
   PendingItem,
   PendingStagedFileRef,
   Subscription,
@@ -16,6 +17,7 @@ import {
   archive115StagingReal,
   archivePendingStagedItem115Real,
   cloud115OfflineAddReal,
+  cloud115OfflineDeleteTasksReal,
   cloud115OfflineTaskListReal,
   detectTmdbCrossFormatConflictReal,
   extractMagnetInfoHash,
@@ -78,6 +80,8 @@ export interface TransferStoreMethods {
     score: number;
     prelistedAliFiles?: PendingStagedFileRef[];
     targetFolderHint?: string;
+    fallbackCandidates?: OfflineFallbackCandidate[];
+    allowDeadRetry?: boolean;
   }): Promise<{
     ok: boolean;
     skippedDuplicate?: boolean;
@@ -86,13 +90,19 @@ export interface TransferStoreMethods {
     record?: FoundRecord;
     msg: string;
   }>;
-  pollOfflineTasksReal(opts?: { triggerArchive?: boolean }): Promise<{
+  pollOfflineTasksReal(opts?: {
+    triggerArchive?: boolean;
+    triggerFallback?: boolean;
+    nowSecOverride?: number;
+  }): Promise<{
     ok: boolean;
     checked: number;
     downloading: number;
     completed: number;
     archived: number;
     failed: number;
+    deadRemoved: number;
+    fallbackRetried: number;
     items: OfflineDownloadTask[];
     msg: string;
   }>;
@@ -112,6 +122,8 @@ export interface TransferStoreMethods {
   archivePendingStagingItem115(item: PendingItem, sub: Subscription): ReturnType<typeof archivePendingStagedItem115Real>;
 }
 
+export const OFFLINE_DEAD_TIMEOUT_DEFAULT_SEC = 60;
+
 /**
  * Pure state-transition helper that reconciles one local `OfflineDownloadTask`
  * against a remote 115 `task_lists` entry. Exported for deterministic unit testing.
@@ -119,25 +131,45 @@ export interface TransferStoreMethods {
 export function reconcileOfflineTaskWithRemote(
   task: OfflineDownloadTask,
   remote: P115OfflineTaskItem | undefined,
-  nowEpochSec: number
-): { changed: boolean; newlyCompleted: boolean; newlyFailed: boolean } {
+  nowEpochSec: number,
+  opts?: { deadTimeoutSec?: number }
+): {
+  changed: boolean;
+  newlyCompleted: boolean;
+  newlyFailed: boolean;
+  shouldDeleteRemote: boolean;
+  deadReason?: string;
+} {
   if (task.status === 'archived') {
-    return { changed: false, newlyCompleted: false, newlyFailed: false };
+    return { changed: false, newlyCompleted: false, newlyFailed: false, shouldDeleteRemote: false };
   }
+  const timeoutSec = Math.max(
+    15,
+    Math.min(
+      86400,
+      Math.round(Number(opts?.deadTimeoutSec ?? OFFLINE_DEAD_TIMEOUT_DEFAULT_SEC) || OFFLINE_DEAD_TIMEOUT_DEFAULT_SEC)
+    )
+  );
+  const elapsedSec = task.created_at > 0 ? Math.max(0, nowEpochSec - task.created_at) : 0;
+  const timedOut = task.created_at > 0 && elapsedSec > timeoutSec;
   task.last_checked_at = nowEpochSec;
+
   if (!remote) {
-    // Task not yet visible or purged on 115; only mark stale failed after 72h of inactivity
-    if (
-      (task.status === 'submitted' || task.status === 'downloading') &&
-      task.created_at > 0 &&
-      nowEpochSec - task.created_at >= 72 * 3600
-    ) {
+    // Task not visible or already purged on 115; if elapsed exceeds timeoutSec, treat as dead link
+    if ((task.status === 'submitted' || task.status === 'downloading') && timedOut) {
       task.status = 'failed';
+      task.dead_removed_at = nowEpochSec;
       task.updated_at = nowEpochSec;
-      task.msg = '115 离线任务列表已找不到该任务（超 72 小时未完成）';
-      return { changed: true, newlyCompleted: false, newlyFailed: true };
+      task.msg = `磁力云下载死链移除（超过 ${timeoutSec} 秒未完成，115 任务列表已查不到）`;
+      return {
+        changed: true,
+        newlyCompleted: false,
+        newlyFailed: true,
+        shouldDeleteRemote: true,
+        deadReason: `超过 ${timeoutSec} 秒未完成且 115 任务列表已查不到`,
+      };
     }
-    return { changed: false, newlyCompleted: false, newlyFailed: false };
+    return { changed: false, newlyCompleted: false, newlyFailed: false, shouldDeleteRemote: false };
   }
 
   const prevStatus = task.status;
@@ -149,22 +181,50 @@ export function reconcileOfflineTaskWithRemote(
 
   if (remote.status === -1) {
     task.status = 'failed';
+    task.dead_removed_at = nowEpochSec;
     task.updated_at = nowEpochSec;
-    task.msg = '115 云下载失败（可能版权限制、无有效做种或磁力失效）';
-    return { changed: prevStatus !== 'failed', newlyCompleted: false, newlyFailed: prevStatus !== 'failed' };
+    task.msg = '115 云下载失败（死链移除：可能版权限制、无有效做种或磁力失效）';
+    return {
+      changed: prevStatus !== 'failed',
+      newlyCompleted: false,
+      newlyFailed: prevStatus !== 'failed',
+      shouldDeleteRemote: true,
+      deadReason: '115 云下载失败 (status=-1)',
+    };
   }
 
   if (remote.status === 2 || remote.percentDone >= 100) {
     task.status = 'completed';
     task.percent = 100;
+    task.fallback_candidates = undefined;
     if (!task.completed_at) task.completed_at = nowEpochSec;
     task.updated_at = nowEpochSec;
     task.msg = '115 云下载已完成，等待中转暂存区自动归档';
     const newlyCompleted = prevStatus !== 'completed';
-    return { changed: newlyCompleted || prevPercent !== 100, newlyCompleted, newlyFailed: false };
+    return {
+      changed: newlyCompleted || prevPercent !== 100,
+      newlyCompleted,
+      newlyFailed: false,
+      shouldDeleteRemote: false,
+    };
   }
 
   const nextPct = Math.min(99, Math.max(0, Math.round(remote.percentDone)));
+  if ((prevStatus === 'submitted' || prevStatus === 'downloading') && timedOut) {
+    task.status = 'failed';
+    task.percent = nextPct;
+    task.dead_removed_at = nowEpochSec;
+    task.updated_at = nowEpochSec;
+    task.msg = `磁力云下载超时死链移除（超过 ${timeoutSec} 秒未完成，当前进度 ${nextPct}%）`;
+    return {
+      changed: true,
+      newlyCompleted: false,
+      newlyFailed: true,
+      shouldDeleteRemote: true,
+      deadReason: `超过 ${timeoutSec} 秒未完成（115状态=${remote.status}，进度=${nextPct}%）`,
+    };
+  }
+
   task.status = 'downloading';
   task.percent = nextPct;
   task.updated_at = nowEpochSec;
@@ -176,6 +236,7 @@ export function reconcileOfflineTaskWithRemote(
     changed: prevStatus !== 'downloading' || prevPercent !== nextPct,
     newlyCompleted: false,
     newlyFailed: false,
+    shouldDeleteRemote: false,
   };
 }
 
@@ -512,6 +573,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       score: number;
       prelistedAliFiles?: PendingStagedFileRef[];
       targetFolderHint?: string;
+      fallbackCandidates?: OfflineFallbackCandidate[];
+      allowDeadRetry?: boolean;
     }): Promise<{
       ok: boolean;
       skippedDuplicate?: boolean;
@@ -552,6 +615,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       score: number;
       prelistedAliFiles?: PendingStagedFileRef[];
       targetFolderHint?: string;
+      fallbackCandidates?: OfflineFallbackCandidate[];
+      allowDeadRetry?: boolean;
     }): Promise<{
       ok: boolean;
       skippedDuplicate?: boolean;
@@ -579,6 +644,19 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           this.addLog('WARN', '115云下载拦截', `[${params.subTitle}] ${msg}`);
           this.persist();
           return { ok: false, msg };
+        }
+
+        // Dead-magnet blacklist guard (manual retry overrides and clears the blacklist entry)
+        if (params.allowDeadRetry) {
+          this.removeDeadMagnetHash(infoHash);
+        } else if (this.isDeadMagnetHash(infoHash, now)) {
+          const msg = `该磁力已命中死链黑名单（${infoHash.slice(0, 12)}），已跳过重复提交（可在云下载列表手动重试覆盖）`;
+          this.addLog('INFO', '死链拦截', `[${params.subTitle}] ${msg}`);
+          return {
+            ok: false,
+            skippedDuplicate: true,
+            msg,
+          };
         }
 
         // Duplicate magnet submission guard by normalized 40-char BTIH info_hash
@@ -613,6 +691,19 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         }
 
         const finalHash = (addRes.infoHash || infoHash).toLowerCase();
+        if (params.allowDeadRetry && finalHash && finalHash !== infoHash) {
+          this.removeDeadMagnetHash(finalHash);
+        }
+        const sanitizedFallbacks: OfflineFallbackCandidate[] | undefined =
+          Array.isArray(params.fallbackCandidates) && params.fallbackCandidates.length > 0
+            ? params.fallbackCandidates
+                .filter((fb) => {
+                  if (!fb || !isValidMagnetUrl(fb.url)) return false;
+                  const h = extractMagnetInfoHash(fb.url).toLowerCase();
+                  return Boolean(h && h !== finalHash);
+                })
+                .slice(0, 6)
+            : undefined;
         const existingFailed = this.offlineTasks.find((t) => t.info_hash === finalHash);
         let task: OfflineDownloadTask;
         const taskMsg = addRes.alreadyExists
@@ -639,10 +730,17 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           existingFailed.target_cid = stagingCid;
           existingFailed.status = 'submitted';
           existingFailed.percent = 0;
+          existingFailed.p115_status = undefined;
+          existingFailed.dead_removed_at = undefined;
           existingFailed.p115_name = addRes.name || existingFailed.p115_name;
           existingFailed.msg = taskMsg;
+          existingFailed.created_at = now;
           existingFailed.updated_at = now;
+          existingFailed.last_checked_at = 0;
           existingFailed.retry_count = (existingFailed.retry_count || 0) + 1;
+          if (sanitizedFallbacks && sanitizedFallbacks.length > 0) {
+            existingFailed.fallback_candidates = sanitizedFallbacks;
+          }
           task = existingFailed;
         } else {
           task = {
@@ -663,6 +761,9 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             created_at: now,
             updated_at: now,
             last_checked_at: 0,
+            ...(sanitizedFallbacks && sanitizedFallbacks.length > 0
+              ? { fallback_candidates: sanitizedFallbacks }
+              : {}),
           };
           this.offlineTasks.unshift(task);
           if (this.offlineTasks.length > 300) this.offlineTasks.length = 300;
@@ -1495,16 +1596,25 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
      * local status/progress, and automatically triggers `archiveStaging115` when tasks complete.
      * Makes ZERO 115 API calls when there are no active tasks.
      */
-    async pollOfflineTasksReal(opts?: { triggerArchive?: boolean }): Promise<{
+    async pollOfflineTasksReal(opts?: {
+      triggerArchive?: boolean;
+      triggerFallback?: boolean;
+      nowSecOverride?: number;
+    }): Promise<{
       ok: boolean;
       checked: number;
       downloading: number;
       completed: number;
       archived: number;
       failed: number;
+      deadRemoved: number;
+      fallbackRetried: number;
       items: OfflineDownloadTask[];
       msg: string;
     }> {
+      const now = opts?.nowSecOverride ?? nowSec();
+      this.db.pruneExpiredDeadMagnetHashes(now);
+
       const pendingRemote = this.offlineTasks.filter(
         (t) => t.status === 'submitted' || t.status === 'downloading'
       );
@@ -1518,6 +1628,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           completed: 0,
           archived: 0,
           failed: 0,
+          deadRemoved: 0,
+          fallbackRetried: 0,
           items: this.offlineTasks,
           msg: '当前无进行中的 115 云下载任务',
         };
@@ -1531,6 +1643,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           completed: waitingArchive.length,
           archived: 0,
           failed: 0,
+          deadRemoved: 0,
+          fallbackRetried: 0,
           items: this.offlineTasks,
           msg: '未登录 115 网盘，无法查询云下载进度',
         };
@@ -1538,8 +1652,16 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
 
       let newlyCompleted = 0;
       let newlyFailed = 0;
+      let deadRemoved = 0;
+      let fallbackRetried = 0;
       let checked = 0;
-      const now = nowSec();
+      const deadTimeoutSec = Math.max(
+        15,
+        Math.min(
+          86400,
+          Math.round(Number(this.cfg.offline_dead_timeout_sec || OFFLINE_DEAD_TIMEOUT_DEFAULT_SEC))
+        )
+      );
 
       if (pendingRemote.length > 0) {
         const listRes = await cloud115OfflineTaskListReal(this.secrets.cookie115, 1);
@@ -1552,6 +1674,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             completed: waitingArchive.length,
             archived: 0,
             failed: 0,
+            deadRemoved: 0,
+            fallbackRetried: 0,
             items: this.offlineTasks,
             msg: listRes.error || '查询 115 云下载任务列表失败',
           };
@@ -1573,10 +1697,12 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           }
         }
 
+        const newlyDeadTasks: Array<{ task: OfflineDownloadTask; reason: string; remotePresent: boolean }> = [];
+
         for (const task of pendingRemote) {
           checked += 1;
           const remote = remoteByHash.get(task.info_hash);
-          const diff = reconcileOfflineTaskWithRemote(task, remote, now);
+          const diff = reconcileOfflineTaskWithRemote(task, remote, now, { deadTimeoutSec });
           if (diff.newlyCompleted) {
             newlyCompleted += 1;
             this.addLog(
@@ -1586,11 +1712,151 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             );
           } else if (diff.newlyFailed) {
             newlyFailed += 1;
-            this.addLog(
-              'WARN',
-              '115云下载失败',
-              `[#${task.sub_id} ${task.sub_title}] ${task.msg}｜${task.note.slice(0, 70)}`
-            );
+            if (diff.shouldDeleteRemote) {
+              newlyDeadTasks.push({
+                task,
+                reason: diff.deadReason || task.msg,
+                remotePresent: Boolean(remote),
+              });
+            } else {
+              this.addLog(
+                'WARN',
+                '115云下载失败',
+                `[#${task.sub_id} ${task.sub_title}] ${task.msg}｜${task.note.slice(0, 70)}`
+              );
+            }
+          }
+        }
+
+        // Also clean up any remote 115 status=-1 failed tasks belonging to already-failed local tasks
+        const staleRemoteFailedHashes: string[] = [];
+        for (const task of this.offlineTasks) {
+          if (task.status !== 'failed' || !task.info_hash) continue;
+          if (newlyDeadTasks.some((d) => d.task.info_hash === task.info_hash)) continue;
+          const remote = remoteByHash.get(task.info_hash);
+          if (remote && remote.status === -1) {
+            staleRemoteFailedHashes.push(task.info_hash);
+          }
+        }
+
+        const hashesToDelete = Array.from(
+          new Set([
+            ...newlyDeadTasks.map((d) => d.task.info_hash).filter(Boolean),
+            ...staleRemoteFailedHashes,
+          ])
+        );
+
+        let remoteDelRes: { ok: boolean; deletedHashes: string[]; msg: string } = {
+          ok: true,
+          deletedHashes: [],
+          msg: '',
+        };
+        if (hashesToDelete.length > 0) {
+          remoteDelRes = await cloud115OfflineDeleteTasksReal(this.secrets.cookie115, hashesToDelete);
+        }
+
+        for (const deadEntry of newlyDeadTasks) {
+          const { task, reason } = deadEntry;
+          deadRemoved += 1;
+          this.recordDeadMagnetHash({
+            infoHash: task.info_hash,
+            reason,
+            subId: task.sub_id,
+            note: task.note,
+            nowEpochSec: now,
+          });
+          // Sync matching FoundRecord so history clearly shows dead-link removal
+          const foundHit = this.found.find(
+            (f) =>
+              !f.transferred &&
+              (f.url === task.magnet || (isValidMagnetUrl(f.url) && extractMagnetInfoHash(f.url) === task.info_hash))
+          );
+          if (foundHit) {
+            foundHit.msg = task.msg;
+            foundHit.updated_at = now;
+          }
+          const remoteDelNote = remoteDelRes.ok
+            ? '已调 115 删除云下载任务'
+            : `115 端删除失败（${remoteDelRes.msg}）`;
+          this.addLog(
+            'WARN',
+            '死链移除',
+            `[#${task.sub_id} ${task.sub_title}] 已移除磁力死链（btih:${task.info_hash.slice(0, 12)}，${reason}，${remoteDelNote}，已写入死链黑名单）｜${task.note.slice(0, 70)}`
+          );
+        }
+
+        if (staleRemoteFailedHashes.length > 0 && remoteDelRes.ok) {
+          for (const staleHash of staleRemoteFailedHashes) {
+            const t = this.offlineTasks.find((x) => x.info_hash === staleHash);
+            if (t && !this.isDeadMagnetHash(staleHash, now)) {
+              this.recordDeadMagnetHash({
+                infoHash: staleHash,
+                reason: '115 云下载失败 (status=-1)',
+                subId: t.sub_id,
+                note: t.note,
+                nowEpochSec: now,
+              });
+            }
+          }
+          this.addLog(
+            'INFO',
+            '死链移除',
+            `已同步清理 115 端 ${staleRemoteFailedHashes.length} 条 status=-1 失败离线任务`
+          );
+        }
+
+        // Immediately switch to alternate subgroup magnet fallback for the same episode if available
+        if (opts?.triggerFallback !== false && newlyDeadTasks.length > 0) {
+          for (const { task } of newlyDeadTasks) {
+            const backups = Array.isArray(task.fallback_candidates) ? task.fallback_candidates.slice() : [];
+            task.fallback_candidates = undefined;
+            const sub = task.sub_id ? this.subs.find((s) => s.id === task.sub_id) : undefined;
+            if (sub && sub.status !== 'active') continue;
+
+            let switched = false;
+            if (backups.length > 0) {
+              const deadSet = this.getDeadMagnetHashSet(now);
+              for (let i = 0; i < backups.length; i += 1) {
+                const cand = backups[i];
+                if (!cand || !isValidMagnetUrl(cand.url)) continue;
+                const candHash = extractMagnetInfoHash(cand.url).toLowerCase();
+                if (!candHash || deadSet.has(candHash)) continue;
+                const alreadyTracked = this.offlineTasks.some((ot) => ot.info_hash === candHash);
+                if (alreadyTracked) continue;
+
+                const remainingBackups = backups.slice(i + 1);
+                const fbRes = await this.executeTransferReal({
+                  subId: sub?.id ?? task.sub_id,
+                  tmdbId: sub?.tmdb_id ?? task.tmdb_id,
+                  mediaType: sub?.media_type ?? task.media_type,
+                  subTitle: sub?.official || sub?.title || task.sub_title,
+                  year: sub?.year,
+                  genres: sub?.genres,
+                  region: sub?.region,
+                  cloud: cand.cloud || '115',
+                  source: cand.source || (task.source === 'pansou' ? 'pansou' : 'mikan'),
+                  url: cand.url,
+                  pw: cand.pw || '',
+                  note: cand.note,
+                  score: cand.score || 0.85,
+                  fallbackCandidates: remainingBackups,
+                });
+                if (fbRes.ok && fbRes.offlineQueued) {
+                  fallbackRetried += 1;
+                  switched = true;
+                  this.addLog(
+                    'INFO',
+                    '死链换源重试',
+                    `[#${task.sub_id} ${task.sub_title}] 死链移除后已立即切换同集备选磁力重试（btih:${candHash.slice(0, 12)}）｜${cand.note.slice(0, 75)}`
+                  );
+                  break;
+                }
+              }
+            }
+            // If no cached fallback was available, clear smart-polling backoff so next watchdog tick re-polls promptly
+            if (!switched && sub && sub.status === 'active' && sub.next_poll_due_at && sub.next_poll_due_at > now) {
+              sub.next_poll_due_at = now;
+            }
           }
         }
       }
@@ -1623,7 +1889,9 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       if (archivedNow > 0) msgParts.push(`自动归档 ${archivedNow} 个`);
       if (downloadingCount > 0) msgParts.push(`下载中 ${downloadingCount} 个`);
       if (completedCount > 0) msgParts.push(`待归档 ${completedCount} 个`);
-      if (newlyFailed > 0) msgParts.push(`失败 ${newlyFailed} 个`);
+      if (deadRemoved > 0) msgParts.push(`死链移除 ${deadRemoved} 个`);
+      else if (newlyFailed > 0) msgParts.push(`失败 ${newlyFailed} 个`);
+      if (fallbackRetried > 0) msgParts.push(`换源重试 ${fallbackRetried} 个`);
       const msg = msgParts.length > 0 ? `115 云下载巡检：${msgParts.join('，')}` : '115 云下载状态无变化';
 
       this.persist();
@@ -1634,6 +1902,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         completed: completedCount,
         archived: archivedNow,
         failed: newlyFailed,
+        deadRemoved,
+        fallbackRetried,
         items: this.offlineTasks,
         msg,
       };
@@ -1676,6 +1946,15 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       if (task.status !== 'failed') {
         return { ok: false, task, items: this.offlineTasks, msg: '仅失败状态的云下载任务支持重试' };
       }
+      // Explicit manual retry clears the hash from the persistent dead-magnet blacklist
+      const clearedDead = this.removeDeadMagnetHash(task.info_hash);
+      if (clearedDead) {
+        this.addLog(
+          'INFO',
+          '死链黑名单解除',
+          `[#${task.sub_id} ${task.sub_title}] 用户手动重试，已移出死链黑名单（btih:${task.info_hash.slice(0, 12)}）`
+        );
+      }
       const res = await this.executeTransferReal({
         subId: task.sub_id,
         tmdbId: task.tmdb_id,
@@ -1692,6 +1971,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         pw: '',
         note: task.note,
         score: 0.9,
+        allowDeadRetry: true,
       });
       return {
         ok: res.ok,

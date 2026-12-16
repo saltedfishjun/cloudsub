@@ -1039,3 +1039,106 @@ export async function cloud115OfflineTaskListReal(
   }
   return parsed;
 }
+
+export function parse115OfflineDeleteResponse(json: unknown): {
+  ok: boolean;
+  errcode?: number;
+  msg: string;
+} {
+  if (!json || typeof json !== 'object') {
+    return { ok: false, msg: '115 删除云下载任务接口返回空响应' };
+  }
+  const obj = json as {
+    state?: boolean;
+    errtype?: string;
+    errcode?: number;
+    errno?: number;
+    error_msg?: string;
+    error?: string;
+  };
+  const errcode = Number(obj.errcode ?? obj.errno ?? 0) || 0;
+  if (obj.state === true) {
+    return {
+      ok: true,
+      errcode,
+      msg: '已从 115 云下载任务列表删除',
+    };
+  }
+  const errMsg = String(obj.error_msg || obj.error || '').trim();
+  return {
+    ok: false,
+    errcode: errcode || undefined,
+    msg: errMsg || (errcode ? `115 删除云下载任务失败 (errcode=${errcode})` : '115 删除云下载任务失败'),
+  };
+}
+
+/**
+ * Deletes one or more 115 cloud download (lixian) tasks by `info_hash`.
+ * Verified endpoint: POST https://115.com/web/lixian/?ct=lixian&ac=task_del
+ * with x-www-form-urlencoded body `hash[0]=<info_hash>`.
+ */
+export async function cloud115OfflineDeleteTasksReal(
+  cookie: string,
+  hashes: string[]
+): Promise<{
+  ok: boolean;
+  deletedHashes: string[];
+  errcode?: number;
+  rateLimited?: boolean;
+  msg: string;
+}> {
+  if (!cookie.trim()) {
+    return { ok: false, deletedHashes: [], msg: '未配置 115 Cookie' };
+  }
+  const cleanHashes = Array.from(
+    new Set(
+      (hashes || [])
+        .map((h) => String(h || '').trim().toLowerCase())
+        .filter((h) => /^[0-9a-f]{16,64}$/i.test(h))
+    )
+  );
+  if (cleanHashes.length === 0) {
+    return { ok: true, deletedHashes: [], msg: '无有效 info_hash 需要删除' };
+  }
+
+  const body = new URLSearchParams();
+  cleanHashes.forEach((h, idx) => {
+    body.set(`hash[${idx}]`, h);
+  });
+
+  const req = await p115FetchJsonGuarded<Record<string, unknown>>(
+    'https://115.com/web/lixian/?ct=lixian&ac=task_del',
+    {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        'User-Agent': UA_115,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://115.com/',
+      },
+      body,
+      signal: AbortSignal.timeout(20000),
+    },
+    { minGapMs: 400 }
+  );
+
+  if (!req.ok) {
+    return {
+      ok: false,
+      deletedHashes: [],
+      rateLimited: req.rateLimited,
+      msg: req.error || '115 删除云下载任务请求失败',
+    };
+  }
+
+  const parsed = parse115OfflineDeleteResponse(req.json);
+  if (!parsed.ok && (parsed.errcode === 99 || P115_COOKIE_EXPIRED_RE.test(parsed.msg))) {
+    emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${parsed.msg}），请重新扫码登录`);
+  }
+  return {
+    ok: parsed.ok,
+    deletedHashes: parsed.ok ? cleanHashes : [],
+    errcode: parsed.errcode,
+    msg: parsed.msg,
+  };
+}

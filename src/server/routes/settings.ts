@@ -95,6 +95,8 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'poll_max_shares_per_run',
       'poll_max_offline_per_run',
       'poll_max_pending_per_run',
+      'offline_dead_timeout_sec',
+      'dead_magnet_ttl_days',
       'min_score',
       'done_poll_hours',
       'done_upgrade_max_days',
@@ -174,6 +176,14 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
     store.cfg.poll_max_pending_per_run = Math.max(
       1,
       Math.min(10, Math.round(Number(store.cfg.poll_max_pending_per_run || 2)))
+    );
+    store.cfg.offline_dead_timeout_sec = Math.max(
+      15,
+      Math.min(86400, Math.round(Number(store.cfg.offline_dead_timeout_sec || 60)))
+    );
+    store.cfg.dead_magnet_ttl_days = Math.max(
+      1,
+      Math.min(365, Math.round(Number(store.cfg.dead_magnet_ttl_days || 30)))
     );
     store.cfg.mikan_max_results = Math.max(
       10,

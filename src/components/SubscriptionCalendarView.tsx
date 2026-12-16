@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { addYmdDays, getShanghaiYmd } from '../lib/pollingTier';
 import type {
   CalendarEpisodeItem,
@@ -509,12 +510,12 @@ export function SubscriptionCalendarView({
   const icsTemplateUrl = `${icsBaseOrigin}/api/calendar.ics?token=你的只读ro_Token`;
 
   const handleCopyIcs = async () => {
-    try {
-      await navigator.clipboard.writeText(icsTemplateUrl);
+    const res = await copyTextToClipboard(icsTemplateUrl);
+    if (res.ok) {
       setCopiedIcs(true);
       onToast('已复制 .ics 订阅链接模板（请替换其中的只读 Token）');
       setTimeout(() => setCopiedIcs(false), 2000);
-    } catch {
+    } else {
       onToast('复制失败，请手动选中复制', 'error');
     }
   };

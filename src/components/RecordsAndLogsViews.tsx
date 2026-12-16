@@ -32,6 +32,7 @@ import {
   formatRelative,
   isSafeHttpHref,
 } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { isMagnetLikeUrl, resolveFoundRecordSource } from '../lib/reviewSource';
 import { evaluateSubscriptionOverflow } from '../lib/subscriptionAnomaly';
 import type {
@@ -58,9 +59,10 @@ import type { WebPlayTarget } from './WebPlayerModal';
 interface FoundViewProps {
   subs: Subscription[];
   initialItems: FoundRecord[];
+  onToast?: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-export function FoundView({ subs, initialItems }: FoundViewProps) {
+export function FoundView({ subs, initialItems, onToast }: FoundViewProps) {
   const [items, setItems] = useState<FoundRecord[]>(initialItems);
   const [total, setTotal] = useState(initialItems.length);
   const [only, setOnly] = useState<'all' | 'transferred' | 'failed' | 'skipped'>('all');
@@ -275,7 +277,14 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
                     ) : r.url.startsWith('magnet:') ? (
                       <button
                         type="button"
-                        onClick={() => void navigator.clipboard?.writeText(r.url)}
+                        onClick={async () => {
+                          const res = await copyTextToClipboard(r.url);
+                          if (res.ok) {
+                            onToast?.('已复制磁力链接');
+                          } else {
+                            onToast?.('复制失败，请手动选中复制', 'error');
+                          }
+                        }}
                         title="复制磁力链接"
                         className="inline-flex items-center gap-1 text-xs font-medium text-violet-600 hover:underline dark:text-violet-400"
                       >
@@ -1966,9 +1975,13 @@ function OfflineDownloadsPanel({ onRefresh, onToast }: OfflineDownloadsPanelProp
                       <span>btih:{task.info_hash.slice(0, 12)}</span>
                       <button
                         type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(task.magnet);
-                          onToast('已复制磁力链接');
+                        onClick={async () => {
+                          const res = await copyTextToClipboard(task.magnet);
+                          if (res.ok) {
+                            onToast('已复制磁力链接');
+                          } else {
+                            onToast('复制失败，请手动选中复制', 'error');
+                          }
                         }}
                         className="inline-flex items-center gap-0.5 text-sky-600 hover:underline dark:text-sky-400"
                       >
@@ -2223,7 +2236,7 @@ export function IngestAndRectifyView({
           onRefresh={onRefresh}
         />
       ) : subTab === 'found' ? (
-        <FoundView subs={subs} initialItems={foundItems} />
+        <FoundView subs={subs} initialItems={foundItems} onToast={onToast} />
       ) : subTab === 'offline' ? (
         <OfflineDownloadsPanel onRefresh={onRefresh} onToast={onToast} />
       ) : (

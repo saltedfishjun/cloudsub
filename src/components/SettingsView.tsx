@@ -36,6 +36,7 @@ import {
   formatRelative,
   validateSettingsForm,
 } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   DEFAULT_QUALITY_CEILING_DEFAULTS,
   formatQualityCeilingShortLabel,
@@ -1046,10 +1047,10 @@ export function SettingsView({
   };
 
   const handleCopyToken = async (tk: string) => {
-    try {
-      await navigator.clipboard.writeText(tk);
+    const res = await copyTextToClipboard(tk);
+    if (res.ok) {
       onToast('已复制 Token 到剪贴板');
-    } catch {
+    } else {
       onToast('复制失败，请手动选中复制', 'error');
     }
   };
