@@ -30,6 +30,7 @@ import {
 import {
   buildCompanionTmdbQueries,
   classifyMediaCategory,
+  detectNonVideoResource,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   extractFansubGroupFromTitle,
@@ -1096,6 +1097,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       const autoCandidates: RankedCandidate[] = [];
       const pendingCandidates: RankedCandidate[] = [];
       let skippedByLib = 0;
+      let skippedNonVideoCount = 0;
       let skippedByRuleCount = 0;
       let lastRuleSkipNote = '';
       let lastRuleSkipReason = '';
@@ -1105,6 +1107,17 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       for (const cand of mergedItems) {
         if (cand.valid === 'dead' || isSeenCandidate(cand.url)) continue;
+        // Resource-type guard: skip music/OST/OP&ED/FLAC-only, comics/AVIF/CBZ, books, drama CDs,
+        // artbooks & subtitle/font packs BEFORE matcher/115/pending so they never waste 115 quota or pending slots.
+        const nonVideoCheck = detectNonVideoResource(cand.note, {
+          subTitle: displayTitle,
+          tags: cand.tags,
+        });
+        if (nonVideoCheck.isNonVideo) {
+          skippedNonVideoCount += 1;
+          markCandidateSeen(cand.url);
+          continue;
+        }
         // B2 Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling
         if (
           rejectRemuxGuard &&
@@ -1554,7 +1567,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             ruleSkipSamples
           );
         }
-      } else if (mergedItems.length > 0) {
+      } else if (mergedItems.length > skippedNonVideoCount) {
         sub.miss_rounds = (sub.miss_rounds || 0) + 1;
         sub.skip_rounds = 0;
         if (sub.miss_rounds >= 3) {
@@ -1581,6 +1594,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       if (dedupedSameEpCount > 0) extraNotes.push(`同集去重跳过 ${dedupedSameEpCount} 条`);
       if (globalOfflineCapHit) extraNotes.push(`触及全局在途云下载软上限(${GLOBAL_INFLIGHT_OFFLINE_SOFT_CAP})`);
       if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
+      if (skippedNonVideoCount > 0) extraNotes.push(`拦截非视频 ${skippedNonVideoCount} 条`);
       if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
       if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);
       const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';

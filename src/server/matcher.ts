@@ -749,18 +749,234 @@ export const LIVE_ACTION_RESOURCE_HINT_RE =
 export const SHORT_DRAMA_HINT_RE = /(短剧|微短剧|竖屏短?剧|动态漫|漫剧|有声漫)/i;
 
 export const NON_VIDEO_RESOURCE_HINT_RE =
-  /(?:漫画|单行本|电子书|轻小说|小说全集|同人志|画集|设定集|原声带|无损音乐|(?<![A-Za-z0-9])(?:OST|EPUB|MOBI|AZW3|CBZ|CBR|PDF)(?![A-Za-z0-9]))/i;
+  /(?:一般コミック|青年コミック|少年コミック|少女コミック|成年コミック|コミック|漫画|漫畫|单行本|單行本|电子书|電子書|轻小说|輕小說|ライトノベル|小说全集|同人志|同人誌|画集|畫集|原画集|设定集|イラスト集|原声带|原聲帶|原声集|无损音乐|サウンドトラック|サントラ|主题曲|主題歌|片头曲|片尾曲|OP\s*[&＆/・+]\s*ED|OPテーマ|EDテーマ|キャラクターソング|キャラソン|广播剧|ドラマCD|字幕包|字幕合集|字体包|字体合集|(?<![A-Za-z0-9])(?:OST|Original\s*Soundtrack|Soundtrack|MangaRoo|Manga|Comic|Comics|Drama\s*CD|Artbook|Fanbook|AVIF|EPUB|MOBI|AZW3|CBZ|CBR|CB7|PDF|DJVU)(?![A-Za-z0-9]))/i;
 
-const EXPLICIT_VIDEO_RESOURCE_SPEC_RE =
-  /(?:(?<![A-Za-z0-9])(?:1080p|2160p|720p|4k|8k|hevc|avc|x264|x265|h\.?26[45]|web-?dl|webrip|bdrip|remux|mkv|mp4|avi|ts|m2ts)(?![A-Za-z0-9])|动画|动漫|番剧|第\s*\d+\s*[集话話]|(?<![A-Za-z0-9])S\d{1,2}\s*E\d+(?!\d))/i;
+const STRICT_VIDEO_ENCODE_RE =
+  /(?<![A-Za-z0-9])(?:4320p|2160p|1080p|1080i|720p|480p|uhd|hevc|avc|x264|x265|h\.?26[45]|av1|web-?dl|web-?rip|webrip|bd-?rip|bdrip|brrip|remux|bdmv|hdtv(?:rip)?|tvrip|dvdrip|mkv|mp4|avi|m2ts|mov|webm|1920x1080|1280x720|3840x2160)(?![A-Za-z0-9])/i;
+
+const EXPLICIT_VIDEO_FILE_EXT_RE =
+  /\.(?:mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|rmvb|iso)(?:\s*$|\s*[\]】)）])/i;
+
+const NON_VIDEO_FILE_EXT_RE =
+  /\.(?:flac|alac|wav|ape|mp3|m4a|ogg|opus|dsf|dff|cue|avif|cbz|cbr|cb7|epub|mobi|azw3|pdf|djvu|ass|srt|ssa|vtt|sup|ttf|otf|ttc)(?:\s*$|\s*[\]】)）])/i;
+
+const COMIC_UNCONDITIONAL_RE =
+  /(?:一般コミック|青年コミック|少年コミック|少女コミック|成年コミック|コミック|(?<![A-Za-z0-9])(?:MangaRoo|AVIF|CBZ|CBR|CB7)(?![A-Za-z0-9]))/i;
+
+const COMIC_SOFT_RE =
+  /(?:漫画|漫畫|单行本|單行本|同人志|同人誌|(?<![A-Za-z0-9])(?:Manga|Comic|Comics|Tankobon|Doujinshi)(?![A-Za-z0-9]))/i;
+
+const BOOK_UNCONDITIONAL_RE =
+  /(?:ライトノベル|电子书|電子書|(?<![A-Za-z0-9])(?:EPUB|MOBI|AZW3|DJVU|PDF)(?![A-Za-z0-9]))/i;
+
+const BOOK_SOFT_RE =
+  /(?:轻小说|輕小說|小说全集|小說全集|(?<![A-Za-z0-9])(?:Light\s*Novel|E-?Book)(?![A-Za-z0-9]))/i;
+
+const ARTBOOK_RE =
+  /(?:画集|畫集|原画集|原畫集|设定集|設定集|イラスト集|公式ガイドブック?|ファンブック|(?<![A-Za-z0-9])(?:Artbook|Fanbook|Illustration\s*Book)(?![A-Za-z0-9]))/i;
+
+const AUDIO_DRAMA_RE =
+  /(?:广播剧|廣播劇|ドラマCD|有声书|有聲書|有声小说|有聲小說|(?<![A-Za-z0-9])(?:Drama\s*CD|Radio\s*CD|Audio\s*Drama|Audiobook)(?![A-Za-z0-9]))/i;
+
+const SUBTITLE_FONT_PACK_RE =
+  /(?:纯字幕|純字幕|仅字幕|僅字幕|字幕包|字幕合集|外挂字幕包|外掛字幕包|字体包|字體包|字体合集|字體合集|手抄字幕|台词本|台詞本|(?<![A-Za-z0-9])(?:Fonts?\s*Pack|Sub(?:title)?s?\s*Pack|Sub\s*Only|ASS\s*Only|SRT\s*Only)(?![A-Za-z0-9]))/i;
+
+const SUBTITLE_FONT_BRACKET_RE =
+  /[\[【]\s*(?:fonts?|字体|字體|纯字幕|純字幕|外挂字幕包?|字幕包|字体包)\s*[\]】]/i;
+
+const MUSIC_RELEASE_MARKER_RE =
+  /(?:OP\s*[&＆/・+]\s*ED|OPテーマ|EDテーマ|オープニングテーマ|エンディングテーマ|主題歌|主题曲|片头曲|片尾曲|挿入歌|插曲|キャラクターソング|キャラソン|イメージソング|サウンドトラック|サントラ|原声带|原聲帶|原声集|原聲集|无损音乐|無損音樂|特典CD|音乐集|音樂集|全曲集|(?<![A-Za-z0-9])(?:OST|Original\s*Soundtrack|Soundtrack|Character\s*Song|Image\s*Song|Theme\s*Song|Opening\s*Theme|Ending\s*Theme|OP\s*Single|ED\s*Single|Vocal\s*Album|Music\s*Collection|Hi-?Res)(?![A-Za-z0-9]))/i;
+
+const AUDIO_FORMAT_ONLY_RE =
+  /(?<![A-Za-z0-9])(?:FLAC|ALAC|WAV|APE|DSD|DSF|DFF|MP3|M4A|WMA|TAK|TTA|320K(?:bps)?|24bit\/(?:48|96|192)kHz|96kHz|192kHz|FLAC\+CUE|WAV\+CUE)(?![A-Za-z0-9])/i;
+
+const NON_VIDEO_TAG_RE =
+  /^(?:漫画|漫畫|コミック|comic|manga|轻小说|电子书|ebook|画集|artbook|音乐|音樂|原声|原声带|ost|soundtrack|广播剧|字幕包|字体包|flac|alac|wav|mp3|avif|cbz|cbr|epub|pdf)$/i;
+
+export interface NonVideoResourceCheck {
+  isNonVideo: boolean;
+  category?: 'music' | 'comic' | 'book' | 'artbook' | 'audio_drama' | 'subtitle_font';
+  reason?: string;
+  matchedMarker?: string;
+}
+
+/**
+ * Detects non-video resources (music/OST/OP&ED/FLAC-only, manga/comics/AVIF/CBZ,
+ * light novels/ebooks/PDF, artbooks, drama CDs, subtitle/font packs) while avoiding
+ * false positives on legitimate video releases (e.g. music-themed anime titles or
+ * BDRip/1080p/HEVC videos that carry a FLAC audio track).
+ */
+export function detectNonVideoResource(
+  note: string,
+  opts?: { subTitle?: string; tags?: string[] }
+): NonVideoResourceCheck {
+  const raw = String(note || '').trim();
+  if (!raw) return { isNonVideo: false };
+
+  const hasVideoFileExt = EXPLICIT_VIDEO_FILE_EXT_RE.test(raw);
+  if (hasVideoFileExt) {
+    return { isNonVideo: false };
+  }
+
+  // Strip the subscription's own title before checking keywords so works whose title contains
+  // words like "音乐"/"漫画"/"小说" (e.g. "音乐少女", "漫画家与助手") are never falsely blocked.
+  let checkText = raw;
+  const cleanSubTitle = String(opts?.subTitle || '').trim();
+  if (cleanSubTitle.length >= 2) {
+    checkText = checkText.split(cleanSubTitle).join(' ');
+  }
+
+  const hasVideoSpec = STRICT_VIDEO_ENCODE_RE.test(checkText);
+
+  // 1. Explicit non-video file extension at the tail (e.g. .flac / .avif / .cbz / .epub / .ass)
+  const extHit = raw.match(NON_VIDEO_FILE_EXT_RE);
+  if (extHit) {
+    const extLower = extHit[0].toLowerCase();
+    const isComicExt = /\.(?:avif|cbz|cbr|cb7)/.test(extLower);
+    const isBookExt = /\.(?:epub|mobi|azw3|pdf|djvu)/.test(extLower);
+    const isSubFontExt = /\.(?:ass|srt|ssa|vtt|sup|ttf|otf|ttc)/.test(extLower);
+    return {
+      isNonVideo: true,
+      category: isComicExt ? 'comic' : isBookExt ? 'book' : isSubFontExt ? 'subtitle_font' : 'music',
+      matchedMarker: extHit[0].trim(),
+      reason: `候选扩展名命中非视频格式（${extHit[0].trim()}）`,
+    };
+  }
+
+  // 2. Unconditional comic / ebook formats (e.g. [一般コミック], MangaRoo, AVIF, CBZ, EPUB, PDF)
+  const comicHard = checkText.match(COMIC_UNCONDITIONAL_RE);
+  if (comicHard) {
+    return {
+      isNonVideo: true,
+      category: 'comic',
+      matchedMarker: comicHard[0],
+      reason: `候选为漫画/图片归档非视频资源（${comicHard[0]}）`,
+    };
+  }
+  const bookHard = checkText.match(BOOK_UNCONDITIONAL_RE);
+  if (bookHard) {
+    return {
+      isNonVideo: true,
+      category: 'book',
+      matchedMarker: bookHard[0],
+      reason: `候选为电子书/轻小说非视频资源（${bookHard[0]}）`,
+    };
+  }
+
+  // 3. Explicit music release markers (OP&ED / テーマ / 主题曲 / Soundtrack / OST / 无损音乐)
+  //    Allowed ONLY when accompanied by strict video specs AND no standalone audio-release tag (e.g. "1080p BDRip 含OST")
+  const musicHit = checkText.match(MUSIC_RELEASE_MARKER_RE);
+  if (musicHit) {
+    const isVideoWithBonusOst =
+      hasVideoSpec &&
+      /(?:含|附带?|附|\+|＋)\s*(?:OST|原声|特典CD)/i.test(checkText) &&
+      !AUDIO_FORMAT_ONLY_RE.test(checkText);
+    if (!isVideoWithBonusOst) {
+      return {
+        isNonVideo: true,
+        category: 'music',
+        matchedMarker: musicHit[0],
+        reason: `候选为音乐/OST/主题曲非视频资源（${musicHit[0]}）`,
+      };
+    }
+  }
+
+  // 4. Audio-drama / Artbook / Subtitle-or-Font packs (when no strict video encode spec)
+  const dramaHit = checkText.match(AUDIO_DRAMA_RE);
+  if (dramaHit && !hasVideoSpec) {
+    return {
+      isNonVideo: true,
+      category: 'audio_drama',
+      matchedMarker: dramaHit[0],
+      reason: `候选为广播剧/有声书非视频资源（${dramaHit[0]}）`,
+    };
+  }
+
+  const artHit = checkText.match(ARTBOOK_RE);
+  if (artHit && !hasVideoSpec) {
+    return {
+      isNonVideo: true,
+      category: 'artbook',
+      matchedMarker: artHit[0],
+      reason: `候选为画集/设定集非视频资源（${artHit[0]}）`,
+    };
+  }
+
+  const subFontHit = checkText.match(SUBTITLE_FONT_PACK_RE) || checkText.match(SUBTITLE_FONT_BRACKET_RE);
+  if (subFontHit && !hasVideoSpec) {
+    return {
+      isNonVideo: true,
+      category: 'subtitle_font',
+      matchedMarker: subFontHit[0],
+      reason: `候选为纯字幕/字体包非视频资源（${subFontHit[0]}）`,
+    };
+  }
+
+  // 5. Soft comic / book keywords (漫画 / 单行本 / 轻小说) when no strict video encode spec
+  const comicSoft = checkText.match(COMIC_SOFT_RE);
+  if (comicSoft && !hasVideoSpec) {
+    return {
+      isNonVideo: true,
+      category: 'comic',
+      matchedMarker: comicSoft[0],
+      reason: `候选为漫画/单行本非视频资源（${comicSoft[0]}）`,
+    };
+  }
+  const bookSoft = checkText.match(BOOK_SOFT_RE);
+  if (bookSoft && !hasVideoSpec) {
+    return {
+      isNonVideo: true,
+      category: 'book',
+      matchedMarker: bookSoft[0],
+      reason: `候选为轻小说/电子书非视频资源（${bookSoft[0]}）`,
+    };
+  }
+
+  // 6. Audio-only codec/format markers (FLAC / ALAC / WAV / MP3 / Hi-Res / 320K) when NO video encode spec
+  //    (BDRip 1080p HEVC FLAC has hasVideoSpec=true and is safely allowed!)
+  const audioOnlyHit = checkText.match(AUDIO_FORMAT_ONLY_RE);
+  if (audioOnlyHit && !hasVideoSpec) {
+    return {
+      isNonVideo: true,
+      category: 'music',
+      matchedMarker: audioOnlyHit[0],
+      reason: `候选仅含无损/音频格式标记且无视频编码特征（${audioOnlyHit[0]}）`,
+    };
+  }
+
+  // 7. Upstream resource category/tag field fallback when no video encode spec
+  if (!hasVideoSpec && Array.isArray(opts?.tags) && opts.tags.length > 0) {
+    const badTag = opts.tags.find((t) => NON_VIDEO_TAG_RE.test(String(t || '').trim()));
+    if (badTag) {
+      return {
+        isNonVideo: true,
+        category: /漫|comic|manga|avif|cbz|cbr/i.test(badTag)
+          ? 'comic'
+          : /小说|电子书|ebook|epub|pdf/i.test(badTag)
+            ? 'book'
+            : /画集|artbook/i.test(badTag)
+              ? 'artbook'
+              : /字幕|字体/i.test(badTag)
+                ? 'subtitle_font'
+                : 'music',
+        matchedMarker: badTag,
+        reason: `候选资源类别标签命中非视频类型（${badTag}）`,
+      };
+    }
+  }
+
+  return { isNonVideo: false };
+}
 
 export const MULTI_SEASON_HINT_RE =
   /(第\s*[2-9二三四五六七八九十]\s*[季部]|S0?[2-9]|S1\d|Season\s*[2-9]|年番|全\s*[2-9]\s*季|[12]\s*[-~至到]\s*[2-9]\s*季|全季|多季|全系列|系列合集)/i;
 
-// Matches explicit multi-season BUNDLES ("全6季 / 1-6季 / S01-S06 / 全季 / 多季") as opposed to
+// Matches explicit multi-season BUNDLES ("全6季 / 1-6季 / S01-S06 / Season 1-2 / 全季 / 多季") as opposed to
 // single continuation seasons ("S05 / 第六季 / Season 6"), so single-season packs still enforce per-season bounds.
 const MULTI_SEASON_BUNDLE_RE =
-  /(?:全\s*[2-9]\d?\s*季|(?:第\s*)?[1-9一二三四五六七八九十]\s*[-~–—至到]\s*(?:第\s*)?[2-9一二三四五六七八九十]\d?\s*[季部]|(?<![A-Za-z0-9])S0?\d{1,2}\s*[-~–—至到]\s*S0?\d{1,2}(?!\s*E)|全季|多季|全系列|系列合集|第一二季|一二季)/i;
+  /(?:全\s*[2-9]\d?\s*季|(?:第\s*)?[1-9一二三四五六七八九十]\s*[-~–—至到]\s*(?:第\s*)?[2-9一二三四五六七八九十]\d?\s*[季部]|(?<![A-Za-z0-9])S0?\d{1,2}\s*[-~–—至到]\s*S0?\d{1,2}(?!\s*E)|\bSeason\s*\d{1,2}\s*[-~–—至到]\s*(?:Season\s*)?\d{1,2}\b|全季|多季|全系列|系列合集|第一二季|一二季)/i;
+
+const MULTI_SEASON_BUNDLE_STRIP_RE = new RegExp(MULTI_SEASON_BUNDLE_RE.source, 'gi');
 
 const KNOWN_DONGHUA_RE =
   /(凡人修仙传|斗破苍穹|斗罗大陆|完美世界|吞噬星空|遮天|仙逆|神印王座|沧元图|师兄啊师兄|牧神记|剑来|一念永恒|武动乾坤|星辰变|画江湖|不良人|一人之下|狐妖小红娘|雾山五行|灵笼|刺客伍六七|时光代理人|镇魂街|全职高手|魔道祖师|天官赐福|罗小黑|百炼成神|永生|炼气十万年|斩神|大主宰|西行纪|逆天邪神|眷思量|长歌行动画|诛仙动画|成何体统|诡秘之主动画)/i;
@@ -1190,6 +1406,25 @@ export function shouldRemapExplicitSeasonAsAbsolute(
   return false;
 }
 
+function extractExplicitSingleSeasonFromText(raw: string): number | null {
+  const s = String(raw || '').replace(MULTI_SEASON_BUNDLE_STRIP_RE, ' ');
+  const sMatch =
+    s.match(/S(\d{1,2})\s*E\d/i) ||
+    s.match(/\bS(\d{1,2})\b/i) ||
+    s.match(/\bSeason\s*(\d{1,2})\b/i) ||
+    s.match(/第\s*([0-9一二三四五六七八九十]+)\s*[季部]/) ||
+    s.match(/(?<![\dA-Za-z])(\d{1,2})\s*季/);
+  if (sMatch) {
+    const parsedSeason = parseChineseOrArabicSeason(sMatch[1]);
+    if (parsedSeason !== null) return parsedSeason;
+  }
+  const nf = s.match(/年番\s*(\d+)/);
+  if (nf) {
+    return parseInt(nf[1], 10) || 1;
+  }
+  return null;
+}
+
 function parseSeasonAndEpisode(
   note: string,
   mediaType: 'movie' | 'tv',
@@ -1208,24 +1443,12 @@ function parseSeasonAndEpisode(
 
   let season = 1;
   let hasExplicitSeason = false;
-  const sMatch =
-    note.match(/S(\d{1,2})\s*E\d/i) ||
-    note.match(/\bS(\d{1,2})\b/i) ||
-    note.match(/\bSeason\s*(\d{1,2})\b/i) ||
-    note.match(/第\s*([0-9一二三四五六七八九十]+)\s*[季部]/) ||
-    note.match(/(?<![\dA-Za-z])(\d{1,2})\s*季/);
-  if (sMatch) {
-    const parsedSeason = parseChineseOrArabicSeason(sMatch[1]);
-    if (parsedSeason !== null) {
-      season = parsedSeason;
-      hasExplicitSeason = true;
-    }
-  } else if (/年番\s*(\d+)/.test(note)) {
-    const nf = note.match(/年番\s*(\d+)/);
-    if (nf) {
-      season = parseInt(nf[1], 10) || 1;
-      hasExplicitSeason = true;
-    }
+  // Strip multi-season bundle ranges (e.g. "第1-2季", "1-2季", "S01-S02", "全2季") before matching
+  // single-season markers so parent folder labels like "第1-2季.合集" are never misread as Season 2.
+  const parsedNoteSeason = extractExplicitSingleSeasonFromText(note);
+  if (parsedNoteSeason !== null) {
+    season = parsedNoteSeason;
+    hasExplicitSeason = true;
   }
 
   let episode: string | null = null;
@@ -1235,8 +1458,11 @@ function parseSeasonAndEpisode(
     episode = seMatch[2];
     hasExplicitSeason = true;
   } else {
-    // Strip explicit season segments FIRST so "第2季 / 第10季 / Season 2 / 2季" can NEVER be misread as an episode number
-    const noteWithoutSeason = note.replace(SEASON_SEGMENT_STRIP_RE, ' ');
+    // Strip explicit season segments & multi-season bundle ranges FIRST so "第2季 / 第1-2季 / Season 2 / 2季"
+    // can NEVER be misread as an episode number.
+    const noteWithoutSeason = note
+      .replace(MULTI_SEASON_BUNDLE_STRIP_RE, ' ')
+      .replace(SEASON_SEGMENT_STRIP_RE, ' ');
     const eMatch =
       noteWithoutSeason.match(/(?<![A-Za-z0-9])EP?\s*(\d{1,6}(?:\.5)?)(?![A-Za-z0-9])/i) ||
       noteWithoutSeason.match(/第\s*(\d{1,6}(?:\.5)?)\s*[集话話期回]/) ||
@@ -1276,6 +1502,29 @@ function parseSeasonAndEpisode(
       episode = bareEp;
       if (bareEp.endsWith('.5')) {
         isSpecial = true;
+      }
+    }
+  }
+
+  // Single-season parent-directory fallback:
+  // When the subscription only has 1 regular season (or no season_map) AND the file itself carries
+  // an absolute episode number with NO explicit season tag (e.g. "宗门里除了我都是卧底.E78.mp4"),
+  // do NOT force S02+ solely from a parent folder's season hint (e.g. "第1-2季.合集" / "第2季").
+  // Explicit season tags on the filename itself (e.g. "S02E78.mp4") are NEVER relaxed and still trigger guards.
+  if (!isSpecial && episode && season > 1) {
+    const regularSeasons = (options?.seasonMap || []).filter(
+      (s) => s.season_number >= 1 && s.episode_count > 0
+    );
+    const isSingleSeasonSub = regularSeasons.length <= 1;
+    if (isSingleSeasonSub) {
+      const fileNameSegment =
+        options?.fileNameOnly || (/[\\/]/.test(note) ? note.split(/[\\/]/).pop() || '' : '');
+      const fileHasExplicitSeason = fileNameSegment
+        ? extractExplicitSingleSeasonFromText(fileNameSegment) !== null
+        : false;
+      if (fileNameSegment && !fileHasExplicitSeason) {
+        season = 1;
+        hasExplicitSeason = false;
       }
     }
   }
@@ -1809,8 +2058,8 @@ export function evaluateMatchAndNaming(params: {
   const noteHasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(note);
   const noteHasAnime = ANIME_TEXT_HINT_RE.test(note);
   const noteHasShortDrama = SHORT_DRAMA_HINT_RE.test(note);
-  const noteIsNonVideoResource =
-    NON_VIDEO_RESOURCE_HINT_RE.test(note) && !EXPLICIT_VIDEO_RESOURCE_SPEC_RE.test(note);
+  const noteNonVideoCheck = detectNonVideoResource(note, { subTitle });
+  const noteIsNonVideoResource = noteNonVideoCheck.isNonVideo;
   const noteHasMultiSeason = MULTI_SEASON_HINT_RE.test(note);
   const noteHasStrongEpisodicTv =
     /(?<![A-Za-z0-9])S\d{1,2}\s*E\d{1,6}(?!\d)|(?:更新至|更至|连载至)\s*(?:第|EP?)?\s*\d{1,5}|全\s*第?\s*\d{1,5}\s*[集话期回]|第\s*\d{1,5}\s*[集话話期回]|第\s*[1-9一二三四五六七八九十]\s*季|\bSeason\s*\d{1,2}\b|年番/i.test(
@@ -1826,7 +2075,9 @@ export function evaluateMatchAndNaming(params: {
   let formatSuspicious = '';
 
   if (noteIsNonVideoResource) {
-    formatConflict = '候选为漫画/电子书/音乐等非视频资源，已拦截';
+    formatConflict = noteNonVideoCheck.reason
+      ? `${noteNonVideoCheck.reason}，已拦截`
+      : '候选为漫画/电子书/音乐等非视频资源，已拦截';
   } else if (noteHasShortDrama && !subAllowsShortDrama) {
     formatConflict = '候选为短剧/微短剧/动态漫，与正片订阅不符';
   } else if (mediaType === 'movie' && (noteHasStrongEpisodicTv || noteHasMultiSeason)) {

@@ -1,8 +1,11 @@
 import type { Express } from 'express';
 import {
   MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
   MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_HTML_TIMEOUT_SEC,
   MIKAN_MAX_RESULTS_CAP,
+  MIKAN_MIN_HTML_TIMEOUT_SEC,
   searchMikanReal,
   validateServiceUrl,
 } from '../drivers.ts';
@@ -122,6 +125,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'job_lookback_min',
       'cover_auto_hours',
       'mikan_max_results',
+      'mikan_html_timeout_sec',
     ] as const;
 
     for (const k of numericFields) {
@@ -188,6 +192,13 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
     store.cfg.mikan_max_results = Math.max(
       10,
       Math.min(MIKAN_MAX_RESULTS_CAP, Math.round(Number(store.cfg.mikan_max_results || MIKAN_DEFAULT_MAX_RESULTS)))
+    );
+    store.cfg.mikan_html_timeout_sec = Math.max(
+      MIKAN_MIN_HTML_TIMEOUT_SEC,
+      Math.min(
+        MIKAN_MAX_HTML_TIMEOUT_SEC,
+        Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
+      )
     );
 
     const boolFields = [

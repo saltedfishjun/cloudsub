@@ -17,9 +17,12 @@ import { validateServiceUrl } from './urlSafety.ts';
 export const MIKAN_DEFAULT_BASE_URL = 'https://mikanani.me';
 export const MIKAN_DEFAULT_MAX_RESULTS = 100;
 export const MIKAN_MAX_RESULTS_CAP = 200;
+export const MIKAN_DEFAULT_HTML_TIMEOUT_SEC = 120;
+export const MIKAN_MIN_HTML_TIMEOUT_SEC = 15;
+export const MIKAN_MAX_HTML_TIMEOUT_SEC = 300;
+export const MIKAN_DISCOVERY_TIMEOUT_MS = MIKAN_DEFAULT_HTML_TIMEOUT_SEC * 1000;
 
 const MIKAN_REQUEST_TIMEOUT_MS = 15_000;
-const MIKAN_DISCOVERY_TIMEOUT_MS = 45_000;
 const MIKAN_RETRY_DELAY_MS = 600;
 const MIKAN_CACHE_TTL_MS = 5 * 60 * 1000;
 const MIKAN_DISCOVERY_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -49,12 +52,29 @@ const mikanBangumiSubgroupsCache = new Map<
   { title: string; subgroups: MikanSubgroupOption[]; cachedAt: number }
 >();
 const mikanBangumiRssCache = new Map<string, { items: PanSouItem[]; cachedAt: number }>();
+const inFlightBangumiSearch = new Map<
+  string,
+  Promise<{ ok: boolean; items: MikanBangumiSearchItem[]; via?: 'rss' | 'html' | 'cache'; error?: string }>
+>();
+const inFlightBangumiSubgroups = new Map<
+  string,
+  Promise<{
+    ok: boolean;
+    bangumiId: string;
+    title: string;
+    subgroups: MikanSubgroupOption[];
+    fromCache?: boolean;
+    error?: string;
+  }>
+>();
 
 export function clearMikanSearchCache(): void {
   mikanSearchCache.clear();
   mikanBangumiSearchCache.clear();
   mikanBangumiSubgroupsCache.clear();
   mikanBangumiRssCache.clear();
+  inFlightBangumiSearch.clear();
+  inFlightBangumiSubgroups.clear();
 }
 
 /**
@@ -356,6 +376,51 @@ export function parseMikanHtmlSearch(html: string, kw: string, limit = MIKAN_DEF
 }
 
 /**
+ * Attempts to extract Bangumi entries directly from Mikan `/RSS/Search?searchstr=<kw>` XML.
+ * Standard Mikan RSS only contains `/Home/Episode/<sha1>` links (returning `[]`), while
+ * feeds/mirrors embedding `/Home/Bangumi/<id>` or `bangumiId=<id>` resolve in 4–8s without
+ * touching the slow HTML search page.
+ */
+export function parseMikanBangumiSearchRss(xml: string): MikanBangumiSearchItem[] {
+  const rawXml = String(xml || '');
+  if (!rawXml || !/<item[\s>]/i.test(rawXml)) return [];
+
+  const byId = new Map<string, MikanBangumiSearchItem>();
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = itemRegex.exec(rawXml)) !== null) {
+    const block = match[1];
+    const link = readXmlTag(block, 'link');
+    const guid = readXmlTag(block, 'guid');
+    const description = readXmlTag(block, 'description');
+    const rawTitle = readXmlTag(block, 'title');
+
+    const bangumiId =
+      parseMikanBangumiIdInput(link) ||
+      parseMikanBangumiIdInput(guid) ||
+      (description.match(/\/Home\/Bangumi\/(\d{1,8})(?:[/?#"'\s<]|$)/i)?.[1] ?? '') ||
+      (description.match(/[?&]bangumiId=(\d{1,8})(?:[&#"'\s<]|$)/i)?.[1] ?? '');
+
+    if (!bangumiId || byId.has(bangumiId)) continue;
+
+    const cleanTitle = rawTitle
+      .replace(/^\s*(?:\[[^\]]{1,40}\]|【[^】]{1,40}】)\s*/g, '')
+      .replace(/\s*(?:[-–—]\s*\d{1,4}(?:\.5)?(?:v\d)?|\[[^\]]{1,40}\]|【[^】]{1,40}】)\s*$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const coverMatch = description.match(/\b(?:data-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']/i);
+    byId.set(bangumiId, {
+      bangumiId,
+      title: cleanTitle || rawTitle || `番组 #${bangumiId}`,
+      coverUrl: coverMatch ? decodeXmlEntities(coverMatch[1]) : undefined,
+    });
+  }
+
+  return Array.from(byId.values());
+}
+
+/**
  * Parses Bangumi search entries from Mikan `/Home/Search?searchstr=<kw>` HTML.
  */
 export function parseMikanBangumiSearchHtml(html: string): MikanBangumiSearchItem[] {
@@ -512,15 +577,23 @@ export function parseMikanBangumiSubgroupsHtml(
   return { title, subgroups: Array.from(byId.values()) };
 }
 
+function isTimeoutLikeError(errMsg: string): boolean {
+  return /(?:timeout|timed\s*out|超时|aborted|aborterror|timeouterror)/i.test(String(errMsg || ''));
+}
+
 async function fetchTextWithRetry(params: {
   url: string;
   proxyUrl?: string;
   accept: string;
   timeoutMs?: number;
   maxAttempts?: number;
-}): Promise<{ ok: boolean; status: number; text: string; error?: string }> {
+  retryOnTimeout?: boolean;
+  retryDelayMs?: number;
+}): Promise<{ ok: boolean; status: number; text: string; attempts: number; error?: string }> {
   const timeoutMs = params.timeoutMs ?? MIKAN_REQUEST_TIMEOUT_MS;
   const maxAttempts = Math.max(1, Math.min(3, Math.floor(params.maxAttempts ?? 2)));
+  const retryOnTimeout = params.retryOnTimeout ?? timeoutMs < 30_000;
+  const retryDelayMs = params.retryDelayMs ?? MIKAN_RETRY_DELAY_MS;
   const proxy = String(params.proxyUrl || '').trim();
   const headers: Record<string, string> = {
     'User-Agent': UA_WEB,
@@ -530,11 +603,14 @@ async function fetchTextWithRetry(params: {
 
   let lastError = '';
   let lastStatus = 0;
+  let attempts = 0;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (attempt > 0) {
-      await sleep(MIKAN_RETRY_DELAY_MS);
+    if (attempt > 0 && retryDelayMs > 0) {
+      await sleep(retryDelayMs);
     }
+    attempts += 1;
+    const startedAt = Date.now();
     try {
       const resp = proxy
         ? await tmdbFetch(params.url, { method: 'GET', headers, timeoutMs }, proxy)
@@ -546,19 +622,24 @@ async function fetchTextWithRetry(params: {
       lastStatus = resp.status;
       if (resp.ok) {
         const text = await resp.text();
-        return { ok: true, status: resp.status, text };
+        return { ok: true, status: resp.status, text, attempts };
       }
       lastError = `Mikan HTTP ${resp.status}`;
       // Retry only on transient 5xx or 429
       if (resp.status < 500 && resp.status !== 429) {
-        return { ok: false, status: resp.status, text: '', error: lastError };
+        return { ok: false, status: resp.status, text: '', attempts, error: lastError };
       }
     } catch (err) {
+      const elapsed = Date.now() - startedAt;
       lastError = (err as Error)?.message || String(err);
+      // Do not blindly double a long HTML timeout (e.g. 120s -> 240s) when the first attempt already timed out
+      if (!retryOnTimeout && (isTimeoutLikeError(lastError) || elapsed >= timeoutMs * 0.85)) {
+        return { ok: false, status: lastStatus, text: '', attempts, error: lastError || 'Mikan 请求超时' };
+      }
     }
   }
 
-  return { ok: false, status: lastStatus, text: '', error: lastError || 'Mikan 请求失败' };
+  return { ok: false, status: lastStatus, text: '', attempts, error: lastError || 'Mikan 请求失败' };
 }
 
 /**
@@ -633,14 +714,21 @@ export async function searchMikanReal(params: {
 }
 
 /**
- * Searches Mikan Bangumi catalog via `/Home/Search?searchstr=<kw>` (10m cache).
+ * Searches Mikan Bangumi catalog with RSS-first probe (`/RSS/Search?searchstr=<kw>`) and
+ * long-timeout HTML fallback (`/Home/Search?searchstr=<kw>`, default 120s), plus 10m cache
+ * and in-flight deduplication. Valid 200 HTML with 0 bangumi links returns `{ ok: true, items: [] }`.
  */
 export async function searchMikanBangumiReal(params: {
   baseUrl?: string;
   kw: string;
   proxyUrl?: string;
   timeoutMs?: number;
-}): Promise<{ ok: boolean; items: MikanBangumiSearchItem[]; error?: string }> {
+  rssTimeoutMs?: number;
+  forceRefresh?: boolean;
+  maxAttempts?: number;
+  retryOnTimeout?: boolean;
+  skipRssProbe?: boolean;
+}): Promise<{ ok: boolean; items: MikanBangumiSearchItem[]; via?: 'rss' | 'html' | 'cache'; error?: string }> {
   const kw = String(params.kw || '').trim();
   if (!kw) {
     return { ok: false, items: [], error: '番组搜索关键词不能为空' };
@@ -654,32 +742,88 @@ export async function searchMikanBangumiReal(params: {
   const proxyUrl = String(params.proxyUrl || '').trim();
   const cacheKey = `${base}|${proxyUrl}|${kw.toLowerCase()}`;
   const now = Date.now();
-  const cached = mikanBangumiSearchCache.get(cacheKey);
-  if (cached && now - cached.cachedAt < MIKAN_DISCOVERY_CACHE_TTL_MS) {
-    return { ok: true, items: cached.items };
+  if (!params.forceRefresh) {
+    const cached = mikanBangumiSearchCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < MIKAN_DISCOVERY_CACHE_TTL_MS) {
+      return { ok: true, items: cached.items, via: 'cache' };
+    }
+    const pending = inFlightBangumiSearch.get(cacheKey);
+    if (pending) return pending;
   }
 
-  const res = await fetchTextWithRetry({
-    url: `${base}/Home/Search?searchstr=${encodeURIComponent(kw)}`,
-    proxyUrl,
-    accept: 'text/html, application/xhtml+xml;q=0.9, */*;q=0.8',
-    timeoutMs: params.timeoutMs ?? MIKAN_DISCOVERY_TIMEOUT_MS,
-    maxAttempts: 2,
+  const htmlTimeoutMs = Math.max(
+    1_000,
+    Math.min(MIKAN_MAX_HTML_TIMEOUT_SEC * 1000, params.timeoutMs ?? MIKAN_DISCOVERY_TIMEOUT_MS)
+  );
+  const rssTimeoutMs = Math.max(
+    1_000,
+    Math.min(htmlTimeoutMs, params.rssTimeoutMs ?? MIKAN_REQUEST_TIMEOUT_MS)
+  );
+
+  const run = async (): Promise<{
+    ok: boolean;
+    items: MikanBangumiSearchItem[];
+    via?: 'rss' | 'html' | 'cache';
+    error?: string;
+  }> => {
+    const cacheAndReturn = (items: MikanBangumiSearchItem[], via: 'rss' | 'html') => {
+      if (mikanBangumiSearchCache.size >= MIKAN_CACHE_MAX) {
+        const oldestKey = mikanBangumiSearchCache.keys().next().value;
+        if (oldestKey) mikanBangumiSearchCache.delete(oldestKey);
+      }
+      mikanBangumiSearchCache.set(cacheKey, { items, cachedAt: Date.now() });
+      return { ok: true, items, via };
+    };
+
+    // 1. Fast RSS-first probe (/RSS/Search?searchstr=<kw>, typically 4-8s via proxy)
+    if (!params.skipRssProbe) {
+      const rssRes = await fetchTextWithRetry({
+        url: `${base}/RSS/Search?searchstr=${encodeURIComponent(kw)}`,
+        proxyUrl,
+        accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+        timeoutMs: rssTimeoutMs,
+        maxAttempts: 1,
+        retryOnTimeout: false,
+      });
+      if (rssRes.ok && /<rss[\s>]|<channel[\s>]/i.test(rssRes.text)) {
+        const rssItems = parseMikanBangumiSearchRss(rssRes.text);
+        if (rssItems.length > 0) {
+          return cacheAndReturn(rssItems, 'rss');
+        }
+      }
+    }
+
+    // 2. HTML fallback (/Home/Search?searchstr=<kw>) with long configurable timeout (default 120s)
+    const res = await fetchTextWithRetry({
+      url: `${base}/Home/Search?searchstr=${encodeURIComponent(kw)}`,
+      proxyUrl,
+      accept: 'text/html, application/xhtml+xml;q=0.9, */*;q=0.8',
+      timeoutMs: htmlTimeoutMs,
+      maxAttempts: params.maxAttempts ?? 2,
+      retryOnTimeout: params.retryOnTimeout ?? false,
+    });
+    if (!res.ok) {
+      return { ok: false, items: [], error: res.error || 'Mikan 番组搜索失败' };
+    }
+    const items = parseMikanBangumiSearchHtml(res.text);
+    return cacheAndReturn(items, 'html');
+  };
+
+  const promise = run().finally(() => {
+    if (inFlightBangumiSearch.get(cacheKey) === promise) {
+      inFlightBangumiSearch.delete(cacheKey);
+    }
   });
-  if (!res.ok) {
-    return { ok: false, items: [], error: res.error || 'Mikan 番组搜索失败' };
+  if (!params.forceRefresh) {
+    inFlightBangumiSearch.set(cacheKey, promise);
   }
-  const items = parseMikanBangumiSearchHtml(res.text);
-  if (mikanBangumiSearchCache.size >= MIKAN_CACHE_MAX) {
-    const oldestKey = mikanBangumiSearchCache.keys().next().value;
-    if (oldestKey) mikanBangumiSearchCache.delete(oldestKey);
-  }
-  mikanBangumiSearchCache.set(cacheKey, { items, cachedAt: now });
-  return { ok: true, items };
+  return promise;
 }
 
 /**
- * Fetches available fansub subgroups for a Mikan Bangumi ID via `/Home/Bangumi/<id>` (10m cache).
+ * Fetches available fansub subgroups for a Mikan Bangumi ID via `/Home/Bangumi/<id>`
+ * with long configurable timeout (default 120s), smart retry (no double-timeout wait),
+ * 10m cache, and in-flight deduplication.
  */
 export async function fetchMikanBangumiSubgroupsReal(params: {
   baseUrl?: string;
@@ -687,11 +831,14 @@ export async function fetchMikanBangumiSubgroupsReal(params: {
   proxyUrl?: string;
   forceRefresh?: boolean;
   timeoutMs?: number;
+  maxAttempts?: number;
+  retryOnTimeout?: boolean;
 }): Promise<{
   ok: boolean;
   bangumiId: string;
   title: string;
   subgroups: MikanSubgroupOption[];
+  fromCache?: boolean;
   error?: string;
 }> {
   const cleanId = parseMikanBangumiIdInput(params.bangumiId);
@@ -710,31 +857,51 @@ export async function fetchMikanBangumiSubgroupsReal(params: {
   if (!params.forceRefresh) {
     const cached = mikanBangumiSubgroupsCache.get(cacheKey);
     if (cached && now - cached.cachedAt < MIKAN_DISCOVERY_CACHE_TTL_MS) {
-      return { ok: true, bangumiId: cleanId, title: cached.title, subgroups: cached.subgroups };
+      return { ok: true, bangumiId: cleanId, title: cached.title, subgroups: cached.subgroups, fromCache: true };
     }
+    const pending = inFlightBangumiSubgroups.get(cacheKey);
+    if (pending) return pending;
   }
 
-  const res = await fetchTextWithRetry({
-    url: `${base}/Home/Bangumi/${cleanId}`,
-    proxyUrl,
-    accept: 'text/html, application/xhtml+xml;q=0.9, */*;q=0.8',
-    timeoutMs: params.timeoutMs ?? MIKAN_DISCOVERY_TIMEOUT_MS,
-    maxAttempts: 2,
+  const htmlTimeoutMs = Math.max(
+    1_000,
+    Math.min(MIKAN_MAX_HTML_TIMEOUT_SEC * 1000, params.timeoutMs ?? MIKAN_DISCOVERY_TIMEOUT_MS)
+  );
+
+  const run = async () => {
+    const res = await fetchTextWithRetry({
+      url: `${base}/Home/Bangumi/${cleanId}`,
+      proxyUrl,
+      accept: 'text/html, application/xhtml+xml;q=0.9, */*;q=0.8',
+      timeoutMs: htmlTimeoutMs,
+      maxAttempts: params.maxAttempts ?? 2,
+      retryOnTimeout: params.retryOnTimeout ?? false,
+    });
+    if (!res.ok) {
+      return { ok: false, bangumiId: cleanId, title: '', subgroups: [], error: res.error || '拉取 Mikan 番组页面失败' };
+    }
+    const parsed = parseMikanBangumiSubgroupsHtml(res.text, cleanId);
+    if (mikanBangumiSubgroupsCache.size >= MIKAN_CACHE_MAX) {
+      const oldestKey = mikanBangumiSubgroupsCache.keys().next().value;
+      if (oldestKey) mikanBangumiSubgroupsCache.delete(oldestKey);
+    }
+    mikanBangumiSubgroupsCache.set(cacheKey, {
+      title: parsed.title,
+      subgroups: parsed.subgroups,
+      cachedAt: Date.now(),
+    });
+    return { ok: true, bangumiId: cleanId, title: parsed.title, subgroups: parsed.subgroups, fromCache: false };
+  };
+
+  const promise = run().finally(() => {
+    if (inFlightBangumiSubgroups.get(cacheKey) === promise) {
+      inFlightBangumiSubgroups.delete(cacheKey);
+    }
   });
-  if (!res.ok) {
-    return { ok: false, bangumiId: cleanId, title: '', subgroups: [], error: res.error || '拉取 Mikan 番组页面失败' };
+  if (!params.forceRefresh) {
+    inFlightBangumiSubgroups.set(cacheKey, promise);
   }
-  const parsed = parseMikanBangumiSubgroupsHtml(res.text, cleanId);
-  if (mikanBangumiSubgroupsCache.size >= MIKAN_CACHE_MAX) {
-    const oldestKey = mikanBangumiSubgroupsCache.keys().next().value;
-    if (oldestKey) mikanBangumiSubgroupsCache.delete(oldestKey);
-  }
-  mikanBangumiSubgroupsCache.set(cacheKey, {
-    title: parsed.title,
-    subgroups: parsed.subgroups,
-    cachedAt: now,
-  });
-  return { ok: true, bangumiId: cleanId, title: parsed.title, subgroups: parsed.subgroups };
+  return promise;
 }
 
 /**

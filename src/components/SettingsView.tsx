@@ -1531,7 +1531,7 @@ export function SettingsView({
                   启用 Mikan 源
                 </label>
               </div>
-              <div className="mt-3 grid gap-3 sm:grid-cols-3">
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                     Mikan 站点地址
@@ -1565,6 +1565,21 @@ export function SettingsView({
                     value={form.mikan_max_results ?? 100}
                     onChange={(e) =>
                       setForm({ ...form, mikan_max_results: Number(e.target.value || 100) })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    番组页面超时（15–300 秒）
+                  </span>
+                  <input
+                    type="number"
+                    min={15}
+                    max={300}
+                    value={form.mikan_html_timeout_sec ?? 120}
+                    onChange={(e) =>
+                      setForm({ ...form, mikan_html_timeout_sec: Number(e.target.value || 120) })
                     }
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />

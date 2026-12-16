@@ -16,7 +16,7 @@ export interface ApiRequestOptions extends RequestInit {
 }
 
 const LONG_TASK_API_RE =
-  /^\/api\/(?:strm\/sync|lib\/sync|run|transfer|rectify\/|emby\/standalone\/(?:scan-115|enrich)|emby\/cover\/|audit\/|pending\/|library\/manage\/|sub\/[^/]+\/rectify)/i;
+  /^\/api\/(?:strm\/sync|lib\/sync|run|transfer|rectify\/|emby\/standalone\/(?:scan-115|enrich)|emby\/cover\/|audit\/|pending\/|library\/manage\/|sub\/[^/]+\/rectify|mikan\/bangumi\/)/i;
 
 export function resolveDefaultApiTimeoutMs(url: string): number {
   return LONG_TASK_API_RE.test(String(url || '')) ? 120_000 : 30_000;
@@ -219,6 +219,13 @@ export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
     const maxR = Number(form.mikan_max_results);
     if (!Number.isFinite(maxR) || maxR < 10 || maxR > 200) {
       return 'Mikan 每次搜索最大候选数需在 10–200 之间';
+    }
+  }
+
+  if (form.mikan_html_timeout_sec !== undefined) {
+    const htmlSec = Number(form.mikan_html_timeout_sec);
+    if (!Number.isFinite(htmlSec) || htmlSec < 15 || htmlSec > 300) {
+      return 'Mikan 番组页面超时需在 15–300 秒之间';
     }
   }
 

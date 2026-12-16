@@ -981,6 +981,7 @@ export interface SafeConfig {
   mikan_enable: boolean;
   mikan_base_url: string;
   mikan_max_results: number;
+  mikan_html_timeout_sec: number;
   mikan_proxy: string;
   mikan_preferred_subgroups: string;
   exclude_words: string;

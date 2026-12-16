@@ -71,6 +71,7 @@ import {
   SHORT_SESSION_TTL_SEC,
   SIGN_SECRET_KV_KEY,
 } from '../src/server/routes/auth.ts';
+import { registerLibraryRoutes } from '../src/server/routes/library.ts';
 import { registerPendingRoutes } from '../src/server/routes/pending.ts';
 import { registerSettingsRoutes } from '../src/server/routes/settings.ts';
 import { registerTmdbRoutes } from '../src/server/routes/tmdb.ts';
@@ -86,21 +87,28 @@ import {
   extractMikanInfoHash,
   extractMikanQualityTags,
   extractTmdbEpisodeGroupId,
+  fetchEmbyLibraryReal,
+  fetchMikanBangumiSubgroupsReal,
   isValidCloudShareUrl,
   isValidMagnetUrl,
   isValidTransferSourceUrl,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
   MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_DISCOVERY_TIMEOUT_MS,
   MIKAN_MAX_RESULTS_CAP,
   parse115OfflineAddResponse,
   parse115OfflineDeleteResponse,
   parse115OfflineTaskListResponse,
   parseMikanBangumiIdInput,
   parseMikanBangumiSearchHtml,
+  parseMikanBangumiSearchRss,
   parseMikanBangumiSubgroupsHtml,
   parseMikanHtmlSearch,
   parseMikanRssXml,
   parseMikanSizeGb,
   reset115RateLimitState,
+  resolveLibraryItemTotalEps,
+  searchMikanBangumiReal,
   searchPanSouReal,
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
@@ -115,6 +123,7 @@ import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server
 import {
   checkPerFileIngestSafety,
   computeTitleSimilarityFast,
+  detectNonVideoResource,
   detectOverflowingSeasonBatches,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
@@ -9010,6 +9019,767 @@ test('FX-11: copyTextToClipboard handles HTTPS clipboard API, HTTP non-secure te
   });
   assert.deepEqual(rFail, { ok: false, method: 'none' });
   assert.equal(domFail.getState().removed, true);
+});
+
+// FX-12: Non-video resource filtering in pollSubscriptionReal (OST/FLAC, Comics/AVIF, Sub/Font/Drama/Artbook)
+test('FX-12: pollSubscriptionReal filters out OST/FLAC & Comic/AVIF non-video resources while passing 9 videos & music-themed anime', async () => {
+  // 1) Unit checks on detectNonVideoResource
+  const ostCheck = detectNonVideoResource(
+    '[2026.10.02] TVアニメ「FX戦士くるみちゃん」OP&EDテーマ「FXで億り人」[FLAC]',
+    { subTitle: 'FX战士久留美' }
+  );
+  assert.equal(ostCheck.isNonVideo, true, 'OST OP&ED FLAC must be flagged non-video');
+  assert.equal(ostCheck.category, 'music');
+
+  const comicCheck = detectNonVideoResource(
+    '[20210721][一般コミック] FX戦士くるみちゃん 1 [AVIF]',
+    { subTitle: 'FX战士久留美' }
+  );
+  assert.equal(comicCheck.isNonVideo, true, 'Comic AVIF must be flagged non-video');
+  assert.equal(comicCheck.category, 'comic');
+
+  assert.equal(detectNonVideoResource('[MangaRoo] FX Senshi Kurumi-chan Vol.1-5 [CBZ]').isNonVideo, true);
+  assert.equal(detectNonVideoResource('FX战士久留美 Original Soundtrack [WAV]').isNonVideo, true);
+  assert.equal(detectNonVideoResource('FX战士久留美 サウンドトラック [ALAC]').isNonVideo, true);
+  assert.equal(detectNonVideoResource('FX战士久留美 广播剧 Drama CD Vol.1').isNonVideo, true);
+  assert.equal(detectNonVideoResource('FX战士久留美 官方画集 Artbook').isNonVideo, true);
+  assert.equal(detectNonVideoResource('[某组] FX战士久留美 01-12 字幕包').isNonVideo, true);
+  assert.equal(detectNonVideoResource('[某组] FX战士久留美 字体包 [Fonts]').isNonVideo, true);
+
+  // Legitimate video releases MUST NOT be false-positived
+  assert.equal(
+    detectNonVideoResource('[LoliHouse] FX战士久留美 - 01 [BDRip 1080p HEVC-10bit FLAC]', { subTitle: 'FX战士久留美' }).isNonVideo,
+    false,
+    'BDRip 1080p HEVC video with FLAC audio track must NOT be blocked'
+  );
+  assert.equal(
+    detectNonVideoResource('[澄空学园] 音乐少女 - 01 [1080p][MP4]', { subTitle: '音乐少女' }).isNonVideo,
+    false,
+    'Music-themed anime video must NOT be blocked'
+  );
+  assert.equal(
+    detectNonVideoResource('音乐少女 第01集', { subTitle: '音乐少女' }).isNonVideo,
+    false,
+    'Music-themed anime without resolution tags must NOT be blocked'
+  );
+  assert.equal(
+    detectNonVideoResource('[爱恋&漫猫字幕组][10月新番][FX战士久留美][05][1080P][MP4][GB]', { subTitle: 'FX战士久留美' }).isNonVideo,
+    false
+  );
+
+  // 2) Full pollSubscriptionReal with 11-item batch (9 videos + 2 real non-video items)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx12-nonvideo-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    clearMikanSearchCache();
+    reset115RateLimitState();
+
+    st = new CloudSubStore();
+    st.cfg.pansou_url = '';
+    st.cfg.mikan_enable = true;
+    st.cfg.mikan_base_url = 'https://mikanani.me';
+    st.cfg.auto_transfer = true;
+    st.cfg.poll_max_offline_per_run = 12;
+    st.cfg.poll_dedup_episode_per_run = true;
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    const videoHashes = Array.from({ length: 9 }, (_, i) =>
+      `120000000000000000000000000000000000000${i + 1}`
+    );
+    const ostHash = '12000000000000000000000000000000000000aa';
+    const comicHash = '12000000000000000000000000000000000000bb';
+    const submittedHashes: string[] = [];
+
+    const rssItemsXml = [
+      ...videoHashes.map((h, idx) => {
+        const ep = String(idx + 1).padStart(2, '0');
+        const spec = idx === 0 ? '[BDRip 1080p HEVC-10bit FLAC]' : '[WebRip 1080p HEVC-10bit AAC]';
+        return `<item><title>[LoliHouse] FX战士久留美 - ${ep} ${spec}</title><link>https://mikanani.me/Home/Episode/${h}</link><pubDate>Tue, 15 Dec 2026 10:0${idx}:00 GMT</pubDate></item>`;
+      }),
+      `<item><title>[2026.10.02] TVアニメ「FX戦士くるみちゃん」OP&amp;EDテーマ「FXで億り人」[FLAC]</title><link>https://mikanani.me/Home/Episode/${ostHash}</link><pubDate>Tue, 15 Dec 2026 11:00:00 GMT</pubDate></item>`,
+      `<item><title>[20210721][一般コミック] FX戦士くるみちゃん 1 [AVIF]</title><link>https://mikanani.me/Home/Episode/${comicHash}</link><pubDate>Tue, 15 Dec 2026 11:05:00 GMT</pubDate></item>`,
+    ].join('');
+    const rssXml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan FX12</title>${rssItemsXml}</channel></rss>`;
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('mikanani.me/RSS/Search')) {
+        return new Response(rssXml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const decoded = decodeURIComponent(String(init?.body || ''));
+        const hMatch = decoded.match(/btih:([0-9a-fA-F]{40})/i);
+        const hash = hMatch ? hMatch[1].toLowerCase() : '';
+        submittedHashes.push(hash);
+        return new Response(
+          JSON.stringify({ state: true, info_hash: hash, name: `fx_${hash.slice(-2)}.mkv` }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const sub = st.addSubscription({
+      tmdb_id: 311842,
+      media_type: 'tv',
+      title: 'FX战士久留美',
+      alias: 'FX戦士くるみちゃん, FX Senshi Kurumi-chan',
+      year: '2026',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    sub.total_eps = 12;
+    sub.aired_eps = 10;
+
+    const res = await st.pollSubscriptionReal(sub.id);
+    assert.equal(res.ok, true);
+    assert.equal(submittedHashes.length, 9, `Exactly 9 video items must be submitted to 115, got ${submittedHashes.length}`);
+    for (const vh of videoHashes) {
+      assert.ok(submittedHashes.includes(vh), `Video hash ${vh} must be submitted`);
+    }
+    assert.equal(submittedHashes.includes(ostHash), false, 'OST FLAC must NOT be submitted to 115');
+    assert.equal(submittedHashes.includes(comicHash), false, 'Comic AVIF must NOT be submitted to 115');
+    assert.equal(st.offlineTasks.length, 9, 'Only 9 video offline tasks should exist');
+    assert.equal(
+      st.pending.some((p) => p.url.includes(ostHash) || p.url.includes(comicHash)),
+      false,
+      'Non-video items must NOT enter pending queue'
+    );
+    assert.ok(res.msg.includes('拦截非视频 2 条'), `Summary should report 2 blocked non-video items, got: ${res.msg}`);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// FX-13: Media library card total_eps uses linked subscription total_eps (59/60 instead of 59/59)
+test('FX-13: library total_eps maps from linked subscription (59/60, missing=1) across emby driver, /api/emby/library & standalone', async () => {
+  // 1) Pure helper checks
+  assert.equal(
+    resolveLibraryItemTotalEps({
+      mediaType: 'tv',
+      haveEps: 59,
+      linkedSub: { media_type: 'tv', total_eps: 60, aired_eps: 60 },
+    }),
+    60
+  );
+  assert.equal(
+    resolveLibraryItemTotalEps({
+      mediaType: 'tv',
+      haveEps: 62,
+      linkedSub: { media_type: 'tv', total_eps: 60, aired_eps: 60 },
+    }),
+    60,
+    'Must preserve over-episode signal (62/60) instead of clamping up to 62'
+  );
+  assert.equal(
+    resolveLibraryItemTotalEps({ mediaType: 'tv', haveEps: 10, airedEpsHint: 24 }),
+    24,
+    'Unsubscribed item with aired hint falls back to max(aired, regular)'
+  );
+  assert.equal(
+    resolveLibraryItemTotalEps({ mediaType: 'tv', haveEps: 12 }),
+    12,
+    'Unsubscribed item without aired hint falls back to regularCount'
+  );
+  assert.equal(
+    resolveLibraryItemTotalEps({ mediaType: 'movie', haveEps: 1 }),
+    1
+  );
+
+  // 2) Mocked fetchEmbyLibraryReal + store.syncEmbyLibraryReal + GET /api/emby/library + standalone sync
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx13-lib-total-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.cfg.emby_url = 'http://192.168.1.8:8096';
+    st.secrets.emby_api_key = 'mock-emby-key';
+    st.cfg.strm_enable = false;
+    st.cfg.strm_dir = path.join(tmpDir, 'empty_strm');
+
+    const subXi = st.addSubscription({
+      tmdb_id: 135790,
+      media_type: 'tv',
+      title: '喜羊羊与灰太狼之决战次时代',
+      year: '2021',
+      genres: ['动画'],
+      region: '华语',
+    });
+    subXi.have_eps = 59;
+    subXi.total_eps = 60;
+    subXi.aired_eps = 60;
+    subXi.missing_eps = 1;
+
+    // Mock Emby returning 59 episodes for 喜羊羊 + 12 episodes for unsubscribed show
+    const xiEpisodes = Array.from({ length: 59 }, (_, i) => ({
+      Id: `ep_xi_${i + 1}`,
+      SeriesId: 'emby_series_xi',
+      ParentIndexNumber: 1,
+      IndexNumber: i + 1,
+      LocationType: 'FileSystem',
+    }));
+    const unsubEpisodes = Array.from({ length: 12 }, (_, i) => ({
+      Id: `ep_other_${i + 1}`,
+      SeriesId: 'emby_series_other',
+      ParentIndexNumber: 1,
+      IndexNumber: i + 1,
+      LocationType: 'FileSystem',
+    }));
+
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('IncludeItemTypes=Movie%2CSeries') || u.includes('IncludeItemTypes=Movie,Series')) {
+        return new Response(
+          JSON.stringify({
+            TotalRecordCount: 2,
+            Items: [
+              {
+                Id: 'emby_series_xi',
+                Name: '喜羊羊与灰太狼之决战次时代',
+                Type: 'Series',
+                ProductionYear: 2021,
+                Path: '/media/动漫/国漫/喜羊羊与灰太狼之决战次时代 (2021)',
+                Genres: ['Animation'],
+                ProviderIds: { Tmdb: '135790' },
+                DateCreated: '2026-12-15T00:00:00Z',
+              },
+              {
+                Id: 'emby_series_other',
+                Name: '未订阅番剧测试',
+                Type: 'Series',
+                ProductionYear: 2024,
+                Path: '/media/动漫/日漫/未订阅番剧测试 (2024)',
+                Genres: ['Animation'],
+                ProviderIds: { Tmdb: '999001' },
+                DateCreated: '2026-12-15T00:00:00Z',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('IncludeItemTypes=Episode')) {
+        return new Response(
+          JSON.stringify({
+            TotalRecordCount: xiEpisodes.length + unsubEpisodes.length,
+            Items: [...xiEpisodes, ...unsubEpisodes],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    // 2a) Direct fetchEmbyLibraryReal with subs
+    const directRes = await fetchEmbyLibraryReal({
+      embyUrl: st.cfg.emby_url,
+      apiKey: st.secrets.emby_api_key,
+      subs: st.subs,
+    });
+    assert.equal(directRes.ok, true);
+    const directXi = directRes.items.find((it) => it.tmdb_id === 135790);
+    const directOther = directRes.items.find((it) => it.tmdb_id === 999001);
+    assert.ok(directXi);
+    assert.equal(directXi.have_eps, 59);
+    assert.equal(directXi.total_eps, 60, 'fetchEmbyLibraryReal must map total_eps=60 from linked subscription');
+    assert.equal(directXi.total_eps - directXi.have_eps, 1);
+    assert.equal(directOther?.have_eps, 12);
+    assert.equal(directOther?.total_eps, 12, 'Unsubscribed Emby series falls back to regularCount=12');
+
+    // 2b) Full store.syncEmbyLibraryReal + GET /api/emby/library
+    await st.syncEmbyLibraryReal();
+    const getHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: (r: string, h: any) => getHandlers.set(r, h), post: () => {} };
+    registerLibraryRoutes(fakeApp, { store: st } as any);
+    const libHandler = getHandlers.get('/api/emby/library');
+    assert.ok(libHandler);
+
+    const callLibApi = () => {
+      let payload: any = null;
+      libHandler(
+        { query: {} },
+        { json(p: any) { payload = p; return this; } }
+      );
+      return payload;
+    };
+
+    const apiRes1 = callLibApi();
+    const cardXi1 = apiRes1.items.find((it: LibraryItem) => it.tmdb_id === 135790);
+    assert.ok(cardXi1);
+    assert.equal(cardXi1.have_eps, 59);
+    assert.equal(cardXi1.total_eps, 60, '/api/emby/library card must show total_eps=60');
+    assert.equal(cardXi1.total_eps - cardXi1.have_eps, 1, 'Card must show missing=1');
+
+    // 2c) Even if persisted store.library has stale total_eps=59, getVisibleLibraryItems / /api/emby/library projects 60 dynamically
+    const rawXi = st.library.find((it) => it.tmdb_id === 135790);
+    assert.ok(rawXi);
+    rawXi.total_eps = 59;
+    const apiRes2 = callLibApi();
+    const cardXi2 = apiRes2.items.find((it: LibraryItem) => it.tmdb_id === 135790);
+    assert.equal(cardXi2.have_eps, 59);
+    assert.equal(cardXi2.total_eps, 60, 'GET /api/emby/library must project live subscription total_eps=60 even on stale cache');
+
+    // 2d) Standalone syncCloudLibraryAsTruthSource branch consistency
+    st.saveStandaloneCloudTitles([
+      {
+        id: 'cs_cloud_xi',
+        mediaType: 'tv',
+        category: '动漫',
+        subCategory: '国漫',
+        title: '喜羊羊与灰太狼之决战次时代',
+        year: '2021',
+        tmdbId: 135790,
+        poster: '',
+        overview: '',
+        genres: ['动画'],
+        vote: 8.5,
+        folderPath: '媒体库/动漫/国漫/喜羊羊与灰太狼之决战次时代 (2021)',
+        episodes: Array.from({ length: 59 }, (_, i) => ({
+          id: `cs_ep_${i + 1}`,
+          pickCode: `pc${i + 1}`,
+          fid: `fid${i + 1}`,
+          fileName: `S01E${String(i + 1).padStart(2, '0')}.mp4`,
+          relPath: `Season 01/S01E${String(i + 1).padStart(2, '0')}.mp4`,
+          sizeBytes: 100_000_000,
+          seasonNumber: 1,
+          episodeNumber: i + 1,
+          title: `第 ${i + 1} 集`,
+          quality: '1080P',
+          subtitles: [],
+          addedAt: 1700000000,
+        })),
+        addedAt: 1700000000,
+        updatedAt: 1700000000,
+      },
+    ]);
+    st.syncCloudLibraryAsTruthSource();
+    const standaloneXi = st.getVisibleLibraryItems().find((it) => it.tmdb_id === 135790);
+    assert.ok(standaloneXi);
+    assert.equal(standaloneXi.have_eps, 59);
+    assert.equal(standaloneXi.total_eps, 60, 'Standalone branch must also map total_eps=60 with have_eps=59');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// FX-14: Single-season subscription parent-folder "第1-2季 合集 全100集" fallback to S01 while keeping explicit S02E78 blocked
+test('FX-14: single-season parent folder "第1-2季 合集 全100集" matches 100 .E##.mp4 files as S01E01..E100 while blocking explicit S02E78', () => {
+  const seasonMap: TmdbSeasonInfo[] = [{ season_number: 1, episode_count: 152, aired_episode_count: 152 }];
+  const parentDir = '[BBTTBA.COM]宗门里除了我都是卧底.第1-2季.合集.全100集.4K';
+
+  // 1) All 100 files .E01.mp4 .. .E100.mp4 inside "第1-2季.合集.全100集" must match S01E01..S01E100 auto_transfer & pass safety
+  for (let ep = 1; ep <= 100; ep += 1) {
+    const epTag = String(ep).padStart(2, '0');
+    const fileName = `宗门里除了我都是卧底.E${epTag}.mp4`;
+    const note = `${parentDir} ${fileName}`;
+    const ev = evaluateMatchAndNaming({
+      subTitle: '宗门里除了我都是卧底',
+      subYear: '2024',
+      tmdbId: 246649,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '华语',
+      totalEps: 152,
+      airedEps: 152,
+      seasonMap,
+      minScore: 0.72,
+      note,
+      fileNameOnly: fileName,
+      ext: 'mp4',
+    });
+    assert.equal(ev.verdict, 'auto_transfer', `E${epTag} expected auto_transfer, got ${ev.verdict} (${ev.gates[0].detail})`);
+    assert.equal(ev.season, 1, `E${epTag} must resolve to Season 1, got S${ev.season}`);
+    assert.equal(Number(ev.episode), ep, `E${epTag} episode number mismatch`);
+    assert.equal(ev.season_dir, 'Season 01');
+
+    const safety = checkPerFileIngestSafety({
+      fileName,
+      mediaType: 'tv',
+      season: ev.season,
+      episode: ev.episode,
+      isSpecial: ev.is_special,
+      seasonMap,
+      totalEps: 152,
+      airedEps: 152,
+      hasNumberedSiblingInBatch: true,
+    });
+    assert.equal(safety.ok, true, `E${epTag} must pass checkPerFileIngestSafety, got: ${safety.reason}`);
+  }
+
+  // 2) Also works when parent dir literally says "第2季" for a 1-season TMDB show while filename has only E78 (no Sxx)
+  const parentS2Only = evaluateMatchAndNaming({
+    subTitle: '宗门里除了我都是卧底',
+    subYear: '2024',
+    tmdbId: 246649,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 152,
+    airedEps: 152,
+    seasonMap,
+    minScore: 0.72,
+    note: '宗门里除了我都是卧底 第2季 宗门里除了我都是卧底.E78.mp4',
+    fileNameOnly: '宗门里除了我都是卧底.E78.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(parentS2Only.verdict, 'auto_transfer');
+  assert.equal(parentS2Only.season, 1);
+  assert.equal(parentS2Only.episode, '78');
+
+  // 3) Explicit S02E78 in filename MUST STILL BE BLOCKED by season-bounds guard
+  const explicitS02 = evaluateMatchAndNaming({
+    subTitle: '宗门里除了我都是卧底',
+    subYear: '2024',
+    tmdbId: 246649,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 152,
+    airedEps: 152,
+    seasonMap,
+    minScore: 0.72,
+    note: `${parentDir} 宗门里除了我都是卧底.S02E78.mp4`,
+    fileNameOnly: '宗门里除了我都是卧底.S02E78.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(explicitS02.verdict, 'rejected', 'Explicit S02E78 file must still be rejected');
+  assert.equal(explicitS02.season, 2);
+  assert.equal(explicitS02.gates[0].passed, false);
+  assert.ok(explicitS02.gates[0].detail.includes('超出 TMDB 已知分季范围'));
+
+  const explicitS02Safety = checkPerFileIngestSafety({
+    fileName: '宗门里除了我都是卧底.S02E78.mp4',
+    mediaType: 'tv',
+    season: explicitS02.season,
+    episode: explicitS02.episode,
+    isSpecial: explicitS02.is_special,
+    seasonMap,
+    totalEps: 152,
+    airedEps: 152,
+  });
+  assert.equal(explicitS02Safety.ok, false, 'Explicit S02E78 must fail checkPerFileIngestSafety');
+
+  // 4) Absolute episode exceeding totalEps (E200 > 152) must still be blocked
+  const overflowAbs = evaluateMatchAndNaming({
+    subTitle: '宗门里除了我都是卧底',
+    subYear: '2024',
+    tmdbId: 246649,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 152,
+    airedEps: 152,
+    seasonMap,
+    minScore: 0.72,
+    note: `${parentDir} 宗门里除了我都是卧底.E200.mp4`,
+    fileNameOnly: '宗门里除了我都是卧底.E200.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(overflowAbs.verdict, 'rejected', 'E200 (>152) must still be rejected');
+
+  // 5) Multi-season show protection must remain intact (parent "第2季" stays S02, S03 blocked)
+  const multiMap: TmdbSeasonInfo[] = [
+    { season_number: 1, episode_count: 24, aired_episode_count: 24 },
+    { season_number: 2, episode_count: 24, aired_episode_count: 24 },
+  ];
+  const multiS2 = evaluateMatchAndNaming({
+    subTitle: '咒术回战',
+    subYear: '2020',
+    tmdbId: 95479,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 48,
+    airedEps: 48,
+    seasonMap: multiMap,
+    minScore: 0.72,
+    note: '咒术回战 第2季 咒术回战.E05.mp4',
+    fileNameOnly: '咒术回战.E05.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(multiS2.verdict, 'auto_transfer');
+  assert.equal(multiS2.season, 2, 'Multi-season show parent dir 第2季 must remain S02');
+  assert.equal(multiS2.episode, '05');
+
+  const multiS3 = evaluateMatchAndNaming({
+    subTitle: '咒术回战',
+    subYear: '2020',
+    tmdbId: 95479,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 48,
+    airedEps: 48,
+    seasonMap: multiMap,
+    minScore: 0.72,
+    note: '咒术回战 S03E05.mp4',
+    fileNameOnly: '咒术回战 S03E05.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(multiS3.verdict, 'rejected', 'Multi-season S03 beyond 2-season map must still be rejected');
+});
+
+// FX-15: Mikan bangumi discovery RSS-first path, 120s configurable timeout, smart retry, caching & in-flight dedup
+test('FX-15: Mikan discovery RSS-first path, slow/timeout retry policy, 10m cache, in-flight dedup & mikan_html_timeout_sec settings', async () => {
+  // 1) Constants, client timeout & settings validation
+  assert.equal(MIKAN_DEFAULT_HTML_TIMEOUT_SEC, 120);
+  assert.equal(MIKAN_DISCOVERY_TIMEOUT_MS, 120_000);
+  assert.equal(resolveDefaultApiTimeoutMs('/api/mikan/bangumi/search?kw=FX'), 120_000);
+  assert.equal(resolveDefaultApiTimeoutMs('/api/mikan/bangumi/4059/subgroups'), 120_000);
+  assert.equal(validateSettingsForm({ mikan_html_timeout_sec: 120 }), null);
+  assert.equal(validateSettingsForm({ mikan_html_timeout_sec: 15 }), null);
+  assert.equal(validateSettingsForm({ mikan_html_timeout_sec: 300 }), null);
+  assert.notEqual(validateSettingsForm({ mikan_html_timeout_sec: 10 }), null);
+  assert.notEqual(validateSettingsForm({ mikan_html_timeout_sec: 301 }), null);
+
+  // 2) RSS bangumi parser unit check
+  const rssWithBangumi = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>
+    <item>
+      <title>[LoliHouse] FX战士久留美 - 01 [1080p]</title>
+      <link>https://mikanani.me/Home/Bangumi/4059</link>
+      <description><![CDATA[<a href="/Home/Bangumi/4059">FX战士久留美</a>]]></description>
+    </item>
+  </channel></rss>`;
+  const parsedRssBangumi = parseMikanBangumiSearchRss(rssWithBangumi);
+  assert.equal(parsedRssBangumi.length, 1);
+  assert.equal(parsedRssBangumi[0].bangumiId, '4059');
+
+  const standardEpisodeRss = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>
+    <item>
+      <title>[LoliHouse] FX战士久留美 - 01 [1080p]</title>
+      <link>https://mikanani.me/Home/Episode/1234567890abcdef1234567890abcdef12345678</link>
+    </item>
+  </channel></rss>`;
+  assert.equal(parseMikanBangumiSearchRss(standardEpisodeRss).length, 0, 'Standard /Home/Episode RSS has no bangumiId');
+
+  const origFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx15-mikan-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  let st: CloudSubStore | null = null;
+  try {
+    clearMikanSearchCache();
+
+    // 3) RSS-first fast path: when RSS contains bangumiId, HTML /Home/Search is NEVER requested
+    const seenUrls: string[] = [];
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      seenUrls.push(u);
+      if (u.includes('/RSS/Search?')) {
+        return new Response(rssWithBangumi, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      throw new Error('Should not hit HTML when RSS already yielded bangumi items');
+    }) as typeof fetch;
+
+    const rssFast = await searchMikanBangumiReal({ baseUrl: 'https://mikanani.me', kw: 'FX快路径' });
+    assert.equal(rssFast.ok, true);
+    assert.equal(rssFast.via, 'rss');
+    assert.equal(rssFast.items.length, 1);
+    assert.equal(rssFast.items[0].bangumiId, '4059');
+    assert.equal(seenUrls.length, 1);
+    assert.ok(seenUrls[0].includes('/RSS/Search?'));
+
+    // Cache hit avoids repeat fetch
+    const rssCached = await searchMikanBangumiReal({ baseUrl: 'https://mikanani.me', kw: 'FX快路径' });
+    assert.equal(rssCached.ok, true);
+    assert.equal(rssCached.via, 'cache');
+    assert.equal(seenUrls.length, 1, 'Cached search must not issue another network request');
+
+    // 4) Standard RSS (no bangumiId) -> falls back to HTML /Home/Search; transient 502 retries & succeeds; 0-result HTML is ok:true
+    clearMikanSearchCache();
+    let htmlSearchAttempts = 0;
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('/RSS/Search?')) {
+        return new Response(standardEpisodeRss, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      if (u.includes('/Home/Search?') && u.includes(encodeURIComponent('FX战士久留美'))) {
+        htmlSearchAttempts += 1;
+        if (htmlSearchAttempts === 1) {
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(
+          '<a href="/Home/Bangumi/4059"><div class="an-text" title="FX战士久留美">FX战士久留美</div></a>',
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
+      if (u.includes('/Home/Search?') && u.includes(encodeURIComponent('喜羊羊'))) {
+        return new Response('<html><body><table><tr><td>无番组链接的混排条目</td></tr></table></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const htmlFallback = await searchMikanBangumiReal({ baseUrl: 'https://mikanani.me', kw: 'FX战士久留美' });
+    assert.equal(htmlFallback.ok, true);
+    assert.equal(htmlFallback.via, 'html');
+    assert.equal(htmlFallback.items[0]?.bangumiId, '4059');
+    assert.equal(htmlSearchAttempts, 2, 'Fast 502 error must trigger retry and succeed on attempt 2');
+
+    const emptyOk = await searchMikanBangumiReal({ baseUrl: 'https://mikanani.me', kw: '喜羊羊' });
+    assert.equal(emptyOk.ok, true, '0 bangumi links on valid 200 HTML must return ok:true, NOT error');
+    assert.deepEqual(emptyOk.items, []);
+
+    // 5) Timeout does NOT double-wait when retryOnTimeout is false (default for HTML discovery)
+    clearMikanSearchCache();
+    let timeoutAttempts = 0;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('/Home/Bangumi/4059')) {
+        timeoutAttempts += 1;
+        await new Promise((_resolve, reject) => {
+          const sig: AbortSignal | undefined = init?.signal;
+          if (sig?.aborted) {
+            reject(new Error('The operation was aborted due to timeout'));
+            return;
+          }
+          // Hold a ref'd fallback timer so Node's unref'd AbortSignal.timeout() can fire cleanly
+          const guardTimer = setTimeout(() => {
+            reject(new Error('Mock guard timeout'));
+          }, 2500);
+          sig?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(guardTimer);
+              reject(new Error('The operation was aborted due to timeout'));
+            },
+            { once: true }
+          );
+        });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const timedOut = await fetchMikanBangumiSubgroupsReal({
+      baseUrl: 'https://mikanani.me',
+      bangumiId: '4059',
+      timeoutMs: 1000,
+    });
+    assert.equal(timedOut.ok, false);
+    assert.equal(timeoutAttempts, 1, 'Full timeout must NOT retry blindly and double the wait time');
+
+    // 6) Subgroups slow-but-ok response, in-flight deduplication, 10m cache & route/settings integration
+    clearMikanSearchCache();
+    let sgFetchCount = 0;
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('/Home/Bangumi/4059')) {
+        sgFetchCount += 1;
+        await new Promise((r) => setTimeout(r, 80));
+        return new Response(
+          `<html><head><title>FX战士久留美 - Mikan Project</title></head><body>
+            <p class="bangumi-title">FX战士久留美</p>
+            <li class="leftbar-item"><a class="subgroup-name" data-anchor="#12">澄空学园</a><span class="date">2026/12/15</span></li>
+          </body></html>`,
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const [c1, c2] = await Promise.all([
+      fetchMikanBangumiSubgroupsReal({ baseUrl: 'https://mikanani.me', bangumiId: '4059', timeoutMs: 5000 }),
+      fetchMikanBangumiSubgroupsReal({ baseUrl: 'https://mikanani.me', bangumiId: '4059', timeoutMs: 5000 }),
+    ]);
+    assert.equal(c1.ok, true);
+    assert.equal(c2.ok, true);
+    assert.equal(sgFetchCount, 1, 'Concurrent subgroup fetches for same bangumiId must deduplicate in-flight');
+    assert.equal(c1.subgroups[0]?.id, '12');
+
+    const c3 = await fetchMikanBangumiSubgroupsReal({ baseUrl: 'https://mikanani.me', bangumiId: '4059' });
+    assert.equal(c3.ok, true);
+    assert.equal(c3.fromCache, true);
+    assert.equal(sgFetchCount, 1, 'Cached subgroup lookup must not trigger another HTML fetch');
+
+    // 7) Server Settings API clamping & subscription route using cfg.mikan_html_timeout_sec
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    assert.equal(st.cfg.mikan_html_timeout_sec, 120, 'Default mikan_html_timeout_sec must be 120');
+
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const getHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = {
+      get: (r: string, h: any) => getHandlers.set(r, h),
+      post: (r: string, h: any) => postHandlers.set(r, h),
+    };
+    registerSettingsRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+      embyProxyManager: { getStatus: () => ({ running: false }), clearMediaCache: () => {} } as any,
+      reconcileEmbyProxy: async () => {},
+    } as any);
+    registerSubscriptionRoutes(fakeApp, { store: st } as any);
+
+    const saveSettings = postHandlers.get('/api/settings')!;
+    const invokeSave = async (body: Record<string, unknown>) => {
+      let status = 200;
+      let payload: any = null;
+      await saveSettings(
+        { body },
+        {
+          status(code: number) { status = code; return this; },
+          json(p: any) { payload = p; return this; },
+        }
+      );
+      return { status, payload };
+    };
+
+    await invokeSave({ mikan_html_timeout_sec: 180 });
+    assert.equal(st.cfg.mikan_html_timeout_sec, 180);
+    await invokeSave({ mikan_html_timeout_sec: 999 });
+    assert.equal(st.cfg.mikan_html_timeout_sec, 300, 'mikan_html_timeout_sec above 300 must clamp to 300');
+    await invokeSave({ mikan_html_timeout_sec: 5 });
+    assert.equal(st.cfg.mikan_html_timeout_sec, 15, 'mikan_html_timeout_sec below 15 must clamp to 15');
+
+    const sgRoute = getHandlers.get('/api/mikan/bangumi/:bangumiId/subgroups')!;
+    let sgRouteStatus = 200;
+    let sgRoutePayload: any = null;
+    await sgRoute(
+      { params: { bangumiId: '4059' }, query: {} },
+      {
+        status(code: number) { sgRouteStatus = code; return this; },
+        json(p: any) { sgRoutePayload = p; return this; },
+      }
+    );
+    assert.equal(sgRouteStatus, 200);
+    assert.equal(sgRoutePayload.ok, true);
+    assert.equal(sgRoutePayload.subgroups[0]?.id, '12');
+    assert.equal(sgRoutePayload.fromCache, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearMikanSearchCache();
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

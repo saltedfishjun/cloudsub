@@ -359,6 +359,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'job_lookback_min',
           'cover_auto_hours',
           'mikan_max_results',
+          'mikan_html_timeout_sec',
         ] as const;
         for (const k of numKeys) {
           if (incomingCfg[k] !== undefined && Number.isFinite(Number(incomingCfg[k]))) {

@@ -45,8 +45,11 @@ import {
   extractMagnetInfoHash,
   isValidMagnetUrl,
   MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
   MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_HTML_TIMEOUT_SEC,
   MIKAN_MAX_RESULTS_CAP,
+  MIKAN_MIN_HTML_TIMEOUT_SEC,
   registerCloud115IndexBackend,
   set115AlertHook,
   setAliAlertHook,
@@ -166,6 +169,7 @@ export interface InternalConfig {
   mikan_enable: boolean;
   mikan_base_url: string;
   mikan_max_results: number;
+  mikan_html_timeout_sec: number;
   mikan_proxy: string;
   mikan_preferred_subgroups: string;
   exclude_words: string;
@@ -476,6 +480,7 @@ export class CloudSubStore {
       mikan_enable: String(process.env.MIKAN_ENABLE || '').toLowerCase() === 'true',
       mikan_base_url: (process.env.MIKAN_BASE_URL || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, ''),
       mikan_max_results: MIKAN_DEFAULT_MAX_RESULTS,
+      mikan_html_timeout_sec: MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
       mikan_proxy: (process.env.MIKAN_PROXY || '').trim(),
       mikan_preferred_subgroups: '',
       exclude_words: '抢先版,解说,花絮,预告,合集广告',
@@ -1656,6 +1661,15 @@ export class CloudSubStore {
             rawSnapCfg.mikan_max_results >= 1
               ? Math.max(10, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(rawSnapCfg.mikan_max_results)))
               : MIKAN_DEFAULT_MAX_RESULTS,
+          mikan_html_timeout_sec:
+            typeof rawSnapCfg.mikan_html_timeout_sec === 'number' &&
+            Number.isFinite(rawSnapCfg.mikan_html_timeout_sec) &&
+            rawSnapCfg.mikan_html_timeout_sec >= 1
+              ? Math.max(
+                  MIKAN_MIN_HTML_TIMEOUT_SEC,
+                  Math.min(MIKAN_MAX_HTML_TIMEOUT_SEC, Math.floor(rawSnapCfg.mikan_html_timeout_sec))
+                )
+              : MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
           mikan_proxy: typeof rawSnapCfg.mikan_proxy === 'string' ? rawSnapCfg.mikan_proxy.trim() : '',
           mikan_preferred_subgroups:
             typeof rawSnapCfg.mikan_preferred_subgroups === 'string'

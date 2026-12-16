@@ -4,6 +4,52 @@ import { classifyMediaCategory } from '../matcher.ts';
 import { UA_WEB } from './common.ts';
 import { validateServiceUrl } from './urlSafety.ts';
 
+export interface LibraryTotalEpsSubHint {
+  tmdb_id: number;
+  media_type: MediaType;
+  total_eps: number;
+  aired_eps?: number;
+  title?: string;
+  official?: string;
+}
+
+/**
+ * Resolves a media library card's `total_eps` from its linked subscription (preferring `sub.total_eps`,
+ * then `Math.max(sub.aired_eps, regularCount)`), or falls back to `Math.max(airedEpsHint, regularCount)`
+ * when unsubscribed. `have_eps` always remains the actual owned episode count in the library.
+ */
+export function resolveLibraryItemTotalEps(params: {
+  mediaType: MediaType;
+  haveEps: number;
+  linkedSub?: Pick<LibraryTotalEpsSubHint, 'media_type' | 'total_eps' | 'aired_eps'>;
+  airedEpsHint?: number;
+  existingTotalEps?: number;
+}): number {
+  const regularCount = Math.max(0, Math.floor(Number(params.haveEps || 0)));
+  if (params.mediaType === 'movie') {
+    return 1;
+  }
+  const sub = params.linkedSub;
+  if (sub) {
+    if (typeof sub.total_eps === 'number' && Number.isFinite(sub.total_eps) && sub.total_eps > 0) {
+      return Math.floor(sub.total_eps);
+    }
+    if (typeof sub.aired_eps === 'number' && Number.isFinite(sub.aired_eps) && sub.aired_eps > 0) {
+      return Math.max(Math.floor(sub.aired_eps), regularCount);
+    }
+    return regularCount;
+  }
+  const airedHint =
+    typeof params.airedEpsHint === 'number' && Number.isFinite(params.airedEpsHint) && params.airedEpsHint > 0
+      ? Math.floor(params.airedEpsHint)
+      : 0;
+  const existingHint =
+    typeof params.existingTotalEps === 'number' && Number.isFinite(params.existingTotalEps) && params.existingTotalEps > 0
+      ? Math.floor(params.existingTotalEps)
+      : 0;
+  return Math.max(airedHint, existingHint, regularCount);
+}
+
 // ============================================================================
 // 5. Emby Real Media Library Reader & Auto Refresh Driver
 // ============================================================================
@@ -25,6 +71,7 @@ async function getEmbyAdminUid(embyUrl: string, apiKey: string): Promise<string 
 export async function fetchEmbyLibraryReal(params: {
   embyUrl: string;
   apiKey: string;
+  subs?: LibraryTotalEpsSubHint[];
 }): Promise<{ ok: boolean; items: LibraryItem[]; warning?: string; error?: string }> {
   const base = (params.embyUrl || '').trim().replace(/\/+$/, '');
   const key = (params.apiKey || '').trim();
@@ -201,6 +248,15 @@ export async function fetchEmbyLibraryReal(params: {
       }
     }
 
+    const subByTmdbKey = new Map<string, LibraryTotalEpsSubHint>();
+    if (Array.isArray(params.subs)) {
+      for (const s of params.subs) {
+        if (s && s.tmdb_id > 0) {
+          subByTmdbKey.set(`${s.media_type}:${s.tmdb_id}`, s);
+        }
+      }
+    }
+
     const out: LibraryItem[] = [];
     for (const raw of rawItems) {
       const id = String(raw.Id || '');
@@ -261,6 +317,13 @@ export async function fetchEmbyLibraryReal(params: {
         ? Math.floor(new Date(raw.DateCreated).getTime() / 1000) || Math.floor(Date.now() / 1000)
         : Math.floor(Date.now() / 1000);
 
+      const linkedSub = tmdbId > 0 ? subByTmdbKey.get(`${mediaType}:${tmdbId}`) : undefined;
+      const totalEps = resolveLibraryItemTotalEps({
+        mediaType,
+        haveEps: regularCount,
+        linkedSub,
+      });
+
       out.push({
         id: `emby_${id}`,
         tmdb_id: tmdbId,
@@ -273,7 +336,7 @@ export async function fetchEmbyLibraryReal(params: {
         library_path: libPath || `Emby/${cls.category}/${cls.subCategory}/${title}`,
         quality: qualityParts.join(' · '),
         have_eps: regularCount,
-        total_eps: regularCount,
+        total_eps: totalEps,
         special_eps: specialCount,
         file_count: fileCount,
         size_gb: sizeGb,

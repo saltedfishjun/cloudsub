@@ -2,6 +2,9 @@ import type { Express } from 'express';
 import {
   fetchMikanBangumiSubgroupsReal,
   MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
+  MIKAN_MAX_HTML_TIMEOUT_SEC,
+  MIKAN_MIN_HTML_TIMEOUT_SEC,
   parseMikanBangumiIdInput,
   searchMikanBangumiReal,
 } from '../drivers.ts';
@@ -86,18 +89,28 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       res.status(400).json({ ok: false, items: [], msg: '请提供 Mikan 番组检索关键词' });
       return;
     }
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const mikanBase = (store.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+    const htmlTimeoutMs =
+      Math.max(
+        MIKAN_MIN_HTML_TIMEOUT_SEC,
+        Math.min(
+          MIKAN_MAX_HTML_TIMEOUT_SEC,
+          Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
+        )
+      ) * 1000;
     const result = await searchMikanBangumiReal({
       baseUrl: mikanBase,
       kw,
       proxyUrl: store.cfg.mikan_proxy,
-      timeoutMs: 45_000,
+      forceRefresh,
+      timeoutMs: htmlTimeoutMs,
     });
     if (!result.ok) {
       res.status(502).json({ ok: false, items: [], msg: result.error || '检索 Mikan 番组失败' });
       return;
     }
-    res.json({ ok: true, items: result.items });
+    res.json({ ok: true, items: result.items, via: result.via });
   });
 
   app.get('/api/mikan/bangumi/:bangumiId/subgroups', async (req, res) => {
@@ -108,12 +121,20 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
     }
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const mikanBase = (store.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+    const htmlTimeoutMs =
+      Math.max(
+        MIKAN_MIN_HTML_TIMEOUT_SEC,
+        Math.min(
+          MIKAN_MAX_HTML_TIMEOUT_SEC,
+          Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
+        )
+      ) * 1000;
     const result = await fetchMikanBangumiSubgroupsReal({
       baseUrl: mikanBase,
       bangumiId: rawId,
       proxyUrl: store.cfg.mikan_proxy,
       forceRefresh,
-      timeoutMs: 45_000,
+      timeoutMs: htmlTimeoutMs,
     });
     if (!result.ok) {
       res.status(502).json({
@@ -130,6 +151,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       bangumiId: result.bangumiId,
       title: result.title,
       subgroups: result.subgroups,
+      fromCache: Boolean(result.fromCache),
     });
   });
 

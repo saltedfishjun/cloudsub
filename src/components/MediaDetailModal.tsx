@@ -453,7 +453,8 @@ export function MediaDetailModal({
     setLoadingMikanSearch(true);
     try {
       const res = await apiRequest<{ ok: boolean; items: MikanBangumiSearchItem[]; msg?: string }>(
-        `/api/mikan/bangumi/search?kw=${encodeURIComponent(kw)}`
+        `/api/mikan/bangumi/search?kw=${encodeURIComponent(kw)}`,
+        { timeoutMs: 135_000 }
       );
       const list = Array.isArray(res.items) ? res.items : [];
       setMikanBangumiResults(list);
@@ -481,7 +482,7 @@ export function MediaDetailModal({
         title: string;
         subgroups: MikanSubgroupOption[];
         msg?: string;
-      }>(`/api/mikan/bangumi/${encodeURIComponent(cleanId)}/subgroups`);
+      }>(`/api/mikan/bangumi/${encodeURIComponent(cleanId)}/subgroups`, { timeoutMs: 135_000 });
       setMikanBangumiInput(res.bangumiId || cleanId);
       if (res.title) setMikanBangumiTitle(res.title);
       const list = Array.isArray(res.subgroups) ? res.subgroups : [];

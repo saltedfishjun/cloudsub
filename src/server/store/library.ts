@@ -12,6 +12,7 @@ import type {
   RectifyMediaCandidate,
   Subscription,
 } from '../../types/cloudsub.ts';
+import { resolveLibraryItemTotalEps } from '../drivers.ts';
 import {
   collectProtected115Cids,
   deleteLibraryResourcesReal,
@@ -22,6 +23,7 @@ import {
   type LibraryManageStoreCtx,
 } from '../libraryManage.ts';
 import { LibraryRectifyService } from '../libraryRectifyService.ts';
+import { normalizeText } from '../matcher.ts';
 import { sanitizeFsSegment } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods } from './helpers.ts';
@@ -182,7 +184,32 @@ export function applyLibraryMethods(Target: typeof CloudSubStore): void {
     }
 
     getVisibleLibraryItems(): LibraryItem[] {
-      return this.library.filter((item) => !this.isInstantTempLibraryItem(item));
+      const subByTmdbKey = new Map<string, Subscription>();
+      const subByTitleKey = new Map<string, Subscription>();
+      for (const s of this.subs) {
+        if (s.tmdb_id > 0) {
+          subByTmdbKey.set(`${s.media_type}:${s.tmdb_id}`, s);
+        }
+        const nt = normalizeText(s.official || s.title || '');
+        if (nt && !subByTitleKey.has(`${s.media_type}:${nt}`)) {
+          subByTitleKey.set(`${s.media_type}:${nt}`, s);
+        }
+      }
+
+      return this.library
+        .filter((item) => !this.isInstantTempLibraryItem(item))
+        .map((item) => {
+          const linkedSub =
+            (item.tmdb_id > 0 ? subByTmdbKey.get(`${item.media_type}:${item.tmdb_id}`) : undefined) ||
+            (!item.tmdb_id ? subByTitleKey.get(`${item.media_type}:${normalizeText(item.title || '')}`) : undefined);
+          const resolvedTotal = resolveLibraryItemTotalEps({
+            mediaType: item.media_type,
+            haveEps: item.have_eps,
+            linkedSub,
+            existingTotalEps: item.total_eps,
+          });
+          return resolvedTotal !== item.total_eps ? { ...item, total_eps: resolvedTotal } : item;
+        });
     }
 
     getLibraryFileTotal(): number {
