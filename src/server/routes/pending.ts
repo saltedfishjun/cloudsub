@@ -15,14 +15,16 @@ import {
 } from '../matcher.ts';
 import type { Subscription } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
+import { parseReviewSourceFilter } from '../../lib/reviewSource.ts';
 
 export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
   const { store } = deps;
 
   app.get('/api/pending', (req, res) => {
+    const source = parseReviewSourceFilter(req.query.source);
     sendJsonWithEtag(req, res, {
-      items: store.getPendingWaitItems(),
-      history: store.getPendingHistoryItems(150),
+      items: store.getPendingWaitItems({ source }),
+      history: store.getPendingHistoryItems(150, { source }),
     });
   });
 
@@ -414,7 +416,8 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
   });
 
   app.get('/api/suspect', (req, res) => {
-    sendJsonWithEtag(req, res, { items: store.getEnrichedSuspects() });
+    const source = parseReviewSourceFilter(req.query.source);
+    sendJsonWithEtag(req, res, { items: store.getEnrichedSuspects({ source }) });
   });
 
   app.post('/api/suspect/clear', (req, res) => {

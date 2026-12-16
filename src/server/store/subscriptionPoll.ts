@@ -409,6 +409,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           year: resolvedYear,
           poster: resolvedPoster,
           cloud: cand.cloud,
+          source: 'pansou',
           url: cand.shareUrl,
           pw: cand.sharePw,
           note: `【同系列发现】${cand.rawFolderName}（共 ${cand.fileCount} 个视频，来自《${cand.sourceSubTitle}》分享包）`,
@@ -938,6 +939,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           const failDetail = failedGate ? `${failedGate.name}：${failedGate.detail}` : '';
           const sample: SuspectCandidateSample = {
             cloud: cand.cloud,
+            source: cand.source || (isValidMagnetUrl(cand.url) ? 'mikan' : 'pansou'),
             url: cand.url,
             pw: cand.pw,
             note: cand.note,
@@ -1125,7 +1127,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             sub,
             'miss',
             sub.miss_rounds,
-            `连续 ${sub.miss_rounds} 轮 PanSou 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
+            `连续 ${sub.miss_rounds} 轮 ${hasPansou && mikanFoundCount > 0 ? 'PanSou / Mikan' : mikanFoundCount > 0 ? 'Mikan' : 'PanSou'} 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
             lastMissNote || mergedItems[0]?.note || displayTitle,
             missSamples
           );

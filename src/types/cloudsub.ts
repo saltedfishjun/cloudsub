@@ -452,6 +452,8 @@ export interface TmdbEpisodeGroupSummary {
 
 export type CandidateSource = 'pansou' | 'mikan';
 
+export type ReviewSourceFilter = 'all' | CandidateSource;
+
 export type OfflineTaskStatus =
   | 'submitted'
   | 'downloading'
@@ -610,6 +612,8 @@ export interface DiscoveredSeriesCandidate {
 
 export interface SuspectCandidateSample {
   cloud: CloudKind;
+  /** Review source of this candidate sample ('pansou' | 'mikan'), optional for legacy rows */
+  source?: CandidateSource;
   url: string;
   pw: string;
   note: string;
@@ -632,6 +636,7 @@ export interface SuspectItem {
   rounds: number;
   reason: string;
   last_note: string;
+  last_source?: CandidateSource;
   last_url?: string;
   last_pw?: string;
   last_cloud?: CloudKind;

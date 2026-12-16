@@ -19,6 +19,16 @@ import {
   resolveEffectiveSeriesBounds,
 } from '../src/lib/subscriptionAnomaly.ts';
 import {
+  countPendingItemsBySource,
+  countSuspectItemsBySource,
+  filterPendingItemsBySource,
+  filterSuspectItemsBySource,
+  parseReviewSourceFilter,
+  resolvePendingItemSource,
+  resolveSuspectItemSources,
+  resolveSuspectSampleSource,
+} from '../src/lib/reviewSource.ts';
+import {
   addYmdDays,
   evaluateSubscriptionPollingTier,
   getShanghaiYmd,
@@ -55,6 +65,7 @@ import {
   SIGN_SECRET_KV_KEY,
 } from '../src/server/routes/auth.ts';
 import { registerPendingRoutes } from '../src/server/routes/pending.ts';
+import { registerTransferRoutes } from '../src/server/routes/transfer.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
@@ -6141,6 +6152,181 @@ test('Mocked Mikan magnet transfer protects duplicate btih, stays async (no prem
     store.persist = origPersist;
     reset115RateLimitState();
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// Review source filter
+// ---------------------------------------------------------------------------
+test('review source helper: infer, filter & count for PendingItem and legacy records', () => {
+  assert.equal(parseReviewSourceFilter('pansou'), 'pansou');
+  assert.equal(parseReviewSourceFilter('MIKAN'), 'mikan');
+  assert.equal(parseReviewSourceFilter(' mikan '), 'mikan');
+  assert.equal(parseReviewSourceFilter('all'), 'all');
+  assert.equal(parseReviewSourceFilter(''), 'all');
+  assert.equal(parseReviewSourceFilter('unknown'), 'all');
+  assert.equal(parseReviewSourceFilter(undefined), 'all');
+  assert.equal(parseReviewSourceFilter(null), 'all');
+
+  const mk = (over: any) => ({ source: undefined, url: '', from_staging: false, ...over });
+  assert.equal(resolvePendingItemSource(mk({ source: 'mikan' })), 'mikan');
+  assert.equal(resolvePendingItemSource(mk({ source: 'pansou' })), 'pansou');
+  assert.equal(resolvePendingItemSource(mk({ url: 'https://115.com/s/abc' })), 'pansou');
+  assert.equal(resolvePendingItemSource(mk({ url: 'MAGNET:?xt=urn:btih:aaaa' })), 'mikan');
+  assert.equal(resolvePendingItemSource(mk({ url: 'magnet:?xt=urn:btih:bbbb' })), 'mikan');
+  assert.equal(resolvePendingItemSource(mk({ from_staging: true, url: 'magnet:?x=1' })), 'pansou');
+
+  const items: any[] = [
+    { source: 'mikan', url: 'magnet:?xt=urn:btih:a', from_staging: false },
+    { url: 'magnet:?xt=urn:btih:b' },
+    { source: 'pansou', url: 'https://115.com/s/x' },
+    { url: 'https://alipan.com/s/y' },
+  ];
+  assert.equal(filterPendingItemsBySource(items, 'all').length, 4);
+  assert.equal(filterPendingItemsBySource(items, 'mikan').length, 2);
+  assert.equal(filterPendingItemsBySource(items, 'pansou').length, 2);
+  assert.deepEqual(countPendingItemsBySource(items), { all: 4, pansou: 2, mikan: 2 });
+});
+
+test('review source helper: SuspectItem single-source, mixed-source & legacy fallback', () => {
+  assert.equal(resolveSuspectSampleSource({ source: 'mikan', url: '' }), 'mikan');
+  assert.equal(resolveSuspectSampleSource({ source: 'pansou', url: 'magnet:?x' }), 'pansou');
+  assert.equal(resolveSuspectSampleSource({ url: 'magnet:?xt=urn:btih:a' }), 'mikan');
+  assert.equal(resolveSuspectSampleSource({ url: 'https://115.com/s/a' }), 'pansou');
+
+  const purePansou: any = { samples: [{ url: 'https://115.com/s/a' }] };
+  const pureMikan: any = { samples: [{ url: 'magnet:?xt=urn:btih:a' }] };
+  const mixed: any = { samples: [{ url: 'https://115.com/s/a' }, { url: 'magnet:?xt=urn:btih:b' }] };
+  const legacy: any = { samples: [] };
+
+  assert.deepEqual(resolveSuspectItemSources(purePansou), ['pansou']);
+  assert.deepEqual(resolveSuspectItemSources(pureMikan), ['mikan']);
+  assert.deepEqual(resolveSuspectItemSources(mixed), ['pansou', 'mikan']);
+  assert.deepEqual(resolveSuspectItemSources(legacy), ['pansou']);
+
+  const items = [purePansou, pureMikan, mixed, legacy];
+  assert.equal(filterSuspectItemsBySource(items, 'pansou').length, 3);
+  assert.equal(filterSuspectItemsBySource(items, 'mikan').length, 2);
+  assert.deepEqual(countSuspectItemsBySource(items), { all: 4, pansou: 3, mikan: 2 });
+});
+
+test('pending & suspect store + routes: source normalization and ?source= query filtering', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-review-source-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+
+    const now = Math.floor(Date.now() / 1000);
+    // Mix of wait + history, including legacy rows without source and > limit panSou history
+    st.pending = [
+      { id: 1, sub_id: null, media_type: 'tv', title: 'Mikan等待', year: '2025', poster: '', cloud: '115', source: 'mikan', url: 'magnet:?xt=urn:btih:aaa', pw: '', note: 'm', score: 0.7, reason: 'r', ai_verdict: '', state: 'wait', created_at: now },
+      { id: 2, sub_id: null, media_type: 'tv', title: '旧等待', year: '2025', poster: '', cloud: '115', url: 'https://115.com/s/x', pw: '', note: 'p', score: 0.7, reason: 'r', ai_verdict: '', state: 'wait', created_at: now },
+    ] as any;
+    st.pending.push(
+      { id: 3, sub_id: null, media_type: 'tv', title: 'Mikan历史', year: '2025', poster: '', cloud: '115', url: 'magnet:?xt=urn:btih:bbb', pw: '', note: 'mh', score: 0.7, reason: 'r', ai_verdict: '', state: 'done', reviewed_by: 'user', reviewed_at: now - 100, created_at: now - 100 } as any
+    );
+    for (let i = 0; i < 12; i++) {
+      st.pending.push(
+        { id: 100 + i, sub_id: null, media_type: 'tv', title: 'PanSou历史' + i, year: '2025', poster: '', cloud: '115', url: `https://115.com/s/p${i}`, pw: '', note: 'p', score: 0.7, reason: 'r', ai_verdict: '', state: 'done', reviewed_by: 'user', reviewed_at: now - i, created_at: now - i } as any
+      );
+    }
+
+    const waitAll = st.getPendingWaitItems();
+    assert.equal(waitAll.length, 2);
+    assert.ok(waitAll.every((x) => x.source === 'pansou' || x.source === 'mikan'));
+    assert.equal(st.getPendingWaitItems({ source: 'mikan' }).length, 1);
+    assert.equal(st.getPendingWaitItems({ source: 'pansou' }).length, 1);
+
+    const mikanHist = st.getPendingHistoryItems(10, { source: 'mikan' });
+    assert.equal(mikanHist.length, 1, 'mikan history must survive limit after source filtering');
+    assert.equal(mikanHist[0].title, 'Mikan历史');
+
+    const sub = st.addSubscription({ tmdb_id: 882001, media_type: 'tv', title: '来源剧', year: '2025' });
+    st.upsertSuspect(sub, 'miss', 3, 'r', 'magnet note', [
+      { cloud: '115', source: 'mikan', url: 'magnet:?xt=urn:btih:ccc', pw: '', note: 'mn', score: 0.4, failed_gate: 'g', failed_detail: 'd' },
+    ]);
+    const susMikan = st.getEnrichedSuspects({ source: 'mikan' });
+    assert.equal(susMikan.length, 1);
+    assert.equal(susMikan[0].last_source, 'mikan');
+    assert.equal(susMikan[0].samples?.[0]?.source, 'mikan');
+    assert.equal(st.getEnrichedSuspects({ source: 'pansou' }).length, 0);
+
+    // Route query param check
+    const getHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = {
+      get: (route: string, handler: any) => getHandlers.set(route, handler),
+      post: () => {},
+    };
+    registerPendingRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+    } as any);
+    const invokeGet = async (route: string, query: any) => {
+      const h = getHandlers.get(route);
+      assert.ok(h, `Expected GET ${route}`);
+      let jsonBody: any = null;
+      const res: any = {
+        setHeader: () => {},
+        status() { return this; },
+        json(p: any) { jsonBody = p; return this; },
+        send(p: any) { jsonBody = p; return this; },
+      };
+      await h({ query, headers: {} }, res);
+      return jsonBody;
+    };
+    const rMikan = await invokeGet('/api/pending', { source: 'mikan' });
+    assert.equal(rMikan.items.length, 1);
+    assert.equal(rMikan.history.length, 1);
+    const rBogus = await invokeGet('/api/pending', { source: 'bogus' });
+    assert.equal(rBogus.items.length, 2);
+    const rSus = await invokeGet('/api/suspect', { source: 'mikan' });
+    assert.equal(rSus.items.length, 1);
+  } finally {
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('transfer route & suspect flow: preserve explicit mikan source vs manual magnet', async () => {
+  const postHandlers = new Map<string, (req: any, res: any) => any>();
+  const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
+  let captured: any = null;
+  const fakeStore: any = {
+    subs: [],
+    rankings: [],
+    executeTransferReal: async (p: any) => { captured = p; return { ok: true, msg: 'ok' }; },
+  };
+  registerTransferRoutes(fakeApp, {
+    store: fakeStore,
+    authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+    withJobLock: async (_k: string, fn: () => any) => fn(),
+    getRuntimeMeta: () => ({}),
+  } as any);
+  const h = postHandlers.get('/api/transfer');
+  assert.ok(h);
+  const invoke = async (body: any) => {
+    let jsonBody: any = null;
+    const res: any = {
+      setHeader: () => {},
+      status() { return this; },
+      json(p: any) { jsonBody = p; return this; },
+    };
+    await h({ body }, res);
+    return jsonBody;
+  };
+  await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: 'magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd', source: 'mikan' });
+  assert.equal(captured.source, 'mikan');
+  await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: 'magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' });
+  assert.equal(captured.source, undefined);
 });
 
 // ---------------------------------------------------------------------------
