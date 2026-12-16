@@ -91,7 +91,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       baseUrl: mikanBase,
       kw,
       proxyUrl: store.cfg.mikan_proxy,
-      timeoutMs: 10_000,
+      timeoutMs: 45_000,
     });
     if (!result.ok) {
       res.status(502).json({ ok: false, items: [], msg: result.error || '检索 Mikan 番组失败' });
@@ -113,7 +113,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       bangumiId: rawId,
       proxyUrl: store.cfg.mikan_proxy,
       forceRefresh,
-      timeoutMs: 10_000,
+      timeoutMs: 45_000,
     });
     if (!result.ok) {
       res.status(502).json({
