@@ -199,6 +199,7 @@ export function SettingsView({
   const [runningJob, setRunningJob] = useState<string | null>(null);
   const [testingEmby, setTestingEmby] = useState(false);
   const [testingTmdb, setTestingTmdb] = useState(false);
+  const [testingMikan, setTestingMikan] = useState(false);
   const [syncingStrmMode, setSyncingStrmMode] = useState<null | 'auto' | 'cloud'>(null);
   const [scrapingStrmNfo, setScrapingStrmNfo] = useState(false);
   const [strmNfoSummary, setStrmNfoSummary] = useState<{
@@ -904,6 +905,24 @@ export function SettingsView({
     }
   };
 
+  const handleTestMikan = async () => {
+    setTestingMikan(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; msg: string }>('/api/test/mikan', {
+        method: 'POST',
+        body: JSON.stringify({
+          mikan_base_url: form.mikan_base_url || '',
+          mikan_proxy: form.mikan_proxy || '',
+        }),
+      });
+      onToast(res.msg, res.ok ? 'info' : 'error');
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setTestingMikan(false);
+    }
+  };
+
   const handleSyncStrm = async (mode: 'auto' | 'cloud' = 'cloud') => {
     setSyncingStrmMode(mode);
     try {
@@ -1403,20 +1422,31 @@ export function SettingsView({
           </SettingsSection>
 
           <SettingsSection
-            title="上游数据源（TMDB / PanSou）"
-            summary={`TMDB ${cfg.has_tmdb_key ? '已配' : '未配'} · PanSou ${form.pansou_url ? '已配' : '未配'}`}
+            title="上游数据源（TMDB / PanSou / Mikan）"
+            summary={`TMDB ${cfg.has_tmdb_key ? '已配' : '未配'} · PanSou ${form.pansou_url ? '已配' : '未配'} · Mikan ${form.mikan_enable ? '开启' : '关闭'}`}
             open={Boolean(openSections.cloud_upstream)}
             onToggle={() => toggleSection('cloud_upstream')}
             headerRight={
-              <button
-                type="button"
-                disabled={testingTmdb}
-                onClick={() => void handleTestTmdb()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <Globe className={`h-3.5 w-3.5 ${testingTmdb ? 'animate-spin' : ''}`} />
-                {testingTmdb ? '探测中…' : '测 TMDB'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={testingMikan}
+                  onClick={() => void handleTestMikan()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Globe className={`h-3.5 w-3.5 ${testingMikan ? 'animate-spin' : ''}`} />
+                  {testingMikan ? '探测中…' : '测 Mikan'}
+                </button>
+                <button
+                  type="button"
+                  disabled={testingTmdb}
+                  onClick={() => void handleTestTmdb()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Globe className={`h-3.5 w-3.5 ${testingTmdb ? 'animate-spin' : ''}`} />
+                  {testingTmdb ? '探测中…' : '测 TMDB'}
+                </button>
+              </div>
             }
           >
             <p className="mb-3.5 text-xs text-slate-500 dark:text-slate-400">
@@ -1478,6 +1508,67 @@ export function SettingsView({
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                 />
               </label>
+            </div>
+
+            <div className="mt-4 rounded-lg border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Mikan 蜜柑计划（动漫磁力源 · 走 115 云下载）
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    开启后，分类为「动漫」的订阅在 PanSou 之外会额外合并 Mikan RSS 磁力候选，命中的磁力任务自动提交至 115 离线下载到「中转暂存目录」，完成后自动归档入库。
+                  </p>
+                </div>
+                <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.mikan_enable)}
+                    onChange={(e) => setForm({ ...form, mikan_enable: e.target.checked })}
+                    className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  启用 Mikan 源
+                </label>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Mikan 站点地址
+                  </span>
+                  <input
+                    value={form.mikan_base_url || ''}
+                    onChange={(e) => setForm({ ...form, mikan_base_url: e.target.value })}
+                    placeholder="https://mikanani.me"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Mikan 专用代理（可选）
+                  </span>
+                  <input
+                    value={form.mikan_proxy || ''}
+                    onChange={(e) => setForm({ ...form, mikan_proxy: e.target.value })}
+                    placeholder="http://127.0.0.1:20170（留空直连）"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    单次最大候选数（5–60）
+                  </span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={60}
+                    value={form.mikan_max_results ?? 20}
+                    onChange={(e) =>
+                      setForm({ ...form, mikan_max_results: Number(e.target.value || 20) })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+              </div>
             </div>
           </SettingsSection>
 

@@ -8,6 +8,7 @@ export {
 export * from './drivers/urlSafety.ts';
 export * from './drivers/tmdb.ts';
 export * from './drivers/pansou.ts';
+export * from './drivers/mikan.ts';
 export {
   get115QueueStats,
   get115RateLimitState,

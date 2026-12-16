@@ -174,7 +174,7 @@ export default function App() {
   } | null>(null);
   const [detailInitialPanel, setDetailInitialPanel] = useState<'resources' | 'rules' | 'rectify'>('resources');
   const [detailAutoRectifyNonce, setDetailAutoRectifyNonce] = useState(0);
-  const [ingestInitialSubTab, setIngestInitialSubTab] = useState<'ingested' | 'rectify' | 'found'>('ingested');
+  const [ingestInitialSubTab, setIngestInitialSubTab] = useState<'ingested' | 'rectify' | 'found' | 'offline'>('ingested');
   const [reviewInitialSubTab, setReviewInitialSubTab] = useState<'pending' | 'suspect'>('pending');
   const [reviewTabNonce, setReviewTabNonce] = useState(0);
   const [subAnomalyNonce, setSubAnomalyNonce] = useState(0);
@@ -1174,6 +1174,7 @@ export default function App() {
                 ingestedItems={ingestedItems}
                 subs={subs}
                 foundItems={state?.found || []}
+                offlineActiveCount={state?.offline_active_count || 0}
                 serverMode={state?.cfg?.emby_server_mode || 'proxy'}
                 initialSubTab={ingestInitialSubTab}
                 onRefresh={refreshAll}

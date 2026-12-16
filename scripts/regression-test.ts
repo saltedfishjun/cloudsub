@@ -58,10 +58,26 @@ import { registerPendingRoutes } from '../src/server/routes/pending.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
+  buildMikanMagnet,
   classifyIncomingAgainstExisting115Folder,
+  clearMikanSearchCache,
+  decodeXmlEntities,
+  extractMagnetInfoHash,
+  extractMikanInfoHash,
+  extractMikanQualityTags,
   extractTmdbEpisodeGroupId,
+  isValidCloudShareUrl,
+  isValidMagnetUrl,
+  isValidTransferSourceUrl,
+  parse115OfflineAddResponse,
+  parse115OfflineTaskListResponse,
+  parseMikanHtmlSearch,
+  parseMikanRssXml,
+  parseMikanSizeGb,
+  reset115RateLimitState,
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
+import { reconcileOfflineTaskWithRemote } from '../src/server/store/transfer.ts';
 import { matchStandaloneVideoSubtitles } from '../src/server/embyStandalone.ts';
 import { FunctionalAuditManager } from '../src/server/functionalAudit.ts';
 import { collectProtected115Cids } from '../src/server/libraryManage.ts';
@@ -109,6 +125,7 @@ import { convertSubtitleToWebVtt, decodeSubtitleBuffer } from '../src/server/sub
 import type {
   CategoryDirConfig,
   LibraryItem,
+  OfflineDownloadTask,
   Subscription,
   TmdbSeasonInfo,
 } from '../src/types/cloudsub.ts';
@@ -1818,11 +1835,11 @@ test('persists tmdb_status/skip_rounds/miss_rounds across restarts and skips unc
       jobs: [],
     };
 
-    // First save writes all 13 tracked sections
+    // First save writes all 14 tracked sections (including offline_tasks)
     db1.saveAll(baseSnapshot);
     const m1 = db1.getSaveMetrics();
     assert.equal(m1.transactions, 1);
-    assert.equal(m1.sectionsWritten, 13);
+    assert.equal(m1.sectionsWritten, 14);
 
     // Identical save should be a pure no-op (0 transactions)
     db1.saveAll(baseSnapshot);
@@ -1830,7 +1847,7 @@ test('persists tmdb_status/skip_rounds/miss_rounds across restarts and skips unc
     assert.equal(m2.transactions, 1, 'identical snapshot must not open a new SQLite transaction');
     assert.equal(m2.noopSaves, 1);
 
-    // Mutating only logs should rewrite ONLY 1 section (table:logs) and skip the other 12
+    // Mutating only logs should rewrite ONLY 1 section (table:logs) and skip the other 13
     const logOnlySnapshot = {
       ...baseSnapshot,
       logs: [
@@ -1841,7 +1858,7 @@ test('persists tmdb_status/skip_rounds/miss_rounds across restarts and skips unc
     db1.saveAll(logOnlySnapshot);
     const m3 = db1.getSaveMetrics();
     assert.equal(m3.transactions, 2);
-    assert.equal(m3.sectionsWritten, 14, 'log-only update must write only 1 table (logs) instead of all 13');
+    assert.equal(m3.sectionsWritten, 15, 'log-only update must write only 1 table (logs) instead of all 14');
     db1.close();
 
     // Reopen fresh DB instance to verify full persistence across restarts
@@ -5638,6 +5655,491 @@ test('scheduler schedule_warm rate-limits per tick, prioritizes T1/T2 without co
     store.persist = origPersist;
     store.refreshSubscriptionScheduleCacheReal = origRefreshOne;
     resetSchedulerStateForTest();
+  }
+});
+
+test('Mikan RSS & HTML parsers extract btih magnet, size_gb, quality tags, and deduplicate by info_hash', () => {
+  const hash1 = '8e4e8471b226e311eb7b3b77476eec7834052dbd';
+  const hash2 = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+  const sampleRss = `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Mikan Project - 葬送的芙莉莲</title>
+    <item>
+      <guid isPermaLink="false">item-1</guid>
+      <link>https://mikanani.me/Home/Episode/${hash1.toUpperCase()}</link>
+      <title><![CDATA[【喵萌奶茶屋】★01月新番★[葬送的芙莉莲 / Sousou no Frieren][29-38][BDRip][1080p][繁日双语]]]></title>
+      <description><![CDATA[【喵萌奶茶屋】★01月新番★[葬送的芙莉莲 / Sousou no Frieren][29-38][BDRip][1080p][繁日双语][7.6GB]]]></description>
+      <torrent xmlns="https://mikanani.me/0.1/">
+        <link>https://mikanani.me/Home/Episode/${hash1}</link>
+        <contentLength>8160437862</contentLength>
+        <pubDate>2026-03-15T12:30:00.000</pubDate>
+      </torrent>
+      <enclosure type="application/x-bittorrent" length="8160437862" url="https://mikanani.me/Download/20260315/${hash1}.torrent" />
+    </item>
+    <item>
+      <guid isPermaLink="false">item-dup</guid>
+      <link>https://mikanani.me/Home/Episode/${hash1}</link>
+      <title>Duplicate hash item should be skipped</title>
+    </item>
+    <item>
+      <link>https://mikanani.me/Home/Episode/invalid-not-40-hex</link>
+      <title>Broken item without valid btih</title>
+    </item>
+    <item>
+      <link>https://mikanani.me/Home/Episode/no-hash-here</link>
+      <title>[ANi] 葬送的芙莉莲 &amp; 特别篇 - 28 [1080P][WEB-DL][HEVC 10bit][CHT]</title>
+      <description>[ANi] 葬送的芙莉莲 - 28 [512.0MB]</description>
+      <enclosure type="application/x-bittorrent" url="https://mikanani.me/Download/20260316/${hash2}.torrent" />
+    </item>
+  </channel>
+</rss>`;
+
+  const rssItems = parseMikanRssXml(sampleRss, '葬送的芙莉莲', 20);
+  assert.equal(rssItems.length, 2, 'should parse 2 valid unique items and drop duplicate/broken items');
+
+  assert.equal(rssItems[0].cloud, '115');
+  assert.equal(rssItems[0].source, 'mikan');
+  assert.equal(rssItems[0].valid, 'ok');
+  assert.equal(extractMagnetInfoHash(rssItems[0].url), hash1);
+  assert.ok(rssItems[0].url.includes('&tr='), 'RSS magnet should include anime trackers');
+  assert.equal(rssItems[0].size_gb, 7.6);
+  assert.ok(rssItems[0].tags.includes('Mikan'));
+  assert.ok(rssItems[0].tags.includes('1080P'));
+  assert.ok(rssItems[0].tags.includes('BDRip'));
+  assert.match(rssItems[0].datetime, /^2026-03-15/);
+
+  assert.equal(extractMagnetInfoHash(rssItems[1].url), hash2, 'should fall back to enclosure torrent hash');
+  assert.ok(rssItems[1].note.includes('葬送的芙莉莲 & 特别篇'), 'should decode XML entities');
+  assert.equal(rssItems[1].size_gb, 0.5, 'should parse 512.0MB from description');
+  assert.ok(rssItems[1].tags.includes('WEB-DL'));
+  assert.ok(rssItems[1].tags.includes('HEVC'));
+  assert.ok(rssItems[1].tags.includes('10bit'));
+
+  // HTML search fallback parser
+  const sampleHtml = `<table><tbody>
+    <tr>
+      <td><a class="magnet-link-wrap" href="/Home/Episode/${hash1}">[LoliHouse] 葬送的芙莉莲 - 01 [WebRip 1080p HEVC-10bit]</a>
+          <a data-clipboard-text="magnet:?xt=urn:btih:${hash1}&amp;tr=http%3A%2F%2Ft.nyaatracker.com%2Fannounce">复制</a></td>
+      <td>640.5 MB</td>
+      <td>2026/03/10 21:00</td>
+    </tr>
+    <tr>
+      <td><a class="magnet-link-wrap" href="/Home/Episode/${hash1}">Dup Row</a>
+          <a data-clipboard-text="magnet:?xt=urn:btih:${hash1.toUpperCase()}">复制</a></td>
+      <td>640.5 MB</td>
+      <td>2026/03/10 21:00</td>
+    </tr>
+  </tbody></table>`;
+  const htmlItems = parseMikanHtmlSearch(sampleHtml, '葬送的芙莉莲', 10);
+  assert.equal(htmlItems.length, 1, 'HTML parser should deduplicate case-insensitively by info_hash');
+  assert.equal(extractMagnetInfoHash(htmlItems[0].url), hash1);
+  assert.equal(htmlItems[0].size_gb, 0.63);
+  assert.ok(htmlItems[0].tags.includes('WebRip'));
+  assert.equal(decodeXmlEntities('<![CDATA[A &amp; B]]>'), 'A & B');
+  assert.equal(extractMikanInfoHash(`/Home/Episode/${hash1}`), hash1);
+  assert.equal(parseMikanSizeGb('[1.5TB]'), 1536);
+  assert.ok(buildMikanMagnet(hash1, 'Test').startsWith(`magnet:?xt=urn:btih:${hash1}`));
+  clearMikanSearchCache();
+});
+
+test('Magnet URL validator normalizes hex/Base32 btih while keeping isValidCloudShareUrl strict', () => {
+  // Known 20-byte hash: 8e4e8471b226e311eb7b3b77476eec7834052dbd
+  // Base32 encoding of 0x8e4e8471b226e311eb7b3b77476eec7834052dbd is RZHII4NSE3RRD233HN3UO3XMPA2AKLN5
+  const hexHash = '8e4e8471b226e311eb7b3b77476eec7834052dbd';
+  const base32Hash = 'RZHII4NSE3RRD233HN3UO3XMPA2AKLN5';
+
+  const hexMag = `magnet:?xt=urn:btih:${hexHash.toUpperCase()}&dn=Frieren`;
+  const b32Mag = `magnet:?xt=urn:btih:${base32Hash}&tr=udp://tracker.opentrackr.org:1337/announce`;
+
+  assert.equal(isValidMagnetUrl(hexMag), true);
+  assert.equal(isValidMagnetUrl(b32Mag), true);
+  assert.equal(extractMagnetInfoHash(hexMag), hexHash);
+  assert.equal(extractMagnetInfoHash(b32Mag), hexHash, 'Base32 btih must decode to identical lowercase hex');
+
+  assert.equal(isValidMagnetUrl('magnet:?dn=missing_hash'), false);
+  assert.equal(isValidMagnetUrl('magnet:?xt=urn:btih:12345'), false);
+  assert.equal(isValidMagnetUrl('https://115cdn.com/s/sw123456'), false);
+
+  // isValidCloudShareUrl must NOT accept magnets (keeps instant/share checks safe)
+  assert.equal(isValidCloudShareUrl(hexMag), false);
+  assert.equal(isValidCloudShareUrl('https://115cdn.com/s/sw123456'), true);
+  // isValidTransferSourceUrl accepts BOTH cloud shares and valid magnets
+  assert.equal(isValidTransferSourceUrl(hexMag), true);
+  assert.equal(isValidTransferSourceUrl('https://115cdn.com/s/sw123456'), true);
+  assert.equal(isValidTransferSourceUrl('https://mikanani.me/Home/Episode/' + hexHash), false);
+});
+
+test('Mikan anime candidates obey total-episode bounds, B2 REMUX ceiling guard, and priority ranking', () => {
+  // 1) Season-1 28-ep show rejects out-of-bounds Mikan pack [29-38]
+  const overflowEval = evaluateMatchAndNaming({
+    subTitle: '葬送的芙莉莲',
+    alias: 'Sousou no Frieren,芙莉莲',
+    subYear: '2023',
+    tmdbId: 209867,
+    mediaType: 'tv',
+    genres: ['动画', '奇幻'],
+    region: '日韩',
+    minScore: 0.72,
+    note: '【喵萌奶茶屋】★01月新番★[葬送的芙莉莲 / Sousou no Frieren][29-38][BDRip][1080p][繁日双语]',
+    totalEps: 28,
+    seasonMap: [{ season_number: 1, episode_count: 28 }],
+    tmdbStatus: 'Ended',
+  });
+  assert.equal(overflowEval.verdict, 'rejected', 'Mikan pack 29-38 must be rejected when total_eps=28 Ended');
+
+  // 2) Valid Mikan episode 28 passes and parses episode number cleanly
+  const validEval = evaluateMatchAndNaming({
+    subTitle: '葬送的芙莉莲',
+    alias: 'Sousou no Frieren,芙莉莲',
+    subYear: '2023',
+    tmdbId: 209867,
+    mediaType: 'tv',
+    genres: ['动画', '奇幻'],
+    region: '日韩',
+    minScore: 0.72,
+    note: '[ANi] 葬送的芙莉莲 / Sousou no Frieren - 28 [1080P][Baha][WEB-DL][AAC AVC][CHT]',
+    totalEps: 28,
+    seasonMap: [{ season_number: 1, episode_count: 28 }],
+    tmdbStatus: 'Ended',
+  });
+  assert.equal(validEval.verdict, 'auto_transfer', 'valid Mikan anime episode should pass matching');
+  assert.equal(validEval.episode, '28');
+
+  // 3) B2 REMUX ceiling protection applies to Mikan candidates
+  const remuxRejected = shouldRejectRemuxAboveCeiling({
+    profile: parseQualityProfile('[VCB-Studio] 葬送的芙莉莲 [2160p][UHD BluRay REMUX]'),
+    ceiling: '1080p_bluray',
+    category: '动漫',
+    rejectAboveCeilingRemux: true,
+  });
+  assert.equal(remuxRejected, true, 'Mikan 4K REMUX above 1080p_bluray ceiling must be blocked');
+
+  // 4) Priority ranking: 115 instant share > Mikan 115 offline > Aliyun rapid at identical quality
+  const ps115 = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    source: 'pansou',
+    valid: 'ok',
+    note: validEval.stripped_note,
+    mediaType: 'tv',
+    evalRes: validEval,
+    libCheck: false,
+    haveEps: 0,
+    missingEps: 28,
+  });
+  const mk115 = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    source: 'mikan',
+    valid: 'ok',
+    note: validEval.stripped_note,
+    mediaType: 'tv',
+    evalRes: validEval,
+    libCheck: false,
+    haveEps: 0,
+    missingEps: 28,
+  });
+  const psAli = evaluateCandidatePriorityAndDedup({
+    cloud: 'aliyun',
+    source: 'pansou',
+    valid: 'ok',
+    note: validEval.stripped_note,
+    mediaType: 'tv',
+    evalRes: validEval,
+    libCheck: false,
+    haveEps: 0,
+    missingEps: 28,
+  });
+  assert.ok(ps115.priorityScore > mk115.priorityScore, '115 instant share should outrank async Mikan at equal quality');
+  assert.ok(mk115.priorityScore > psAli.priorityScore, 'Mikan 115 offline should outrank Aliyun rapid at equal quality');
+});
+
+test('115 offline parsers & state reconciliation handle add/alreadyExists/downloading/completed/failed cleanly', () => {
+  const hash = '8e4e8471b226e311eb7b3b77476eec7834052dbd';
+  const mag = `magnet:?xt=urn:btih:${hash}`;
+
+  // 1) add_task_url responses
+  const okAdd = parse115OfflineAddResponse({ state: true, info_hash: hash, name: 'Frieren.S01E28' }, mag);
+  assert.equal(okAdd.ok, true);
+  assert.equal(okAdd.infoHash, hash);
+
+  const dupAdd = parse115OfflineAddResponse(
+    { state: false, errcode: 10008, error_msg: '任务已存在，请勿输入重复的链接地址。' },
+    mag
+  );
+  assert.equal(dupAdd.ok, true, 'errcode 10008 (任务已存在) must be treated gracefully as ok+alreadyExists');
+  assert.equal(dupAdd.alreadyExists, true);
+  assert.equal(dupAdd.infoHash, hash);
+
+  const failAdd = parse115OfflineAddResponse({ state: false, errcode: 10004, error_msg: '配额不足' }, mag);
+  assert.equal(failAdd.ok, false);
+
+  // 2) task_lists parser
+  const parsedList = parse115OfflineTaskListResponse({
+    state: true,
+    count: 3,
+    page_count: 1,
+    tasks: [
+      { info_hash: hash.toUpperCase(), name: 'Frieren 28', size: 1024 * 1024 * 800, status: 1, percentDone: 63.4, file_id: '', wp_path_id: '2901847561928374002' },
+      { info_hash: '1111111111111111111111111111111111111111', name: 'Done Show', size: 2048, status: 2, percentDone: 100, file_id: 'fid999', wp_path_id: '2901847561928374002' },
+      { info_hash: '2222222222222222222222222222222222222222', name: 'Dead Show', size: 0, status: -1, percentDone: 0 },
+    ],
+  });
+  assert.equal(parsedList.ok, true);
+  assert.equal(parsedList.tasks.length, 3);
+  assert.equal(parsedList.tasks[0].infoHash, hash);
+  assert.equal(parsedList.tasks[0].percentDone, 63.4);
+
+  // 3) State transitions
+  const task: OfflineDownloadTask = {
+    id: 1,
+    sub_id: 4,
+    sub_title: '葬送的芙莉莲',
+    source: 'mikan',
+    magnet: mag,
+    info_hash: hash,
+    note: 'Frieren 28',
+    target_cid: '2901847561928374002',
+    status: 'submitted',
+    percent: 0,
+    msg: 'submitted',
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+    last_checked_at: 0,
+  };
+
+  const d1 = reconcileOfflineTaskWithRemote(task, parsedList.tasks[0], 1_700_000_060);
+  assert.equal(d1.changed, true);
+  assert.equal(task.status, 'downloading');
+  assert.equal(task.percent, 63);
+
+  const d2 = reconcileOfflineTaskWithRemote(
+    task,
+    { ...parsedList.tasks[0], status: 2, percentDone: 100, fileId: 'fid_done_1' },
+    1_700_000_300
+  );
+  assert.equal(d2.newlyCompleted, true);
+  assert.equal(task.status, 'completed');
+  assert.equal(task.percent, 100);
+  assert.equal(task.p115_file_id, 'fid_done_1');
+
+  const failTask = { ...task, id: 2, status: 'submitted' as const, percent: 0 };
+  const d3 = reconcileOfflineTaskWithRemote(failTask, parsedList.tasks[2], 1_700_000_400);
+  assert.equal(d3.newlyFailed, true);
+  assert.equal(failTask.status, 'failed');
+});
+
+test('Mocked Mikan magnet transfer protects duplicate btih, stays async (no premature archive), preserves pending magnet, and persists to SQLite', async () => {
+  const origSubs = store.subs;
+  const origFound = store.found;
+  const origPending = store.pending;
+  const origIngested = store.ingested;
+  const origLedger = store.archiveLedger;
+  const origOffline = store.offlineTasks;
+  const origCfg = { ...store.cfg };
+  const origSecrets = { ...store.secrets };
+  const origPersist = store.persist.bind(store);
+  const origFetch = globalThis.fetch;
+
+  const hash = '9f8e7d6c5b4a39281706f5e4d3c2b1a098765432';
+  const mag1 = `magnet:?xt=urn:btih:${hash}&tr=http%3A%2F%2Ft.nyaatracker.com%2Fannounce`;
+  const mag2SameHash = `magnet:?xt=urn:btih:${hash.toUpperCase()}&dn=DifferentName&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce`;
+
+  let addCalls = 0;
+  let listCalls = 0;
+
+  try {
+    reset115RateLimitState();
+    store.persist = () => {};
+    store.cfg = {
+      ...store.cfg,
+      cdir_cid: '2901847561928374002',
+      library_root_cid: '2901847561928374001',
+      mikan_enable: true,
+      mikan_base_url: 'https://mikanani.me',
+    };
+    store.secrets = { ...store.secrets, cookie115: 'UID=123456_A1_1; CID=abc; SEID=xyz' };
+    store.subs = [
+      makeOnePieceSub({
+        id: 701,
+        tmdb_id: 209867,
+        title: '葬送的芙莉莲',
+        official: '葬送的芙莉莲',
+        year: '2023',
+        genres: ['动画', '奇幻'],
+        region: '日韩',
+        total_eps: 28,
+        have_eps: 10,
+        missing_eps: 18,
+      }),
+    ];
+    store.found = [];
+    store.pending = [];
+    store.ingested = [];
+    store.archiveLedger = [];
+    store.offlineTasks = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes('ct=offline&ac=space')) {
+        return new Response(JSON.stringify({ state: true, sign: 'mock_sign', time: 1700000100, uid: '123456' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('ac=add_task_url')) {
+        addCalls += 1;
+        return new Response(
+          JSON.stringify({ state: true, info_hash: hash, name: '[ANi] 葬送的芙莉莲 - 11 [1080P]' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('ac=task_lists')) {
+        listCalls += 1;
+        return new Response(
+          JSON.stringify({
+            state: true,
+            count: 1,
+            page_count: 1,
+            tasks: [
+              {
+                info_hash: hash,
+                name: '[ANi] 葬送的芙莉莲 - 11 [1080P]',
+                size: 520_000_000,
+                status: 2,
+                percentDone: 100,
+                file_id: 'fid_offline_11',
+                wp_path_id: '2901847561928374002',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected network call in unit test: ${urlStr}`);
+    }) as typeof fetch;
+
+    // 1) First magnet submission queues 115 offline task asynchronously
+    const r1 = await store.executeTransferReal({
+      subId: 701,
+      tmdbId: 209867,
+      mediaType: 'tv',
+      subTitle: '葬送的芙莉莲',
+      year: '2023',
+      genres: ['动画', '奇幻'],
+      region: '日韩',
+      cloud: '115',
+      source: 'mikan',
+      url: mag1,
+      pw: '',
+      note: '[ANi] 葬送的芙莉莲 - 11 [1080P][WEB-DL]',
+      score: 0.94,
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.offlineQueued, true);
+    assert.equal(addCalls, 1, 'should call 115 add_task_url exactly once');
+    assert.equal(store.offlineTasks.length, 1);
+    assert.equal(store.offlineTasks[0].status, 'submitted');
+    assert.equal(store.offlineTasks[0].info_hash, hash);
+    // Must NOT prematurely count as archived
+    assert.equal(store.subs[0].have_eps, 10, 'async offline submission must NOT prematurely inflate have_eps');
+    assert.equal(store.ingested.length, 0, 'async offline submission must NOT write ingested yet');
+    assert.equal(store.found[0]?.transferred, false, 'found record must stay transferred=false until archived');
+
+    // 2) Duplicate submission with different trackers / uppercase hash is blocked with 0 extra 115 calls
+    const rDup = await store.executeTransferReal({
+      subId: 701,
+      tmdbId: 209867,
+      mediaType: 'tv',
+      subTitle: '葬送的芙莉莲',
+      cloud: '115',
+      source: 'mikan',
+      url: mag2SameHash,
+      pw: '',
+      note: '[ANi] 葬送的芙莉莲 - 11 [1080P][WEB-DL]',
+      score: 0.94,
+    });
+    assert.equal(rDup.ok, true);
+    assert.equal(rDup.skippedDuplicate, true);
+    assert.equal(addCalls, 1, 'duplicate btih must NOT hit 115 API again');
+
+    // 3) Polling 115 task_lists transitions task -> completed
+    const pollRes = await store.pollOfflineTasksReal({ triggerArchive: false });
+    assert.equal(pollRes.ok, true);
+    assert.equal(listCalls, 1);
+    assert.equal(store.offlineTasks[0].status, 'completed');
+    assert.equal(store.offlineTasks[0].percent, 100);
+
+    // 4) Pending queue keeps valid Mikan magnet items alive (never pruned as dead)
+    store.pending = [
+      {
+        id: 999,
+        sub_id: 701,
+        tmdb_id: 209867,
+        media_type: 'tv',
+        title: '葬送的芙莉莲',
+        year: '2023',
+        poster: '',
+        cloud: '115',
+        source: 'mikan',
+        url: mag1,
+        pw: '',
+        note: '[ANi] 葬送的芙莉莲 - 12 [1080P]',
+        score: 0.7,
+        reason: '分数擦边',
+        ai_verdict: '待核验',
+        state: 'wait',
+        created_at: 1700000000,
+      },
+    ];
+    const waitItems = store.getPendingWaitItems();
+    assert.equal(waitItems[0].link_status, 'ok', 'pending Mikan magnet must be recognized as ok, not dead');
+    const pruneRes = store.pruneDeadPendingReal();
+    assert.equal(pruneRes.pruned, 0, 'pruneDeadPendingReal must NOT delete valid Mikan magnets');
+
+    // 5) SQLite persistence across restarts
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-offline-'));
+    try {
+      const dbPath = path.join(tmpDir, 'offline.db');
+      const db1 = new CloudSubDatabase(dbPath);
+      db1.saveAll({
+        cfg: store.cfg as unknown as Record<string, unknown>,
+        secrets: {},
+        wordsReplaceText: '',
+        subs: store.subs,
+        found: store.found,
+        pending: store.pending,
+        suspects: [],
+        library: [],
+        ingested: [],
+        archiveLedger: [],
+        instantTasks: [],
+        offlineTasks: store.offlineTasks,
+        logs: [],
+        jobs: [],
+      });
+      db1.close();
+
+      const db2 = new CloudSubDatabase(dbPath);
+      const snap = db2.loadSnapshot();
+      assert.equal((snap.offlineTasks || []).length, 1);
+      assert.equal(snap.offlineTasks![0].info_hash, hash);
+      assert.equal(snap.offlineTasks![0].status, 'completed');
+      db2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    store.subs = origSubs;
+    store.found = origFound;
+    store.pending = origPending;
+    store.ingested = origIngested;
+    store.archiveLedger = origLedger;
+    store.offlineTasks = origOffline;
+    store.cfg = origCfg;
+    store.secrets = origSecrets;
+    store.persist = origPersist;
+    reset115RateLimitState();
   }
 });
 

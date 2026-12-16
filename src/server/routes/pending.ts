@@ -1,6 +1,7 @@
 import type { Express } from 'express';
 import {
   isValidCloudShareUrl,
+  isValidMagnetUrl,
   runWith115Priority,
   searchTmdb,
   verifyShareLinkAliveReal,
@@ -95,8 +96,9 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
       /链接已失效|分享已取消|分享不存在|分享链接无效|已过期|已取消|提取码错误|访问码错误/.test(msg);
 
     await runWith115Priority('high', async () => {
+      const isMagnet = isValidMagnetUrl(String(item.url || '').trim());
       // Reuse recent live-check result (<= 24h) so background-verified pending items transfer immediately without redundant re-check
-      if (!item.from_staging) {
+      if (!item.from_staging && !isMagnet) {
         const now = Math.floor(Date.now() / 1000);
         if (item.link_status === 'dead') {
           item.state = 'ignored';
@@ -319,6 +321,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           genres: sub.genres,
           region: sub.region,
           cloud: item.cloud,
+          source: item.source,
           url: item.url,
           pw: item.pw,
           note: item.note,
@@ -352,7 +355,9 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
         store.persist();
         res.json({
           ok: true,
-          msg: `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
+          msg: result.offlineQueued
+            ? `已订阅《${sub.official || sub.title}》并提交 115 云下载：${result.msg}`
+            : `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
         });
         return;
       }
@@ -372,6 +377,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
         genres: sub?.genres,
         region: sub?.region,
         cloud: item.cloud,
+        source: item.source,
         url: item.url,
         pw: item.pw,
         note: item.note,

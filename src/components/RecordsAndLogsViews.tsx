@@ -5,6 +5,8 @@ import {
   CheckSquare,
   ChevronUp,
   Cloud,
+  CloudDownload,
+  Copy,
   ExternalLink,
   FolderCog,
   HardDrive,
@@ -14,6 +16,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   ScanSearch,
   Search,
   Settings,
@@ -42,6 +45,7 @@ import type {
   LogLevel,
   MediaCategory,
   MediaType,
+  OfflineDownloadTask,
   Subscription,
 } from '../types/cloudsub';
 import { LibraryManageModal } from './LibraryManageModal';
@@ -190,7 +194,15 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
                     {r.sub_title}
                   </td>
                   <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap dark:text-slate-300">
-                    {r.cloud === '115' ? '115' : '阿里云盘'}
+                    {r.url.startsWith('magnet:') ? (
+                      <span className="inline-flex items-center gap-1 rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                        Mikan · 115云下载
+                      </span>
+                    ) : r.cloud === '115' ? (
+                      '115'
+                    ) : (
+                      '阿里云盘'
+                    )}
                   </td>
                   <td
                     className="max-w-xs truncate px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300"
@@ -211,7 +223,13 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
                             : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      {r.transferred ? '已归档' : r.matched ? '已跳过' : '已拦截'}
+                      {r.transferred
+                        ? '已归档'
+                        : r.url.startsWith('magnet:') && r.matched
+                          ? '云下载中'
+                          : r.matched
+                            ? '已跳过'
+                            : '已拦截'}
                     </span>
                     <span className="mx-1.5 text-slate-300 dark:text-slate-700">·</span>
                     <span className="text-slate-600 dark:text-slate-400">{r.msg}</span>
@@ -227,6 +245,16 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
                         打开
                         <ExternalLink className="h-3 w-3" />
                       </a>
+                    ) : r.url.startsWith('magnet:') ? (
+                      <button
+                        type="button"
+                        onClick={() => void navigator.clipboard?.writeText(r.url)}
+                        title="复制磁力链接"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-violet-600 hover:underline dark:text-violet-400"
+                      >
+                        <Copy className="h-3 w-3" />
+                        磁力
+                      </button>
                     ) : (
                       <span className="text-xs text-slate-400">—</span>
                     )}
@@ -1673,12 +1701,309 @@ export function EmbyLibraryView({
   );
 }
 
+interface OfflineDownloadsPanelProps {
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+function formatOfflineBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function OfflineDownloadsPanel({ onRefresh, onToast }: OfflineDownloadsPanelProps) {
+  const [tasks, setTasks] = useState<OfflineDownloadTask[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [busyId, setBusyId] = useState<number | 'clear' | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'archived' | 'failed'>('all');
+
+  const loadTasks = async () => {
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; items: OfflineDownloadTask[] }>('/api/offline/tasks');
+      setTasks(res.items || []);
+    } catch (err) {
+      onToast(`加载云下载任务失败：${(err as Error).message}`, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadTasks();
+  }, []);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; items: OfflineDownloadTask[]; msg: string }>(
+        '/api/offline/sync',
+        { method: 'POST', body: JSON.stringify({ triggerArchive: true }) }
+      );
+      setTasks(res.items || []);
+      onToast(res.msg, res.ok ? 'info' : 'error');
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleRetry = async (id: number) => {
+    setBusyId(id);
+    try {
+      const res = await apiRequest<{ ok: boolean; items: OfflineDownloadTask[]; msg: string }>(
+        '/api/offline/retry',
+        { method: 'POST', body: JSON.stringify({ id }) }
+      );
+      setTasks(res.items || []);
+      onToast(res.msg, res.ok ? 'info' : 'error');
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (opts: { id?: number; clearFinished?: boolean }) => {
+    setBusyId(opts.clearFinished ? 'clear' : (opts.id ?? null));
+    try {
+      const res = await apiRequest<{ ok: boolean; items: OfflineDownloadTask[]; msg: string }>(
+        '/api/offline/delete',
+        { method: 'POST', body: JSON.stringify(opts) }
+      );
+      setTasks(res.items || []);
+      onToast(res.msg);
+      await onRefresh();
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const filtered = useMemo(() => {
+    return tasks.filter((t) => {
+      if (statusFilter === 'active') {
+        return t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed';
+      }
+      if (statusFilter === 'archived') return t.status === 'archived';
+      if (statusFilter === 'failed') return t.status === 'failed';
+      return true;
+    });
+  }, [tasks, statusFilter]);
+
+  const counts = useMemo(() => {
+    const active = tasks.filter(
+      (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
+    ).length;
+    const archived = tasks.filter((t) => t.status === 'archived').length;
+    const failed = tasks.filter((t) => t.status === 'failed').length;
+    return { all: tasks.length, active, archived, failed };
+  }, [tasks]);
+
+  const renderStatusBadge = (task: OfflineDownloadTask) => {
+    if (task.status === 'archived') {
+      return (
+        <span className="inline-flex items-center rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
+          已归档入库
+        </span>
+      );
+    }
+    if (task.status === 'completed') {
+      return (
+        <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+          已下载 · 待归档
+        </span>
+      );
+    }
+    if (task.status === 'failed') {
+      return (
+        <span className="inline-flex items-center rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+          下载失败
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+        {task.status === 'downloading' ? `下载中 ${task.percent}%` : '已提交排队'}
+      </span>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/80">
+          {(
+            [
+              { id: 'all', label: `全部 (${counts.all})` },
+              { id: 'active', label: `进行中/待归档 (${counts.active})` },
+              { id: 'archived', label: `已归档 (${counts.archived})` },
+              { id: 'failed', label: `失败 (${counts.failed})` },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setStatusFilter(t.id)}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                statusFilter === t.id
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={() => void handleSync()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing ? '巡检同步中…' : '立即同步状态并归档'}
+          </button>
+          {(counts.archived > 0 || counts.failed > 0) && (
+            <button
+              type="button"
+              disabled={busyId === 'clear'}
+              onClick={() => void handleDelete({ clearFinished: true })}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              清理已结束记录
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              <th className="px-4 py-3">提交 / 更新时间</th>
+              <th className="px-4 py-3">订阅作品</th>
+              <th className="px-4 py-3">资源标题与 InfoHash</th>
+              <th className="px-4 py-3">大小</th>
+              <th className="px-4 py-3">状态与进度</th>
+              <th className="px-4 py-3 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+            {loading ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                  正在加载 115 云下载任务…
+                </td>
+              </tr>
+            ) : filtered.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-12 text-center text-xs text-slate-500">
+                  暂无 115 云下载跟踪任务（启用 Mikan 源后，动漫订阅命中的磁力任务会在此实时跟踪）
+                </td>
+              </tr>
+            ) : (
+              filtered.map((task) => (
+                <tr key={task.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                  <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap dark:text-slate-400">
+                    <div>{formatDateTime(task.created_at)}</div>
+                    <div className="text-[11px] text-slate-400">
+                      检查：{task.last_checked_at ? formatRelative(task.last_checked_at) : '待巡检'}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-xs whitespace-nowrap">
+                    <div className="font-medium text-slate-900 dark:text-slate-100">{task.sub_title}</div>
+                    <div className="mt-0.5 text-[11px] text-slate-500">
+                      {task.source === 'mikan' ? 'Mikan 蜜柑' : '手动磁力'}
+                    </div>
+                  </td>
+                  <td className="max-w-sm px-4 py-3 text-xs">
+                    <div className="truncate font-mono text-slate-700 dark:text-slate-300" title={task.note}>
+                      {task.p115_name || task.note}
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                      <span>btih:{task.info_hash.slice(0, 12)}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(task.magnet);
+                          onToast('已复制磁力链接');
+                        }}
+                        className="inline-flex items-center gap-0.5 text-sky-600 hover:underline dark:text-sky-400"
+                      >
+                        <Copy className="h-3 w-3" />
+                        复制
+                      </button>
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap dark:text-slate-300">
+                    {formatOfflineBytes(task.size_bytes)}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <div className="flex items-center gap-2">
+                      {renderStatusBadge(task)}
+                      {(task.status === 'submitted' || task.status === 'downloading') && (
+                        <div className="h-1.5 w-20 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                          <div
+                            className="h-full rounded-full bg-violet-500 transition-all"
+                            style={{ width: `${Math.max(4, Math.min(100, task.percent || 0))}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">{task.msg}</div>
+                  </td>
+                  <td className="px-4 py-3 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1">
+                      {task.status === 'failed' && (
+                        <button
+                          type="button"
+                          disabled={busyId === task.id}
+                          onClick={() => void handleRetry(task.id)}
+                          className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          重试
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busyId === task.id}
+                        onClick={() => void handleDelete({ id: task.id })}
+                        aria-label="移除云下载跟踪记录"
+                        className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 interface IngestAndRectifyViewProps {
   ingestedItems: IngestedItem[];
   subs?: Subscription[];
   foundItems?: FoundRecord[];
+  offlineActiveCount?: number;
   serverMode?: EmbyServerMode;
-  initialSubTab?: 'ingested' | 'rectify' | 'found';
+  initialSubTab?: 'ingested' | 'rectify' | 'found' | 'offline';
   rectifyTriggerNonce?: number;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
@@ -1688,6 +2013,7 @@ export function IngestAndRectifyView({
   ingestedItems,
   subs = [],
   foundItems = [],
+  offlineActiveCount = 0,
   serverMode = 'proxy',
   initialSubTab = 'ingested',
   rectifyTriggerNonce = 0,
@@ -1695,7 +2021,7 @@ export function IngestAndRectifyView({
   onToast,
 }: IngestAndRectifyViewProps) {
   const isStandalone = serverMode === 'pure_standalone';
-  const [subTab, setSubTab] = useState<'ingested' | 'rectify' | 'found'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'ingested' | 'rectify' | 'found' | 'offline'>(initialSubTab);
   const [category, setCategory] = useState<'all' | MediaCategory>('all');
   const [kw, setKw] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -1795,6 +2121,18 @@ export function IngestAndRectifyView({
             >
               转存命中历史 ({foundItems.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('offline')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                subTab === 'offline'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+              115 云下载{offlineActiveCount > 0 ? ` (${offlineActiveCount})` : ''}
+            </button>
           </div>
           <span className="text-xs text-slate-500 dark:text-slate-400">
             {subTab === 'ingested'
@@ -1803,9 +2141,11 @@ export function IngestAndRectifyView({
                 : '追踪每一次自动归档入库与 Emby 刷新结果'
               : subTab === 'found'
                 ? '追溯每条候选的匹配得分、闸口放行/拦截原因及 115/阿里转存结果'
-                : isStandalone
-                  ? '纯独立模式 · 扫描并修复 115 云端错位目录、混放错集、重复集与空目录'
-                  : '外部 Emby 反代模式 · 扫描并修复 115 媒体库错位目录、混放错集、重复集与失效 STRM'}
+                : subTab === 'offline'
+                  ? '实时跟踪 Mikan 磁力等 115 离线下载任务，完成后自动由中转暂存区归档入库'
+                  : isStandalone
+                    ? '纯独立模式 · 扫描并修复 115 云端错位目录、混放错集、重复集与空目录'
+                    : '外部 Emby 反代模式 · 扫描并修复 115 媒体库错位目录、混放错集、重复集与失效 STRM'}
           </span>
         </div>
 
@@ -1853,6 +2193,8 @@ export function IngestAndRectifyView({
         />
       ) : subTab === 'found' ? (
         <FoundView subs={subs} initialItems={foundItems} />
+      ) : subTab === 'offline' ? (
+        <OfflineDownloadsPanel onRefresh={onRefresh} onToast={onToast} />
       ) : (
         <div className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

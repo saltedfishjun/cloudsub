@@ -1,5 +1,5 @@
 import type { Express } from 'express';
-import { validateServiceUrl } from '../drivers.ts';
+import { MIKAN_DEFAULT_BASE_URL, searchMikanReal, validateServiceUrl } from '../drivers.ts';
 import { hashStandalonePassword } from '../embyStandalone.ts';
 import { normalizeVirtualViewKeys } from '../embyVirtual.ts';
 import { normalizeQualityCeilingDefaults } from '../../lib/qualityProfile.ts';
@@ -24,6 +24,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'emby_url',
       'tmdb_base',
       'pansou_url',
+      'mikan_base_url',
       'llm_base',
       'llm_search_url',
       'wecom_proxy',
@@ -55,6 +56,17 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
         const chk = validateTmdbProxyUrl(rawProxy);
         if (!chk.ok) {
           res.status(400).json({ ok: false, msg: `TMDB 专用代理校验失败：${chk.reason}` });
+          return;
+        }
+      }
+    }
+    if (typeof body.mikan_proxy === 'string') {
+      const rawProxy = body.mikan_proxy.trim();
+      const maskedCurrent = maskProxyUrlForDisplay(store.cfg.mikan_proxy || '');
+      if (rawProxy !== '' && rawProxy !== maskedCurrent) {
+        const chk = validateTmdbProxyUrl(rawProxy);
+        if (!chk.ok) {
+          res.status(400).json({ ok: false, msg: `Mikan 专用代理校验失败：${chk.reason}` });
           return;
         }
       }
@@ -98,6 +110,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'job_ai_review_min',
       'job_lookback_min',
       'cover_auto_hours',
+      'mikan_max_results',
     ] as const;
 
     for (const k of numericFields) {
@@ -141,6 +154,10 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       0,
       Math.min(3650, Math.round(Number(store.cfg.done_upgrade_max_days ?? 180)))
     );
+    store.cfg.mikan_max_results = Math.max(
+      5,
+      Math.min(60, Math.round(Number(store.cfg.mikan_max_results || 20)))
+    );
 
     const boolFields = [
       'smart_polling_enable',
@@ -169,6 +186,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'checkin_115_enable',
       'jobs_enable',
       'cover_auto_enable',
+      'mikan_enable',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {
@@ -267,6 +285,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'ali_parent_id',
       'ali_path',
       'tmdb_base',
+      'mikan_base_url',
       'llm_base',
       'llm_model',
       'wecom_touser',
@@ -292,6 +311,16 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       } else if (rawProxy !== maskedCurrent) {
         const chk = validateTmdbProxyUrl(rawProxy);
         if (chk.ok) store.cfg.tmdb_proxy = chk.normalized;
+      }
+    }
+    if (typeof body.mikan_proxy === 'string') {
+      const rawProxy = body.mikan_proxy.trim();
+      const maskedCurrent = maskProxyUrlForDisplay(store.cfg.mikan_proxy || '');
+      if (rawProxy === '') {
+        store.cfg.mikan_proxy = '';
+      } else if (rawProxy !== maskedCurrent) {
+        const chk = validateTmdbProxyUrl(rawProxy);
+        if (chk.ok) store.cfg.mikan_proxy = chk.normalized;
       }
     }
     if (typeof body.tmdb_image_base === 'string') {
@@ -531,5 +560,62 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
         msg: `TMDB 连通失败：${(err as Error).message}`,
       });
     }
+  });
+
+  // Dedicated Mikan (蜜柑计划) connectivity test
+  app.post('/api/test/mikan', async (req, res) => {
+    const body = req.body || {};
+    const baseUrl = (
+      typeof body.mikan_base_url === 'string' && body.mikan_base_url.trim()
+        ? body.mikan_base_url.trim()
+        : store.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL
+    ).replace(/\/+$/, '');
+    const baseChk = validateServiceUrl(baseUrl, { allowLan: true });
+    if (!baseChk.ok) {
+      res.status(400).json({ ok: false, msg: `Mikan 地址无效：${baseChk.reason}` });
+      return;
+    }
+
+    let proxyUrl = store.cfg.mikan_proxy || '';
+    if (typeof body.mikan_proxy === 'string') {
+      const rawP = body.mikan_proxy.trim();
+      const maskedCur = maskProxyUrlForDisplay(store.cfg.mikan_proxy || '');
+      if (rawP === '') {
+        proxyUrl = '';
+      } else if (rawP !== maskedCur) {
+        const pChk = validateTmdbProxyUrl(rawP);
+        if (!pChk.ok) {
+          res.status(400).json({ ok: false, msg: `Mikan 专用代理无效：${pChk.reason}` });
+          return;
+        }
+        proxyUrl = pChk.normalized;
+      }
+    }
+
+    const kw = typeof body.kw === 'string' && body.kw.trim() ? body.kw.trim() : '芙莉莲';
+    const t0 = Date.now();
+    const sr = await searchMikanReal({
+      baseUrl,
+      kw,
+      limit: 10,
+      proxyUrl,
+      forceRefresh: true,
+    });
+    const ms = Date.now() - t0;
+    const proxyTag = proxyUrl ? `（经代理 ${maskProxyUrlForDisplay(proxyUrl)}）` : '（直连）';
+    if (!sr.ok) {
+      res.json({
+        ok: false,
+        latencyMs: ms,
+        msg: `Mikan 连通失败 ${proxyTag}：${sr.error}`,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      latencyMs: ms,
+      count: sr.items.length,
+      msg: `Mikan RSS 连通成功 ${proxyTag} · 延迟 ${ms}ms · 搜索「${kw}」命中 ${sr.items.length} 条磁力`,
+    });
   });
 }

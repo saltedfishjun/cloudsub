@@ -190,6 +190,7 @@ export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
     [form.strm_base_url, 'STRM 播放地址前缀'],
     [form.tmdb_base, 'TMDB 接口地址'],
     [form.pansou_url, 'PanSou 搜索地址'],
+    [form.mikan_base_url, 'Mikan 蜜柑地址'],
     [form.llm_base, 'AI 接口地址'],
     [form.public_url, '外部访问地址'],
   ];
@@ -211,6 +212,13 @@ export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
     const poll = Number(form.poll_interval_min);
     if (!Number.isFinite(poll) || poll < 1 || poll > 10080) {
       return '巡检间隔需在 1–10080 分钟之间';
+    }
+  }
+
+  if (form.mikan_max_results !== undefined) {
+    const maxR = Number(form.mikan_max_results);
+    if (!Number.isFinite(maxR) || maxR < 5 || maxR > 60) {
+      return 'Mikan 每次搜索最大候选数需在 5–60 之间';
     }
   }
 

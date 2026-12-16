@@ -20,6 +20,7 @@ import type {
   LlmSearchProvider,
   LogEntry,
   LogLevel,
+  OfflineDownloadTask,
   PanSouItem,
   PendingItem,
   PosterDeliveryMode,
@@ -40,6 +41,8 @@ import { CloudSubDatabase } from './db.ts';
 import type { FunctionalAuditManager } from './functionalAudit.ts';
 import type { StandaloneSessionRecord } from './embyStandalone.ts';
 import {
+  MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_MAX_RESULTS,
   registerCloud115IndexBackend,
   set115AlertHook,
   setAliAlertHook,
@@ -150,6 +153,10 @@ export interface InternalConfig {
   tmdb_proxy: string;
   tmdb_image_base: string;
   pansou_url: string;
+  mikan_enable: boolean;
+  mikan_base_url: string;
+  mikan_max_results: number;
+  mikan_proxy: string;
   exclude_words: string;
   noise_words: string;
   llm_base: string;
@@ -223,6 +230,7 @@ export class CloudSubStore {
   jobs: JobStatusItem[];
   archiveLedger: ArchiveLedgerEntry[];
   instantTasks: InstantIngestTask[] = [];
+  offlineTasks: OfflineDownloadTask[] = [];
   wordsReplaceText: string;
   pushFail: string;
   auditFindings: AuditFinding[];
@@ -235,6 +243,7 @@ export class CloudSubStore {
   protected nextIngestId = 40;
   protected nextPendingId = 20;
   protected nextInstantId = 1;
+  protected nextOfflineTaskId = 1;
 
   // Virtual 115 & Aliyun directory trees (no ttd staging/repeat dirs)
   dirs115Map: Record<string, CloudDirItem[]> = {
@@ -447,6 +456,10 @@ export class CloudSubStore {
       tmdb_proxy: process.env.TMDB_PROXY || '',
       tmdb_image_base: process.env.TMDB_IMAGE_BASE || 'https://image.tmdb.org',
       pansou_url: process.env.PANSOU_URL || '',
+      mikan_enable: String(process.env.MIKAN_ENABLE || '').toLowerCase() === 'true',
+      mikan_base_url: (process.env.MIKAN_BASE_URL || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, ''),
+      mikan_max_results: MIKAN_DEFAULT_MAX_RESULTS,
+      mikan_proxy: (process.env.MIKAN_PROXY || '').trim(),
       exclude_words: '抢先版,解说,花絮,预告,合集广告',
       noise_words: '预告,花絮,解说,枪版,TC,TS,CAM,宣传片',
       llm_base: process.env.LLM_BASE || 'https://api.deepseek.com/v1',
@@ -1321,6 +1334,15 @@ export class CloudSubStore {
         last_summary: '定时扫描 115 中转暂存目录，自动识别归档影视文件',
       },
       {
+        key: 'offline_sync',
+        name: '115 云下载状态巡检',
+        interval_label: '每 5 分钟',
+        enabled: false,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '跟踪 Mikan / 磁力 115 离线下载进度，完成后自动触发中转暂存归档',
+      },
+      {
         key: 'strm_sync',
         name: 'STRM 定时核对补缺',
         interval_label: '每 6 小时',
@@ -1574,6 +1596,18 @@ export class CloudSubStore {
             rawSnapCfg.done_upgrade_max_days >= 0
               ? Math.min(3650, Math.floor(rawSnapCfg.done_upgrade_max_days))
               : 180,
+          mikan_enable: Boolean(rawSnapCfg.mikan_enable),
+          mikan_base_url:
+            typeof rawSnapCfg.mikan_base_url === 'string' && rawSnapCfg.mikan_base_url.trim()
+              ? rawSnapCfg.mikan_base_url.trim().replace(/\/+$/, '')
+              : MIKAN_DEFAULT_BASE_URL,
+          mikan_max_results:
+            typeof rawSnapCfg.mikan_max_results === 'number' &&
+            Number.isFinite(rawSnapCfg.mikan_max_results) &&
+            rawSnapCfg.mikan_max_results >= 1
+              ? Math.max(5, Math.min(60, Math.floor(rawSnapCfg.mikan_max_results)))
+              : MIKAN_DEFAULT_MAX_RESULTS,
+          mikan_proxy: typeof rawSnapCfg.mikan_proxy === 'string' ? rawSnapCfg.mikan_proxy.trim() : '',
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(
@@ -1628,6 +1662,7 @@ export class CloudSubStore {
           ? { ...task, status: 'failed', stage_msg: '服务重启中断了进行中的即时入库任务，可重新触发' }
           : task
       );
+      this.offlineTasks = Array.isArray(snap.offlineTasks) ? snap.offlineTasks : [];
       this.logs = snap.logs || [];
       // Auto-heal any legacy stale '华语' region on unmistakably Western/JP-KR titles (e.g. 蜘蛛侠：崭新之日)
       let healedRegions = 0;
@@ -1771,6 +1806,7 @@ export class CloudSubStore {
     this.nextIngestId = maxId(this.ingested, 40);
     this.nextPendingId = maxId(this.pending, 20);
     this.nextInstantId = maxId(this.instantTasks, 0);
+    this.nextOfflineTaskId = maxId(this.offlineTasks, 0);
   }
 
   /**
@@ -1827,6 +1863,7 @@ export class CloudSubStore {
         ingested: this.ingested,
         archiveLedger: this.archiveLedger,
         instantTasks: this.instantTasks,
+        offlineTasks: this.offlineTasks,
         logs: this.logs,
         jobs: this.jobs.map(({ running: _running, running_since: _runningSince, ...persisted }) => persisted),
       });
@@ -1851,6 +1888,7 @@ export class CloudSubStore {
     this.ingested = [];
     this.archiveLedger = [];
     this.instantTasks = [];
+    this.offlineTasks = [];
     this.logs = [];
     for (const job of this.jobs) {
       job.last_run_at = 0;
@@ -1905,6 +1943,7 @@ export class CloudSubStore {
     return {
       ...this.cfg,
       tmdb_proxy: maskProxyUrlForDisplay(this.cfg.tmdb_proxy || ''),
+      mikan_proxy: maskProxyUrlForDisplay(this.cfg.mikan_proxy || ''),
       instant_virtual_libs: normalizeVirtualViewKeys(this.cfg.instant_virtual_libs),
       category_dirs: { ...this.cfg.category_dirs },
       quality_ceiling_defaults: normalizeQualityCeilingDefaults(this.cfg.quality_ceiling_defaults),

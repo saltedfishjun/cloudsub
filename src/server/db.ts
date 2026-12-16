@@ -12,6 +12,7 @@ import type {
   LibraryItem,
   LogEntry,
   MediaType,
+  OfflineDownloadTask,
   PendingItem,
   Subscription,
   SubscriptionQualityCeiling,
@@ -30,6 +31,7 @@ export interface PersistedSnapshot {
   ingested: IngestedItem[];
   archiveLedger: ArchiveLedgerEntry[];
   instantTasks?: InstantIngestTask[];
+  offlineTasks?: OfflineDownloadTask[];
   logs: LogEntry[];
   jobs: JobStatusItem[];
 }
@@ -175,6 +177,17 @@ export class CloudSubDatabase {
         id INTEGER PRIMARY KEY,
         payload_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS offline_tasks (
+        id INTEGER PRIMARY KEY,
+        info_hash TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'submitted',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_offline_tasks_hash ON offline_tasks(info_hash);
+      CREATE INDEX IF NOT EXISTS idx_offline_tasks_status ON offline_tasks(status);
 
       CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY,
@@ -523,6 +536,7 @@ export class CloudSubDatabase {
     const library = parseJsonRows<LibraryItem>('library', 'rowid ASC');
     const ingested = parseJsonRows<IngestedItem>('ingested', 'id DESC');
     const archiveLedger = parseJsonRows<ArchiveLedgerEntry>('archive_ledger', 'id DESC');
+    const offlineTasks = parseJsonRows<OfflineDownloadTask>('offline_tasks', 'updated_at DESC, id DESC');
 
     const logRows = this.db.prepare('SELECT id, ts, level, stage, msg FROM logs ORDER BY id DESC LIMIT 500').all() as Array<
       Record<string, unknown>
@@ -548,6 +562,7 @@ export class CloudSubDatabase {
       ingested,
       archiveLedger,
       instantTasks,
+      offlineTasks,
       logs,
     };
   }
@@ -739,6 +754,24 @@ export class CloudSubDatabase {
     considerJsonTable('library', snapshot.library, true);
     considerJsonTable('ingested', snapshot.ingested.slice(0, 500));
     considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 500));
+
+    const offlineSlice = (snapshot.offlineTasks || []).slice(0, 300);
+    const offlineEncoded = offlineSlice.map((row) => ({
+      id: row.id,
+      infoHash: String(row.info_hash || '').toLowerCase(),
+      status: String(row.status || 'submitted'),
+      updatedAt: Number(row.updated_at || row.created_at || 0),
+      json: JSON.stringify(row),
+    }));
+    consider('table:offline_tasks', offlineEncoded.map((e) => e.json).join('\n'), () => {
+      this.db.exec('DELETE FROM offline_tasks');
+      const insOff = this.db.prepare(
+        'INSERT INTO offline_tasks (id, info_hash, status, updated_at, payload_json) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const e of offlineEncoded) {
+        insOff.run(e.id, e.infoHash, e.status, e.updatedAt, e.json);
+      }
+    });
 
     const logsSlice = snapshot.logs.slice(0, 500);
     const logsJson = JSON.stringify(logsSlice);

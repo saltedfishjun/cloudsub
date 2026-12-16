@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { CloudDirItem } from '../../types/cloudsub.ts';
 import { sleep, UA_115 } from './common.ts';
 import { emit115Alert, P115_COOKIE_EXPIRED_RE, p115FetchJsonGuarded } from './p115Queue.ts';
+import { extractMagnetInfoHash } from './share.ts';
 
 export interface P115FileEntry {
   fid: string;
@@ -666,14 +667,210 @@ export async function delete115Real(
   return { ok: true };
 }
 
+export interface P115OfflineSignInfo {
+  ok: boolean;
+  uid: string;
+  sign: string;
+  time: string;
+  rateLimited?: boolean;
+  error?: string;
+}
+
+export interface P115OfflineTaskItem {
+  infoHash: string;
+  name: string;
+  size: number;
+  /** 115 raw status: -1=failed, 0=stopped/waiting, 1=downloading, 2=completed, 4=searching */
+  status: number;
+  percentDone: number;
+  fileId: string;
+  deleteFileId: string;
+  wpPathId: string;
+  addTime: number;
+  lastUpdate: number;
+  url: string;
+}
+
+/**
+ * Fetches short-lived `sign` and `time` tokens from 115 offline space API,
+ * required by `add_task_url` / `add_task_urls` / `task_lists`.
+ */
+export async function fetch115OfflineSignReal(cookie: string): Promise<P115OfflineSignInfo> {
+  if (!cookie.trim()) {
+    return { ok: false, uid: '', sign: '', time: '', error: '未配置 115 Cookie' };
+  }
+  const fallbackUid = extract115UidFromCookie(cookie);
+  const req = await p115FetchJsonGuarded<{
+    state?: boolean;
+    sign?: string;
+    time?: string | number;
+    uid?: string | number;
+    errno?: number;
+    errNo?: number;
+    error?: string;
+    error_msg?: string;
+  }>(
+    `https://115.com/?ct=offline&ac=space&_=${Date.now()}`,
+    {
+      method: 'GET',
+      headers: {
+        Cookie: cookie,
+        'User-Agent': UA_115,
+        Referer: 'https://115.com/',
+        Accept: 'application/json, text/plain, */*',
+      },
+      signal: AbortSignal.timeout(15000),
+    },
+    { minGapMs: 300 }
+  );
+
+  if (!req.ok) {
+    return {
+      ok: false,
+      uid: fallbackUid,
+      sign: '',
+      time: '',
+      rateLimited: req.rateLimited,
+      error: req.error || '获取 115 离线签名失败',
+    };
+  }
+  const json = req.json;
+  const errText = String(json?.error_msg || json?.error || '');
+  const errno = Number(json?.errno ?? json?.errNo ?? 0);
+  if (errno === 99 || P115_COOKIE_EXPIRED_RE.test(errText)) {
+    emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${errText || `errno=${errno}`}），请重新扫码登录`);
+    return { ok: false, uid: fallbackUid, sign: '', time: '', error: errText || '115 Cookie 已过期' };
+  }
+  const sign = String(json?.sign || '').trim();
+  const time = json?.time !== undefined && json?.time !== null ? String(json.time).trim() : '';
+  const uid = String(json?.uid || fallbackUid || '').trim();
+  if (!sign && json?.state === false) {
+    return { ok: false, uid, sign: '', time: '', error: errText || '获取 115 离线签名失败' };
+  }
+  return { ok: true, uid, sign, time };
+}
+
+export function parse115OfflineAddResponse(
+  json: {
+    state?: boolean;
+    errno?: number;
+    errcode?: number;
+    error_msg?: string;
+    error?: string;
+    info_hash?: string;
+    name?: string;
+    result?: Array<{
+      state?: boolean;
+      info_hash?: string;
+      name?: string;
+      errcode?: number;
+      errno?: number;
+      error_msg?: string;
+    }>;
+  } | null,
+  fallbackUrl?: string
+): {
+  ok: boolean;
+  msg: string;
+  infoHash?: string;
+  name?: string;
+  alreadyExists?: boolean;
+  errcode?: number;
+} {
+  const fallbackHash = fallbackUrl ? extractMagnetInfoHash(fallbackUrl) : '';
+  if (!json) {
+    return { ok: false, msg: '115 云下载接口返回空响应', infoHash: fallbackHash || undefined };
+  }
+  const r0 = Array.isArray(json.result) && json.result.length > 0 ? json.result[0] : undefined;
+  const rawHash = String(r0?.info_hash || json.info_hash || fallbackHash || '').trim().toLowerCase();
+  const name = String(r0?.name || json.name || '').trim() || undefined;
+  const errcode = Number(r0?.errcode ?? r0?.errno ?? json.errcode ?? json.errno ?? 0) || undefined;
+  const errMsg = String(r0?.error_msg || json.error_msg || json.error || '').trim();
+
+  const isAlreadyExists =
+    errcode === 10008 || /任务已存在|已存在|请勿输入重复|already\s*exists/i.test(errMsg);
+  if (isAlreadyExists) {
+    return {
+      ok: true,
+      alreadyExists: true,
+      infoHash: rawHash || undefined,
+      name,
+      errcode,
+      msg: `115 云下载任务已存在，已接入进度跟踪${rawHash ? ` (${rawHash.slice(0, 12)})` : ''}`,
+    };
+  }
+
+  if (json.state && (!r0 || r0.state !== false)) {
+    return {
+      ok: true,
+      infoHash: rawHash || undefined,
+      name,
+      msg: `115 云下载任务已添加${rawHash ? ` (${rawHash.slice(0, 12)})` : ''}`,
+    };
+  }
+
+  return {
+    ok: false,
+    infoHash: rawHash || undefined,
+    name,
+    errcode,
+    msg: errMsg || (errcode ? `115 云下载添加失败 (errcode=${errcode})` : '115 云下载任务添加失败'),
+  };
+}
+
 export async function cloud115OfflineAddReal(
   cookie: string,
   url: string,
   targetCid: string
-): Promise<{ ok: boolean; msg: string }> {
+): Promise<{
+  ok: boolean;
+  msg: string;
+  infoHash?: string;
+  name?: string;
+  alreadyExists?: boolean;
+  errcode?: number;
+  rateLimited?: boolean;
+}> {
   if (!cookie.trim()) return { ok: false, msg: '未配置 115 Cookie' };
-  try {
-    const res = await fetch('https://115.com/web/lixian/?ct=lixian&ac=add_task_urls', {
+  const cleanUrl = String(url || '').trim();
+  if (!cleanUrl) return { ok: false, msg: '云下载链接不能为空' };
+
+  const signInfo = await fetch115OfflineSignReal(cookie);
+  if (!signInfo.ok && (signInfo.rateLimited || P115_COOKIE_EXPIRED_RE.test(signInfo.error || ''))) {
+    return {
+      ok: false,
+      rateLimited: signInfo.rateLimited,
+      msg: signInfo.error || '115 离线签名获取失败',
+    };
+  }
+
+  const body = new URLSearchParams({
+    url: cleanUrl,
+    wp_path_id: String(targetCid || '0'),
+  });
+  if (signInfo.uid) body.set('uid', signInfo.uid);
+  if (signInfo.sign) body.set('sign', signInfo.sign);
+  if (signInfo.time) body.set('time', signInfo.time);
+
+  const req = await p115FetchJsonGuarded<{
+    state?: boolean;
+    errno?: number;
+    errcode?: number;
+    error_msg?: string;
+    error?: string;
+    info_hash?: string;
+    name?: string;
+    result?: Array<{
+      state?: boolean;
+      info_hash?: string;
+      name?: string;
+      errcode?: number;
+      errno?: number;
+      error_msg?: string;
+    }>;
+  }>(
+    'https://115.com/web/lixian/?ct=lixian&ac=add_task_url',
+    {
       method: 'POST',
       headers: {
         Cookie: cookie,
@@ -681,23 +878,164 @@ export async function cloud115OfflineAddReal(
         'Content-Type': 'application/x-www-form-urlencoded',
         Referer: 'https://115.com/',
       },
-      body: new URLSearchParams({ url, wp_path_id: String(targetCid) }),
+      body,
       signal: AbortSignal.timeout(30000),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      state?: boolean;
-      error_msg?: string;
-      result?: Array<{ state?: boolean; info_hash?: string; error_msg?: string }>;
-    } | null;
-    if (json?.state) {
-      const r0 = json.result?.[0];
-      if (!r0 || r0.state) {
-        return { ok: true, msg: `115 云下载任务已添加${r0?.info_hash ? ` (${r0.info_hash.slice(0, 12)})` : ''}` };
-      }
-      return { ok: false, msg: r0.error_msg || '115 云下载任务添加失败' };
-    }
-    return { ok: false, msg: json?.error_msg || '115 云下载接口返回失败' };
-  } catch (err) {
-    return { ok: false, msg: (err as Error).message };
+    },
+    { minGapMs: 500 }
+  );
+
+  if (!req.ok) {
+    return {
+      ok: false,
+      rateLimited: req.rateLimited,
+      msg: req.error || '115 云下载请求失败',
+    };
   }
+
+  const parsed = parse115OfflineAddResponse(req.json, cleanUrl);
+  if (!parsed.ok && (parsed.errcode === 99 || P115_COOKIE_EXPIRED_RE.test(parsed.msg))) {
+    emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${parsed.msg}），请重新扫码登录`);
+  }
+  return parsed;
+}
+
+export function parse115OfflineTaskListResponse(json: unknown): {
+  ok: boolean;
+  tasks: P115OfflineTaskItem[];
+  pageCount: number;
+  count: number;
+  error?: string;
+} {
+  if (!json || typeof json !== 'object') {
+    return { ok: false, tasks: [], pageCount: 0, count: 0, error: '115 云下载任务列表响应为空' };
+  }
+  const obj = json as {
+    state?: boolean;
+    errno?: number;
+    errcode?: number;
+    error_msg?: string;
+    error?: string;
+    count?: number;
+    page_count?: number;
+    tasks?: Array<{
+      info_hash?: string;
+      name?: string;
+      size?: number | string;
+      status?: number | string;
+      percentDone?: number | string;
+      file_id?: string | number;
+      delete_file_id?: string | number;
+      wp_path_id?: string | number;
+      add_time?: number | string;
+      last_update?: number | string;
+      url?: string;
+    }>;
+  };
+  if (obj.state === false) {
+    return {
+      ok: false,
+      tasks: [],
+      pageCount: 0,
+      count: 0,
+      error: String(obj.error_msg || obj.error || `115 任务列表返回失败 (errno=${obj.errno ?? obj.errcode ?? 0})`),
+    };
+  }
+
+  const rawTasks = Array.isArray(obj.tasks) ? obj.tasks : [];
+  const tasks: P115OfflineTaskItem[] = [];
+  for (const row of rawTasks) {
+    const infoHash = String(row.info_hash || '').trim().toLowerCase();
+    if (!infoHash) continue;
+    const pct = Number(row.percentDone ?? 0);
+    tasks.push({
+      infoHash,
+      name: String(row.name || '').trim(),
+      size: Number(row.size || 0) || 0,
+      status: Number(row.status ?? 0),
+      percentDone: Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0,
+      fileId: String(row.file_id || '').trim(),
+      deleteFileId: String(row.delete_file_id || '').trim(),
+      wpPathId: String(row.wp_path_id || '').trim(),
+      addTime: Number(row.add_time || 0) || 0,
+      lastUpdate: Number(row.last_update || 0) || 0,
+      url: String(row.url || '').trim(),
+    });
+  }
+
+  return {
+    ok: true,
+    tasks,
+    pageCount: Math.max(1, Number(obj.page_count || 1) || 1),
+    count: Number(obj.count || tasks.length) || tasks.length,
+  };
+}
+
+/**
+ * Read-only query of 115 cloud download (lixian) task list.
+ */
+export async function cloud115OfflineTaskListReal(
+  cookie: string,
+  page = 1
+): Promise<{
+  ok: boolean;
+  tasks: P115OfflineTaskItem[];
+  pageCount: number;
+  count: number;
+  rateLimited?: boolean;
+  error?: string;
+}> {
+  if (!cookie.trim()) {
+    return { ok: false, tasks: [], pageCount: 0, count: 0, error: '未配置 115 Cookie' };
+  }
+  const signInfo = await fetch115OfflineSignReal(cookie);
+  if (!signInfo.ok && (signInfo.rateLimited || P115_COOKIE_EXPIRED_RE.test(signInfo.error || ''))) {
+    return {
+      ok: false,
+      tasks: [],
+      pageCount: 0,
+      count: 0,
+      rateLimited: signInfo.rateLimited,
+      error: signInfo.error || '115 离线签名获取失败',
+    };
+  }
+
+  const body = new URLSearchParams({
+    page: String(Math.max(1, Math.floor(page || 1))),
+  });
+  if (signInfo.uid) body.set('uid', signInfo.uid);
+  if (signInfo.sign) body.set('sign', signInfo.sign);
+  if (signInfo.time) body.set('time', signInfo.time);
+
+  const req = await p115FetchJsonGuarded<Record<string, unknown>>(
+    'https://115.com/web/lixian/?ct=lixian&ac=task_lists',
+    {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        'User-Agent': UA_115,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Referer: 'https://115.com/',
+      },
+      body,
+      signal: AbortSignal.timeout(20000),
+    },
+    { minGapMs: 450 }
+  );
+
+  if (!req.ok) {
+    return {
+      ok: false,
+      tasks: [],
+      pageCount: 0,
+      count: 0,
+      rateLimited: req.rateLimited,
+      error: req.error || '获取 115 云下载任务列表失败',
+    };
+  }
+
+  const parsed = parse115OfflineTaskListResponse(req.json);
+  if (!parsed.ok && P115_COOKIE_EXPIRED_RE.test(parsed.error || '')) {
+    emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${parsed.error}），请重新扫码登录`);
+  }
+  return parsed;
 }

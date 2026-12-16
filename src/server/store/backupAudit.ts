@@ -287,6 +287,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'emby_url',
           'tmdb_base',
           'pansou_url',
+          'mikan_base_url',
           'llm_base',
           'wecom_proxy',
           'strm_base_url',
@@ -310,6 +311,12 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           const chk = validateTmdbProxyUrl(incomingCfg.tmdb_proxy.trim());
           if (!chk.ok) {
             return { ok: false, restoredSubs: 0, msg: `备份中 tmdb_proxy 无效：${chk.reason}` };
+          }
+        }
+        if (typeof incomingCfg.mikan_proxy === 'string' && incomingCfg.mikan_proxy.trim() !== '') {
+          const chk = validateTmdbProxyUrl(incomingCfg.mikan_proxy.trim());
+          if (!chk.ok) {
+            return { ok: false, restoredSubs: 0, msg: `备份中 mikan_proxy 无效：${chk.reason}` };
           }
         }
         if (typeof incomingCfg.tmdb_image_base === 'string' && incomingCfg.tmdb_image_base.trim() !== '') {
@@ -345,6 +352,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'job_ai_review_min',
           'job_lookback_min',
           'cover_auto_hours',
+          'mikan_max_results',
         ] as const;
         for (const k of numKeys) {
           if (incomingCfg[k] !== undefined && Number.isFinite(Number(incomingCfg[k]))) {
@@ -379,6 +387,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'jobs_enable',
           'cover_auto_enable',
           'llm_web_search_enable',
+          'mikan_enable',
         ] as const;
         for (const k of boolKeys) {
           if (typeof incomingCfg[k] === 'boolean') {
@@ -457,6 +466,8 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'tmdb_proxy',
           'tmdb_image_base',
           'pansou_url',
+          'mikan_base_url',
+          'mikan_proxy',
           'exclude_words',
           'noise_words',
           'cloud_scan_exclude_dirs',

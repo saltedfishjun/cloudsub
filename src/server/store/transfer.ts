@@ -1,10 +1,12 @@
 import path from 'node:path';
 import type {
   ArchivedWorkReceipt,
+  CandidateSource,
   FoundRecord,
   MediaCategory,
   MediaRegion,
   MediaType,
+  OfflineDownloadTask,
   PendingItem,
   PendingStagedFileRef,
   Subscription,
@@ -12,16 +14,22 @@ import type {
 import {
   archive115StagingReal,
   archivePendingStagedItem115Real,
+  cloud115OfflineAddReal,
+  cloud115OfflineTaskListReal,
   detectTmdbCrossFormatConflictReal,
+  extractMagnetInfoHash,
   getAliRateLimitState,
   hasActive115Receive,
+  isValidMagnetUrl,
   receiveAndArchive115Real,
   triggerEmbyRefreshReal,
+  type P115OfflineTaskItem,
 } from '../drivers.ts';
 import {
   classifyMediaCategory,
   evaluateMatchAndNaming,
   inferSmartRegion,
+  normalizeText,
   parseWordsReplaceText,
 } from '../matcher.ts';
 import { aliShareRapidTransferTo115Real } from '../rapid115.ts';
@@ -61,15 +69,112 @@ export interface TransferStoreMethods {
     genres?: string[];
     region?: MediaRegion;
     cloud: '115' | 'aliyun';
+    source?: CandidateSource;
     url: string;
     pw: string;
     note: string;
     score: number;
     prelistedAliFiles?: PendingStagedFileRef[];
     targetFolderHint?: string;
-  }): Promise<{ ok: boolean; skippedDuplicate?: boolean; record?: FoundRecord; msg: string }>;
+  }): Promise<{
+    ok: boolean;
+    skippedDuplicate?: boolean;
+    offlineQueued?: boolean;
+    offlineTask?: OfflineDownloadTask;
+    record?: FoundRecord;
+    msg: string;
+  }>;
+  pollOfflineTasksReal(opts?: { triggerArchive?: boolean }): Promise<{
+    ok: boolean;
+    checked: number;
+    downloading: number;
+    completed: number;
+    archived: number;
+    failed: number;
+    items: OfflineDownloadTask[];
+    msg: string;
+  }>;
+  deleteOfflineTask(opts: { id?: number; clearFinished?: boolean }): {
+    ok: boolean;
+    removed: number;
+    items: OfflineDownloadTask[];
+    msg: string;
+  };
+  retryOfflineTaskReal(id: number): Promise<{
+    ok: boolean;
+    task?: OfflineDownloadTask;
+    items: OfflineDownloadTask[];
+    msg: string;
+  }>;
   archiveStaging115(dry: boolean, opts?: { auto?: boolean }): ReturnType<typeof archive115StagingReal>;
   archivePendingStagingItem115(item: PendingItem, sub: Subscription): ReturnType<typeof archivePendingStagedItem115Real>;
+}
+
+/**
+ * Pure state-transition helper that reconciles one local `OfflineDownloadTask`
+ * against a remote 115 `task_lists` entry. Exported for deterministic unit testing.
+ */
+export function reconcileOfflineTaskWithRemote(
+  task: OfflineDownloadTask,
+  remote: P115OfflineTaskItem | undefined,
+  nowEpochSec: number
+): { changed: boolean; newlyCompleted: boolean; newlyFailed: boolean } {
+  if (task.status === 'archived') {
+    return { changed: false, newlyCompleted: false, newlyFailed: false };
+  }
+  task.last_checked_at = nowEpochSec;
+  if (!remote) {
+    // Task not yet visible or purged on 115; only mark stale failed after 72h of inactivity
+    if (
+      (task.status === 'submitted' || task.status === 'downloading') &&
+      task.created_at > 0 &&
+      nowEpochSec - task.created_at >= 72 * 3600
+    ) {
+      task.status = 'failed';
+      task.updated_at = nowEpochSec;
+      task.msg = '115 离线任务列表已找不到该任务（超 72 小时未完成）';
+      return { changed: true, newlyCompleted: false, newlyFailed: true };
+    }
+    return { changed: false, newlyCompleted: false, newlyFailed: false };
+  }
+
+  const prevStatus = task.status;
+  const prevPercent = task.percent;
+  task.p115_status = remote.status;
+  if (remote.name) task.p115_name = remote.name;
+  if (remote.fileId) task.p115_file_id = remote.fileId;
+  if (remote.size > 0) task.size_bytes = remote.size;
+
+  if (remote.status === -1) {
+    task.status = 'failed';
+    task.updated_at = nowEpochSec;
+    task.msg = '115 云下载失败（可能版权限制、无有效做种或磁力失效）';
+    return { changed: prevStatus !== 'failed', newlyCompleted: false, newlyFailed: prevStatus !== 'failed' };
+  }
+
+  if (remote.status === 2 || remote.percentDone >= 100) {
+    task.status = 'completed';
+    task.percent = 100;
+    if (!task.completed_at) task.completed_at = nowEpochSec;
+    task.updated_at = nowEpochSec;
+    task.msg = '115 云下载已完成，等待中转暂存区自动归档';
+    const newlyCompleted = prevStatus !== 'completed';
+    return { changed: newlyCompleted || prevPercent !== 100, newlyCompleted, newlyFailed: false };
+  }
+
+  const nextPct = Math.min(99, Math.max(0, Math.round(remote.percentDone)));
+  task.status = 'downloading';
+  task.percent = nextPct;
+  task.updated_at = nowEpochSec;
+  task.msg =
+    remote.status === 4
+      ? '115 正在解析磁力种子…'
+      : `115 云下载中（${nextPct}%）`;
+  return {
+    changed: prevStatus !== 'downloading' || prevPercent !== nextPct,
+    newlyCompleted: false,
+    newlyFailed: false,
+  };
 }
 
 declare module '../store.ts' {
@@ -376,6 +481,9 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
     private normalizeTransferUrlKey(rawUrl: string): string {
       const trimmed = String(rawUrl || '').trim();
       if (!trimmed) return '';
+      if (isValidMagnetUrl(trimmed)) {
+        return `magnet:${extractMagnetInfoHash(trimmed)}`;
+      }
       try {
         const u = new URL(trimmed);
         return `${u.hostname.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
@@ -393,13 +501,21 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       genres?: string[];
       region?: MediaRegion;
       cloud: '115' | 'aliyun';
+      source?: CandidateSource;
       url: string;
       pw: string;
       note: string;
       score: number;
       prelistedAliFiles?: PendingStagedFileRef[];
       targetFolderHint?: string;
-    }): Promise<{ ok: boolean; skippedDuplicate?: boolean; record?: FoundRecord; msg: string }> {
+    }): Promise<{
+      ok: boolean;
+      skippedDuplicate?: boolean;
+      offlineQueued?: boolean;
+      offlineTask?: OfflineDownloadTask;
+      record?: FoundRecord;
+      msg: string;
+    }> {
       const urlLockKey = this.normalizeTransferUrlKey(params.url);
       if (urlLockKey && this.inFlightTransferUrls.has(urlLockKey)) {
         return {
@@ -425,14 +541,153 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       genres?: string[];
       region?: MediaRegion;
       cloud: '115' | 'aliyun';
+      source?: CandidateSource;
       url: string;
       pw: string;
       note: string;
       score: number;
       prelistedAliFiles?: PendingStagedFileRef[];
       targetFolderHint?: string;
-    }): Promise<{ ok: boolean; skippedDuplicate?: boolean; record?: FoundRecord; msg: string }> {
+    }): Promise<{
+      ok: boolean;
+      skippedDuplicate?: boolean;
+      offlineQueued?: boolean;
+      offlineTask?: OfflineDownloadTask;
+      record?: FoundRecord;
+      msg: string;
+    }> {
       const sub = this.subs.find((s) => s.id === params.subId) || this.subs.find((s) => s.tmdb_id === params.tmdbId);
+
+      // Magnet / Mikan path -> asynchronous 115 Cloud Download (offline lixian) into staging directory (cdir_cid)
+      if (isValidMagnetUrl(params.url)) {
+        const infoHash = extractMagnetInfoHash(params.url);
+        const now = nowSec();
+        if (!this.secrets.cookie115.trim()) {
+          const msg = '未登录 115 网盘，无法提交磁力云下载任务';
+          this.addLog('WARN', '115云下载失败', `[${params.subTitle}] ${msg}`);
+          this.persist();
+          return { ok: false, msg };
+        }
+        const stagingCid = String(this.cfg.cdir_cid || '').trim();
+        const libRootCid = String(this.cfg.library_root_cid || '').trim();
+        if (!stagingCid || stagingCid === '0' || (libRootCid && stagingCid === libRootCid)) {
+          const msg = '未配置独立的 115 中转暂存目录（cdir_cid 不可为根目录或与媒体库根目录相同），无法执行 115 云下载';
+          this.addLog('WARN', '115云下载拦截', `[${params.subTitle}] ${msg}`);
+          this.persist();
+          return { ok: false, msg };
+        }
+
+        // Duplicate magnet submission guard by normalized 40-char BTIH info_hash
+        const existingTask = this.offlineTasks.find(
+          (t) =>
+            t.info_hash === infoHash &&
+            (t.status === 'submitted' ||
+              t.status === 'downloading' ||
+              t.status === 'completed' ||
+              t.status === 'archived')
+        );
+        if (existingTask) {
+          const statusLabel =
+            existingTask.status === 'archived'
+              ? '已完成归档'
+              : existingTask.status === 'completed'
+                ? '已下载待归档'
+                : '正在云下载中';
+          return {
+            ok: true,
+            skippedDuplicate: true,
+            offlineTask: existingTask,
+            msg: `该磁力任务${statusLabel}（${infoHash.slice(0, 12)}），已跳过重复提交`,
+          };
+        }
+
+        const addRes = await cloud115OfflineAddReal(this.secrets.cookie115, params.url, stagingCid);
+        if (!addRes.ok) {
+          this.addLog('WARN', '115云下载失败', `[${params.subTitle}] ${addRes.msg}`);
+          this.persist();
+          return { ok: false, msg: addRes.msg };
+        }
+
+        const finalHash = (addRes.infoHash || infoHash).toLowerCase();
+        const existingFailed = this.offlineTasks.find((t) => t.info_hash === finalHash);
+        let task: OfflineDownloadTask;
+        const taskMsg = addRes.alreadyExists
+          ? '115 已存在同 hash 离线任务，已接入状态跟踪，完成后由中转暂存区自动归档'
+          : '已提交 115 云下载至中转暂存目录，完成后将自动归档入库';
+
+        if (existingFailed) {
+          existingFailed.sub_id = sub?.id ?? params.subId;
+          existingFailed.tmdb_id = params.tmdbId || sub?.tmdb_id;
+          existingFailed.media_type = params.mediaType || sub?.media_type;
+          existingFailed.sub_title = params.subTitle;
+          existingFailed.magnet = params.url;
+          existingFailed.note = params.note;
+          existingFailed.target_cid = stagingCid;
+          existingFailed.status = 'submitted';
+          existingFailed.percent = 0;
+          existingFailed.p115_name = addRes.name || existingFailed.p115_name;
+          existingFailed.msg = taskMsg;
+          existingFailed.updated_at = now;
+          existingFailed.retry_count = (existingFailed.retry_count || 0) + 1;
+          task = existingFailed;
+        } else {
+          task = {
+            id: ++this.nextOfflineTaskId,
+            sub_id: sub?.id ?? params.subId,
+            tmdb_id: params.tmdbId || sub?.tmdb_id,
+            media_type: params.mediaType || sub?.media_type,
+            sub_title: params.subTitle,
+            source: params.source === 'mikan' ? 'mikan' : 'manual',
+            magnet: params.url,
+            info_hash: finalHash,
+            note: params.note,
+            target_cid: stagingCid,
+            status: 'submitted',
+            percent: 0,
+            p115_name: addRes.name,
+            msg: taskMsg,
+            created_at: now,
+            updated_at: now,
+            last_checked_at: 0,
+          };
+          this.offlineTasks.unshift(task);
+          if (this.offlineTasks.length > 300) this.offlineTasks.length = 300;
+        }
+
+        // Write a FoundRecord with transferred=false (async: do NOT inflate have_eps or write ingested yet!)
+        const rec: FoundRecord = {
+          id: ++this.nextFoundId,
+          sub_id: sub?.id ?? params.subId,
+          sub_title: params.subTitle,
+          cloud: '115',
+          url: params.url,
+          pw: '',
+          note: params.note,
+          score: params.score,
+          matched: true,
+          transferred: false,
+          msg: taskMsg,
+          created_at: now,
+          updated_at: now,
+        };
+        this.found.unshift(rec);
+        if (this.found.length > 300) this.found.length = 300;
+
+        this.addLog(
+          'INFO',
+          '115云下载',
+          `[#${sub?.id ?? params.subId} ${params.subTitle}] ${addRes.msg}｜${params.note.slice(0, 90)}`
+        );
+        this.persist();
+        return {
+          ok: true,
+          offlineQueued: true,
+          offlineTask: task,
+          record: rec,
+          msg: taskMsg,
+        };
+      }
+
       if (sub) {
         await this.enrichSubscriptionMetadata(sub);
       }
@@ -1032,6 +1287,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       }
 
       if (!dry && res.ok && res.archivedCount > 0) {
+        this.reconcileCompletedOfflineTasksAfterArchive(res.archivedTitles || [], res.unmatchedCount || 0);
         let embyRefreshed = false;
         if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
           const embyRes = await triggerEmbyRefreshReal({
@@ -1167,6 +1423,261 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
 
       this.persist();
       return res;
+    }
+
+    /**
+     * Marks `completed` offline download tasks as `archived` once `archiveStaging115`
+     * has moved their downloaded files from `cdir_cid` into the formal library.
+     */
+    private reconcileCompletedOfflineTasksAfterArchive(
+      archivedTitles: string[],
+      unmatchedCount: number
+    ): number {
+      const now = nowSec();
+      const normArchived = archivedTitles.map((t) => normalizeText(t)).filter((t) => t.length >= 2);
+      let newlyArchived = 0;
+
+      for (const task of this.offlineTasks) {
+        if (task.status !== 'completed') continue;
+        const sub = task.sub_id ? this.subs.find((s) => s.id === task.sub_id) : undefined;
+        const taskTitleNorms = [
+          normalizeText(task.sub_title || ''),
+          normalizeText(sub?.official || ''),
+          normalizeText(sub?.title || ''),
+        ].filter((t) => t.length >= 2);
+
+        const titleMatched =
+          normArchived.length > 0 &&
+          taskTitleNorms.some((tn) => normArchived.some((an) => an === tn || an.includes(tn) || tn.includes(an)));
+        // If staging had zero unmatched videos left after archiving, completed tasks in staging were consumed
+        if (titleMatched || (unmatchedCount === 0 && normArchived.length > 0)) {
+          task.status = 'archived';
+          task.archived_at = now;
+          task.updated_at = now;
+          task.msg = '115 云下载已完成并经中转暂存区自动归档入库';
+          newlyArchived += 1;
+
+          // Update matching FoundRecord so history reflects completion
+          const foundHit = this.found.find(
+            (f) => f.url === task.magnet || (isValidMagnetUrl(f.url) && extractMagnetInfoHash(f.url) === task.info_hash)
+          );
+          if (foundHit && !foundHit.transferred) {
+            foundHit.transferred = true;
+            foundHit.updated_at = now;
+            foundHit.msg = '115 云下载完成 → 中转暂存区自动归档入库';
+          }
+          if (sub) {
+            this.reconcileSubscriptionCountsFromLocalDisk(sub);
+          }
+        }
+      }
+      return newlyArchived;
+    }
+
+    /**
+     * Polls 115 offline download task list (`task_lists`) for tracked tasks, updates
+     * local status/progress, and automatically triggers `archiveStaging115` when tasks complete.
+     * Makes ZERO 115 API calls when there are no active tasks.
+     */
+    async pollOfflineTasksReal(opts?: { triggerArchive?: boolean }): Promise<{
+      ok: boolean;
+      checked: number;
+      downloading: number;
+      completed: number;
+      archived: number;
+      failed: number;
+      items: OfflineDownloadTask[];
+      msg: string;
+    }> {
+      const pendingRemote = this.offlineTasks.filter(
+        (t) => t.status === 'submitted' || t.status === 'downloading'
+      );
+      const waitingArchive = this.offlineTasks.filter((t) => t.status === 'completed');
+
+      if (pendingRemote.length === 0 && waitingArchive.length === 0) {
+        return {
+          ok: true,
+          checked: 0,
+          downloading: 0,
+          completed: 0,
+          archived: 0,
+          failed: 0,
+          items: this.offlineTasks,
+          msg: '当前无进行中的 115 云下载任务',
+        };
+      }
+
+      if (!this.secrets.cookie115.trim()) {
+        return {
+          ok: false,
+          checked: 0,
+          downloading: pendingRemote.length,
+          completed: waitingArchive.length,
+          archived: 0,
+          failed: 0,
+          items: this.offlineTasks,
+          msg: '未登录 115 网盘，无法查询云下载进度',
+        };
+      }
+
+      let newlyCompleted = 0;
+      let newlyFailed = 0;
+      let checked = 0;
+      const now = nowSec();
+
+      if (pendingRemote.length > 0) {
+        const listRes = await cloud115OfflineTaskListReal(this.secrets.cookie115, 1);
+        if (!listRes.ok) {
+          this.addLog('WARN', '115云下载巡检', `查询离线任务列表失败：${listRes.error}`);
+          return {
+            ok: false,
+            checked: 0,
+            downloading: pendingRemote.length,
+            completed: waitingArchive.length,
+            archived: 0,
+            failed: 0,
+            items: this.offlineTasks,
+            msg: listRes.error || '查询 115 云下载任务列表失败',
+          };
+        }
+
+        const remoteByHash = new Map<string, P115OfflineTaskItem>();
+        for (const r of listRes.tasks) {
+          remoteByHash.set(r.infoHash, r);
+        }
+
+        // Fetch page 2 only if any tracked hash wasn't found on page 1 and pageCount > 1
+        const missingOnP1 = pendingRemote.some((t) => !remoteByHash.has(t.info_hash));
+        if (missingOnP1 && listRes.pageCount > 1) {
+          const p2 = await cloud115OfflineTaskListReal(this.secrets.cookie115, 2);
+          if (p2.ok) {
+            for (const r of p2.tasks) {
+              if (!remoteByHash.has(r.infoHash)) remoteByHash.set(r.infoHash, r);
+            }
+          }
+        }
+
+        for (const task of pendingRemote) {
+          checked += 1;
+          const remote = remoteByHash.get(task.info_hash);
+          const diff = reconcileOfflineTaskWithRemote(task, remote, now);
+          if (diff.newlyCompleted) {
+            newlyCompleted += 1;
+            this.addLog(
+              'INFO',
+              '115云下载完成',
+              `[#${task.sub_id} ${task.sub_title}] 离线下载完成：${task.p115_name || task.note.slice(0, 70)}`
+            );
+          } else if (diff.newlyFailed) {
+            newlyFailed += 1;
+            this.addLog(
+              'WARN',
+              '115云下载失败',
+              `[#${task.sub_id} ${task.sub_title}] ${task.msg}｜${task.note.slice(0, 70)}`
+            );
+          }
+        }
+      }
+
+      const readyToArchive = this.offlineTasks.filter((t) => t.status === 'completed');
+      let archivedNow = 0;
+      if (readyToArchive.length > 0 && opts?.triggerArchive !== false) {
+        const beforeArchived = this.offlineTasks.filter((t) => t.status === 'archived').length;
+        const stgRes = await this.archiveStaging115(false, { auto: true });
+        const afterArchived = this.offlineTasks.filter((t) => t.status === 'archived').length;
+        archivedNow = Math.max(0, afterArchived - beforeArchived);
+        // If staging reported 0 videos (already archived earlier or empty) and completed > 10m ago, keep note clear
+        if (stgRes.ok && stgRes.archivedCount === 0 && stgRes.unmatchedCount > 0) {
+          for (const task of readyToArchive) {
+            if (task.status === 'completed') {
+              task.msg = '115 云下载已完成，但暂存区暂未自动匹配归档（可检查订阅别名或手动触发存量归档）';
+              task.updated_at = nowSec();
+            }
+          }
+        }
+      }
+
+      const downloadingCount = this.offlineTasks.filter(
+        (t) => t.status === 'submitted' || t.status === 'downloading'
+      ).length;
+      const completedCount = this.offlineTasks.filter((t) => t.status === 'completed').length;
+      const msgParts: string[] = [];
+      if (checked > 0) msgParts.push(`检查 ${checked} 个任务`);
+      if (newlyCompleted > 0) msgParts.push(`新完成 ${newlyCompleted} 个`);
+      if (archivedNow > 0) msgParts.push(`自动归档 ${archivedNow} 个`);
+      if (downloadingCount > 0) msgParts.push(`下载中 ${downloadingCount} 个`);
+      if (completedCount > 0) msgParts.push(`待归档 ${completedCount} 个`);
+      if (newlyFailed > 0) msgParts.push(`失败 ${newlyFailed} 个`);
+      const msg = msgParts.length > 0 ? `115 云下载巡检：${msgParts.join('，')}` : '115 云下载状态无变化';
+
+      this.persist();
+      return {
+        ok: true,
+        checked,
+        downloading: downloadingCount,
+        completed: completedCount,
+        archived: archivedNow,
+        failed: newlyFailed,
+        items: this.offlineTasks,
+        msg,
+      };
+    }
+
+    deleteOfflineTask(opts: { id?: number; clearFinished?: boolean }): {
+      ok: boolean;
+      removed: number;
+      items: OfflineDownloadTask[];
+      msg: string;
+    } {
+      const before = this.offlineTasks.length;
+      if (opts.clearFinished) {
+        this.offlineTasks = this.offlineTasks.filter(
+          (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
+        );
+      } else if (opts.id) {
+        this.offlineTasks = this.offlineTasks.filter((t) => t.id !== opts.id);
+      }
+      const removed = before - this.offlineTasks.length;
+      if (removed > 0) this.persist();
+      return {
+        ok: true,
+        removed,
+        items: this.offlineTasks,
+        msg: removed > 0 ? `已移除 ${removed} 条云下载跟踪记录` : '没有可移除的记录',
+      };
+    }
+
+    async retryOfflineTaskReal(id: number): Promise<{
+      ok: boolean;
+      task?: OfflineDownloadTask;
+      items: OfflineDownloadTask[];
+      msg: string;
+    }> {
+      const task = this.offlineTasks.find((t) => t.id === id);
+      if (!task) {
+        return { ok: false, items: this.offlineTasks, msg: '云下载任务不存在' };
+      }
+      if (task.status !== 'failed') {
+        return { ok: false, task, items: this.offlineTasks, msg: '仅失败状态的云下载任务支持重试' };
+      }
+      const res = await this.executeTransferReal({
+        subId: task.sub_id,
+        tmdbId: task.tmdb_id,
+        mediaType: task.media_type,
+        subTitle: task.sub_title,
+        cloud: '115',
+        source: task.source === 'mikan' ? 'mikan' : undefined,
+        url: task.magnet,
+        pw: '',
+        note: task.note,
+        score: 0.9,
+      });
+      return {
+        ok: res.ok,
+        task: res.offlineTask || task,
+        items: this.offlineTasks,
+        msg: res.msg,
+      };
     }
   }
   mountPrototypeMethods(Target, TransferStoreMixin);

@@ -9,9 +9,14 @@ import type {
 } from '../../types/cloudsub.ts';
 import {
   detectTmdbCrossFormatConflictReal,
+  extractMagnetInfoHash,
   get115RateLimitState,
   getAliRateLimitState,
   isValidCloudShareUrl,
+  isValidMagnetUrl,
+  isValidTransferSourceUrl,
+  MIKAN_DEFAULT_BASE_URL,
+  searchMikanReal,
   searchPanSouReal,
   searchTmdb,
   verifyShareLinkAliveReal,
@@ -490,14 +495,17 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       const displayTitle = (sub.official || sub.title || '').trim();
       sub.last_poll_at = nowSec();
 
-      if (!this.cfg.pansou_url.trim()) {
-        const msg = `已记录《${displayTitle}》轮询时间（未配置 PanSou 地址，请在「系统设置」填写 PanSou 服务地址以启用实时搜源）`;
+      const hasPansou = Boolean(this.cfg.pansou_url.trim());
+      const hasMikan = Boolean(this.cfg.mikan_enable && (this.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim());
+
+      if (!hasPansou && !hasMikan) {
+        const msg = `已记录《${displayTitle}》轮询时间（未配置 PanSou 地址且未开启 Mikan，请在「系统设置」配置搜源地址以启用实时搜源）`;
         this.addLog('INFO', '单条轮询', msg);
         this.persist();
         return { ok: true, msg };
       }
 
-      // Enrich metadata & official TMDB alternative_titles BEFORE PanSou search so alternate uploader names (e.g. 航海王 <-> 海贼王) are queried on the very first poll
+      // Enrich metadata & official TMDB alternative_titles BEFORE search so alternate uploader names (e.g. 航海王 <-> 海贼王) are queried on the very first poll
       await this.enrichSubscriptionMetadata(sub);
       if (!this.subs.some((s) => s.id === sub.id)) {
         const msg = `《${displayTitle}》已完结齐集并按策略自动移出订阅列表`;
@@ -505,20 +513,52 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         return { ok: true, msg };
       }
 
-      const multiPs = await this.searchPanSouMultiKeywords({
-        primaryTitle: displayTitle,
-        alias: sub.alias,
-        tmdbId: sub.tmdb_id,
+      const preCls = classifyMediaCategory({
         mediaType: sub.media_type,
+        genres: sub.genres,
         region: sub.region,
-        checkLinks: true,
-        maxKeywords: 3,
+        categoryOverride: sub.category_override,
+        title: displayTitle,
+        alias: sub.alias,
+        overview: sub.overview,
       });
-      if (!multiPs.ok) {
-        const msg = `《${displayTitle}》PanSou 搜索失败：${multiPs.error}`;
-        this.addLog('WARN', 'PanSou搜源', msg);
+      const willUseMikan = hasMikan && preCls.category === '动漫';
+
+      if (!hasPansou && !willUseMikan) {
+        const msg = `已记录《${displayTitle}》轮询时间（未配置 PanSou 地址；Mikan 仅用于动漫订阅）`;
+        this.addLog('INFO', '单条轮询', msg);
         this.persist();
-        return { ok: false, msg };
+        return { ok: true, msg };
+      }
+
+      let multiPs: Awaited<ReturnType<CloudSubStore['searchPanSouMultiKeywords']>> = {
+        ok: true,
+        items: [],
+        keywords: [],
+        hitKeywords: [],
+        tmdbAltTitles: [],
+      };
+      let pansouFailedErr = '';
+      if (hasPansou) {
+        multiPs = await this.searchPanSouMultiKeywords({
+          primaryTitle: displayTitle,
+          alias: sub.alias,
+          tmdbId: sub.tmdb_id,
+          mediaType: sub.media_type,
+          region: sub.region,
+          checkLinks: true,
+          maxKeywords: 3,
+        });
+        if (!multiPs.ok) {
+          pansouFailedErr = multiPs.error || 'PanSou 搜索失败';
+          this.addLog('WARN', 'PanSou搜源', `《${displayTitle}》PanSou 搜索失败：${pansouFailedErr}`);
+          if (!willUseMikan) {
+            const msg = `《${displayTitle}》PanSou 搜索失败：${pansouFailedErr}`;
+            this.persist();
+            return { ok: false, msg };
+          }
+          multiPs = { ok: true, items: [], keywords: [], hitKeywords: [], tmdbAltTitles: [] };
+        }
       }
 
       const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
@@ -528,6 +568,40 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           .filter((p) => p.sub_id === sub.id && p.state === 'ignored')
           .map((p) => p.url),
       ]);
+      const seenMagnetHashes = new Set<string>();
+      for (const u of seenUrls) {
+        if (isValidMagnetUrl(u)) {
+          const h = extractMagnetInfoHash(u);
+          if (h) seenMagnetHashes.add(h);
+        }
+      }
+      for (const task of this.offlineTasks) {
+        if (
+          task.info_hash &&
+          (task.status === 'submitted' ||
+            task.status === 'downloading' ||
+            task.status === 'completed' ||
+            task.status === 'archived')
+        ) {
+          seenMagnetHashes.add(task.info_hash.toLowerCase());
+        }
+      }
+
+      const isSeenCandidate = (url: string): boolean => {
+        if (seenUrls.has(url)) return true;
+        if (isValidMagnetUrl(url)) {
+          const h = extractMagnetInfoHash(url);
+          if (h && seenMagnetHashes.has(h)) return true;
+        }
+        return false;
+      };
+      const markCandidateSeen = (url: string): void => {
+        seenUrls.add(url);
+        if (isValidMagnetUrl(url)) {
+          const h = extractMagnetInfoHash(url);
+          if (h) seenMagnetHashes.add(h);
+        }
+      };
 
       // Merge primary + Chinese/alias PanSou results (already deduplicated by URL)
       const mergedItems: PanSouItem[] = [...multiPs.items];
@@ -545,9 +619,9 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       // Secondary English/Latin alias fallback ONLY if primary + Chinese alias queries returned very few usable unseen items
       const usableUnseenCount = mergedItems.filter(
-        (c) => c.valid !== 'dead' && !seenUrls.has(c.url)
+        (c) => c.valid !== 'dead' && !isSeenCandidate(c.url)
       ).length;
-      if (usableUnseenCount < 3 && sub.region !== '华语') {
+      if (hasPansou && !pansouFailedErr && usableUnseenCount < 3 && sub.region !== '华语') {
         const queriedNorms = new Set(queriedKeywords.map((k) => normalizeText(k)));
         const englishFallback = splitAliasList(effectiveAlias).find(
           (a) =>
@@ -605,6 +679,8 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       const preferredCjkKw =
         queriedKeywords.find((k) => k !== displayTitle && /[\u4e00-\u9fff]/.test(k)) || displayTitle;
       if (
+        hasPansou &&
+        !pansouFailedErr &&
         subCls.category === '动漫' &&
         !/动漫|动画|国漫|番剧/.test(preferredCjkKw) &&
         (crossConflict.hasConflict || mergedItems.length < 15)
@@ -624,7 +700,13 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             }
           }
         }
-      } else if (subCls.category === '剧集' && crossConflict.hasConflict && !/电视剧|真人/.test(displayTitle)) {
+      } else if (
+        hasPansou &&
+        !pansouFailedErr &&
+        subCls.category === '剧集' &&
+        crossConflict.hasConflict &&
+        !/电视剧|真人/.test(displayTitle)
+      ) {
         const dramaPs = await searchPanSouReal({
           pansouUrl: this.cfg.pansou_url,
           kw: `${displayTitle} 电视剧`,
@@ -637,6 +719,66 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
               existingUrlSet.add(item.url);
               mergedItems.push(item);
             }
+          }
+        }
+      }
+
+      // Mikan (蜜柑计划) anime source merge: runs alongside PanSou for anime subscriptions (category === '动漫')
+      let mikanFoundCount = 0;
+      if (hasMikan && subCls.category === '动漫') {
+        const mikanBase = (this.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+        const mikanLimit = Math.max(5, Math.min(60, Number(this.cfg.mikan_max_results || 20)));
+        const mikanKws: string[] = [displayTitle];
+        const cjkAlias = splitAliasList(effectiveAlias).find(
+          (a) =>
+            normalizeText(a) !== normalizeText(displayTitle) &&
+            /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
+            a.length >= 2
+        );
+        const existingMagnetHashes = new Set<string>(
+          mergedItems
+            .filter((m) => isValidMagnetUrl(m.url))
+            .map((m) => extractMagnetInfoHash(m.url))
+            .filter(Boolean)
+        );
+        const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+
+        let mikanAnyOk = false;
+        let mikanLastErr = '';
+        for (let idx = 0; idx < 2; idx += 1) {
+          const kw = idx === 0 ? mikanKws[0] : cjkAlias;
+          if (!kw) break;
+          // Only query alias on Mikan if primary title returned very few hits (< 5)
+          if (idx === 1 && mikanFoundCount >= 5) break;
+          const mkRes = await searchMikanReal({
+            baseUrl: mikanBase,
+            kw,
+            limit: mikanLimit,
+            proxyUrl: this.cfg.mikan_proxy,
+          });
+          if (!mkRes.ok) {
+            mikanLastErr = mkRes.error || 'Mikan 搜索失败';
+            continue;
+          }
+          mikanAnyOk = true;
+          for (const item of mkRes.items) {
+            const hash = extractMagnetInfoHash(item.url);
+            if (existingUrlSet.has(item.url) || (hash && existingMagnetHashes.has(hash))) {
+              continue;
+            }
+            existingUrlSet.add(item.url);
+            if (hash) existingMagnetHashes.add(hash);
+            mergedItems.push(item);
+            mikanFoundCount += 1;
+          }
+        }
+
+        if (!mikanAnyOk && mikanLastErr) {
+          this.addLog('WARN', 'Mikan搜源', `《${displayTitle}》Mikan 搜索失败：${mikanLastErr}`);
+          if (pansouFailedErr || !hasPansou) {
+            const msg = `《${displayTitle}》搜源失败：${pansouFailedErr ? `PanSou(${pansouFailedErr}) / ` : ''}Mikan(${mikanLastErr})`;
+            this.persist();
+            return { ok: false, msg };
           }
         }
       }
@@ -680,7 +822,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       const missSamples: SuspectCandidateSample[] = [];
 
       for (const cand of mergedItems) {
-        if (cand.valid === 'dead' || seenUrls.has(cand.url)) continue;
+        if (cand.valid === 'dead' || isSeenCandidate(cand.url)) continue;
         // B2 Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling
         if (
           rejectRemuxGuard &&
@@ -692,7 +834,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           })
         ) {
           skippedByLib += 1;
-          seenUrls.add(cand.url);
+          markCandidateSeen(cand.url);
           this.found.unshift({
             id: ++this.nextFoundId,
             sub_id: sub.id,
@@ -741,6 +883,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
         const decision = evaluateCandidatePriorityAndDedup({
           cloud: cand.cloud,
+          source: cand.source,
           valid: cand.valid,
           note: cand.note,
           mediaType: sub.media_type,
@@ -754,7 +897,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         if (evalRes.verdict === 'auto_transfer') {
           if (!decision.allow) {
             skippedByLib += 1;
-            seenUrls.add(cand.url);
+            markCandidateSeen(cand.url);
             this.found.unshift({
               id: ++this.nextFoundId,
               sub_id: sub.id,
@@ -830,6 +973,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       pendingCandidates.sort(sortByPriority);
 
       let transferred = 0;
+      let offlineQueued = 0;
       let upgradedCount = 0;
       let queuedPending = 0;
 
@@ -837,7 +981,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         let failedAttempts = 0;
         const MAX_FAILED_ATTEMPTS_PER_POLL = 6;
         for (const item of autoCandidates) {
-          if (transferred >= 2 || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
+          if (transferred + offlineQueued >= 2 || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
           const p115BackedOff = get115RateLimitState().backoffRemainingSec > 0;
           const aliBlocked = this.cfg.ali_auth_circuit_open || getAliRateLimitState().backoffRemainingSec > 0;
           if (p115BackedOff) break; // Both 115 direct transfer and Aliyun->115 rapid transfer require 115
@@ -851,15 +995,20 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             genres: sub.genres,
             region: sub.region,
             cloud: item.cand.cloud,
+            source: item.cand.source,
             url: item.cand.url,
             pw: item.cand.pw,
             note: item.cand.note,
             score: item.evalRes.score,
           });
-          seenUrls.add(item.cand.url);
+          markCandidateSeen(item.cand.url);
           if (xfer.ok) {
             if (xfer.skippedDuplicate) {
               skippedByLib += 1;
+              continue;
+            }
+            if (xfer.offlineQueued) {
+              offlineQueued += 1;
               continue;
             }
             transferred += 1;
@@ -878,17 +1027,28 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       let droppedDeadPending = 0;
       for (const item of pendingCandidates) {
         if (queuedPending >= 2) break;
-        if (this.pending.some((p) => p.url === item.cand.url)) continue;
-        if (!isValidCloudShareUrl(item.cand.url)) {
+        const isMagnet = isValidMagnetUrl(item.cand.url);
+        const magnetHash = isMagnet ? extractMagnetInfoHash(item.cand.url) : '';
+        if (
+          this.pending.some(
+            (p) =>
+              p.url === item.cand.url ||
+              (magnetHash && isValidMagnetUrl(p.url) && extractMagnetInfoHash(p.url) === magnetHash)
+          )
+        ) {
+          continue;
+        }
+        if (!isValidTransferSourceUrl(item.cand.url)) {
           droppedDeadPending += 1;
           continue;
         }
 
         // Live verify share link before enqueueing into 待确认 so dead links never pollute the queue
-        let linkStatus: 'ok' | 'dead' | 'unknown' = item.cand.valid || 'unknown';
-        let linkCheckMsg = item.cand.vmsg || '';
+        // Magnet links cannot be verified via cloud share APIs; mark valid as 115 offline source.
+        let linkStatus: 'ok' | 'dead' | 'unknown' = isMagnet ? 'ok' : item.cand.valid || 'unknown';
+        let linkCheckMsg = isMagnet ? 'Mikan 磁力链接（确认后提交 115 云下载）' : item.cand.vmsg || '';
         let linkCheckedAt: number | undefined;
-        if (linkStatus !== 'ok') {
+        if (!isMagnet && linkStatus !== 'ok') {
           const chk = await verifyShareLinkAliveReal({
             url: item.cand.url,
             pw: item.cand.pw,
@@ -901,7 +1061,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           linkCheckedAt = nowSec();
           if (chk.status === 'dead') {
             droppedDeadPending += 1;
-            seenUrls.add(item.cand.url);
+            markCandidateSeen(item.cand.url);
             continue;
           }
         } else {
@@ -917,6 +1077,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           year: sub.year,
           poster: sub.poster,
           cloud: item.cand.cloud,
+          source: item.cand.source || (isMagnet ? 'mikan' : 'pansou'),
           url: item.cand.url,
           pw: item.cand.pw,
           note: item.cand.note,
@@ -936,7 +1097,11 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       // Dynamic skipwatch / suspects tracking (with full original URLs & gate samples)
       const matchedAnyCandidate =
-        transferred > 0 || autoCandidates.length > 0 || pendingCandidates.length > 0 || skippedByLib > 0;
+        transferred > 0 ||
+        offlineQueued > 0 ||
+        autoCandidates.length > 0 ||
+        pendingCandidates.length > 0 ||
+        skippedByLib > 0;
       if (sub.status !== 'active' || matchedAnyCandidate) {
         this.clearSubscriptionSuspect(sub.id, true);
       } else if (skippedByRuleCount > 0) {
@@ -969,11 +1134,14 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       const extraNotes: string[] = [];
       if (queriedKeywords.length > 1) extraNotes.push(`多译名搜源「${queriedKeywords.join(' / ')}」`);
+      if (mikanFoundCount > 0) extraNotes.push(`含 Mikan ${mikanFoundCount} 条`);
+      if (offlineQueued > 0) extraNotes.push(`提交 115 云下载 ${offlineQueued} 条`);
       if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
       if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
       if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);
       const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';
-      const msg = `《${displayTitle}》PanSou 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条，待确认 ${queuedPending} 条${suffix}`;
+      const sourceLabel = hasPansou && mikanFoundCount > 0 ? 'PanSou + Mikan' : mikanFoundCount > 0 ? 'Mikan' : 'PanSou';
+      const msg = `《${displayTitle}》${sourceLabel} 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条${offlineQueued > 0 ? `、云下载 ${offlineQueued} 条` : ''}，待确认 ${queuedPending} 条${suffix}`;
       if (sub.status === 'done') {
         this.evaluateAndApplySubscriptionGraduation(sub, { preserveManual: true });
       }

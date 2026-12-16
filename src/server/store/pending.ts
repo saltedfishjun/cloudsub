@@ -14,6 +14,8 @@ import {
   callLlmReal,
   inspect115ShareReal,
   isValidCloudShareUrl,
+  isValidMagnetUrl,
+  isValidTransferSourceUrl,
   runWith115Priority,
   searchTmdb,
   smartResolveTmdbCandidate,
@@ -180,12 +182,15 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             if (p.from_staging) {
               return { ...p, link_status: 'ok' as const, link_check_msg: '已保留在 115 暂存目录' };
             }
-            if (!isValidCloudShareUrl(p.url) || /链接已失效|分享已取消|已过期/.test(p.reason || '')) {
+            if (isValidMagnetUrl(p.url)) {
+              return { ...p, link_status: 'ok' as const, link_check_msg: 'Mikan 磁力链接（确认后走 115 云下载）' };
+            }
+            if (!isValidTransferSourceUrl(p.url) || /链接已失效|分享已取消|已过期/.test(p.reason || '')) {
               return {
                 ...p,
                 link_status: 'dead' as const,
-                link_check_msg: !isValidCloudShareUrl(p.url)
-                  ? '非有效 115/阿里云盘分享链接'
+                link_check_msg: !isValidTransferSourceUrl(p.url)
+                  ? '非有效 115/阿里云盘分享或磁力链接'
                   : '原记录标记链接已失效',
               };
             }
@@ -602,6 +607,17 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
           msg: '该条目已位于 115 暂存目录',
         };
       }
+      if (isValidMagnetUrl(item.url)) {
+        return {
+          ok: false,
+          item,
+          splitCount: 0,
+          detectedWorks: [],
+          items: this.getPendingWaitItems(),
+          history: this.getPendingHistoryItems(),
+          msg: '磁力链接无法在线预览包内目录；确认后将直接提交 115 云下载并在完成后自动识别归档',
+        };
+      }
       if (!isValidCloudShareUrl(item.url)) {
         return {
           ok: false,
@@ -799,6 +815,15 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             continue;
           }
 
+          if (isValidMagnetUrl(item.url)) {
+            item.link_status = 'ok';
+            item.link_check_msg = 'Mikan 磁力链接（确认后走 115 云下载）';
+            item.link_checked_at = now;
+            checked += 1;
+            alive += 1;
+            continue;
+          }
+
           const chk = await verifyShareLinkAliveReal({
             url: item.url,
             pw: item.pw,
@@ -819,7 +844,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         const autoPruneDead = opts?.autoPruneDead !== false;
         if (autoPruneDead) {
           for (const item of targets) {
-            const isBadUrl = !item.from_staging && !isValidCloudShareUrl(item.url);
+            const isBadUrl = !item.from_staging && !isValidTransferSourceUrl(item.url);
             if (item.state === 'wait' && (item.link_status === 'dead' || isBadUrl)) {
               item.state = 'ignored';
               item.reviewed_by = 'dead_link';
@@ -853,7 +878,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
       let pruned = 0;
       for (const p of this.pending) {
         if (p.state !== 'wait') continue;
-        const isBadUrl = !p.from_staging && !isValidCloudShareUrl(p.url);
+        const isBadUrl = !p.from_staging && !isValidTransferSourceUrl(p.url);
         const isDead =
           p.link_status === 'dead' || isBadUrl || /链接已失效|分享已取消|已过期/.test(p.reason || '');
         if (isDead) {
@@ -1222,6 +1247,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
               genres: sub?.genres,
               region: sub?.region,
               cloud: item.cloud,
+              source: item.source,
               url: item.url,
               pw: item.pw,
               note: item.note,

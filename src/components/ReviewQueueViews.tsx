@@ -517,8 +517,13 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                           {item.title}
                         </span>
                         <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                          {item.year || '—'} · {item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 评分{' '}
-                          {(item.score * 100).toFixed(0)}%
+                          {item.year || '—'} ·{' '}
+                          {item.source === 'mikan' || item.url?.startsWith('magnet:')
+                            ? 'Mikan · 115 云下载'
+                            : item.cloud === '115'
+                              ? '115 网盘'
+                              : '阿里云盘'}{' '}
+                          · 评分 {(item.score * 100).toFixed(0)}%
                         </span>
                         <span className="font-mono text-[11px] tabular-nums text-slate-400">
                           #{item.id} · {formatRelative(item.reviewed_at || item.created_at)}
@@ -604,6 +609,7 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
             const isCheckingThis = checkingId === item.id;
             const isInspectingThis = inspectingId === item.id;
             const isSplittingThis = splittingId === item.id;
+            const isMagnetItem = item.source === 'mikan' || String(item.url || '').startsWith('magnet:');
             const detectedWorks = Array.isArray(item.detected_works) ? item.detected_works : [];
 
             return (
@@ -628,8 +634,13 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                       <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                         {item.title}
                       </h3>
+                      {isMagnetItem && (
+                        <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                          Mikan · 115 云下载
+                        </span>
+                      )}
                       <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                        {item.year || '—'} · {item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 匹配度{' '}
+                        {item.year || '—'} · {isMagnetItem ? '磁力离线' : item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 匹配度{' '}
                         {(item.score * 100).toFixed(0)}%
                       </span>
                       {isAlive ? (
@@ -822,7 +833,9 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                           ? '正在处理…'
                           : item.from_staging
                             ? '新增订阅并归档暂存'
-                            : '新增订阅并转存'}
+                            : isMagnetItem
+                              ? '新增订阅并云下载'
+                              : '新增订阅并转存'}
                       </button>
                     ) : (
                       <button
@@ -836,7 +849,13 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                         ) : (
                           <Check className="h-3.5 w-3.5" />
                         )}
-                        {proc?.action === 'go' ? '正在转存…' : '确认转存'}
+                        {proc?.action === 'go'
+                          ? isMagnetItem
+                            ? '正在提交云下载…'
+                            : '正在转存…'
+                          : isMagnetItem
+                            ? '确认并提交云下载'
+                            : '确认转存'}
                       </button>
                     )}
 
@@ -852,7 +871,7 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                       </button>
                     )}
 
-                    {!item.from_staging && !isDead && (
+                    {!item.from_staging && !isDead && !isMagnetItem && (
                       <>
                         <button
                           type="button"

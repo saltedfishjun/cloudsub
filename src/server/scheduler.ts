@@ -17,6 +17,7 @@ const JOB_MAX_DURATION_SEC: Record<string, number> = {
   strm_sync: 45 * 60,
   emby_sync: 20 * 60,
   staging_auto: 20 * 60,
+  offline_sync: 10 * 60,
   ai: 20 * 60,
   cover_auto: 20 * 60,
   clean_empty: 10 * 60,
@@ -253,10 +254,11 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
 
   // 2. Periodic Active Subscription Polling (B1 Tiered Smart Cadence) + Done-Action Long-Cycle Upgrade Polling (B2 Ceiling/Graduation)
   const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
+  const hasSearchSource = Boolean(store.cfg.pansou_url.trim() || store.cfg.mikan_enable);
   scheduleIfDue(
     'watchdog',
     '总巡检',
-    Boolean(store.cfg.pansou_url.trim()) && now - getEffectiveLastRun('watchdog') >= pollInterval,
+    hasSearchSource && now - getEffectiveLastRun('watchdog') >= pollInterval,
     async () => {
       const activeSubs = store.subs.filter((s) => s.status === 'active');
       const smartEnabled = store.cfg.smart_polling_enable !== false;
@@ -383,6 +385,29 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
         job.last_run_at = doneAt;
         job.last_status = stgRes.ok ? 'ok' : 'warn';
         job.last_summary = stgRes.msg;
+      }
+    }
+  );
+
+  // 2c-bis. Periodic 115 Offline Cloud Download Status Poller (every 5 min; 0 API calls when no active tasks)
+  const hasActiveOfflineTasks = store.offlineTasks.some(
+    (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
+  );
+  scheduleIfDue(
+    'offline_sync',
+    '115 云下载状态巡检',
+    Boolean(store.secrets.cookie115.trim()) &&
+      hasActiveOfflineTasks &&
+      !hasActive115Receive() &&
+      now - getEffectiveLastRun('offline_sync') >= 300,
+    async () => {
+      const offRes = await store.pollOfflineTasksReal({ triggerArchive: true });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'offline_sync');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = offRes.ok ? 'ok' : 'warn';
+        job.last_summary = offRes.msg;
       }
     }
   );

@@ -450,9 +450,45 @@ export interface TmdbEpisodeGroupSummary {
   group_count: number;
 }
 
+export type CandidateSource = 'pansou' | 'mikan';
+
+export type OfflineTaskStatus =
+  | 'submitted'
+  | 'downloading'
+  | 'completed'
+  | 'archived'
+  | 'failed';
+
+export interface OfflineDownloadTask {
+  id: number;
+  sub_id: number;
+  tmdb_id?: number;
+  media_type?: MediaType;
+  sub_title: string;
+  source: 'mikan' | 'manual' | 'other';
+  magnet: string;
+  info_hash: string;
+  note: string;
+  target_cid: string;
+  status: OfflineTaskStatus;
+  percent: number;
+  p115_status?: number;
+  p115_name?: string;
+  p115_file_id?: string;
+  size_bytes?: number;
+  msg: string;
+  created_at: number;
+  updated_at: number;
+  last_checked_at: number;
+  completed_at?: number;
+  archived_at?: number;
+  retry_count?: number;
+}
+
 export interface PanSouItem {
   id: string;
   cloud: CloudKind;
+  source?: CandidateSource;
   url: string;
   pw: string;
   note: string;
@@ -485,6 +521,7 @@ export interface PendingItem {
   year: string;
   poster: string;
   cloud: CloudKind;
+  source?: CandidateSource;
   url: string;
   pw: string;
   note: string;
@@ -855,6 +892,10 @@ export interface SafeConfig {
   tmdb_proxy: string;
   tmdb_image_base: string;
   pansou_url: string;
+  mikan_enable: boolean;
+  mikan_base_url: string;
+  mikan_max_results: number;
+  mikan_proxy: string;
   exclude_words: string;
   noise_words: string;
   llm_base: string;
@@ -1332,6 +1373,7 @@ export interface AppStatePayload {
   suspect_count: number;
   library_count: number;
   transferred_count?: number;
+  offline_active_count?: number;
   push_fail: string;
   now: number;
 }
