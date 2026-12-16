@@ -1,5 +1,8 @@
 export {
   CS_RX_FOLDER_RE,
+  isAdJunkDir,
+  isAdJunkFile,
+  isAdJunkVideoFile,
   isScrapedJunkDir,
   isScrapedJunkFile,
   SUBTITLE_EXT_RE,

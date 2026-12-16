@@ -290,14 +290,17 @@ const BRACKET_EPISODE_OR_RANGE_RE =
   /^(?:第\s*)?(?:(?:S\d{1,2}\s*)?EP?\s*)?\d{1,4}(?:\.5)?(?:\s*v\d)?(?:\s*(?:END|FIN|完|完结|话|話|集|期|回))?$|^(?:第\s*)?(?:EP?)?\s*\d{1,4}\s*[-~～至到_]\s*(?:EP?)?\s*\d{1,4}(?:\s*(?:END|FIN|完|完结|话|話|集|合集|全集))?$|^(?:全\s*\d{1,4}\s*[集话]|更新至?\s*\d{1,4}\s*[集话]?|全集|合集|完结|连载中?)$/i;
 
 const PURE_SPEC_TOKEN_RE =
-  /^(?:8k|4k|2k|uhd|fhd|hd|sd|\d{3,4}[pi]|\d{3,4}x\d{3,4}|hevc|avc|h\.?26[45]|x26[45]|av1|vc1|mpeg\d?|12bit|10bit|8bit|hi10p|hi444pp|ma10p|yuv420p10|web-?dl|web-?rip|webrip|bd-?rip|bdrip|brrip|blu-?ray|bluray|remux|bdmv|dvdrip|hdtv(?:rip)?|tvrip|raw|mp4|mkv|avi|ts|m2ts|mov|webm|flac|flacx\d+|aac|aacx\d+|ac3|eac3|ddp|dd\+|dts(?:-?hd)?|ma|truehd|atmos|opus|vorbis|mp3|pcm|lpcm|alac|ass|srt|ssa|pgs|sup|assx\d+|subx\d+|hdr|hdr10\+?|hdrvivid|dv|dovi|hlg|60fps|120fps|24fps|30fps|60帧|5\.1|7\.1|2\.0|2\.1|gb|big5|chs|cht|sc|tc|jp|jpn|jap|eng|en|zh|chi|zho|cn|tw|hk|简|繁|简中|繁中|简繁|简体|繁体|简日|繁日|中日|中英|双语|多语|内封|内嵌|外挂|软字幕|硬字幕|特效字幕|中字|中文字幕|国语|國語|粤语|日语|无字|生肉|熟肉|baha|bilibili|b-global|cr|crunchyroll|nf|netflix|amzn|amazon|dsnp|disney\+?|at-x|atx|abema|sentai|hidive|iqiyi|youku|wetv|tx|qq|mgtv|vrv|funimation|funi|vostfr|multi|dual|audio|sub|subs|dub|uncensored|unrated|repack|proper|v\d+|end|fin|new|hot|高码|高码率|无修|无修版|未删减|未删减版|纯净版|蓝光|原盘|蓝光原盘|高清|超清|官种|官组|\d+(?:\.\d+)?(?:tb|tib|gb|gib|mb|mib|kb|kib|kbps|mbps)|(?:19|20)\d{2}|\d{6,8})$/i;
+  /^(?:8k|4k|2k|uhd|fhd|hd|sd|\d{3,4}[pi]|\d{3,4}x\d{3,4}|hevc|avc|h\.?26[45]|x26[45]|av1|vc1|mpeg\d?|12bit|10bit|8bit|hi10p|hi444pp|ma10p|yuv420p10|web-?dl|web-?rip|webrip|bd-?rip|bdrip|brrip|blu-?ray|bluray|remux|bdmv|dvdrip|hdtv(?:rip)?|tvrip|raw|mp4|mkv|avi|ts|m2ts|mov|webm|flac|flacx\d+|aac|aacx\d+|ac3|eac3|ddp|dd\+|dts(?:-?hd)?|ma|truehd|atmos|opus|vorbis|mp3|pcm|lpcm|alac|ass|srt|ssa|pgs|sup|assx\d+|subx\d+|hdr|hdr10\+?|hdrvivid|dv|dovi|hlg|60fps|120fps|24fps|30fps|60帧|5\.1|7\.1|2\.0|2\.1|gb|big5|chs|cht|sc|tc|jp|jpn|jap|eng|en|zh|chi|zho|cn|tw|hk|简|繁|简中|繁中|简繁|简体|繁体|简日|繁日|中日|中英|双语|多语|内封|内嵌|外挂|软字幕|硬字幕|特效字幕|中字|中文字幕|国语|國語|粤语|日语|无字|生肉|熟肉|baha|bili|bilibili|b-global|cr|crunchyroll|nf|netflix|amzn|amazon|dsnp|disney\+?|at-x|atx|abema|sentai|hidive|iqiyi|youku|wetv|tx|qq|mgtv|vrv|funimation|funi|vostfr|multi|dual|audio|m-?subs?|sub|subs|dub|uncensored|unrated|repack|proper|v\d+|end|fin|new|hot|高码|高码率|无修|无修版|未删减|未删减版|纯净版|蓝光|原盘|蓝光原盘|高清|超清|官种|官组|\d+(?:\.\d+)?(?:tb|tib|gb|gib|mb|mib|kb|kib|kbps|mbps)|(?:19|20)\d{2}|\d{6,8})$/i;
+
+const CRC32_BRACKET_RE = /^(?:(?=[0-9a-f]*\d)[0-9a-f]{8}|[0-9A-F]{8})$/;
 
 const COMPOUND_SPEC_STRIP_RE =
-  /(?:8k|4k|2k|uhd|fhd|1920x1080|1280x720|3840x2160|\d{3,4}[pi]|hevc|avc|h\.?26[45]|x26[45]|av1|12bit|10bit|8bit|web-?dl|web-?rip|webrip|bd-?rip|bdrip|blu-?ray|bluray|remux|bdmv|mp4|mkv|flac(?:x\d+)?|aac(?:x\d+)?|ass(?:x\d+)?|srt|hdr10\+?|hdr|dovi|dv|60fps|60帧|简繁(?:日|英)?|简中|繁中|简日|繁日|中日|中英|双语|内封|内嵌|外挂|特效|字幕|中字|国语|粤语|日语|高码率?|无修版?|未删减版?|纯净版|蓝光原盘|蓝光|原盘|高清|超清|baha|bilibili|gb|big5|chs|cht|v\d)/gi;
+  /(?:8k|4k|2k|uhd|fhd|1920x1080|1280x720|3840x2160|\d{3,4}[pi]|hevc|avc|h\.?26[45]|x26[45]|av1|12bit|10bit|8bit|web-?dl|web-?rip|webrip|bd-?rip|bdrip|blu-?ray|bluray|remux|bdmv|mp4|mkv|flac(?:x\d+)?|aac(?:x\d+)?|ass(?:x\d+)?|srt|hdr10\+?|hdr|dovi|dv|60fps|60帧|简繁(?:日|英)?|简中|繁中|简日|繁日|中日|中英|双语|内封|内嵌|外挂|特效|字幕|中字|国语|粤语|日语|高码率?|无修版?|未删减版?|纯净版|蓝光原盘|蓝光|原盘|高清|超清|baha|bilibili|bili|m-?subs?|gb|big5|chs|cht|v\d)/gi;
 
 function isExplicitBracketNoise(inner: string): boolean {
   const s = String(inner || '').trim();
   if (!s) return true;
+  if (CRC32_BRACKET_RE.test(s) || /^(?=[0-9a-f]*\d)[0-9a-f]{8}$/i.test(s)) return true;
   if (SEASON_ANIME_BRACKET_RE.test(s)) return true;
   if (BRACKET_EPISODE_OR_RANGE_RE.test(s)) return true;
   if (AD_PROMO_DETECT_RE.test(s)) return true;
@@ -378,7 +381,10 @@ export function stripBracketNoiseSmart(raw: string): string {
     for (let i = 0; i <= spans.length; i++) {
       const segStart = cursor;
       const segEnd = i < spans.length ? spans[i].start : src.length;
-      const seg = src.slice(segStart, segEnd);
+      const seg = src
+        .slice(segStart, segEnd)
+        .replace(VIDEO_FILE_EXT_RE, ' ')
+        .replace(/\.(?:strm|ass|srt|ssa|vtt)(?=$|\s)/gi, ' ');
       if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z]{2,}/.test(seg)) {
         if (firstOutsideIdx === src.length) firstOutsideIdx = segStart;
         lastOutsideIdx = segEnd;
@@ -1186,7 +1192,7 @@ const RESOLUTION_NUMS = new Set([480, 576, 720, 1080, 1440, 2160, 4320]);
  * Carefully avoids confusing resolutions (1080p/2160p/4K), fps (60fps), bit-depth (10bit),
  * codec (H265/x265), or years (1990-2035) with episode numbers.
  */
-export function extractBareEpisodeFromFileName(fileName: string): string | null {
+export function extractBareEpisodeFromFileName(fileName: string, subTitle?: string): string | null {
   const rawBase = String(fileName || '').trim().replace(VIDEO_FILE_EXT_RE, '').trim();
   if (!rawBase) return null;
 
@@ -1289,6 +1295,30 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
     const num = Math.floor(Number(trailingMatch[1]));
     if (num >= 1 && num <= 2500 && !RESOLUTION_NUMS.has(num) && !(num >= 1950 && num <= 2039)) {
       return trailingMatch[1];
+    }
+  }
+
+  // Trailing CJK-glued episode number: "完美世界剧场版01.2160p.mp4" -> "01", "剑来05.mp4" -> "05".
+  // Require 2-4 digits (including zero-padded 01-09) directly after a CJK char so single-digit sequel
+  // titles like "复仇者联盟4" are never misread as episodes.
+  const strippedNoTrailPunct = stripped.replace(/[\s._\-–—]+$/g, '');
+  const cjkGluedMatch =
+    strippedNoTrailPunct.match(/[\u4e00-\u9fff](0\d|\d{2,4})(?:\s*(?:END|FIN|完结|完))?$/i) ||
+    rawBase.match(
+      /[\u4e00-\u9fff](0\d|\d{2,3})(?=[._\s\-]+(?:8k|4k|2k|4320p|2160p|1440p|1080p|720p|480p|uhd|hdr|hevc|avc|h\.?26[45]|x26[45]|web-?dl|webrip|bluray|bdrip|remux))/i
+    );
+  if (cjkGluedMatch) {
+    const epStr = cjkGluedMatch[1];
+    const num = Math.floor(Number(epStr));
+    const subTitleEndsWithSameNum = Boolean(subTitle && normalizeText(subTitle).endsWith(epStr));
+    if (
+      !subTitleEndsWithSameNum &&
+      num >= 1 &&
+      num <= 2500 &&
+      !RESOLUTION_NUMS.has(num) &&
+      !(num >= 1950 && num <= 2039)
+    ) {
+      return epStr;
     }
   }
 
@@ -1460,24 +1490,35 @@ function parseSeasonAndEpisode(
   } else {
     // Strip explicit season segments & multi-season bundle ranges FIRST so "第2季 / 第1-2季 / Season 2 / 2季"
     // can NEVER be misread as an episode number.
-    const noteWithoutSeason = note
-      .replace(MULTI_SEASON_BUNDLE_STRIP_RE, ' ')
-      .replace(SEASON_SEGMENT_STRIP_RE, ' ');
+    const noteWithoutMultiSeason = note.replace(MULTI_SEASON_BUNDLE_STRIP_RE, ' ');
+    const noteWithoutSeason = noteWithoutMultiSeason.replace(SEASON_SEGMENT_STRIP_RE, ' ');
     const eMatch =
       noteWithoutSeason.match(/(?<![A-Za-z0-9])EP?\s*(\d{1,6}(?:\.5)?)(?![A-Za-z0-9])/i) ||
       noteWithoutSeason.match(/第\s*(\d{1,6}(?:\.5)?)\s*[集话話期回]/) ||
-      noteWithoutSeason.match(/(?<![A-Za-z0-9])SP\s*(\d{1,2})(?![A-Za-z0-9])/i);
+      noteWithoutSeason.match(/(?<![A-Za-z0-9])SP\s*(\d{1,2})(?![A-Za-z0-9])/i) ||
+      // Omitted "集" after explicit season marker, e.g. "第九季第11第陈桥兵变", "第九季第11 陈桥兵变", "第9季第11"
+      noteWithoutMultiSeason.match(
+        /第\s*[0-9一二三四五六七八九十]+\s*季[\s._\-]*第\s*(\d{1,4}(?:\.5)?)(?![\d\-~～至到季部卷年月日天弹次名个位代届层页帧秒分时周pPkKmMgGbB])/i
+      );
     if (eMatch) {
-      episode = eMatch[1];
+      const candInt = Math.floor(Number(eMatch[1]));
+      if (!(candInt >= 1950 && candInt <= 2039)) {
+        episode = eMatch[1];
+      }
     }
   }
 
   // Strip the show's own title before testing special keywords so a TV show titled e.g.
-  // "进击的巨人 终章" or "权力的游戏前传" does not send its own regular episodes to Season 00.
+  // "进击的巨人 终章", "权力的游戏前传", or "完美世界剧场版 火之灰烬" does not send its own regular episodes to Season 00.
   let specialCheckText = String(note || '');
   const cleanSubTitle = String(options?.subTitle || '').trim();
   if (cleanSubTitle.length >= 2) {
     specialCheckText = specialCheckText.split(cleanSubTitle).join(' ');
+    for (const kw of ['剧场版', '中章', '终章', '前传', '特别篇', '番外篇', '番外']) {
+      if (cleanSubTitle.includes(kw)) {
+        specialCheckText = specialCheckText.split(kw).join(' ');
+      }
+    }
   }
 
   const hasExplicitRegularSE = Boolean(seMatch && season >= 1 && !String(episode || '').endsWith('.5'));
@@ -1494,10 +1535,10 @@ function parseSeasonAndEpisode(
     (hitStrongSpecial && !hasExplicitRegularSE) ||
     (hitSoftSpecial && !hasExplicitSeason && !hasExplicitRegularSE);
 
-  // Fallback for pure numeric / bracketed / dash-separated filenames (e.g. "01.mkv", "[11][1080p].mp4", "- 11v2")
+  // Fallback for pure numeric / bracketed / dash-separated / CJK-glued filenames (e.g. "01.mkv", "[11][1080p].mp4", "完美世界剧场版01.2160p.mp4")
   if (!episode && !isSpecial) {
     const candidateName = options?.fileNameOnly || note.split(/[\\/]/).pop() || note;
-    const bareEp = extractBareEpisodeFromFileName(candidateName);
+    const bareEp = extractBareEpisodeFromFileName(candidateName, cleanSubTitle);
     if (bareEp) {
       episode = bareEp;
       if (bareEp.endsWith('.5')) {
@@ -1928,11 +1969,12 @@ export function checkPerFileIngestSafety(params: {
         reason: bounds.reason || `集号 ${epTag} 超出订阅已知总集数范围，疑似分季错位或异剧混包`,
       };
     }
-    // 4. Prevent unnumbered non-special files in a multi-episode TV series (even standalone offline downloads!) from silently becoming S01E01
+    // 4. Prevent unnumbered non-special files in a multi-episode TV series (even standalone offline downloads or compilation/合集篇 files!) from silently becoming S01E01
     const isMultiEpisodeSeries =
       (typeof totalEps === 'number' && totalEps > 1) ||
       (Array.isArray(seasonMap) && seasonMap.some((s) => s.season_number >= 1 && s.episode_count > 1));
-    if (!episode && (hasNumberedSiblingInBatch || isMultiEpisodeSeries || BONUS_EXTRA_CLIP_RE.test(lowerNoExt))) {
+    const looksCompilationNoEp = /(?:合集篇|合集版|全集|合集)/.test(lowerNoExt);
+    if (!episode && (hasNumberedSiblingInBatch || isMultiEpisodeSeries || BONUS_EXTRA_CLIP_RE.test(lowerNoExt) || looksCompilationNoEp)) {
       return { ok: false, reason: `剧集文件缺少有效集号（${fileName}），已拦截防误改名为 S01E01` };
     }
   }
@@ -2852,6 +2894,32 @@ const ENGLISH_STOP_WORDS = new Set([
   'cut',
 ]);
 
+function collapseDuplicateNoteHalves(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (trimmed.length < 16) return trimmed;
+  const noTrailExt = trimmed.replace(/\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|webm|strm)$/i, '').trim();
+  // Search whitespace split points where the suffix equals (or duplicates) the preceding segment
+  // e.g. "[Gecko] Fabulous Beasts ... [xxxx] [Gecko] Fabulous Beasts ... [xxxx].mkv"
+  // or   "[Gecko] Fabulous Beasts ... [xxxx].mkv [Gecko] Fabulous Beasts ... [xxxx].mkv"
+  for (let idx = noTrailExt.indexOf(' '); idx !== -1; idx = noTrailExt.indexOf(' ', idx + 1)) {
+    const leftRaw = noTrailExt.slice(0, idx).trim();
+    const rightRaw = noTrailExt.slice(idx + 1).trim();
+    if (!leftRaw || rightRaw.length < 8) continue;
+    const leftClean = leftRaw.replace(/\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|webm|strm)$/i, '').trim();
+    const normRight = normalizeText(rightRaw);
+    if (normRight.length < 6) continue;
+    const normLeft = normalizeText(leftClean);
+    if (normLeft === normRight) {
+      return rightRaw;
+    }
+    if (normRight.length >= 10 && leftClean.endsWith(rightRaw)) {
+      const prefix = leftClean.slice(0, leftClean.length - rightRaw.length).trim();
+      return prefix ? `${prefix} ${rightRaw}` : rightRaw;
+    }
+  }
+  return trimmed;
+}
+
 export function stripTitleNoiseForSimilarity(
   rawText: string,
   customReplaceRules: Array<[string, string]> = []
@@ -2859,10 +2927,11 @@ export function stripTitleNoiseForSimilarity(
   const sanitized = isAdPollutedFileName(rawText)
     ? stripAdPromoSegments(rawText) || rawText
     : String(rawText || '');
-  let s = applyWordsReplace(sanitized, customReplaceRules);
-  // Strip video/strm file extensions and trailing release-group tags (e.g. -FGT, -FRDS, -WiKi)
+  const deduped = collapseDuplicateNoteHalves(sanitized);
+  let s = applyWordsReplace(deduped, customReplaceRules);
+  // Strip video/strm file extensions (both trailing and mid-string from parentDir+fileName joins) and trailing release-group tags (e.g. -FGT, -FRDS, -WiKi)
   s = s
-    .replace(/\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|webm|strm)$/i, '')
+    .replace(/\.(?:mkv|mp4|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|webm|strm)(?=$|\s)/gi, '')
     .replace(/-[A-Za-z0-9]{2,14}$/i, ' ');
   // Strip leading ad/channel/bracket prefixes when non-empty title follows
   for (let i = 0; i < 3; i++) {
@@ -2903,11 +2972,18 @@ function hasTrailingSequelCollisionInInclusion(normCand: string, nc: string, sub
   if (ncSeq.num !== null) return false;
   const idx = normCand.indexOf(nc);
   if (idx < 0) return false;
-  const nextCh = normCand[idx + nc.length] || '';
+  const tail = normCand.slice(idx + nc.length);
+  const nextCh = tail[0] || '';
   // e.g. "复仇者联盟4" contains "复仇者联盟" followed immediately by "4" -> different installment!
   // Exception: if the subscription itself already carries that installment digit (e.g. subTitle="复仇者联盟4：终局之战"
   // while matching English alias "Avengers: Endgame" against "Avengers.Endgame4"), it is the SAME installment.
   if (!/^[2-9二三四五六七八九]$/.test(nextCh)) return false;
+  // Do NOT treat multi-digit numbers (e.g. "2160", "2024", "24") or 8-char hex CRC32 hashes (e.g. "6f12a3b4")
+  // as a single-digit sequel installment number.
+  if (/^\d{2}/.test(tail)) return false;
+  if (/^(?=[0-9a-f]*\d)[0-9a-f]{8}(?![0-9a-f])/.test(tail) && (tail.slice(0, 8).match(/\d/g) || []).length >= 2) {
+    return false;
+  }
   if (subMetaText && subMetaText.includes(nextCh)) return false;
   return true;
 }
@@ -3469,6 +3545,20 @@ function expandSubTitleVariants(
       const subNormLen = normalizeText(subPart).length;
       if (subCjk >= 3 || subNormLen >= 6) {
         pushVariant(subPart, rawName, 0.86);
+      }
+    }
+    // Split space-delimited theatrical/special subtitle forms like "完美世界剧场版 火之灰烬" -> "完美世界剧场版" + "火之灰烬"
+    const spaceSubMatch = rawName.match(/^(.{2,}?(?:剧场版|大电影|电影版|特别篇))\s+(.{2,})$/);
+    if (spaceSubMatch) {
+      const mainPart = spaceSubMatch[1].trim();
+      const subPart = spaceSubMatch[2].trim();
+      const mainCjk = (mainPart.match(/[\u4e00-\u9fff]/g) || []).length;
+      if (mainCjk >= 4) {
+        pushVariant(mainPart, rawName, 0.94);
+      }
+      const subCjk = (subPart.match(/[\u4e00-\u9fff]/g) || []).length;
+      if (subCjk >= 3) {
+        pushVariant(subPart, rawName, 0.84);
       }
     }
   }

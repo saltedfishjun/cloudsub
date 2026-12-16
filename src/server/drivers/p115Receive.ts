@@ -23,6 +23,7 @@ import {
 import { recordStrmManifestEntry, writeStrmFile } from '../strm.ts';
 import { sleep, UA_115 } from './common.ts';
 import {
+  isAdJunkVideoFile,
   isScrapedJunkDir,
   isScrapedJunkFile,
   SUBTITLE_EXT_RE,
@@ -285,6 +286,8 @@ export async function receiveAndArchive115Real(params: {
             await collectMedia(inner.items, item.fid, nextRel, [...ancestorCids, item.fid], depth + 1);
           }
           foldersToClean.push(item.fid);
+        } else if (isAdJunkVideoFile(item.name)) {
+          junkEntries.push({ fid: item.fid, relFolders });
         } else if (VIDEO_EXT_RE.test(item.name)) {
           videosToProcess.push({
             file: item,

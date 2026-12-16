@@ -359,15 +359,24 @@ export function classifyIncomingAgainstExisting115Folder<
   const keptVideoStems = new Set<string>();
   let skippedVideoCount = 0;
 
-  // Evaluate videos first so companion subtitles inherit the same keep/skip decision
-  for (const item of incomingItems) {
-    if (!item.isVideo) continue;
+  // Evaluate videos highest-quality first so that when a single batch contains both
+  // 2160p and 1080p copies of the same episode (in any order), the higher-quality file
+  // is kept and the lower-quality copy is skipped as duplicate.
+  const incomingVideos = incomingItems
+    .filter((item) => item.isVideo)
+    .map((item, idx) => ({
+      item,
+      idx,
+      rank: computeQualityRank(extractReleaseTags(`${item.finalName} ${item.file.name}`)),
+      size: item.file.size || 0,
+    }))
+    .sort((a, b) => b.rank - a.rank || b.size - a.size || a.idx - b.idx);
+
+  for (const { item, rank, size } of incomingVideos) {
     const sha1 = (item.file.sha1 || '').trim().toUpperCase();
     const stem = stripFileDuplicateSuffix(item.finalName).canonicalStem;
     const epKey = extractEpisodeKeyFromFile(item.finalName, mediaType);
-    const rank = computeQualityRank(extractReleaseTags(item.finalName));
     const incomingProfile = parseQualityProfile(`${item.finalName} ${item.file.name}`);
-    const size = item.file.size || 0;
 
     let shouldSkip = false;
     // 0. Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling

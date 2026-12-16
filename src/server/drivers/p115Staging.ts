@@ -8,8 +8,10 @@ import {
   checkPerFileIngestSafety,
   classifyMediaCategory,
   cleanTitleForDiscovery,
+  computeQualityRank,
   detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
+  extractReleaseTags,
   isAdPollutedFileName,
   normalizeText,
   stripAdPromoSegments,
@@ -17,6 +19,9 @@ import {
 import { recordStrmManifestEntry, writeStrmFile } from '../strm.ts';
 import {
   CS_RX_FOLDER_RE,
+  isAdJunkDir,
+  isAdJunkFile,
+  isAdJunkVideoFile,
   isScrapedJunkDir,
   isScrapedJunkFile,
   SCRAPED_JUNK_DIR_RE,
@@ -42,6 +47,33 @@ import {
   type P115FileEntry,
 } from './p115Files.ts';
 import { smartResolveTmdbCandidate } from './tmdb.ts';
+
+/**
+ * Combines parentHint + fileName for matcher evaluation without duplicating the filename
+ * when 115 offline/share creates a wrapper directory identical to the video filename (with or without extension).
+ */
+function buildStagingEvalNote(
+  cleanParentHint: string,
+  cleanFileName: string,
+  rawFileName: string,
+  ext: string
+): string {
+  const filePart = cleanFileName || rawFileName || ext;
+  const parent = String(cleanParentHint || '').trim();
+  if (!parent) return filePart;
+  const fileStem = filePart.replace(VIDEO_EXT_RE, '').trim();
+  const parentNoExt = parent.replace(VIDEO_EXT_RE, '').trim();
+  const normParent = normalizeText(parentNoExt);
+  const normFileStem = normalizeText(fileStem);
+  if (normParent && normFileStem && normParent === normFileStem) {
+    return filePart;
+  }
+  if (fileStem.length >= 8 && parentNoExt.endsWith(fileStem)) {
+    const trimmedPrefix = parentNoExt.slice(0, parentNoExt.length - fileStem.length).trim();
+    return trimmedPrefix ? `${trimmedPrefix} ${filePart}`.trim() : filePart;
+  }
+  return `${parent} ${filePart}`.trim();
+}
 
 /**
  * Real Staging Area Batch Archive (存量一键归档):
@@ -131,7 +163,8 @@ export async function archive115StagingReal(params: {
   const subtitles: StagedEntry[] = [];
   const foldersToClean: string[] = [];
   const folderMeta = new Map<string, FolderMeta>();
-  const rootJunkFiles: Array<{ fid: string; name: string; stem: string }> = [];
+  const rootJunkFiles: Array<{ fid: string; name: string; stem: string; isExplicitAdJunk: boolean }> = [];
+  const explicitAdJunkFids = new Set<string>();
   let rateLimitErr = '';
   const rootStagingCid = String(params.stagingCid || '').trim();
   const libRootCid = String(params.libraryRootCid || '').trim();
@@ -178,11 +211,18 @@ export async function archive115StagingReal(params: {
           }
         }
         if (isScrapedJunkDir(item.name)) {
+          const isExplicitAd = isAdJunkDir(item.name);
+          if (isExplicitAd) explicitAdJunkFids.add(item.fid);
           if (currentMeta) {
             currentMeta.junkFids.push(item.fid);
           } else {
             // Standalone junk dir directly under staging root
-            rootJunkFiles.push({ fid: item.fid, name: item.name, stem: item.name.toLowerCase() });
+            rootJunkFiles.push({
+              fid: item.fid,
+              name: item.name,
+              stem: item.name.toLowerCase(),
+              isExplicitAdJunk: isExplicitAd,
+            });
           }
           continue;
         }
@@ -206,12 +246,8 @@ export async function archive115StagingReal(params: {
             : [hint, item.name].filter(Boolean).join(' ');
         await scan(item.fid, nextHint, depth + 1);
         foldersToClean.push(item.fid);
-      } else if (VIDEO_EXT_RE.test(item.name)) {
-        videos.push({ file: item, parentCid: cid, parentHint: hint });
-        if (currentMeta) currentMeta.videoFids.push(item.fid);
-      } else if (SUBTITLE_EXT_RE.test(item.name)) {
-        subtitles.push({ file: item, parentCid: cid, parentHint: hint });
-      } else if (isScrapedJunkFile(item.name)) {
+      } else if (isAdJunkVideoFile(item.name)) {
+        explicitAdJunkFids.add(item.fid);
         if (currentMeta) {
           currentMeta.junkFids.push(item.fid);
         } else {
@@ -219,6 +255,25 @@ export async function archive115StagingReal(params: {
             fid: item.fid,
             name: item.name,
             stem: item.name.replace(/\.[^.]+$/, '').toLowerCase(),
+            isExplicitAdJunk: true,
+          });
+        }
+      } else if (VIDEO_EXT_RE.test(item.name)) {
+        videos.push({ file: item, parentCid: cid, parentHint: hint });
+        if (currentMeta) currentMeta.videoFids.push(item.fid);
+      } else if (SUBTITLE_EXT_RE.test(item.name)) {
+        subtitles.push({ file: item, parentCid: cid, parentHint: hint });
+      } else if (isScrapedJunkFile(item.name)) {
+        const isExplicitAd = isAdJunkFile(item.name);
+        if (isExplicitAd) explicitAdJunkFids.add(item.fid);
+        if (currentMeta) {
+          currentMeta.junkFids.push(item.fid);
+        } else {
+          rootJunkFiles.push({
+            fid: item.fid,
+            name: item.name,
+            stem: item.name.replace(/\.[^.]+$/, '').toLowerCase(),
+            isExplicitAdJunk: isExplicitAd,
           });
         }
       } else {
@@ -302,9 +357,19 @@ export async function archive115StagingReal(params: {
       }
     }
 
-    // Root-level junk files matching moved root videos (or exact scraped artwork when root videos were moved)
-    if (movedRootStems.size > 0) {
-      for (const rj of rootJunkFiles) {
+    // Explicit ad/spam files & ad videos (e.g. 嫂子直播-uuf36.com.mp4, 蜂窝加速器.html, 台湾UU聊天室)
+    // are ALWAYS safe to clean even if an unmoved normal video remains in the same folder or at staging root.
+    for (const adFid of explicitAdJunkFids) {
+      junkFidsToDelete.add(adFid);
+    }
+
+    // Root-level junk files matching moved root videos (or exact scraped artwork when root videos were moved, or explicit ad junk)
+    for (const rj of rootJunkFiles) {
+      if (rj.isExplicitAdJunk) {
+        junkFidsToDelete.add(rj.fid);
+        continue;
+      }
+      if (movedRootStems.size > 0) {
         const matchesMovedStem = [...movedRootStems].some(
           (st) => st && (rj.stem === st || rj.stem.startsWith(`${st}-`) || rj.stem.startsWith(`${st}.`))
         );
@@ -321,13 +386,17 @@ export async function archive115StagingReal(params: {
       if (del.ok) cleaned = fids.length;
     }
 
-    // Clean emptied staging folders bottom-up
+    // Clean emptied staging folders bottom-up (including nested folders whose only children were already emptied)
     const emptyFids: string[] = [];
+    const emptyFidSet = new Set<string>();
     for (const dirFid of foldersToClean) {
       if (rateLimitErr) break;
       const chk = await list115FilesReal(params.cookie, dirFid, 5);
       if (chk.rateLimited) break;
-      if (chk.ok && chk.items.length === 0) emptyFids.push(dirFid);
+      if (chk.ok && chk.items.every((it) => emptyFidSet.has(it.fid))) {
+        emptyFidSet.add(dirFid);
+        emptyFids.push(dirFid);
+      }
     }
     if (emptyFids.length > 0) {
       await delete115Real(params.cookie, emptyFids);
@@ -394,7 +463,7 @@ export async function archive115StagingReal(params: {
     items: Array<{ file: P115FileEntry; finalName: string; isVideo: boolean }>;
   }
   const groupMap = new Map<string, PlannedGroup>();
-  const preview: Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }> = [];
+  const previewCandidates: Array<{ fid: string; fileName: string; targetPath: string; finalName: string; matchedBy: string }> = [];
   const videoRefs: Array<{
     parentCid: string;
     origStem: string;
@@ -415,9 +484,7 @@ export async function archive115StagingReal(params: {
       entry.parentHint && isAdPollutedFileName(entry.parentHint)
         ? stripAdPromoSegments(entry.parentHint)
         : entry.parentHint;
-    const evalNote = cleanParentHint
-      ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
-      : cleanFileName || entry.file.name;
+    const evalNote = buildStagingEvalNote(cleanParentHint, cleanFileName, entry.file.name, ext);
 
     let bestSub: Subscription | null = null;
     let bestEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
@@ -596,14 +663,13 @@ export async function archive115StagingReal(params: {
       groupMap.set(key, grp);
     }
     grp.items.push({ file: entry.file, finalName, isVideo: true });
-    if (preview.length < 30) {
-      preview.push({
-        fileName: entry.file.name,
-        targetPath: targetSegments.join('/'),
-        finalName,
-        matchedBy,
-      });
-    }
+    previewCandidates.push({
+      fid: entry.file.fid,
+      fileName: entry.file.name,
+      targetPath: targetSegments.join('/'),
+      finalName,
+      matchedBy,
+    });
     videoRefs.push({
       parentCid: entry.parentCid,
       origStem: entry.file.name.replace(VIDEO_EXT_RE, '').toLowerCase(),
@@ -627,7 +693,91 @@ export async function archive115StagingReal(params: {
     grp.items.push({ file: sub.file, finalName: `${matched.finalStem}${suffix}`, isVideo: false });
   }
 
+  // Cross-folder & same-folder same-episode quality dedup across the entire staging batch:
+  // When both 2160p and 1080p copies of the same episode sit in staging simultaneously (e.g.
+  // "完美世界剧场版.2160p" + "完美世界剧场版"), always keep the highest-quality copy and skip/clean
+  // lower-quality duplicates regardless of scan order or upgradeDeleteOld setting.
+  const epCandidatesByTarget = new Map<
+    string,
+    Array<{
+      groupKey: string;
+      grp: PlannedGroup;
+      item: PlannedGroup['items'][number];
+      rank: number;
+      size: number;
+      order: number;
+    }>
+  >();
+  let candOrder = 0;
+  for (const [groupKey, grp] of groupMap.entries()) {
+    const targetPath = grp.targetSegments.join('/');
+    for (const item of grp.items) {
+      if (!item.isVideo) continue;
+      const epKey = extractEpisodeKeyFromFile(item.finalName, grp.mediaType);
+      if (!epKey) continue;
+      const bucketKey = `${targetPath}::${epKey}`;
+      const list = epCandidatesByTarget.get(bucketKey) || [];
+      list.push({
+        groupKey,
+        grp,
+        item,
+        rank: computeQualityRank(extractReleaseTags(`${item.finalName} ${item.file.name}`)),
+        size: item.file.size || 0,
+        order: candOrder++,
+      });
+      epCandidatesByTarget.set(bucketKey, list);
+    }
+  }
+
+  const stagingDupDroppedFids = new Set<string>();
+  const stagingDupSkipItems: Array<{ file: P115FileEntry; parentCid: string; isVideo: boolean }> = [];
+  for (const bucket of epCandidatesByTarget.values()) {
+    if (bucket.length < 2) continue;
+    bucket.sort((a, b) => b.rank - a.rank || b.size - a.size || a.order - b.order);
+    for (const loser of bucket.slice(1)) {
+      stagingDupDroppedFids.add(loser.item.file.fid);
+      stagingDupSkipItems.push({
+        file: loser.item.file,
+        parentCid: loser.grp.parentCid,
+        isVideo: true,
+      });
+    }
+  }
+
+  if (stagingDupDroppedFids.size > 0) {
+    for (const [groupKey, grp] of groupMap.entries()) {
+      const keptVideoStems = new Set<string>();
+      const droppedVideoStems = new Set<string>();
+      for (const it of grp.items) {
+        if (!it.isVideo) continue;
+        const stem = it.finalName.replace(/\.[A-Za-z0-9]{2,5}$/, '').toLowerCase();
+        if (stagingDupDroppedFids.has(it.file.fid)) droppedVideoStems.add(stem);
+        else keptVideoStems.add(stem);
+      }
+      grp.items = grp.items.filter((it) => {
+        if (it.isVideo) return !stagingDupDroppedFids.has(it.file.fid);
+        const { stem: subStemRaw } = extractSubtitleLangAndExt(it.finalName);
+        const subStem = subStemRaw.toLowerCase();
+        if (droppedVideoStems.has(subStem) && !keptVideoStems.has(subStem)) {
+          stagingDupSkipItems.push({ file: it.file, parentCid: grp.parentCid, isVideo: false });
+          return false;
+        }
+        return true;
+      });
+      if (grp.items.length === 0) {
+        groupMap.delete(groupKey);
+      }
+    }
+  }
+
+  const preview = previewCandidates
+    .filter((p) => !stagingDupDroppedFids.has(p.fid))
+    .slice(0, 30)
+    .map(({ fileName, targetPath, finalName, matchedBy }) => ({ fileName, targetPath, finalName, matchedBy }));
+
   if (params.dry) {
+    const dupNote =
+      stagingDupDroppedFids.size > 0 ? `，同批次低画质去重跳过 ${stagingDupDroppedFids.size} 个` : '';
     return {
       ok: true,
       dry: true,
@@ -640,7 +790,7 @@ export async function archive115StagingReal(params: {
       renamedFiles: [],
       archivedTitles: [],
       preview,
-      msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位）`,
+      msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位${dupNote}）`,
     };
   }
 
@@ -653,7 +803,28 @@ export async function archive115StagingReal(params: {
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   const archivedTitlesSet = new Set<string>();
 
+  if (stagingDupSkipItems.length > 0) {
+    const delBatchDup = await delete115Real(
+      params.cookie,
+      stagingDupSkipItems.map((x) => x.file.fid)
+    );
+    if (delBatchDup.rateLimited) {
+      rateLimitErr = delBatchDup.error || '115 触发频率保护';
+    } else if (delBatchDup.ok) {
+      for (const sk of stagingDupSkipItems) {
+        if (sk.isVideo) {
+          skippedDupCount += 1;
+          movedVideoFids.add(sk.file.fid);
+          if (sk.parentCid === rootStagingCid) {
+            movedRootStems.add(sk.file.name.replace(VIDEO_EXT_RE, '').toLowerCase());
+          }
+        }
+      }
+    }
+  }
+
   for (const grp of groupMap.values()) {
+    if (rateLimitErr) break;
     const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
     if (!ensured.ok || !ensured.cid) continue;
 
@@ -1013,6 +1184,8 @@ export async function archivePendingStagedItem115Real(params: {
           if (isScrapedJunkDir(item.name)) continue;
           const nextHint = [hint, item.name].filter(Boolean).join(' ');
           await collectMatchedDir(item.fid, nextHint, depth + 1);
+        } else if (isAdJunkVideoFile(item.name)) {
+          continue;
         } else if (VIDEO_EXT_RE.test(item.name)) {
           videos.push({ file: item, parentCid: dirFid, parentHint: hint });
         } else if (SUBTITLE_EXT_RE.test(item.name)) {
@@ -1140,9 +1313,7 @@ export async function archivePendingStagedItem115Real(params: {
       entry.parentHint && isAdPollutedFileName(entry.parentHint)
         ? stripAdPromoSegments(entry.parentHint)
         : entry.parentHint;
-    const evalNote = cleanParentHint
-      ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
-      : cleanFileName || entry.file.name;
+    const evalNote = buildStagingEvalNote(cleanParentHint, cleanFileName, entry.file.name, ext);
 
     const ev = evaluateMatchAndNaming({
       subTitle: displayTitle,

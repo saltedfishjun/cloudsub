@@ -79,8 +79,10 @@ import { registerTransferRoutes } from '../src/server/routes/transfer.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
 import {
+  archive115StagingReal,
   buildMikanMagnet,
   classifyIncomingAgainstExisting115Folder,
+  clear115DirCache,
   clearMikanSearchCache,
   decodeXmlEntities,
   extractMagnetInfoHash,
@@ -89,6 +91,11 @@ import {
   extractTmdbEpisodeGroupId,
   fetchEmbyLibraryReal,
   fetchMikanBangumiSubgroupsReal,
+  isAdJunkDir,
+  isAdJunkFile,
+  isAdJunkVideoFile,
+  isScrapedJunkDir,
+  isScrapedJunkFile,
   isValidCloudShareUrl,
   isValidMagnetUrl,
   isValidTransferSourceUrl,
@@ -106,8 +113,10 @@ import {
   parseMikanHtmlSearch,
   parseMikanRssXml,
   parseMikanSizeGb,
+  registerCloud115IndexBackend,
   reset115RateLimitState,
   resolveLibraryItemTotalEps,
+  runWith115Priority,
   searchMikanBangumiReal,
   searchPanSouReal,
   select115DuplicateEpisodeDeletions,
@@ -9779,6 +9788,622 @@ test('FX-15: Mikan discovery RSS-first path, slow/timeout retry policy, 10m cach
     if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
     if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Shared in-memory mock 115 drive helper for staging archive E2E tests (zero real network calls)
+function createMock115Drive() {
+  interface MockNode {
+    fid: string;
+    pid: string;
+    name: string;
+    isDir: boolean;
+    size: number;
+    pc: string;
+    sha?: string;
+  }
+  const nodes = new Map<string, MockNode>();
+  let nextId = 500000;
+  const deletedFids: string[] = [];
+  const renamedOps: Array<{ fid: string; newName: string }> = [];
+  const movedOps: Array<{ fid: string; targetPid: string }> = [];
+
+  const addDir = (fid: string, pid: string, name: string) => {
+    nodes.set(fid, { fid, pid, name, isDir: true, size: 0, pc: `pc_${fid}` });
+    return fid;
+  };
+  const addFile = (fid: string, pid: string, name: string, size = 100_000_000, sha?: string) => {
+    nodes.set(fid, { fid, pid, name, isDir: false, size, pc: `pc_${fid}`, sha });
+    return fid;
+  };
+  const listChildren = (pid: string) => [...nodes.values()].filter((n) => n.pid === pid);
+  const deleteSubtree = (fid: string) => {
+    const stack = [fid];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (!nodes.has(cur)) continue;
+      deletedFids.push(cur);
+      nodes.delete(cur);
+      for (const child of [...nodes.values()].filter((n) => n.pid === cur)) {
+        stack.push(child.fid);
+      }
+    }
+  };
+
+  const mockFetch = (async (input: any, init?: any) => {
+    const urlStr = String(input);
+    const u = new URL(urlStr);
+    if (u.hostname !== 'webapi.115.com') {
+      throw new Error(`Unexpected external fetch in mock 115 test: ${urlStr}`);
+    }
+    if (u.pathname === '/files') {
+      const cid = u.searchParams.get('cid') || '0';
+      const offset = Number(u.searchParams.get('offset') || '0');
+      const limit = Number(u.searchParams.get('limit') || '200');
+      if (cid !== '0' && !nodes.has(cid)) {
+        return new Response(JSON.stringify({ state: true, cid: '0', count: 0, data: [] }), { status: 200 });
+      }
+      const children = listChildren(cid);
+      const page = children.slice(offset, offset + limit).map((n) =>
+        n.isDir
+          ? { cid: n.fid, n: n.name, pc: n.pc }
+          : { fid: n.fid, cid: n.pid, n: n.name, s: n.size, pc: n.pc, sha: n.sha || '' }
+      );
+      return new Response(JSON.stringify({ state: true, cid, count: children.length, data: page }), { status: 200 });
+    }
+    const bodyText = init?.body instanceof URLSearchParams ? init.body.toString() : String(init?.body || '');
+    const params = new URLSearchParams(bodyText);
+    if (u.pathname === '/files/add') {
+      const pid = params.get('pid') || '0';
+      const cname = params.get('cname') || '';
+      const existing = listChildren(pid).find((n) => n.isDir && n.name === cname);
+      if (existing) {
+        return new Response(JSON.stringify({ state: true, cid: existing.fid, file_name: existing.name }), { status: 200 });
+      }
+      const newCid = String(++nextId);
+      addDir(newCid, pid, cname);
+      return new Response(JSON.stringify({ state: true, cid: newCid, file_name: cname }), { status: 200 });
+    }
+    if (u.pathname === '/files/batch_rename') {
+      for (const [k, v] of params.entries()) {
+        const m = k.match(/^files_new_name\[(.+)\]$/);
+        if (!m) continue;
+        const node = nodes.get(m[1]);
+        if (node) {
+          node.name = v;
+          renamedOps.push({ fid: m[1], newName: v });
+        }
+      }
+      return new Response(JSON.stringify({ state: true }), { status: 200 });
+    }
+    if (u.pathname === '/files/move') {
+      const targetPid = params.get('pid') || '0';
+      for (const [k, v] of params.entries()) {
+        if (!/^fid\[\d+\]$/.test(k)) continue;
+        const node = nodes.get(v);
+        if (node) {
+          node.pid = targetPid;
+          movedOps.push({ fid: v, targetPid });
+        }
+      }
+      return new Response(JSON.stringify({ state: true }), { status: 200 });
+    }
+    if (u.pathname === '/rb/delete') {
+      for (const [k, v] of params.entries()) {
+        if (!/^fid\[\d+\]$/.test(k)) continue;
+        deleteSubtree(v);
+      }
+      return new Response(JSON.stringify({ state: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ state: false, error: `Unhandled 115 path: ${u.pathname}` }), { status: 404 });
+  }) as typeof fetch;
+
+  return { nodes, addDir, addFile, listChildren, deletedFids, renamedOps, movedOps, mockFetch };
+}
+
+// FX-16: Fabulous Beasts (有兽焉 #47) duplicated parent+file archive note & hex CRC32 still matches >=0.92 into Season 06
+test('FX-16: Fabulous Beasts S06E05/E10/E12 matches >=0.92 under duplicated archive note + hex CRC32 & archives into Season 06', async () => {
+  const fbSeasonMap: TmdbSeasonInfo[] = Array.from({ length: 6 }, (_, i) => ({
+    season_number: i + 1,
+    episode_count: 12,
+    aired_episode_count: 12,
+  }));
+  const samples = [
+    { ep: '05', crc: '6F12A3B4' },
+    { ep: '10', crc: '7C8D9E0F' },
+    { ep: '12', crc: '2A3B4C5D' },
+  ];
+
+  // 1) Direct evaluateMatchAndNaming with single filename, dirNoExt + fileName, and dirWithExt + fileName
+  for (const { ep, crc } of samples) {
+    const fileName = `[Gecko] Fabulous Beasts - S06E${ep} [BILI.WEB-DL 1080P HEVC, AAC, M-SUB][${crc}].mkv`;
+    const dirNoExt = fileName.replace(/\.mkv$/, '');
+    for (const note of [fileName, `${dirNoExt} ${fileName}`, `${fileName} ${fileName}`]) {
+      const ev = evaluateMatchAndNaming({
+        subTitle: '有兽焉',
+        alias: 'Fabulous Beasts, You Shou Yan',
+        subYear: '2023',
+        tmdbId: 224604,
+        mediaType: 'tv',
+        genres: ['动画'],
+        region: '华语',
+        totalEps: 72,
+        airedEps: 72,
+        seasonMap: fbSeasonMap,
+        minScore: 0.72,
+        note,
+        fileNameOnly: fileName,
+        ext: 'mkv',
+      });
+      assert.equal(ev.verdict, 'auto_transfer', `S06E${ep} (${crc}) expected auto_transfer, got ${ev.verdict} (score=${ev.score})`);
+      assert.ok(ev.score >= 0.92, `S06E${ep} (${crc}) expected score >= 0.92, got ${ev.score}`);
+      assert.equal(ev.season, 6);
+      assert.equal(ev.episode, ep);
+      assert.equal(ev.season_dir, 'Season 06');
+      assert.equal(ev.is_special, false);
+    }
+  }
+
+  // 2) Full mocked archive115StagingReal where 115 wraps each file in an identically-named folder
+  const origFetch = globalThis.fetch;
+  const drive = createMock115Drive();
+  const stagingCid = drive.addDir('910001', '0', '中转暂存');
+  const libraryCid = drive.addDir('920001', '0', '媒体库');
+  for (let i = 0; i < samples.length; i++) {
+    const { ep, crc } = samples[i];
+    const fn = `[Gecko] Fabulous Beasts - S06E${ep} [BILI.WEB-DL 1080P HEVC, AAC, M-SUB][${crc}].mkv`;
+    const wrapCid = drive.addDir(String(911001 + i), stagingCid, fn.replace(/\.mkv$/, ''));
+    drive.addFile(String(912001 + i), wrapCid, fn, 320_000_000, `SHA_FB_${ep}`);
+  }
+
+  const subFb: Subscription = {
+    id: 47,
+    title: '有兽焉',
+    official: '有兽焉',
+    alias: 'Fabulous Beasts, You Shou Yan',
+    year: '2023',
+    tmdb_id: 224604,
+    media_type: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    total_eps: 72,
+    aired_eps: 72,
+    season_map: fbSeasonMap,
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+  } as Subscription;
+
+  try {
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = drive.mockFetch;
+    const res = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx16',
+        stagingCid,
+        libraryRootCid: libraryCid,
+        subs: [subFb],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        minScore: 0.72,
+        dry: false,
+      })
+    );
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(res.scannedVideos, 3);
+    assert.equal(res.matchedCount, 3);
+    assert.equal(res.archivedCount, 3);
+    assert.equal(res.unmatchedCount, 0);
+    assert.equal(res.preview.every((p) => p.targetPath.endsWith('有兽焉 (2023) {tmdb-224604}/Season 06')), true);
+    assert.deepEqual(
+      res.preview.map((p) => p.finalName).sort(),
+      [
+        '有兽焉 (2023) - S06E05.1080P.WEB-DL.HEVC.AAC.mkv',
+        '有兽焉 (2023) - S06E10.1080P.WEB-DL.HEVC.AAC.mkv',
+        '有兽焉 (2023) - S06E12.1080P.WEB-DL.HEVC.AAC.mkv',
+      ]
+    );
+    // All 3 emptied wrapper folders in staging must be cleaned
+    assert.equal(drive.listChildren(stagingCid).length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+  }
+});
+
+// FX-17: Perfect World Movie (完美世界剧场版 火之灰烬 #65) matches 01/02/03 -> S01E01-E03 + 2160p priority / 1080p dedup skip
+test('FX-17: Perfect World Movie 01/02/03 matches #65 as S01E01-E03 and keeps 2160p while skipping 1080p duplicates', async () => {
+  const pwMovieSeasonMap: TmdbSeasonInfo[] = [{ season_number: 1, episode_count: 4, aired_episode_count: 4 }];
+  const pwTvSeasonMap: TmdbSeasonInfo[] = [{ season_number: 1, episode_count: 260, aired_episode_count: 260 }];
+
+  // 1) Matcher & safety checks: 01/02/03 match #65 (NOT regular TV 完美世界) as regular Season 01 E01/E02/E03
+  for (const ep of ['01', '02', '03']) {
+    const fn2160 = `完美世界剧场版${ep}.2160p.WEB-DL.H265.AAC.mp4`;
+    const evMovie = evaluateMatchAndNaming({
+      subTitle: '完美世界剧场版 火之灰烬',
+      alias: '',
+      subYear: '2024',
+      tmdbId: 271413,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '华语',
+      totalEps: 4,
+      airedEps: 4,
+      seasonMap: pwMovieSeasonMap,
+      minScore: 0.72,
+      note: `完美世界剧场版.2160p ${fn2160}`,
+      fileNameOnly: fn2160,
+      ext: 'mp4',
+    });
+    assert.equal(evMovie.verdict, 'auto_transfer', `EP${ep} expected auto_transfer, got ${evMovie.verdict} (${evMovie.score})`);
+    assert.equal(evMovie.season, 1);
+    assert.equal(evMovie.episode, ep);
+    assert.equal(evMovie.is_special, false, `EP${ep} must NOT be routed to Season 00 Specials`);
+    assert.equal(evMovie.season_dir, 'Season 01');
+
+    const safe = checkPerFileIngestSafety({
+      fileName: fn2160,
+      mediaType: 'tv',
+      season: evMovie.season,
+      episode: evMovie.episode,
+      isSpecial: evMovie.is_special,
+      seasonMap: pwMovieSeasonMap,
+      totalEps: 4,
+      airedEps: 4,
+    });
+    assert.equal(safe.ok, true);
+
+    // Main TV series 完美世界 must NOT steal 完美世界剧场版
+    const evTv = evaluateMatchAndNaming({
+      subTitle: '完美世界',
+      subYear: '2021',
+      tmdbId: 124101,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '华语',
+      totalEps: 260,
+      airedEps: 260,
+      seasonMap: pwTvSeasonMap,
+      minScore: 0.72,
+      note: `完美世界剧场版.2160p ${fn2160}`,
+      fileNameOnly: fn2160,
+      ext: 'mp4',
+    });
+    assert.equal(evTv.verdict, 'rejected', 'Main TV sub 完美世界 must reject 完美世界剧场版');
+  }
+
+  // 2) Same-batch classifyIncomingAgainstExisting115Folder keeps 2160p even when 1080p appears first
+  const batchCheck = classifyIncomingAgainstExisting115Folder(
+    [
+      {
+        file: { fid: '101', cid: '1', pickCode: 'p1', name: '完美世界剧场版01.1080p.mp4', isDir: false, size: 600_000_000 },
+        finalName: '完美世界剧场版 火之灰烬 (2024) - S01E01.1080P.mp4',
+        isVideo: true,
+      },
+      {
+        file: { fid: '201', cid: '1', pickCode: 'p2', name: '完美世界剧场版01.2160p.mp4', isDir: false, size: 1_800_000_000 },
+        finalName: '完美世界剧场版 火之灰烬 (2024) - S01E01.2160P.mp4',
+        isVideo: true,
+      },
+    ],
+    [],
+    'tv'
+  );
+  assert.equal(batchCheck.keepItems.length, 1);
+  assert.equal(batchCheck.keepItems[0].file.fid, '201', '2160p must win over 1080p in same-batch dedup');
+  assert.equal(batchCheck.skipItems.length, 1);
+  assert.equal(batchCheck.skipItems[0].file.fid, '101');
+
+  // 3) Full mocked archive115StagingReal with 1080p folder listed BEFORE 2160p folder & upgradeDeleteOld=false
+  const origFetch = globalThis.fetch;
+  const drive = createMock115Drive();
+  const stagingCid = drive.addDir('930001', '0', '中转暂存');
+  const libraryCid = drive.addDir('940001', '0', '媒体库');
+  // Put 1080p folder FIRST to verify order-independent quality priority
+  const dir1080 = drive.addDir('931001', stagingCid, '完美世界剧场版');
+  const dir2160 = drive.addDir('931002', stagingCid, '完美世界剧场版.2160p');
+  for (let i = 1; i <= 3; i++) {
+    const ep = String(i).padStart(2, '0');
+    drive.addFile(String(932000 + i), dir1080, `完美世界剧场版${ep}.1080p.WEB-DL.H264.AAC.mp4`, 650_000_000, `SHA_PW_1080_${ep}`);
+    drive.addFile(String(933000 + i), dir2160, `完美世界剧场版${ep}.2160p.WEB-DL.H265.AAC.mp4`, 1_900_000_000, `SHA_PW_2160_${ep}`);
+  }
+
+  const subPwMovie: Subscription = {
+    id: 65,
+    title: '完美世界剧场版 火之灰烬',
+    official: '完美世界剧场版 火之灰烬',
+    alias: '',
+    year: '2024',
+    tmdb_id: 271413,
+    media_type: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    total_eps: 4,
+    aired_eps: 4,
+    season_map: pwMovieSeasonMap,
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+  } as Subscription;
+
+  const subPwTv: Subscription = {
+    id: 12,
+    title: '完美世界',
+    official: '完美世界',
+    alias: '',
+    year: '2021',
+    tmdb_id: 124101,
+    media_type: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    total_eps: 260,
+    aired_eps: 260,
+    season_map: pwTvSeasonMap,
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+  } as Subscription;
+
+  try {
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = drive.mockFetch;
+
+    // Dry preview must show only the 3 winning 2160p files
+    const dryRes = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx17_dry',
+        stagingCid,
+        libraryRootCid: libraryCid,
+        subs: [subPwTv, subPwMovie],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        minScore: 0.72,
+        upgradeDeleteOld: false,
+        dry: true,
+      })
+    );
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.scannedVideos, 6);
+    assert.equal(dryRes.preview.length, 3);
+    assert.equal(dryRes.preview.every((p) => p.finalName.includes('.2160P.')), true);
+
+    // Real run must archive ONLY the 3 2160p files and skip/delete the 3 1080p dupes
+    const res = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx17_real',
+        stagingCid,
+        libraryRootCid: libraryCid,
+        subs: [subPwTv, subPwMovie],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        minScore: 0.72,
+        upgradeDeleteOld: false,
+        dry: false,
+      })
+    );
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(res.scannedVideos, 6);
+    assert.equal(res.archivedCount, 3, 'Only the 3 2160p episodes must be archived (never all 6)');
+    assert.equal(res.unmatchedCount, 0);
+    assert.ok(res.msg.includes('跳过库内重复并清理 3 个'), `Expected dup skip count in msg, got: ${res.msg}`);
+    // Verify 1080p files were deleted and NOT moved to library
+    assert.equal(drive.deletedFids.includes('932001'), true);
+    assert.equal(drive.deletedFids.includes('932002'), true);
+    assert.equal(drive.deletedFids.includes('932003'), true);
+    const archivedFiles = [...drive.nodes.values()].filter((n) => !n.isDir);
+    assert.equal(archivedFiles.length, 3);
+    assert.deepEqual(
+      archivedFiles.map((f) => f.name).sort(),
+      [
+        '完美世界剧场版 火之灰烬 (2024) - S01E01.2160P.WEB-DL.H265.AAC.mp4',
+        '完美世界剧场版 火之灰烬 (2024) - S01E02.2160P.WEB-DL.H265.AAC.mp4',
+        '完美世界剧场版 火之灰烬 (2024) - S01E03.2160P.WEB-DL.H265.AAC.mp4',
+      ]
+    );
+    assert.equal(drive.listChildren(stagingCid).length, 0, 'Both emptied staging folders must be cleaned');
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+  }
+});
+
+// FX-18: History Cat (如果历史是一群喵 #44) 第九季第11第 -> S09E11 passes; 合集篇 held by safety gate; 嫂子直播-*.mp4 + ad files/dirs cleaned as junk
+test('FX-18: History Cat 第九季第11第 parses S09E11, 合集篇 stays blocked, and ad video/files/dirs are cleaned without false positives', async () => {
+  const catSeasonMap: TmdbSeasonInfo[] = Array.from({ length: 12 }, (_, i) => ({
+    season_number: i + 1,
+    episode_count: 13,
+    aired_episode_count: 13,
+  }));
+
+  // 1) "第九季第11第陈桥兵变" (omitted 集) parses S09E11 and passes safety gate
+  const epFn = '[简单动漫36dm.org][国漫]如果历史是一群喵 第九季第11第陈桥兵变无水印高清下载.mp4';
+  const epDir = epFn.replace(/\.mp4$/, '');
+  const evEp = evaluateMatchAndNaming({
+    subTitle: '如果历史是一群喵',
+    subYear: '2018',
+    tmdbId: 116042,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 156,
+    airedEps: 156,
+    seasonMap: catSeasonMap,
+    minScore: 0.72,
+    note: `${epDir} ${epFn}`,
+    fileNameOnly: epFn,
+    ext: 'mp4',
+  });
+  assert.equal(evEp.verdict, 'auto_transfer');
+  assert.equal(evEp.season, 9);
+  assert.equal(evEp.episode, '11');
+  assert.equal(evEp.season_dir, 'Season 09');
+  assert.equal(evEp.is_special, false);
+  const epSafe = checkPerFileIngestSafety({
+    fileName: epFn,
+    mediaType: 'tv',
+    season: evEp.season,
+    episode: evEp.episode,
+    isSpecial: evEp.is_special,
+    seasonMap: catSeasonMap,
+    totalEps: 156,
+    airedEps: 156,
+  });
+  assert.equal(epSafe.ok, true);
+
+  // 2) "如果历史是一群喵 合集篇 1080P.mp4" has no episode number -> MUST be blocked by safety gate (never S01E01)
+  const compFn = '如果历史是一群喵 合集篇 1080P.mp4';
+  const evComp = evaluateMatchAndNaming({
+    subTitle: '如果历史是一群喵',
+    subYear: '2018',
+    tmdbId: 116042,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 156,
+    airedEps: 156,
+    seasonMap: catSeasonMap,
+    minScore: 0.72,
+    note: compFn,
+    fileNameOnly: compFn,
+    ext: 'mp4',
+  });
+  assert.equal(evComp.episode, null);
+  assert.equal(evComp.is_special, false);
+  const compSafe = checkPerFileIngestSafety({
+    fileName: compFn,
+    mediaType: 'tv',
+    season: evComp.season,
+    episode: evComp.episode,
+    isSpecial: evComp.is_special,
+    seasonMap: catSeasonMap,
+    totalEps: 156,
+    airedEps: 156,
+  });
+  assert.equal(compSafe.ok, false, '合集篇 without episode number must be blocked by safety gate');
+  assert.ok((compSafe.reason || '').includes('缺少有效集号'));
+  // Even without totalEps/seasonMap, compilation file 合集篇 must still be blocked from becoming S01E01
+  const compSafeBare = checkPerFileIngestSafety({
+    fileName: compFn,
+    mediaType: 'tv',
+    season: 1,
+    episode: null,
+    isSpecial: false,
+  });
+  assert.equal(compSafeBare.ok, false);
+
+  // 3) Ad junk detection (positive hits + strict negative guards for normal videos/folders)
+  assert.equal(isAdJunkVideoFile('嫂子直播-uuf36.com.mp4'), true);
+  assert.equal(isScrapedJunkFile('嫂子直播-uuf36.com.mp4'), true);
+  assert.equal(isAdJunkFile('蜂窝加速器.html'), true);
+  assert.equal(isAdJunkFile('台湾UU聊天室.jpg'), true);
+  assert.equal(isAdJunkFile('导航.url'), true);
+  assert.equal(isAdJunkFile('莆田鞋工厂直销.txt'), true);
+  assert.equal(isAdJunkFile('微信扫一扫.png'), true);
+  assert.equal(isAdJunkFile('关注公众号免费领.jpg'), true);
+  assert.equal(isAdJunkDir('台湾UU聊天室'), true);
+  assert.equal(isScrapedJunkDir('台湾UU聊天室'), true);
+  assert.equal(isScrapedJunkDir('蜂窝加速器'), true);
+  assert.equal(isScrapedJunkDir('莆田鞋'), true);
+  assert.equal(isScrapedJunkDir('微信公众号'), true);
+  assert.equal(isScrapedJunkDir('福利导航'), true);
+
+  // Normal videos & folders must NEVER be misclassified as ad junk
+  assert.equal(isAdJunkVideoFile(epFn), false);
+  assert.equal(isAdJunkVideoFile(compFn), false);
+  assert.equal(isAdJunkVideoFile('死亡直播 (2007).1080p.BluRay.mkv'), false);
+  assert.equal(isAdJunkVideoFile('深夜直播.S01E01.1080p.mp4'), false);
+  assert.equal(isAdJunkVideoFile('聊天室 (2010).1080p.BluRay.mkv'), false);
+  assert.equal(isScrapedJunkFile('死亡直播 (2007).1080p.BluRay.mkv'), false);
+  assert.equal(isScrapedJunkDir('死亡直播 (2007)'), false);
+  assert.equal(isScrapedJunkDir('聊天室 (2010) {tmdb-45162}'), false);
+  assert.equal(isScrapedJunkDir('直播间'), false);
+  assert.equal(isScrapedJunkDir(epDir), false);
+
+  // 4) Full mocked archive115StagingReal E2E: S09E11 archived, 合集篇 held, ad video + ad files/dirs + junk-only folder deleted
+  const origFetch = globalThis.fetch;
+  const drive = createMock115Drive();
+  const stagingCid = drive.addDir('950001', '0', '中转暂存');
+  const libraryCid = drive.addDir('960001', '0', '媒体库');
+
+  // Folder 1: real episode + ad video + ad html/jpg/url/png + ad subdir
+  const f1 = drive.addDir('951001', stagingCid, epDir);
+  drive.addFile('952001', f1, epFn, 180_000_000, 'SHA_CAT_S9E11');
+  drive.addFile('952002', f1, '嫂子直播-uuf36.com.mp4', 54_000_000, 'SHA_AD_VID1');
+  drive.addFile('952003', f1, '蜂窝加速器.html', 2048);
+  drive.addFile('952004', f1, '台湾UU聊天室.jpg', 45_000);
+  drive.addFile('952005', f1, '导航.url', 512);
+  drive.addFile('952006', f1, '微信扫一扫.png', 28_000);
+  drive.addDir('952007', f1, '台湾UU聊天室');
+
+  // Folder 2: compilation file without episode number (must stay in staging, never mis-archived as S01E01)
+  const f2 = drive.addDir('951002', stagingCid, '如果历史是一群喵 合集篇 1080P');
+  drive.addFile('952010', f2, compFn, 950_000_000, 'SHA_CAT_COMP');
+
+  // Folder 3: junk-only remnant folder (only ad video + ad text -> must be cleaned & dir deleted)
+  const f3 = drive.addDir('951003', stagingCid, '历史残留垃圾目录');
+  drive.addFile('952020', f3, '嫂子直播-uuf36.com.mp4', 54_000_000, 'SHA_AD_VID2');
+  drive.addFile('952021', f3, '莆田鞋工厂直销.txt', 1024);
+
+  const subCat: Subscription = {
+    id: 44,
+    title: '如果历史是一群喵',
+    official: '如果历史是一群喵',
+    alias: '',
+    year: '2018',
+    tmdb_id: 116042,
+    media_type: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    total_eps: 156,
+    aired_eps: 156,
+    season_map: catSeasonMap,
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+  } as Subscription;
+
+  try {
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = drive.mockFetch;
+    const res = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx18',
+        stagingCid,
+        libraryRootCid: libraryCid,
+        subs: [subCat],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        minScore: 0.72,
+        dry: false,
+      })
+    );
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(res.scannedVideos, 2, 'Ad videos must NOT be scanned as normal videos');
+    assert.equal(res.matchedCount, 1);
+    assert.equal(res.archivedCount, 1);
+    assert.equal(res.unmatchedCount, 1);
+    assert.equal(res.junkCleaned, 8, 'All 6 junk entries in f1 + 2 junk entries in f3 must be cleaned');
+    assert.equal(res.preview.length, 1);
+    assert.equal(res.preview[0].finalName, '如果历史是一群喵 (2018) - S09E11.mp4');
+    assert.ok(res.preview[0].targetPath.endsWith('如果历史是一群喵 (2018) {tmdb-116042}/Season 09'));
+
+    // Ad video & ad files deleted; f1 and f3 emptied and deleted; f2 holding 合集篇 preserved
+    assert.equal(drive.nodes.has('952002'), false, 'Ad video 嫂子直播-uuf36.com.mp4 in f1 must be deleted');
+    assert.equal(drive.nodes.has('952020'), false, 'Ad video 嫂子直播-uuf36.com.mp4 in f3 must be deleted');
+    assert.equal(drive.nodes.has(f1), false, 'Emptied episode folder f1 must be deleted');
+    assert.equal(drive.nodes.has(f3), false, 'Emptied junk-only folder f3 must be deleted');
+    assert.equal(drive.nodes.has(f2), true, 'Folder f2 holding 合集篇 must remain intact');
+    assert.equal(drive.nodes.has('952010'), true, '合集篇 video must remain in staging, never deleted or archived as S01E01');
+    assert.equal(drive.nodes.get('952010')?.pid, f2);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
   }
 });
 
