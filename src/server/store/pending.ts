@@ -1,6 +1,5 @@
 import type {
   DiscoveredSeriesCandidate,
-  CandidateSource,
   ManualShareInspectResult,
   ManualShareWorkPreview,
   MediaRegion,
@@ -43,8 +42,6 @@ import {
   filterPendingItemsBySource,
   filterSuspectItemsBySource,
   isMagnetLikeUrl,
-  matchesPendingSourceFilter,
-  matchesSuspectSourceFilter,
   resolvePendingItemSource,
   resolveSuspectSampleSource,
 } from '../../lib/reviewSource.ts';
@@ -128,10 +125,6 @@ declare module '../store.ts' {
   interface CloudSubStore extends PendingStoreMethods {}
 }
 
-function normalizePendingSourceField(p: Pick<PendingItem, 'source' | 'url' | 'from_staging'>): CandidateSource {
-  return resolvePendingItemSource(p);
-}
-
 export function applyPendingMethods(Target: typeof CloudSubStore): void {
   class PendingStoreMixin extends Target {
     upsertSuspect(
@@ -200,7 +193,15 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             if (p.from_staging) {
               normalized = { ...p, link_status: 'ok' as const, link_check_msg: '已保留在 115 暂存目录' };
             } else if (isValidMagnetUrl(p.url)) {
-              normalized = { ...p, link_status: 'ok' as const, link_check_msg: 'Mikan 磁力链接（确认后走 115 云下载）' };
+              const magSrc = resolvePendingItemSource(p);
+              normalized = {
+                ...p,
+                link_status: 'ok' as const,
+                link_check_msg:
+                  magSrc === 'mikan'
+                    ? 'Mikan 磁力链接（确认后走 115 云下载）'
+                    : 'PanSou 磁力链接（确认后走 115 云下载）',
+              };
             } else if (!isValidTransferSourceUrl(p.url) || /链接已失效|分享已取消|已过期/.test(p.reason || '')) {
               normalized = {
                 ...p,
@@ -212,7 +213,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             }
           }
           // Pure read: return a copy with explicit source for legacy rows
-          return { ...normalized, source: normalizePendingSourceField(normalized) };
+          return { ...normalized, source: resolvePendingItemSource(normalized) };
         });
       return filterPendingItemsBySource(mapped, opts?.source || 'all');
     }
@@ -220,7 +221,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
     getPendingHistoryItems(limit = 150, opts?: { source?: ReviewSourceFilter }): PendingItem[] {
       const normalized = this.pending
         .filter((p) => p.state !== 'wait')
-        .map((p) => ({ ...p, source: normalizePendingSourceField(p) }));
+        .map((p) => ({ ...p, source: resolvePendingItemSource(p) }));
       const filtered = filterPendingItemsBySource(normalized, opts?.source || 'all');
       return filtered
         .sort((a, b) => (b.reviewed_at || b.created_at || 0) - (a.reviewed_at || a.created_at || 0))
@@ -837,8 +838,12 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
           }
 
           if (isValidMagnetUrl(item.url)) {
+            const magSrc = resolvePendingItemSource(item);
             item.link_status = 'ok';
-            item.link_check_msg = 'Mikan 磁力链接（确认后走 115 云下载）';
+            item.link_check_msg =
+              magSrc === 'mikan'
+                ? 'Mikan 磁力链接（确认后走 115 云下载）'
+                : 'PanSou 磁力链接（确认后走 115 云下载）';
             item.link_checked_at = now;
             checked += 1;
             alive += 1;
@@ -982,7 +987,14 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         return {
           ...sp,
           last_source:
-            sp.last_source || (first ? resolveSuspectSampleSource(first) : undefined),
+            sp.last_source ||
+            (sp.last_url
+              ? isMagnetLikeUrl(sp.last_url)
+                ? 'mikan'
+                : 'pansou'
+              : first
+                ? resolveSuspectSampleSource(first)
+                : undefined),
           last_url: sp.last_url || first?.url,
           last_pw: sp.last_pw || first?.pw,
           last_cloud: sp.last_cloud || first?.cloud,
@@ -1276,7 +1288,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
               genres: sub?.genres,
               region: sub?.region,
               cloud: item.cloud,
-              source: item.source,
+              source: resolvePendingItemSource(item),
               url: item.url,
               pw: item.pw,
               note: item.note,

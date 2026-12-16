@@ -1,6 +1,9 @@
 import type {
+  CandidateChannel,
   CandidateSource,
+  PanSouItem,
   PendingItem,
+  ResourceChannelFilter,
   ReviewSourceFilter,
   SuspectCandidateSample,
   SuspectItem,
@@ -12,6 +15,16 @@ export interface ReviewSourceCounts {
   mikan: number;
 }
 
+export interface DetailResourceCounts {
+  bySource: ReviewSourceCounts;
+  byChannel: {
+    all: number;
+    '115': number;
+    aliyun: number;
+    magnet: number;
+  };
+}
+
 /** Case-insensitive magnet link detection (works in frontend without server drivers). */
 export function isMagnetLikeUrl(url?: string): boolean {
   return /^\s*magnet:\?/i.test(String(url || ''));
@@ -19,7 +32,8 @@ export function isMagnetLikeUrl(url?: string): boolean {
 
 /** Parses external/URL query params; invalid or empty values safely fall back to 'all'. */
 export function parseReviewSourceFilter(raw: unknown): ReviewSourceFilter {
-  const s = String(raw ?? '').trim().toLowerCase();
+  if (typeof raw !== 'string') return 'all';
+  const s = raw.trim().toLowerCase();
   if (s === 'pansou' || s === 'mikan') return s;
   return 'all';
 }
@@ -129,4 +143,78 @@ export function countSuspectItemsBySource(
     if (srcs.includes('mikan')) mikan += 1;
   }
   return { all: items.length, pansou, mikan };
+}
+
+/** Detects whether a detail/search candidate is a magnet link (prefers explicit link_type, falls back to URL prefix). */
+export function isMagnetCandidate(item: Pick<PanSouItem, 'url' | 'link_type'>): boolean {
+  if (item.link_type === 'magnet') return true;
+  if (item.link_type === 'share') return false;
+  return isMagnetLikeUrl(item.url);
+}
+
+/**
+ * Normalizes a detail/search candidate's source.
+ * Explicit `source` always wins (so PanSou magnets stay `'pansou'`); legacy cached entries fall back to `mk_` ID prefix.
+ */
+export function resolveCandidateSource(
+  item: Pick<PanSouItem, 'source' | 'url' | 'id'>
+): CandidateSource {
+  if (item.source === 'mikan') return 'mikan';
+  if (item.source === 'pansou') return 'pansou';
+  if (typeof item.id === 'string' && item.id.startsWith('mk_')) return 'mikan';
+  return 'pansou';
+}
+
+/** Normalizes a detail/search candidate's channel (`115` | `aliyun` | `magnet`). */
+export function resolveCandidateChannel(
+  item: Pick<PanSouItem, 'cloud' | 'url' | 'link_type'>
+): CandidateChannel {
+  if (isMagnetCandidate(item)) return 'magnet';
+  return item.cloud === 'aliyun' ? 'aliyun' : '115';
+}
+
+/** Filters detail resource candidates by source (`all` | `pansou` | `mikan`) and channel (`all` | `115` | `aliyun` | `magnet`). */
+export function filterDetailResources<
+  T extends Pick<PanSouItem, 'source' | 'cloud' | 'url' | 'id' | 'link_type'>,
+>(
+  items: T[],
+  sourceFilter: ReviewSourceFilter,
+  channelFilter: ResourceChannelFilter
+): T[] {
+  return items.filter((item) => {
+    if (sourceFilter !== 'all' && resolveCandidateSource(item) !== sourceFilter) {
+      return false;
+    }
+    if (channelFilter !== 'all' && resolveCandidateChannel(item) !== channelFilter) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/** Counts detail resource candidates by source (across all items) and by channel (scoped to `activeSourceFilter`). */
+export function countDetailResources(
+  items: ReadonlyArray<Pick<PanSouItem, 'source' | 'cloud' | 'url' | 'id' | 'link_type'>>,
+  activeSourceFilter: ReviewSourceFilter = 'all'
+): DetailResourceCounts {
+  let pansou = 0;
+  let mikan = 0;
+  let c115 = 0;
+  let cAli = 0;
+  let cMag = 0;
+  for (const item of items) {
+    const src = resolveCandidateSource(item);
+    if (src === 'mikan') mikan += 1;
+    else pansou += 1;
+    if (activeSourceFilter === 'all' || src === activeSourceFilter) {
+      const ch = resolveCandidateChannel(item);
+      if (ch === 'magnet') cMag += 1;
+      else if (ch === 'aliyun') cAli += 1;
+      else c115 += 1;
+    }
+  }
+  return {
+    bySource: { all: pansou + mikan, pansou, mikan },
+    byChannel: { all: c115 + cAli + cMag, '115': c115, aliyun: cAli, magnet: cMag },
+  };
 }

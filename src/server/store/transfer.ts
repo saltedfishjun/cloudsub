@@ -615,11 +615,21 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           ? '115 已存在同 hash 离线任务，已接入状态跟踪，完成后由中转暂存区自动归档'
           : '已提交 115 云下载至中转暂存目录，完成后将自动归档入库';
 
+        const resolvedOfflineSource: OfflineDownloadTask['source'] =
+          params.source === 'mikan'
+            ? 'mikan'
+            : params.source === 'pansou'
+              ? 'pansou'
+              : 'manual';
+
         if (existingFailed) {
           existingFailed.sub_id = sub?.id ?? params.subId;
           existingFailed.tmdb_id = params.tmdbId || sub?.tmdb_id;
           existingFailed.media_type = params.mediaType || sub?.media_type;
           existingFailed.sub_title = params.subTitle;
+          if (params.source === 'mikan' || params.source === 'pansou') {
+            existingFailed.source = resolvedOfflineSource;
+          }
           existingFailed.magnet = params.url;
           existingFailed.note = params.note;
           existingFailed.target_cid = stagingCid;
@@ -637,7 +647,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             tmdb_id: params.tmdbId || sub?.tmdb_id,
             media_type: params.mediaType || sub?.media_type,
             sub_title: params.subTitle,
-            source: params.source === 'mikan' ? 'mikan' : 'manual',
+            source: resolvedOfflineSource,
             magnet: params.url,
             info_hash: finalHash,
             note: params.note,

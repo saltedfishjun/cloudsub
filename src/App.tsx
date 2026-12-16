@@ -1209,6 +1209,7 @@ export default function App() {
             showStrmScrape={
               state?.cfg?.emby_server_mode !== 'pure_standalone' && Boolean(state?.cfg?.strm_enable)
             }
+            mikanEnabled={Boolean(state?.cfg?.mikan_enable)}
             onClose={() => {
               setDetailTarget(null);
               setDetailAutoRectifyNonce(0);

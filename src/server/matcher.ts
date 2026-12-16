@@ -1924,6 +1924,7 @@ export interface PriorityAndDedupDecision {
 export function evaluateCandidatePriorityAndDedup(params: {
   cloud: '115' | 'aliyun';
   source?: 'pansou' | 'mikan';
+  linkType?: 'share' | 'magnet';
   valid: 'ok' | 'dead' | 'unknown';
   note: string;
   mediaType: 'movie' | 'tv';
@@ -1933,10 +1934,18 @@ export function evaluateCandidatePriorityAndDedup(params: {
   missingEps: number;
   existingQualityText?: string;
 }): PriorityAndDedupDecision {
-  const { cloud, source, valid, note, mediaType, evalRes, libCheck, haveEps, missingEps, existingQualityText } = params;
+  const { cloud, source, linkType, valid, note, mediaType, evalRes, libCheck, haveEps, missingEps, existingQualityText } = params;
 
-  // Prefer instant 115 share (+10) over async Mikan 115 offline (+2) over Aliyun rapid (+0) at equal quality
-  const cloudBonus = source === 'mikan' ? 2 : cloud === '115' ? 10 : 0;
+  // Prefer instant 115 share (+10) > Mikan 115 offline (+2) > Aliyun rapid (+0) > PanSou magnet (-4) at equal quality
+  const isPansouMagnet = source !== 'mikan' && linkType === 'magnet';
+  const cloudBonus =
+    source === 'mikan'
+      ? 2
+      : isPansouMagnet
+        ? -4
+        : cloud === '115'
+          ? 10
+          : 0;
   const aliveBonus = valid === 'ok' ? 6 : 0;
   const scoreBonus = Math.round(evalRes.score * 15);
   const priorityScore = evalRes.quality_rank + cloudBonus + aliveBonus + scoreBonus;

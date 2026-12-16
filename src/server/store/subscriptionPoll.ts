@@ -549,6 +549,8 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           region: sub.region,
           checkLinks: true,
           maxKeywords: 3,
+          includeMagnet: true,
+          magnetLimit: 30,
         });
         if (!multiPs.ok) {
           pansouFailedErr = multiPs.error || 'PanSou 搜索失败';
@@ -604,8 +606,26 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         }
       };
 
-      // Merge primary + Chinese/alias PanSou results (already deduplicated by URL)
+      // Merge primary + Chinese/alias PanSou results (already deduplicated by URL / magnet BTIH)
       const mergedItems: PanSouItem[] = [...multiPs.items];
+      const existingUrlSet = new Set(mergedItems.map((m) => m.url));
+      const existingMagnetHashIndex = new Map<string, number>();
+      mergedItems.forEach((m, idx) => {
+        if (isValidMagnetUrl(m.url)) {
+          const h = extractMagnetInfoHash(m.url);
+          if (h) existingMagnetHashIndex.set(h, idx);
+        }
+      });
+      const appendPansouItems = (items: PanSouItem[]): void => {
+        for (const item of items) {
+          const h = isValidMagnetUrl(item.url) ? extractMagnetInfoHash(item.url) : '';
+          if (existingUrlSet.has(item.url) || (h && existingMagnetHashIndex.has(h))) continue;
+          existingUrlSet.add(item.url);
+          const nextIdx = mergedItems.length;
+          mergedItems.push(item);
+          if (h) existingMagnetHashIndex.set(h, nextIdx);
+        }
+      };
       const queriedKeywords: string[] = [...multiPs.keywords];
       const effectiveAlias = mergeAliasStrings(
         sub.alias,
@@ -635,16 +655,12 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             pansouUrl: this.cfg.pansou_url,
             kw: englishFallback,
             checkLinks: true,
+            includeMagnet: true,
+            magnetLimit: 20,
           });
           queriedKeywords.push(englishFallback);
           if (engPs.ok && engPs.items.length > 0) {
-            const existingUrlSet = new Set(mergedItems.map((m) => m.url));
-            for (const item of engPs.items) {
-              if (!existingUrlSet.has(item.url)) {
-                existingUrlSet.add(item.url);
-                mergedItems.push(item);
-              }
-            }
+            appendPansouItems(engPs.items);
           }
         }
       }
@@ -691,15 +707,11 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           pansouUrl: this.cfg.pansou_url,
           kw: animeSuffixKw,
           checkLinks: true,
+          includeMagnet: true,
+          magnetLimit: 20,
         });
         if (animePs.ok && animePs.items.length > 0) {
-          const existingUrlSet = new Set(mergedItems.map((m) => m.url));
-          for (const item of animePs.items) {
-            if (!existingUrlSet.has(item.url)) {
-              existingUrlSet.add(item.url);
-              mergedItems.push(item);
-            }
-          }
+          appendPansouItems(animePs.items);
         }
       } else if (
         hasPansou &&
@@ -712,15 +724,11 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           pansouUrl: this.cfg.pansou_url,
           kw: `${displayTitle} 电视剧`,
           checkLinks: true,
+          includeMagnet: true,
+          magnetLimit: 20,
         });
         if (dramaPs.ok && dramaPs.items.length > 0) {
-          const existingUrlSet = new Set(mergedItems.map((m) => m.url));
-          for (const item of dramaPs.items) {
-            if (!existingUrlSet.has(item.url)) {
-              existingUrlSet.add(item.url);
-              mergedItems.push(item);
-            }
-          }
+          appendPansouItems(dramaPs.items);
         }
       }
 
@@ -736,13 +744,6 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
             a.length >= 2
         );
-        const existingMagnetHashes = new Set<string>(
-          mergedItems
-            .filter((m) => isValidMagnetUrl(m.url))
-            .map((m) => extractMagnetInfoHash(m.url))
-            .filter(Boolean)
-        );
-        const existingUrlSet = new Set(mergedItems.map((m) => m.url));
 
         let mikanAnyOk = false;
         let mikanLastErr = '';
@@ -764,12 +765,21 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           mikanAnyOk = true;
           for (const item of mkRes.items) {
             const hash = extractMagnetInfoHash(item.url);
-            if (existingUrlSet.has(item.url) || (hash && existingMagnetHashes.has(hash))) {
+            const prevIdx = hash ? existingMagnetHashIndex.get(hash) : undefined;
+            if (prevIdx !== undefined) {
+              // If PanSou returned the same BTIH magnet earlier, upgrade it to Mikan (richer metadata & priority)
+              if (mergedItems[prevIdx]?.source !== 'mikan') {
+                mergedItems[prevIdx] = item;
+                existingUrlSet.add(item.url);
+                mikanFoundCount += 1;
+              }
               continue;
             }
+            if (existingUrlSet.has(item.url)) continue;
             existingUrlSet.add(item.url);
-            if (hash) existingMagnetHashes.add(hash);
+            const nextIdx = mergedItems.length;
             mergedItems.push(item);
+            if (hash) existingMagnetHashIndex.set(hash, nextIdx);
             mikanFoundCount += 1;
           }
         }
@@ -885,6 +895,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         const decision = evaluateCandidatePriorityAndDedup({
           cloud: cand.cloud,
           source: cand.source,
+          linkType: cand.link_type || (isValidMagnetUrl(cand.url) ? 'magnet' : 'share'),
           valid: cand.valid,
           note: cand.note,
           mediaType: sub.media_type,
@@ -997,7 +1008,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             genres: sub.genres,
             region: sub.region,
             cloud: item.cand.cloud,
-            source: item.cand.source,
+            source: item.cand.source || (isValidMagnetUrl(item.cand.url) ? 'mikan' : 'pansou'),
             url: item.cand.url,
             pw: item.cand.pw,
             note: item.cand.note,
@@ -1047,8 +1058,13 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
         // Live verify share link before enqueueing into 待确认 so dead links never pollute the queue
         // Magnet links cannot be verified via cloud share APIs; mark valid as 115 offline source.
+        const resolvedCandSource = item.cand.source || (isMagnet ? 'mikan' : 'pansou');
         let linkStatus: 'ok' | 'dead' | 'unknown' = isMagnet ? 'ok' : item.cand.valid || 'unknown';
-        let linkCheckMsg = isMagnet ? 'Mikan 磁力链接（确认后提交 115 云下载）' : item.cand.vmsg || '';
+        let linkCheckMsg = isMagnet
+          ? resolvedCandSource === 'mikan'
+            ? 'Mikan 磁力链接（确认后提交 115 云下载）'
+            : 'PanSou 磁力链接（确认后提交 115 云下载）'
+          : item.cand.vmsg || '';
         let linkCheckedAt: number | undefined;
         if (!isMagnet && linkStatus !== 'ok') {
           const chk = await verifyShareLinkAliveReal({
@@ -1079,7 +1095,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           year: sub.year,
           poster: sub.poster,
           cloud: item.cand.cloud,
-          source: item.cand.source || (isMagnet ? 'mikan' : 'pansou'),
+          source: resolvedCandSource,
           url: item.cand.url,
           pw: item.cand.pw,
           note: item.cand.note,
@@ -1096,6 +1112,11 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         });
         queuedPending += 1;
       }
+
+      const pansouFoundCount = mergedItems.filter((m) => m.source !== 'mikan').length;
+      const pansouMagnetCount = mergedItems.filter(
+        (m) => m.source !== 'mikan' && (m.link_type === 'magnet' || isValidMagnetUrl(m.url))
+      ).length;
 
       // Dynamic skipwatch / suspects tracking (with full original URLs & gate samples)
       const matchedAnyCandidate =
@@ -1123,11 +1144,15 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         sub.miss_rounds = (sub.miss_rounds || 0) + 1;
         sub.skip_rounds = 0;
         if (sub.miss_rounds >= 3) {
+          const hasPansouMiss = missSamples.some((s) => s.source !== 'mikan') || pansouFoundCount > 0;
+          const hasMikanMiss = missSamples.some((s) => s.source === 'mikan') || mikanFoundCount > 0;
+          const missSourceLabel =
+            hasPansouMiss && hasMikanMiss ? 'PanSou / Mikan' : hasMikanMiss ? 'Mikan' : 'PanSou';
           this.upsertSuspect(
             sub,
             'miss',
             sub.miss_rounds,
-            `连续 ${sub.miss_rounds} 轮 ${hasPansou && mikanFoundCount > 0 ? 'PanSou / Mikan' : mikanFoundCount > 0 ? 'Mikan' : 'PanSou'} 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
+            `连续 ${sub.miss_rounds} 轮 ${missSourceLabel} 检出资源但均未达到匹配阈值（建议补充别名或标题纠偏）`,
             lastMissNote || mergedItems[0]?.note || displayTitle,
             missSamples
           );
@@ -1136,13 +1161,19 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       const extraNotes: string[] = [];
       if (queriedKeywords.length > 1) extraNotes.push(`多译名搜源「${queriedKeywords.join(' / ')}」`);
+      if (pansouMagnetCount > 0) extraNotes.push(`含 PanSou 磁力 ${pansouMagnetCount} 条`);
       if (mikanFoundCount > 0) extraNotes.push(`含 Mikan ${mikanFoundCount} 条`);
       if (offlineQueued > 0) extraNotes.push(`提交 115 云下载 ${offlineQueued} 条`);
       if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
       if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
       if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);
       const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : '';
-      const sourceLabel = hasPansou && mikanFoundCount > 0 ? 'PanSou + Mikan' : mikanFoundCount > 0 ? 'Mikan' : 'PanSou';
+      const sourceLabel =
+        pansouFoundCount > 0 && mikanFoundCount > 0
+          ? 'PanSou + Mikan'
+          : mikanFoundCount > 0
+            ? 'Mikan'
+            : 'PanSou';
       const msg = `《${displayTitle}》${sourceLabel} 检出 ${mergedItems.length} 条，按画质/115 优选后自动归档 ${transferred} 条${offlineQueued > 0 ? `、云下载 ${offlineQueued} 条` : ''}，待确认 ${queuedPending} 条${suffix}`;
       if (sub.status === 'done') {
         this.evaluateAndApplySubscriptionGraduation(sub, { preserveManual: true });

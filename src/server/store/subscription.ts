@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import type {
+  DetailResourceSearchResponse,
+  DetailResourceSourceMeta,
   MediaCategory,
   MediaRegion,
+  MediaType,
   PanSouItem,
   QualityCeiling,
   TmdbEpisodeGroupSummary,
@@ -9,6 +12,7 @@ import type {
   Subscription,
 } from '../../types/cloudsub.ts';
 import {
+  extractMagnetInfoHash,
   extractTmdbEpisodeGroupId,
   fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
@@ -16,6 +20,9 @@ import {
   fetchTmdbEpisodeGroups,
   fetchTmdbMovieDigitalReleaseDate,
   fetchTmdbSeasonEpisodes,
+  isValidMagnetUrl,
+  MIKAN_DEFAULT_BASE_URL,
+  searchMikanReal,
   searchPanSouReal,
 } from '../drivers.ts';
 import {
@@ -24,8 +31,10 @@ import {
   extractSafeTmdbAliases,
   inferSmartRegion,
   mergeAliasStrings,
+  normalizeText,
   splitAliasList,
 } from '../matcher.ts';
+import { isMagnetCandidate, resolveCandidateSource } from '../../lib/reviewSource.ts';
 import { isSyntheticExternalId, resolveExternalToTmdb } from '../externalRankings.ts';
 import { isOngoingTmdbStatus } from '../../lib/subscriptionAnomaly.ts';
 import {
@@ -178,6 +187,8 @@ export interface SubscriptionStoreMethods {
     checkLinks?: boolean;
     maxKeywords?: number;
     tmdbAltTitles?: string[];
+    includeMagnet?: boolean;
+    magnetLimit?: number;
   }): Promise<{
     ok: boolean;
     items: PanSouItem[];
@@ -186,6 +197,17 @@ export interface SubscriptionStoreMethods {
     hitKeywords: string[];
     tmdbAltTitles: string[];
   }>;
+  searchDetailResourcesReal(params: {
+    kw: string;
+    tmdbId?: number;
+    mediaType?: MediaType;
+    alias?: string;
+    includePansou?: boolean;
+    includeMagnet?: boolean;
+    includeMikan?: 'auto' | '1' | '0';
+    forceRefresh?: boolean;
+    showAll?: boolean;
+  }): Promise<DetailResourceSearchResponse>;
   isOngoingSeries(sub: Subscription): boolean;
   clearSubscriptionSuspect(subId: number, resetRounds?: boolean): void;
   getRealLocalArchivedCounts(
@@ -266,6 +288,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_1`,
           cloud: '115',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://115cdn.com/s/sw${hash.slice(0, 9)}`,
           pw: hash.slice(0, 4),
           note: `${base} S01E01 2160p 4K WEB-DL HEVC 10bit DolbyVision DDP5.1 国语中字`,
@@ -279,6 +303,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_2`,
           cloud: 'aliyun',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://www.alipan.com/s/${hash.slice(4, 15)}`,
           pw: hash.slice(5, 9),
           note: `${base} 4K BluRay REMUX HDR10+ TrueHD Atmos 简繁特效字幕`,
@@ -292,6 +318,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_3`,
           cloud: '115',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://115cdn.com/s/sw${hash.slice(8, 17)}`,
           pw: '',
           note: `${base} 1080p HEVC 简繁内封 官种`,
@@ -305,6 +333,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_4`,
           cloud: 'aliyun',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://www.alipan.com/s/${hash.slice(10, 21)}`,
           pw: 'dead',
           note: `${base} 1080p TC 抢先版 解说合集`,
@@ -835,6 +865,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       checkLinks?: boolean;
       maxKeywords?: number;
       tmdbAltTitles?: string[];
+      includeMagnet?: boolean;
+      magnetLimit?: number;
     }): Promise<{
       ok: boolean;
       items: PanSouItem[];
@@ -882,12 +914,14 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             pansouUrl: this.cfg.pansou_url,
             kw,
             checkLinks: params.checkLinks,
+            includeMagnet: params.includeMagnet,
+            magnetLimit: params.magnetLimit,
           });
           return { kw, res };
         })
       );
 
-      const byUrl = new Map<string, PanSouItem>();
+      const byKey = new Map<string, PanSouItem>();
       const hitKeywords: string[] = [];
       let anyOk = false;
       let firstError = '';
@@ -900,22 +934,338 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         anyOk = true;
         if (res.items.length > 0) hitKeywords.push(kw);
         for (const item of res.items) {
-          const existing = byUrl.get(item.url);
+          const magHash = isValidMagnetUrl(item.url) ? extractMagnetInfoHash(item.url) : '';
+          const dedupKey = magHash ? `mag:${magHash}` : item.url;
+          const existing = byKey.get(dedupKey);
           if (!existing) {
-            byUrl.set(item.url, item);
+            byKey.set(dedupKey, item);
           } else if (existing.valid !== 'ok' && item.valid === 'ok') {
-            byUrl.set(item.url, item);
+            byKey.set(dedupKey, item);
           }
         }
       }
 
       return {
         ok: anyOk,
-        items: Array.from(byUrl.values()),
+        items: Array.from(byKey.values()),
         error: anyOk ? undefined : firstError || 'PanSou 搜索失败',
         keywords,
         hitKeywords,
         tmdbAltTitles,
+      };
+    }
+
+    /**
+     * Multi-source resource search for MediaDetailModal & `/api/pansou`:
+     * queries PanSou (115 / Aliyun shares + optional magnet) and Mikan (anime magnets)
+     * in parallel with isolated timeouts, cross-source BTIH dedup, noise filtering, and share-cache isolation.
+     */
+    async searchDetailResourcesReal(params: {
+      kw: string;
+      tmdbId?: number;
+      mediaType?: MediaType;
+      alias?: string;
+      includePansou?: boolean;
+      includeMagnet?: boolean;
+      includeMikan?: 'auto' | '1' | '0';
+      forceRefresh?: boolean;
+      showAll?: boolean;
+    }): Promise<DetailResourceSearchResponse> {
+      const kw = String(params.kw || '').trim();
+      const tmdbId = Number(params.tmdbId || 0);
+      const reqMediaType: MediaType = params.mediaType === 'movie' ? 'movie' : 'tv';
+      const reqAlias = String(params.alias || '').trim();
+      const includePansou = params.includePansou !== false;
+      const includeMagnet = params.includeMagnet !== false;
+      const includeMikan: 'auto' | '1' | '0' =
+        params.includeMikan === '1' || params.includeMikan === '0' ? params.includeMikan : 'auto';
+      const forceRefresh = Boolean(params.forceRefresh);
+      const showAll = Boolean(params.showAll);
+
+      const kwLower = kw.toLowerCase();
+      const matchedSub = this.subs.find(
+        (s) =>
+          (tmdbId > 0 && s.tmdb_id === tmdbId && s.media_type === reqMediaType) ||
+          (kwLower && (s.official || s.title).trim().toLowerCase() === kwLower)
+      );
+      const matchedRank = this.rankings.find(
+        (r) =>
+          (tmdbId > 0 && r.tmdb_id === tmdbId && r.media_type === reqMediaType) ||
+          (kwLower && r.title.trim().toLowerCase() === kwLower)
+      );
+      const matchedLib = this.library.find(
+        (l) =>
+          (tmdbId > 0 && l.tmdb_id === tmdbId && l.media_type === reqMediaType) ||
+          (kwLower && l.title.trim().toLowerCase() === kwLower)
+      );
+
+      const effectiveTmdbId = tmdbId > 0 ? tmdbId : matchedSub?.tmdb_id || matchedRank?.tmdb_id || matchedLib?.tmdb_id || 0;
+      const effectiveMediaType: MediaType =
+        tmdbId > 0 ? reqMediaType : matchedSub?.media_type || matchedRank?.media_type || matchedLib?.media_type || reqMediaType;
+      const effectiveAlias = [reqAlias, matchedSub?.alias || '', matchedRank?.original_title || '']
+        .filter(Boolean)
+        .join(', ');
+      const isBangumiSynthetic = effectiveTmdbId >= 800_000_000 && effectiveTmdbId < 900_000_000;
+
+      const cls = classifyMediaCategory({
+        mediaType: effectiveMediaType,
+        genres: matchedSub?.genres || matchedRank?.genres,
+        region: matchedSub?.region || matchedRank?.region,
+        categoryOverride: matchedSub?.category_override,
+        title: kw || matchedSub?.official || matchedSub?.title || matchedRank?.title || '',
+        alias: effectiveAlias,
+        overview: matchedSub?.overview || matchedRank?.overview,
+      });
+      const category: MediaCategory = isBangumiSynthetic
+        ? '动漫'
+        : matchedSub?.category_override || matchedLib?.category || cls.category;
+
+      const hasPansou = Boolean(this.cfg.pansou_url.trim());
+      const mikanBase = (this.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+      const hasMikan = Boolean(this.cfg.mikan_enable && mikanBase);
+
+      const applyNoiseFilter = (list: PanSouItem[]): PanSouItem[] => {
+        if (showAll) return list;
+        const noise = `${this.cfg.exclude_words},${this.cfg.noise_words}`
+          .split(/[,，]/)
+          .map((w) => w.trim().toLowerCase())
+          .filter(Boolean);
+        if (noise.length === 0) return list;
+        return list.filter((x) => !noise.some((w) => x.note.toLowerCase().includes(w)));
+      };
+
+      // Demo fallback ONLY when neither PanSou nor Mikan is configured
+      if (!hasPansou && !hasMikan) {
+        const demoItems = includePansou ? applyNoiseFilter(this.getPanSouCandidates(kw)) : [];
+        return {
+          items: demoItems,
+          source: includePansou ? 'demo' : 'mikan',
+          searched_keywords: kw ? [kw] : [],
+          sources: {
+            pansou: {
+              enabled: false,
+              queried: false,
+              ok: true,
+              count: demoItems.length,
+              share_count: demoItems.length,
+              magnet_count: 0,
+              skipped_reason: includePansou ? '未配置 PanSou 地址（展示示例数据）' : '本次未请求 PanSou',
+            },
+            mikan: {
+              enabled: false,
+              queried: false,
+              ok: true,
+              count: 0,
+              magnet_count: 0,
+              skipped_reason: '未开启 Mikan 源',
+            },
+          },
+          category,
+        };
+      }
+
+      const shouldQueryPansou = includePansou && hasPansou && Boolean(kw);
+      let shouldQueryMikan = false;
+      let mikanSkippedReason: string | undefined;
+      if (!kw) {
+        mikanSkippedReason = '搜索关键词为空';
+      } else if (includeMikan === '0') {
+        mikanSkippedReason = '已关闭 Mikan 检索';
+      } else if (!hasMikan) {
+        mikanSkippedReason = '未开启 Mikan 源';
+      } else if (includeMikan === '1') {
+        shouldQueryMikan = true;
+      } else if (category === '动漫') {
+        shouldQueryMikan = true;
+      } else {
+        mikanSkippedReason = '非动漫条目（可点击手动检索 Mikan）';
+      }
+
+      const pansouMeta: DetailResourceSourceMeta = {
+        enabled: hasPansou,
+        queried: shouldQueryPansou,
+        ok: true,
+        count: 0,
+        share_count: 0,
+        magnet_count: 0,
+        skipped_reason: shouldQueryPansou
+          ? undefined
+          : !includePansou
+            ? '本次未请求 PanSou'
+            : !hasPansou
+              ? '未配置 PanSou 地址'
+              : '搜索关键词为空',
+      };
+
+      const mikanMeta: DetailResourceSourceMeta = {
+        enabled: hasMikan,
+        queried: shouldQueryMikan,
+        ok: true,
+        count: 0,
+        magnet_count: 0,
+        skipped_reason: mikanSkippedReason,
+      };
+
+      const runPansou = async (): Promise<{ items: PanSouItem[]; keywords: string[] }> => {
+        if (!shouldQueryPansou) return { items: [], keywords: [] };
+        const cacheKey = `${kw}|${effectiveTmdbId}|${effectiveAlias}|mag=${includeMagnet ? 1 : 0}`;
+        const cached = !forceRefresh ? this.getPanSouSearchCache(cacheKey, 5 * 60 * 1000) : null;
+        if (cached && cached.checkedLinks) {
+          pansouMeta.keywords = [kw];
+          return { items: cached.items, keywords: [kw] };
+        }
+        const live = await this.searchPanSouMultiKeywords({
+          primaryTitle: kw,
+          alias: effectiveAlias,
+          tmdbId: effectiveTmdbId,
+          mediaType: effectiveMediaType,
+          region: matchedSub?.region || matchedRank?.region,
+          checkLinks: true,
+          maxKeywords: 3,
+          includeMagnet,
+          magnetLimit: 30,
+        });
+        if (!live.ok) {
+          pansouMeta.ok = false;
+          pansouMeta.error = live.error || 'PanSou 搜索失败';
+          return { items: [], keywords: live.keywords };
+        }
+        pansouMeta.keywords = live.keywords;
+        this.setPanSouSearchCache(cacheKey, live.items, true, 120);
+        // Write share-only subset to bare `kw` key so instant.ts / web-trial never gets polluted by magnets
+        const shareOnly = live.items.filter((it) => !isMagnetCandidate(it));
+        if (shareOnly.length > 0) {
+          this.setPanSouSearchCache(kw, shareOnly, true, 60);
+        }
+        return { items: live.items, keywords: live.keywords };
+      };
+
+      const runMikan = async (): Promise<{ items: PanSouItem[]; keywords: string[] }> => {
+        if (!shouldQueryMikan) return { items: [], keywords: [] };
+        const mikanLimit = Math.max(5, Math.min(60, Number(this.cfg.mikan_max_results || 20)));
+        const cjkAlias = splitAliasList(effectiveAlias).find(
+          (a) =>
+            normalizeText(a) !== normalizeText(kw) &&
+            /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
+            a.length >= 2
+        );
+        const usedKws: string[] = [];
+        const out: PanSouItem[] = [];
+        const seenHashes = new Set<string>();
+        const seenUrls = new Set<string>();
+        let anyOk = false;
+        let lastErr = '';
+
+        for (let idx = 0; idx < 2; idx += 1) {
+          const curKw = idx === 0 ? kw : cjkAlias;
+          if (!curKw) break;
+          if (idx === 1 && out.length >= 5) break;
+          usedKws.push(curKw);
+          const mkRes = await searchMikanReal({
+            baseUrl: mikanBase,
+            kw: curKw,
+            limit: mikanLimit,
+            proxyUrl: this.cfg.mikan_proxy,
+            forceRefresh,
+            timeoutMs: 8000,
+            maxAttempts: 1,
+          });
+          if (!mkRes.ok) {
+            lastErr = mkRes.error || 'Mikan 搜索失败';
+            continue;
+          }
+          anyOk = true;
+          for (const item of mkRes.items) {
+            const hash = extractMagnetInfoHash(item.url);
+            if (seenUrls.has(item.url) || (hash && seenHashes.has(hash))) continue;
+            seenUrls.add(item.url);
+            if (hash) seenHashes.add(hash);
+            out.push({ ...item, source: 'mikan', link_type: 'magnet' });
+          }
+        }
+
+        mikanMeta.keywords = usedKws;
+        if (!anyOk && lastErr) {
+          mikanMeta.ok = false;
+          mikanMeta.error = lastErr;
+        }
+        return { items: out, keywords: usedKws };
+      };
+
+      const [psResult, mkResult] = await Promise.all([runPansou(), runMikan()]);
+
+      // Cross-source merge & BTIH dedup: keep Mikan entry when PanSou magnet shares exact 40-char BTIH
+      const mikanHashes = new Set<string>();
+      for (const mk of mkResult.items) {
+        const h = extractMagnetInfoHash(mk.url);
+        if (h) mikanHashes.add(h);
+      }
+
+      const dedupedPansou: PanSouItem[] = [];
+      for (const ps of psResult.items) {
+        if (isMagnetCandidate(ps)) {
+          const h = extractMagnetInfoHash(ps.url);
+          if (h && mikanHashes.has(h)) continue;
+        }
+        dedupedPansou.push(ps);
+      }
+
+      const bucketOrder = (it: PanSouItem): number => {
+        const isMag = isMagnetCandidate(it);
+        if (!isMag) {
+          if (it.valid === 'dead') return 5;
+          if (it.valid === 'ok') return it.cloud === '115' ? 0 : 1;
+          return it.cloud === '115' ? 2 : 3;
+        }
+        return resolveCandidateSource(it) === 'mikan' ? 4 : 4.5;
+      };
+
+      const mergedRaw = [...dedupedPansou, ...mkResult.items];
+      mergedRaw.sort((a, b) => bucketOrder(a) - bucketOrder(b));
+
+      const filtered = applyNoiseFilter(mergedRaw);
+
+      let psShareCount = 0;
+      let psMagCount = 0;
+      let mkMagCount = 0;
+      for (const it of filtered) {
+        if (resolveCandidateSource(it) === 'mikan') {
+          mkMagCount += 1;
+        } else if (isMagnetCandidate(it)) {
+          psMagCount += 1;
+        } else {
+          psShareCount += 1;
+        }
+      }
+
+      pansouMeta.share_count = psShareCount;
+      pansouMeta.magnet_count = psMagCount;
+      pansouMeta.count = psShareCount + psMagCount;
+      mikanMeta.magnet_count = mkMagCount;
+      mikanMeta.count = mkMagCount;
+
+      const searchedKeywords: string[] = [];
+      for (const k of [...psResult.keywords, ...mkResult.keywords]) {
+        if (k && !searchedKeywords.includes(k)) searchedKeywords.push(k);
+      }
+      if (searchedKeywords.length === 0 && kw) searchedKeywords.push(kw);
+
+      const responseSource: DetailResourceSearchResponse['source'] =
+        shouldQueryPansou && shouldQueryMikan
+          ? 'mixed'
+          : shouldQueryMikan
+            ? 'mikan'
+            : 'pansou';
+
+      return {
+        items: filtered,
+        source: responseSource,
+        searched_keywords: searchedKeywords,
+        sources: {
+          pansou: pansouMeta,
+          mikan: mikanMeta,
+        },
+        category,
       };
     }
 

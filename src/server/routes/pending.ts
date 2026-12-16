@@ -15,7 +15,7 @@ import {
 } from '../matcher.ts';
 import type { Subscription } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
-import { parseReviewSourceFilter } from '../../lib/reviewSource.ts';
+import { parseReviewSourceFilter, resolvePendingItemSource } from '../../lib/reviewSource.ts';
 
 export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
   const { store } = deps;
@@ -323,7 +323,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           genres: sub.genres,
           region: sub.region,
           cloud: item.cloud,
-          source: item.source,
+          source: resolvePendingItemSource(item),
           url: item.url,
           pw: item.pw,
           note: item.note,
@@ -379,7 +379,7 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
         genres: sub?.genres,
         region: sub?.region,
         cloud: item.cloud,
-        source: item.source,
+        source: resolvePendingItemSource(item),
         url: item.url,
         pw: item.pw,
         note: item.note,

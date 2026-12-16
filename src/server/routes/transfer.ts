@@ -299,11 +299,11 @@ export function registerTransferRoutes(app: Express, deps: BaseRouteDeps): void 
     }
 
     const explicitSource =
-    req.body?.source === 'mikan'
-      ? 'mikan'
-      : req.body?.source === 'pansou'
-        ? 'pansou'
-        : undefined;
+      req.body?.source === 'mikan'
+        ? 'mikan'
+        : req.body?.source === 'pansou'
+          ? 'pansou'
+          : undefined;
     const result = await runWith115Priority('high', () =>
       store.executeTransferReal({
         subId: sub?.id || 0,

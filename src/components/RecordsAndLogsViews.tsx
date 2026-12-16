@@ -1909,7 +1909,7 @@ function OfflineDownloadsPanel({ onRefresh, onToast }: OfflineDownloadsPanelProp
             ) : filtered.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-12 text-center text-xs text-slate-500">
-                  暂无 115 云下载跟踪任务（启用 Mikan 源后，动漫订阅命中的磁力任务会在此实时跟踪）
+                  暂无 115 云下载跟踪任务（Mikan 动漫源、PanSou 磁力源或手动提交的磁力离线任务会在此实时跟踪）
                 </td>
               </tr>
             ) : (
@@ -1924,7 +1924,11 @@ function OfflineDownloadsPanel({ onRefresh, onToast }: OfflineDownloadsPanelProp
                   <td className="px-4 py-3 text-xs whitespace-nowrap">
                     <div className="font-medium text-slate-900 dark:text-slate-100">{task.sub_title}</div>
                     <div className="mt-0.5 text-[11px] text-slate-500">
-                      {task.source === 'mikan' ? 'Mikan 蜜柑' : '手动磁力'}
+                      {task.source === 'mikan'
+                        ? 'Mikan 蜜柑'
+                        : task.source === 'pansou'
+                          ? 'PanSou 磁力'
+                          : '手动磁力'}
                     </div>
                   </td>
                   <td className="max-w-sm px-4 py-3 text-xs">

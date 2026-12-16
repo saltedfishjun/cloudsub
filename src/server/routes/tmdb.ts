@@ -174,55 +174,31 @@ export function registerTmdbRoutes(app: Express, deps: TmdbRouteDeps): void {
     const tmdbId = Number(req.query.tmdb_id || 0);
     const mediaType: 'movie' | 'tv' = req.query.media_type === 'movie' ? 'movie' : 'tv';
     const reqAlias = String(req.query.alias || '').trim();
+    const includePansou = req.query.include_pansou !== '0';
+    const includeMagnet = req.query.include_magnet !== '0';
+    const rawMikan = String(req.query.include_mikan || 'auto').trim().toLowerCase();
+    const includeMikan: 'auto' | '1' | '0' =
+      rawMikan === '1' ? '1' : rawMikan === '0' ? '0' : 'auto';
 
-    const matchedSub = store.subs.find(
-      (s) =>
-        (tmdbId > 0 && s.tmdb_id === tmdbId && s.media_type === mediaType) ||
-        (kw && (s.official || s.title).trim().toLowerCase() === kw.toLowerCase())
-    );
-    const effectiveTmdbId = tmdbId > 0 ? tmdbId : matchedSub?.tmdb_id || 0;
-    const effectiveMediaType = tmdbId > 0 ? mediaType : matchedSub?.media_type || mediaType;
-    const effectiveAlias = [reqAlias, matchedSub?.alias || ''].filter(Boolean).join(', ');
-    const cacheKey = `${kw}|${effectiveTmdbId}|${effectiveAlias}`;
+    const payload = await store.searchDetailResourcesReal({
+      kw,
+      tmdbId,
+      mediaType,
+      alias: reqAlias,
+      includePansou,
+      includeMagnet,
+      includeMikan,
+      forceRefresh,
+      showAll,
+    });
 
-    let items = store.getPanSouCandidates(kw);
-    let source = 'demo';
-    let searchedKeywords: string[] = kw ? [kw] : [];
-
-    if (store.cfg.pansou_url.trim() && kw) {
-      const cached = !forceRefresh ? store.getPanSouSearchCache(cacheKey, 5 * 60 * 1000) : null;
-      if (cached && cached.checkedLinks) {
-        items = cached.items;
-        source = 'pansou';
-      } else {
-        const live = await store.searchPanSouMultiKeywords({
-          primaryTitle: kw,
-          alias: effectiveAlias,
-          tmdbId: effectiveTmdbId,
-          mediaType: effectiveMediaType,
-          region: matchedSub?.region,
-          checkLinks: true,
-          maxKeywords: 3,
-        });
-        if (live.ok) {
-          items = live.items;
-          source = 'pansou';
-          searchedKeywords = live.keywords;
-          store.setPanSouSearchCache(cacheKey, live.items, true);
-          store.setPanSouSearchCache(kw, live.items, true);
-        } else {
-          store.addLog('WARN', 'PanSou搜源', `实时搜源「${kw}」失败：${live.error}`);
-        }
-      }
+    if (payload.sources.pansou.error) {
+      store.addLog('WARN', 'PanSou搜源', `实时搜源「${kw}」失败：${payload.sources.pansou.error}`);
+    }
+    if (payload.sources.mikan.error) {
+      store.addLog('WARN', 'Mikan搜源', `详情搜源「${kw}」失败：${payload.sources.mikan.error}`);
     }
 
-    if (!showAll) {
-      const noise = `${store.cfg.exclude_words},${store.cfg.noise_words}`
-        .split(/[,，]/)
-        .map((w) => w.trim().toLowerCase())
-        .filter(Boolean);
-      items = items.filter((x) => !noise.some((w) => x.note.toLowerCase().includes(w)));
-    }
-    res.json({ items, source, searched_keywords: searchedKeywords });
+    res.json(payload);
   });
 }

@@ -19,11 +19,16 @@ import {
   resolveEffectiveSeriesBounds,
 } from '../src/lib/subscriptionAnomaly.ts';
 import {
+  countDetailResources,
   countPendingItemsBySource,
   countSuspectItemsBySource,
+  filterDetailResources,
   filterPendingItemsBySource,
   filterSuspectItemsBySource,
+  isMagnetCandidate,
   parseReviewSourceFilter,
+  resolveCandidateChannel,
+  resolveCandidateSource,
   resolvePendingItemSource,
   resolveSuspectItemSources,
   resolveSuspectSampleSource,
@@ -65,6 +70,7 @@ import {
   SIGN_SECRET_KV_KEY,
 } from '../src/server/routes/auth.ts';
 import { registerPendingRoutes } from '../src/server/routes/pending.ts';
+import { registerTmdbRoutes } from '../src/server/routes/tmdb.ts';
 import { registerTransferRoutes } from '../src/server/routes/transfer.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
 import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
@@ -86,6 +92,7 @@ import {
   parseMikanRssXml,
   parseMikanSizeGb,
   reset115RateLimitState,
+  searchPanSouReal,
   select115DuplicateEpisodeDeletions,
 } from '../src/server/drivers.ts';
 import { reconcileOfflineTaskWithRemote } from '../src/server/store/transfer.ts';
@@ -6167,18 +6174,20 @@ test('review source helper: infer, filter & count for PendingItem and legacy rec
   assert.equal(parseReviewSourceFilter('unknown'), 'all');
   assert.equal(parseReviewSourceFilter(undefined), 'all');
   assert.equal(parseReviewSourceFilter(null), 'all');
+  assert.equal(parseReviewSourceFilter(Object.create(null)), 'all');
 
   const mk = (over: any) => ({ source: undefined, url: '', from_staging: false, ...over });
   assert.equal(resolvePendingItemSource(mk({ source: 'mikan' })), 'mikan');
   assert.equal(resolvePendingItemSource(mk({ source: 'pansou' })), 'pansou');
+  assert.equal(resolvePendingItemSource(mk({ source: 'pansou', url: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })), 'pansou');
   assert.equal(resolvePendingItemSource(mk({ url: 'https://115.com/s/abc' })), 'pansou');
-  assert.equal(resolvePendingItemSource(mk({ url: 'MAGNET:?xt=urn:btih:aaaa' })), 'mikan');
-  assert.equal(resolvePendingItemSource(mk({ url: 'magnet:?xt=urn:btih:bbbb' })), 'mikan');
+  assert.equal(resolvePendingItemSource(mk({ url: 'MAGNET:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })), 'mikan');
+  assert.equal(resolvePendingItemSource(mk({ url: '  MAGNET:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  ' })), 'mikan');
   assert.equal(resolvePendingItemSource(mk({ from_staging: true, url: 'magnet:?x=1' })), 'pansou');
 
   const items: any[] = [
-    { source: 'mikan', url: 'magnet:?xt=urn:btih:a', from_staging: false },
-    { url: 'magnet:?xt=urn:btih:b' },
+    { source: 'mikan', url: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', from_staging: false },
+    { url: 'magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
     { source: 'pansou', url: 'https://115.com/s/x' },
     { url: 'https://alipan.com/s/y' },
   ];
@@ -6191,26 +6200,30 @@ test('review source helper: infer, filter & count for PendingItem and legacy rec
 test('review source helper: SuspectItem single-source, mixed-source & legacy fallback', () => {
   assert.equal(resolveSuspectSampleSource({ source: 'mikan', url: '' }), 'mikan');
   assert.equal(resolveSuspectSampleSource({ source: 'pansou', url: 'magnet:?x' }), 'pansou');
-  assert.equal(resolveSuspectSampleSource({ url: 'magnet:?xt=urn:btih:a' }), 'mikan');
+  assert.equal(resolveSuspectSampleSource({ url: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }), 'mikan');
   assert.equal(resolveSuspectSampleSource({ url: 'https://115.com/s/a' }), 'pansou');
 
   const purePansou: any = { samples: [{ url: 'https://115.com/s/a' }] };
-  const pureMikan: any = { samples: [{ url: 'magnet:?xt=urn:btih:a' }] };
-  const mixed: any = { samples: [{ url: 'https://115.com/s/a' }, { url: 'magnet:?xt=urn:btih:b' }] };
+  const pureMikan: any = { samples: [{ url: 'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }] };
+  const mixed: any = { samples: [{ url: 'https://115.com/s/a' }, { url: 'magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }] };
   const legacy: any = { samples: [] };
+  const lastUrlMikanOnly: any = { last_url: 'magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc', samples: [] };
+  const lastSourceAndMixed: any = { last_source: 'pansou', last_url: 'https://115.com/s/x', samples: [{ source: 'mikan', url: 'magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd' }] };
 
   assert.deepEqual(resolveSuspectItemSources(purePansou), ['pansou']);
   assert.deepEqual(resolveSuspectItemSources(pureMikan), ['mikan']);
   assert.deepEqual(resolveSuspectItemSources(mixed), ['pansou', 'mikan']);
   assert.deepEqual(resolveSuspectItemSources(legacy), ['pansou']);
+  assert.deepEqual(resolveSuspectItemSources(lastUrlMikanOnly), ['mikan']);
+  assert.deepEqual(resolveSuspectItemSources(lastSourceAndMixed), ['pansou', 'mikan']);
 
-  const items = [purePansou, pureMikan, mixed, legacy];
+  const items = [purePansou, pureMikan, mixed, legacy, lastUrlMikanOnly];
   assert.equal(filterSuspectItemsBySource(items, 'pansou').length, 3);
-  assert.equal(filterSuspectItemsBySource(items, 'mikan').length, 2);
-  assert.deepEqual(countSuspectItemsBySource(items), { all: 4, pansou: 3, mikan: 2 });
+  assert.equal(filterSuspectItemsBySource(items, 'mikan').length, 3);
+  assert.deepEqual(countSuspectItemsBySource(items), { all: 5, pansou: 3, mikan: 3 });
 });
 
-test('pending & suspect store + routes: source normalization and ?source= query filtering', async () => {
+test('pending & suspect store + routes: source normalization, legacy last_url priority, ETag 304 & ?source= filtering', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-review-source-'));
   const dbPath = path.join(tmpDir, 'test.db');
   const prevDb = process.env.CLOUDSUB_DB;
@@ -6222,13 +6235,17 @@ test('pending & suspect store + routes: source normalization and ?source= query 
     st = new CloudSubStore();
 
     const now = Math.floor(Date.now() / 1000);
-    // Mix of wait + history, including legacy rows without source and > limit panSou history
+    const magA = 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111';
+    const magB = 'magnet:?xt=urn:btih:2222222222222222222222222222222222222222';
+    const magC = 'magnet:?xt=urn:btih:3333333333333333333333333333333333333333';
+    const magD = 'magnet:?xt=urn:btih:4444444444444444444444444444444444444444';
+
     st.pending = [
-      { id: 1, sub_id: null, media_type: 'tv', title: 'Mikan等待', year: '2025', poster: '', cloud: '115', source: 'mikan', url: 'magnet:?xt=urn:btih:aaa', pw: '', note: 'm', score: 0.7, reason: 'r', ai_verdict: '', state: 'wait', created_at: now },
+      { id: 1, sub_id: null, media_type: 'tv', title: 'Mikan等待', year: '2025', poster: '', cloud: '115', source: 'mikan', url: magA, pw: '', note: 'm', score: 0.7, reason: 'r', ai_verdict: '', state: 'wait', created_at: now },
       { id: 2, sub_id: null, media_type: 'tv', title: '旧等待', year: '2025', poster: '', cloud: '115', url: 'https://115.com/s/x', pw: '', note: 'p', score: 0.7, reason: 'r', ai_verdict: '', state: 'wait', created_at: now },
     ] as any;
     st.pending.push(
-      { id: 3, sub_id: null, media_type: 'tv', title: 'Mikan历史', year: '2025', poster: '', cloud: '115', url: 'magnet:?xt=urn:btih:bbb', pw: '', note: 'mh', score: 0.7, reason: 'r', ai_verdict: '', state: 'done', reviewed_by: 'user', reviewed_at: now - 100, created_at: now - 100 } as any
+      { id: 3, sub_id: null, media_type: 'tv', title: 'Mikan历史', year: '2025', poster: '', cloud: '115', url: magB, pw: '', note: 'mh', score: 0.7, reason: 'r', ai_verdict: '', state: 'done', reviewed_by: 'user', reviewed_at: now - 100, created_at: now - 100 } as any
     );
     for (let i = 0; i < 12; i++) {
       st.pending.push(
@@ -6238,7 +6255,9 @@ test('pending & suspect store + routes: source normalization and ?source= query 
 
     const waitAll = st.getPendingWaitItems();
     assert.equal(waitAll.length, 2);
-    assert.ok(waitAll.every((x) => x.source === 'pansou' || x.source === 'mikan'));
+    assert.equal(waitAll.find((x) => x.id === 1)?.source, 'mikan');
+    assert.equal(waitAll.find((x) => x.id === 2)?.source, 'pansou', 'legacy wait row should normalize to pansou');
+    assert.equal((st.pending[1] as any).source, undefined, 'getPendingWaitItems must be pure read without mutating in-memory pending');
     assert.equal(st.getPendingWaitItems({ source: 'mikan' }).length, 1);
     assert.equal(st.getPendingWaitItems({ source: 'pansou' }).length, 1);
 
@@ -6246,17 +6265,73 @@ test('pending & suspect store + routes: source normalization and ?source= query 
     assert.equal(mikanHist.length, 1, 'mikan history must survive limit after source filtering');
     assert.equal(mikanHist[0].title, 'Mikan历史');
 
-    const sub = st.addSubscription({ tmdb_id: 882001, media_type: 'tv', title: '来源剧', year: '2025' });
-    st.upsertSuspect(sub, 'miss', 3, 'r', 'magnet note', [
-      { cloud: '115', source: 'mikan', url: 'magnet:?xt=urn:btih:ccc', pw: '', note: 'mn', score: 0.4, failed_gate: 'g', failed_detail: 'd' },
+    const sub1 = st.addSubscription({ tmdb_id: 882001, media_type: 'tv', title: '纯Mikan嫌疑', year: '2025' });
+    st.upsertSuspect(sub1, 'miss', 3, 'r', 'magnet note', [
+      { cloud: '115', source: 'mikan', url: magC, pw: '', note: 'mn', score: 0.4, failed_gate: 'g', failed_detail: 'd' },
     ]);
-    const susMikan = st.getEnrichedSuspects({ source: 'mikan' });
-    assert.equal(susMikan.length, 1);
-    assert.equal(susMikan[0].last_source, 'mikan');
-    assert.equal(susMikan[0].samples?.[0]?.source, 'mikan');
-    assert.equal(st.getEnrichedSuspects({ source: 'pansou' }).length, 0);
 
-    // Route query param check
+    // Legacy suspect with last_url=PanSou but samples[0]=Mikan and missing last_source (P0 #4 regression guard)
+    const sub2 = st.addSubscription({ tmdb_id: 882002, media_type: 'tv', title: '混合旧嫌疑', year: '2025' });
+    st.suspects.push({
+      id: 99,
+      sub_id: sub2.id,
+      title: '混合旧嫌疑',
+      year: '2025',
+      media_type: 'tv',
+      poster: '',
+      kind: 'miss',
+      rounds: 3,
+      reason: 'legacy',
+      last_note: 'old pansou note',
+      last_url: 'https://115cdn.com/s/swlegacy99',
+      samples: [{ cloud: '115', url: magD, pw: '', note: 'mikan sample', score: 0.4 }],
+      updated_at: now,
+    });
+
+    // Legacy suspect with no samples and no last_url, recovered from found backfill
+    const sub3 = st.addSubscription({ tmdb_id: 882003, media_type: 'tv', title: '回填嫌疑', year: '2025' });
+    st.found.push({
+      id: 901,
+      sub_id: sub3.id,
+      sub_title: '回填嫌疑',
+      cloud: '115',
+      url: 'https://115cdn.com/s/swfound901',
+      pw: '',
+      note: 'found pansou',
+      score: 0.5,
+      matched: false,
+      transferred: false,
+      msg: 'skip',
+      created_at: now,
+      updated_at: now,
+    });
+    st.suspects.push({
+      id: 100,
+      sub_id: sub3.id,
+      title: '回填嫌疑',
+      year: '2025',
+      media_type: 'tv',
+      poster: '',
+      kind: 'skip',
+      rounds: 2,
+      reason: 'skip',
+      last_note: 'found pansou',
+      updated_at: now,
+    });
+
+    const enrichedAll = st.getEnrichedSuspects();
+    const mixedEnriched = enrichedAll.find((x) => x.id === 99);
+    assert.equal(mixedEnriched?.last_source, 'pansou', 'last_source must align with sp.last_url before falling back to samples[0]');
+    assert.deepEqual(resolveSuspectItemSources(mixedEnriched!), ['pansou', 'mikan']);
+
+    const backfillEnriched = enrichedAll.find((x) => x.id === 100);
+    assert.equal(backfillEnriched?.last_source, 'pansou');
+    assert.equal(backfillEnriched?.samples?.length, 1);
+
+    assert.equal(st.getEnrichedSuspects({ source: 'mikan' }).length, 2);
+    assert.equal(st.getEnrichedSuspects({ source: 'pansou' }).length, 2);
+
+    // Route query param & ETag 304 check
     const getHandlers = new Map<string, (req: any, res: any) => any>();
     const fakeApp: any = {
       get: (route: string, handler: any) => getHandlers.set(route, handler),
@@ -6268,26 +6343,46 @@ test('pending & suspect store + routes: source normalization and ?source= query 
       withJobLock: async (_k: string, fn: () => any) => fn(),
       getRuntimeMeta: () => ({}),
     } as any);
-    const invokeGet = async (route: string, query: any) => {
+    const invokeGet = async (route: string, query: any, reqHeaders: Record<string, string> = {}) => {
       const h = getHandlers.get(route);
       assert.ok(h, `Expected GET ${route}`);
+      let statusCode = 200;
       let jsonBody: any = null;
+      const respHeaders: Record<string, string> = {};
       const res: any = {
-        setHeader: () => {},
-        status() { return this; },
+        setHeader: (k: string, v: string) => { respHeaders[k.toLowerCase()] = String(v); },
+        status(code: number) { statusCode = code; return this; },
         json(p: any) { jsonBody = p; return this; },
         send(p: any) { jsonBody = p; return this; },
+        end() { return this; },
       };
-      await h({ query, headers: {} }, res);
-      return jsonBody;
+      await h({ query, headers: reqHeaders }, res);
+      return { statusCode, body: jsonBody, headers: respHeaders };
     };
+
     const rMikan = await invokeGet('/api/pending', { source: 'mikan' });
-    assert.equal(rMikan.items.length, 1);
-    assert.equal(rMikan.history.length, 1);
+    assert.equal(rMikan.statusCode, 200);
+    assert.equal(rMikan.body.items.length, 1);
+    assert.equal(rMikan.body.history.length, 1);
+    assert.ok(rMikan.headers.etag, 'GET /api/pending must set ETag');
+
+    const rMikan304 = await invokeGet('/api/pending', { source: 'mikan' }, { 'if-none-match': rMikan.headers.etag });
+    assert.equal(rMikan304.statusCode, 304, 'Matching If-None-Match must return 304');
+
+    const rPansou = await invokeGet('/api/pending', { source: 'pansou' });
+    assert.equal(rPansou.statusCode, 200);
+    assert.equal(rPansou.body.items.length, 1);
+    assert.notEqual(rPansou.headers.etag, rMikan.headers.etag, 'Different ?source= filters must produce distinct ETags');
+
     const rBogus = await invokeGet('/api/pending', { source: 'bogus' });
-    assert.equal(rBogus.items.length, 2);
-    const rSus = await invokeGet('/api/suspect', { source: 'mikan' });
-    assert.equal(rSus.items.length, 1);
+    assert.equal(rBogus.body.items.length, 2);
+
+    const rSusAll = await invokeGet('/api/suspect', { source: 'all' });
+    assert.equal(rSusAll.body.items.length, 3);
+    const rSusPansou = await invokeGet('/api/suspect', { source: 'pansou' });
+    assert.equal(rSusPansou.body.items.length, 2);
+    const rSusMikan = await invokeGet('/api/suspect', { source: 'mikan' });
+    assert.equal(rSusMikan.body.items.length, 2);
   } finally {
     if (st) st.db?.close?.();
     if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
@@ -6296,37 +6391,726 @@ test('pending & suspect store + routes: source normalization and ?source= query 
   }
 });
 
-test('transfer route & suspect flow: preserve explicit mikan source vs manual magnet', async () => {
-  const postHandlers = new Map<string, (req: any, res: any) => any>();
-  const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
-  let captured: any = null;
-  const fakeStore: any = {
-    subs: [],
-    rankings: [],
-    executeTransferReal: async (p: any) => { captured = p; return { ok: true, msg: 'ok' }; },
-  };
-  registerTransferRoutes(fakeApp, {
-    store: fakeStore,
-    authMiddleware: (_req: any, _res: any, next: () => void) => next(),
-    withJobLock: async (_k: string, fn: () => any) => fn(),
-    getRuntimeMeta: () => ({}),
-  } as any);
-  const h = postHandlers.get('/api/transfer');
-  assert.ok(h);
-  const invoke = async (body: any) => {
-    let jsonBody: any = null;
-    const res: any = {
-      setHeader: () => {},
-      status() { return this; },
-      json(p: any) { jsonBody = p; return this; },
+test('transfer route & executeTransferReal E2E: persist mikan / pansou / manual source & update source on retry', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-transfer-source-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const bodyStr = String(init?.body || '');
+        const decoded = decodeURIComponent(bodyStr);
+        const hm = decoded.match(/btih:([0-9a-f]{40})/i);
+        return new Response(
+          JSON.stringify({ state: true, info_hash: hm ? hm[1].toLowerCase() : '', name: 'Mocked Anime Episode' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ state: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
+    registerTransferRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+    } as any);
+    const h = postHandlers.get('/api/transfer');
+    assert.ok(h);
+
+    const invoke = async (body: any) => {
+      let statusCode = 200;
+      let jsonBody: any = null;
+      const res: any = {
+        setHeader: () => {},
+        status(code: number) { statusCode = code; return this; },
+        json(p: any) { jsonBody = p; return this; },
+      };
+      await h({ body }, res);
+      return { statusCode, body: jsonBody };
     };
-    await h({ body }, res);
-    return jsonBody;
-  };
-  await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: 'magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd', source: 'mikan' });
-  assert.equal(captured.source, 'mikan');
-  await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: 'magnet:?xt=urn:btih:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' });
-  assert.equal(captured.source, undefined);
+
+    const hashMikan = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const hashPansou = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const hashManual = 'cccccccccccccccccccccccccccccccccccccccc';
+    const hashEvil = 'dddddddddddddddddddddddddddddddddddddddd';
+
+    const r1 = await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: `magnet:?xt=urn:btih:${hashMikan}`, source: 'mikan' });
+    assert.equal(r1.statusCode, 200);
+    assert.equal(r1.body.ok, true);
+    assert.equal(st.offlineTasks.find((t) => t.info_hash === hashMikan)?.source, 'mikan');
+
+    const r2 = await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: `magnet:?xt=urn:btih:${hashPansou}`, source: 'pansou' });
+    assert.equal(r2.statusCode, 200);
+    assert.equal(r2.body.ok, true);
+    assert.equal(st.offlineTasks.find((t) => t.info_hash === hashPansou)?.source, 'pansou');
+
+    const r3 = await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: `magnet:?xt=urn:btih:${hashManual}` });
+    assert.equal(r3.statusCode, 200);
+    assert.equal(r3.body.ok, true);
+    assert.equal(st.offlineTasks.find((t) => t.info_hash === hashManual)?.source, 'manual');
+
+    const r4 = await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: `magnet:?xt=urn:btih:${hashEvil}`, source: 'evil' });
+    assert.equal(r4.statusCode, 200);
+    assert.equal(r4.body.ok, true);
+    assert.equal(st.offlineTasks.find((t) => t.info_hash === hashEvil)?.source, 'manual', 'unknown/spoofed source must be discarded to manual');
+
+    // Retry failed task with explicit source updates task.source
+    const failedTask = st.offlineTasks.find((t) => t.info_hash === hashManual)!;
+    failedTask.status = 'failed';
+    const rRetry = await invoke({ title: '某番', year: '2025', media_type: 'tv', cloud: '115', url: `magnet:?xt=urn:btih:${hashManual}`, source: 'pansou' });
+    assert.equal(rRetry.statusCode, 200);
+    assert.equal(rRetry.body.ok, true);
+    assert.equal(st.offlineTasks.find((t) => t.info_hash === hashManual)?.source, 'pansou', 'retrying failed offline task with explicit source should update source');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Detail Modal Mikan + PanSou Magnet + Auto-Poll PanSou Magnet
+// ---------------------------------------------------------------------------
+test('searchPanSouReal: magnet support, channel quota isolation, BTIH dedup & link-check exclusion', async () => {
+  const origFetch = globalThis.fetch;
+  const searchUrls: string[] = [];
+  let checkedPayloads: any[] = [];
+  try {
+    const share115 = Array.from({ length: 38 }, (_, i) => ({
+      url: `https://115cdn.com/s/sw115item${i}`,
+      password: '',
+      note: `测试剧 115分享 #${i} 4K HEVC`,
+      datetime: '2026-12-15T10:00:00Z',
+    }));
+    const shareAli = Array.from({ length: 30 }, (_, i) => ({
+      url: `https://www.alipan.com/s/aliitem${i}`,
+      password: 'abcd',
+      note: `测试剧 阿里分享 #${i} 1080P`,
+      datetime: '2026-12-15T09:00:00Z',
+    }));
+    const hash1 = '0123456789abcdef0123456789abcdef01234567';
+    // Base32 equivalent of 20 zero-bytes (32 A's -> 40 hex 0's)
+    const base32Hash = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const magnets = [
+      // Duplicate hash with different tracker & uppercase hex
+      { url: `magnet:?xt=urn:btih:${hash1.toUpperCase()}&tr=http://t1.example`, note: '测试剧 S01E01 2160p HEVC [4.2GB]', datetime: '2026-12-15T12:00:00Z' },
+      { url: `magnet:?xt=urn:btih:${hash1}&tr=http://t2.example`, note: '重复hash条目', datetime: '2026-12-15T11:00:00Z' },
+      // Base32 BTIH + empty note with dn= fallback
+      { url: `magnet:?xt=urn:btih:${base32Hash}&dn=${encodeURIComponent('测试剧.S01E02.1080p.WEB-DL')}`, note: '', datetime: '2026-12-15T11:30:00Z' },
+      // Invalid non-magnet link should be silently dropped
+      { url: 'ed2k://|file|bad.mkv|12345|abcdef|/', note: '非法电驴', datetime: '2026-12-15T11:00:00Z' },
+      // Short invalid btih should be dropped
+      { url: 'magnet:?xt=urn:btih:12345', note: '残缺磁力', datetime: '2026-12-15T11:00:00Z' },
+      ...Array.from({ length: 32 }, (_, i) => ({
+        url: `magnet:?xt=urn:btih:${String(i + 10).padStart(40, 'a')}`,
+        note: `测试剧 磁力 #${i} 1080p`,
+        datetime: '2026-12-15T08:00:00Z',
+      })),
+    ];
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('/api/search')) {
+        searchUrls.push(u);
+        return new Response(
+          JSON.stringify({
+            data: { merged_by_type: { '115': share115, aliyun: shareAli, magnet: magnets } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/check/links')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        checkedPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            results: (body.items || []).map((it: any) => ({ url: it.url, state: 'valid', summary: '链接有效' })),
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    // 1) Default includeMagnet=false -> cloud_types=115,aliyun and no magnets returned
+    const resDefault = await searchPanSouReal({ pansouUrl: 'http://127.0.0.1:8888', kw: '测试剧', checkLinks: false });
+    assert.equal(resDefault.ok, true);
+    assert.ok(searchUrls[0].includes('cloud_types=115%2Caliyun') && !searchUrls[0].includes('magnet'));
+    assert.equal(resDefault.items.some((x) => x.link_type === 'magnet' || isValidMagnetUrl(x.url)), false);
+
+    // 2) includeMagnet=true + checkLinks=true -> shares + magnets returned, magnets never sent to /api/check/links
+    const resMag = await searchPanSouReal({
+      pansouUrl: 'http://127.0.0.1:8888',
+      kw: '测试剧',
+      checkLinks: true,
+      includeMagnet: true,
+      magnetLimit: 25,
+    });
+    assert.equal(resMag.ok, true);
+    assert.ok(searchUrls[1].includes('cloud_types=115%2Caliyun%2Cmagnet'));
+
+    const shares = resMag.items.filter((x) => x.link_type === 'share');
+    const mags = resMag.items.filter((x) => x.link_type === 'magnet');
+    assert.equal(shares.length, 60, 'share quota should hold 60 items (35 of 115 + 25 of aliyun)');
+    assert.equal(shares.filter((x) => x.cloud === '115').length, 35);
+    assert.equal(shares.filter((x) => x.cloud === 'aliyun').length, 25);
+    assert.equal(mags.length, 25, 'magnet quota should be isolated from 60-share cap and capped at magnetLimit');
+    assert.equal(resMag.items.length, 85);
+
+    const firstMag = mags[0];
+    assert.equal(firstMag.cloud, '115');
+    assert.equal(firstMag.source, 'pansou');
+    assert.equal(firstMag.link_type, 'magnet');
+    assert.equal(firstMag.valid, 'ok');
+    assert.equal(firstMag.size_gb, 4.2);
+
+    // Dedup check: hash1 must appear once
+    assert.equal(mags.filter((m) => extractMagnetInfoHash(m.url) === hash1).length, 1);
+    // Base32 dn= fallback check
+    const dnFallback = mags.find((m) => m.note === '测试剧.S01E02.1080p.WEB-DL');
+    assert.ok(dnFallback, 'empty magnet note must fall back to decoded dn= parameter');
+    // Invalid ed2k / short magnet dropped
+    assert.equal(mags.some((m) => m.note.includes('非法电驴') || m.note.includes('残缺磁力')), false);
+
+    // /api/check/links must NEVER receive any magnet URL
+    assert.equal(checkedPayloads.length, 1);
+    assert.equal(checkedPayloads[0].items.length, 30);
+    assert.equal(
+      checkedPayloads[0].items.some((it: any) => isValidMagnetUrl(it.url)),
+      false,
+      'magnet items must never be sent to /api/check/links'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('detail resource helpers: channel/source classification, filtering & counts preserve PanSou magnet identity', () => {
+  const items: any[] = [
+    { id: 'ps_1', cloud: '115', source: 'pansou', link_type: 'share', url: 'https://115cdn.com/s/sw1' },
+    { id: 'ps_2', cloud: 'aliyun', source: 'pansou', link_type: 'share', url: 'https://alipan.com/s/a1' },
+    { id: 'ps_mag_1', cloud: '115', source: 'pansou', link_type: 'magnet', url: 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111' },
+    { id: 'mk_1', cloud: '115', source: 'mikan', link_type: 'magnet', url: 'magnet:?xt=urn:btih:2222222222222222222222222222222222222222' },
+    // Legacy cache item without source/link_type
+    { id: 'mk_legacy', cloud: '115', url: 'magnet:?xt=urn:btih:3333333333333333333333333333333333333333' },
+  ];
+
+  assert.equal(isMagnetCandidate(items[0]), false);
+  assert.equal(isMagnetCandidate(items[2]), true);
+  assert.equal(isMagnetCandidate(items[4]), true);
+
+  assert.equal(resolveCandidateSource(items[2]), 'pansou', 'PanSou magnet must stay pansou, never misclassified as mikan');
+  assert.equal(resolveCandidateSource(items[3]), 'mikan');
+  assert.equal(resolveCandidateSource(items[4]), 'mikan');
+
+  assert.equal(resolveCandidateChannel(items[0]), '115');
+  assert.equal(resolveCandidateChannel(items[1]), 'aliyun');
+  assert.equal(resolveCandidateChannel(items[2]), 'magnet');
+  assert.equal(resolveCandidateChannel(items[3]), 'magnet');
+
+  assert.equal(filterDetailResources(items, 'pansou', 'all').length, 3);
+  assert.equal(filterDetailResources(items, 'pansou', 'magnet').length, 1);
+  assert.equal(filterDetailResources(items, 'mikan', 'magnet').length, 2);
+  assert.equal(filterDetailResources(items, 'mikan', '115').length, 0);
+
+  const countsAll = countDetailResources(items, 'all');
+  assert.deepEqual(countsAll.bySource, { all: 5, pansou: 3, mikan: 2 });
+  assert.deepEqual(countsAll.byChannel, { all: 5, '115': 1, aliyun: 1, magnet: 3 });
+
+  const countsPansou = countDetailResources(items, 'pansou');
+  assert.deepEqual(countsPansou.byChannel, { all: 3, '115': 1, aliyun: 1, magnet: 1 });
+});
+
+test('searchDetailResourcesReal: multi-source aggregation, BTIH dedup, cache isolation, partial failures & demo fallback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-detail-res-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    clearMikanSearchCache();
+    st = new CloudSubStore();
+    st.cfg.pansou_url = 'http://127.0.0.1:8888';
+    st.cfg.mikan_enable = true;
+    st.cfg.mikan_base_url = 'https://mikanani.me';
+
+    const sharedHash = '5555555555555555555555555555555555555555';
+    const pansouOnlyHash = '6666666666666666666666666666666666666666';
+    const mikanOnlyHash = '7777777777777777777777777777777777777777';
+
+    let mode: 'both_ok' | 'mikan_fail' | 'pansou_fail' = 'both_ok';
+
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('127.0.0.1:8888/api/search')) {
+        if (mode === 'pansou_fail') return new Response('err', { status: 502 });
+        return new Response(
+          JSON.stringify({
+            data: {
+              merged_by_type: {
+                '115': [{ url: 'https://115cdn.com/s/swanime1', note: '葬送的芙莉莲 1080p 115分享', datetime: '2026-12-15T10:00:00Z' }],
+                aliyun: [{ url: 'https://www.alipan.com/s/alianime1', note: '葬送的芙莉莲 1080p 阿里分享', datetime: '2026-12-15T09:00:00Z' }],
+                magnet: [
+                  { url: `magnet:?xt=urn:btih:${sharedHash}`, note: '葬送的芙莉莲 PanSou重复磁力 1080p', datetime: '2026-12-15T08:00:00Z' },
+                  { url: `magnet:?xt=urn:btih:${pansouOnlyHash}`, note: '葬送的芙莉莲 PanSou独有磁力 1080p', datetime: '2026-12-15T08:00:00Z' },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('127.0.0.1:8888/api/check/links')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { url: 'https://115cdn.com/s/swanime1', state: 'valid', summary: '链接有效' },
+              { url: 'https://www.alipan.com/s/alianime1', state: 'valid', summary: '链接有效' },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('mikanani.me/RSS/Search')) {
+        if (mode === 'mikan_fail') return new Response('Internal Server Error', { status: 500 });
+        const xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>
+          <item><title>[LoliHouse] 葬送的芙莉莲 - 01 [1080p]</title><link>https://mikanani.me/Home/Episode/${sharedHash}</link><pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate></item>
+          <item><title>[ANi] 葬送的芙莉莲 - 02 [1080p]</title><link>https://mikanani.me/Home/Episode/${mikanOnlyHash}</link><pubDate>Tue, 15 Dec 2026 11:00:00 GMT</pubDate></item>
+        </channel></rss>`;
+        return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    // Scenario A: Anime (Bangumi synthetic ID) + both ok -> dedups sharedHash keeping Mikan + share-only instant cache
+    const subAnime = st.addSubscription({
+      tmdb_id: 80000123,
+      media_type: 'tv',
+      title: '葬送的芙莉莲',
+      year: '2023',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    const resA = await st.searchDetailResourcesReal({
+      kw: '葬送的芙莉莲',
+      tmdbId: subAnime.tmdb_id,
+      mediaType: 'tv',
+      includeMagnet: true,
+      includeMikan: 'auto',
+    });
+    assert.equal(resA.source, 'mixed');
+    assert.equal(resA.category, '动漫');
+    assert.equal(resA.items.length, 5, '2 shares + 1 PanSou-only magnet + 2 Mikan magnets (sharedHash deduped)');
+    assert.equal(resA.sources.pansou.count, 3);
+    assert.equal(resA.sources.pansou.share_count, 2);
+    assert.equal(resA.sources.pansou.magnet_count, 1);
+    assert.equal(resA.sources.mikan.count, 2);
+    const keptShared = resA.items.find((x) => extractMagnetInfoHash(x.url) === sharedHash);
+    assert.equal(keptShared?.source, 'mikan', 'cross-source BTIH dedup must keep Mikan metadata');
+    // Instant cache under bare `kw` must contain ONLY shares (no magnets)
+    const instantCache = st.getPanSouSearchCache('葬送的芙莉莲');
+    assert.ok(instantCache);
+    assert.equal(instantCache.items.length, 2);
+    assert.equal(instantCache.items.some((x) => isMagnetCandidate(x)), false, 'bare kw cache for instant.ts must exclude magnets');
+
+    // Scenario B: Non-anime auto skips Mikan, includeMikan='1' forces Mikan
+    const subMovie = st.addSubscription({
+      tmdb_id: 778801,
+      media_type: 'movie',
+      title: '星际穿越',
+      year: '2014',
+      genres: ['科幻', '剧情'],
+      region: '欧美',
+    });
+    const resNonAnimeAuto = await st.searchDetailResourcesReal({
+      kw: '星际穿越',
+      tmdbId: subMovie.tmdb_id,
+      mediaType: 'movie',
+      includeMikan: 'auto',
+      forceRefresh: true,
+    });
+    assert.equal(resNonAnimeAuto.sources.mikan.queried, false);
+    assert.ok(resNonAnimeAuto.sources.mikan.skipped_reason?.includes('非动漫'));
+
+    const resNonAnimeForced = await st.searchDetailResourcesReal({
+      kw: '星际穿越',
+      tmdbId: subMovie.tmdb_id,
+      mediaType: 'movie',
+      includeMikan: '1',
+      forceRefresh: true,
+    });
+    assert.equal(resNonAnimeForced.sources.mikan.queried, true);
+    assert.equal(resNonAnimeForced.sources.mikan.count, 2);
+
+    // Scenario C1: Mikan fails -> PanSou still returned with mikan error
+    clearMikanSearchCache();
+    mode = 'mikan_fail';
+    const resMikanFail = await st.searchDetailResourcesReal({
+      kw: '葬送的芙莉莲',
+      tmdbId: subAnime.tmdb_id,
+      mediaType: 'tv',
+      includeMikan: 'auto',
+      forceRefresh: true,
+    });
+    assert.equal(resMikanFail.sources.pansou.ok, true);
+    assert.equal(resMikanFail.sources.pansou.count, 4);
+    assert.equal(resMikanFail.sources.mikan.ok, false);
+    assert.ok(resMikanFail.sources.mikan.error);
+
+    // Scenario C2: PanSou fails + Mikan succeeds -> returns real Mikan, NO demo fallback
+    clearMikanSearchCache();
+    mode = 'pansou_fail';
+    const resPsFail = await st.searchDetailResourcesReal({
+      kw: '葬送的芙莉莲',
+      tmdbId: subAnime.tmdb_id,
+      mediaType: 'tv',
+      includeMikan: 'auto',
+      forceRefresh: true,
+    });
+    assert.notEqual(resPsFail.source, 'demo', 'must not fall back to demo when Mikan is enabled');
+    assert.equal(resPsFail.sources.pansou.ok, false);
+    assert.equal(resPsFail.sources.mikan.ok, true);
+    assert.equal(resPsFail.sources.mikan.count, 2);
+
+    // Scenario D: Neither PanSou nor Mikan configured -> Demo fallback
+    st.cfg.pansou_url = '';
+    st.cfg.mikan_enable = false;
+    const resDemo = await st.searchDetailResourcesReal({ kw: '测试片名' });
+    assert.equal(resDemo.source, 'demo');
+    assert.ok(resDemo.items.length > 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/pansou route: query flags (include_pansou/include_magnet/include_mikan) & noise filter count consistency', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-route-pansou-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    clearMikanSearchCache();
+    st = new CloudSubStore();
+    st.cfg.pansou_url = 'http://127.0.0.1:8888';
+    st.cfg.mikan_enable = true;
+    st.cfg.noise_words = '解说,抢先版';
+
+    const hashClean = '8888888888888888888888888888888888888888';
+    const hashNoise = '9999999999999999999999999999999999999999';
+
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('/api/search')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              merged_by_type: {
+                '115': [
+                  { url: 'https://115cdn.com/s/swclean1', note: '咒术回战 1080p 正常版' },
+                  { url: 'https://115cdn.com/s/swnoise1', note: '咒术回战 1080p 解说合集' },
+                ],
+                magnet: [
+                  { url: `magnet:?xt=urn:btih:${hashClean}`, note: '咒术回战 1080p 磁力正常' },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/check/links')) {
+        return new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('mikanani.me/RSS/Search')) {
+        const xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>
+          <item><title>[LoliHouse] 咒术回战 - 01 [1080p] 抢先版</title><link>https://mikanani.me/Home/Episode/${hashNoise}</link></item>
+        </channel></rss>`;
+        return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const getHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: (r: string, h: any) => getHandlers.set(r, h), post: () => {} };
+    registerTmdbRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+    } as any);
+    const h = getHandlers.get('/api/pansou');
+    assert.ok(h);
+
+    const invoke = async (query: any) => {
+      let body: any = null;
+      const res: any = { json(p: any) { body = p; return this; } };
+      await h({ query }, res);
+      return body;
+    };
+
+    // Filtered (all=0): noise items removed from both PanSou and Mikan, counts match items
+    const rFiltered = await invoke({ kw: '咒术回战', all: '0', include_magnet: '1', include_mikan: '1' });
+    assert.equal(rFiltered.items.length, 2);
+    assert.equal(rFiltered.sources.pansou.count, 2);
+    assert.equal(rFiltered.sources.mikan.count, 0);
+
+    // Unfiltered (all=1): noise items preserved
+    const rAll = await invoke({ kw: '咒术回战', all: '1', include_magnet: '1', include_mikan: '1' });
+    assert.equal(rAll.items.length, 4);
+    assert.equal(rAll.sources.pansou.count, 3);
+    assert.equal(rAll.sources.mikan.count, 1);
+
+    // Split mode: include_pansou=0 returns only Mikan
+    const rMikanOnly = await invoke({ kw: '咒术回战', all: '1', include_pansou: '0', include_mikan: '1' });
+    assert.equal(rMikanOnly.items.length, 1);
+    assert.equal(rMikanOnly.items[0].source, 'mikan');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('auto-poll PanSou magnet: priority order (115 > Mikan > Aliyun > PanSou magnet), source=pansou offline task & accurate miss reason', async () => {
+  // 1) Priority ranking verification at identical quality
+  const evalRes = evaluateMatchAndNaming({
+    subTitle: '测试新番',
+    subYear: '2025',
+    tmdbId: 881234,
+    yearStrict: false,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    minScore: 0.65,
+    note: '测试新番 S01E01 1080p WEB-DL 简中',
+  });
+  const baseParams = { valid: 'ok' as const, note: evalRes.stripped_note, mediaType: 'tv' as const, evalRes, libCheck: false, haveEps: 0, missingEps: 12 };
+  const p115 = evaluateCandidatePriorityAndDedup({ ...baseParams, cloud: '115', source: 'pansou', linkType: 'share' });
+  const pMikan = evaluateCandidatePriorityAndDedup({ ...baseParams, cloud: '115', source: 'mikan', linkType: 'magnet' });
+  const pAli = evaluateCandidatePriorityAndDedup({ ...baseParams, cloud: 'aliyun', source: 'pansou', linkType: 'share' });
+  const pPsMag = evaluateCandidatePriorityAndDedup({ ...baseParams, cloud: '115', source: 'pansou', linkType: 'magnet' });
+  assert.ok(p115.priorityScore > pMikan.priorityScore, '115 share > Mikan');
+  assert.ok(pMikan.priorityScore > pAli.priorityScore, 'Mikan > Aliyun share');
+  assert.ok(pAli.priorityScore > pPsMag.priorityScore, 'Aliyun share > PanSou magnet');
+
+  // 2) pollSubscriptionReal with PanSou magnet -> auto offline task with source='pansou', plus P0 #5 miss label check
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-poll-psmag-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    clearMikanSearchCache();
+    reset115RateLimitState();
+    st = new CloudSubStore();
+    st.cfg.pansou_url = 'http://127.0.0.1:8888';
+    st.cfg.mikan_enable = true;
+    st.cfg.auto_transfer = true;
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    const psMagHash = 'abababababababababababababababababababab';
+    const mkMissHash = 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd';
+    let lastSearchUrl = '';
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('/api/search')) {
+        lastSearchUrl = u;
+        if (u.includes(encodeURIComponent('纯Mikan未命中番'))) {
+          // PanSou returns 0 items even though pansou_url is configured!
+          return new Response(JSON.stringify({ data: { merged_by_type: {} } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              merged_by_type: {
+                magnet: [
+                  {
+                    url: `magnet:?xt=urn:btih:${psMagHash}`,
+                    note: '沙丘电影 2025 1080p WEB-DL 中字',
+                    datetime: '2026-12-15T12:00:00Z',
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        return new Response(
+          JSON.stringify({ state: true, info_hash: psMagHash, name: '沙丘电影.2025.1080p.mkv' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('mikanani.me/RSS/Search')) {
+        const xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>
+          <item><title>[SubGroup] 完全无关的其他作品 - 01 [1080p]</title><link>https://mikanani.me/Home/Episode/${mkMissHash}</link></item>
+        </channel></rss>`;
+        return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const subMovie = st.addSubscription({
+      tmdb_id: 779901,
+      media_type: 'movie',
+      title: '沙丘电影',
+      year: '2025',
+      genres: ['科幻'],
+      region: '欧美',
+    });
+    const pollMovieRes = await st.pollSubscriptionReal(subMovie.id);
+    assert.equal(pollMovieRes.ok, true);
+    assert.ok(lastSearchUrl.includes('magnet'), 'pollSubscriptionReal must pass includeMagnet=true to PanSou');
+    const createdTask = st.offlineTasks.find((t) => t.info_hash === psMagHash);
+    assert.ok(createdTask, 'PanSou magnet matched in auto-poll should create an OfflineDownloadTask');
+    assert.equal(createdTask.source, 'pansou', 'PanSou magnet from auto-poll must record source=pansou');
+
+    // P0 #5 check: when PanSou is configured but returns 0 items and Mikan returns 1 missed item,
+    // suspect reason must say 'Mikan', NOT 'PanSou / Mikan'
+    const subMiss = st.addSubscription({
+      tmdb_id: 80000999,
+      media_type: 'tv',
+      title: '纯Mikan未命中番',
+      year: '2025',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    subMiss.miss_rounds = 2; // next miss reaches 3
+    const pollMissRes = await st.pollSubscriptionReal(subMiss.id);
+    assert.equal(pollMissRes.ok, true);
+    const missSuspect = st.suspects.find((s) => s.sub_id === subMiss.id);
+    assert.ok(missSuspect, 'miss_rounds=3 should create suspect');
+    assert.ok(missSuspect.reason.includes('Mikan') && !missSuspect.reason.includes('PanSou / Mikan'), `Expected Mikan-only miss reason, got: ${missSuspect.reason}`);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pending act route (P1 #5): legacy magnet pending item missing source resolves to mikan on confirmation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-pending-act-src-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    const legacyHash = 'efefefefefefefefefefefefefefefefefefefef';
+    const sub = st.addSubscription({ tmdb_id: 882999, media_type: 'tv', title: '旧磁力待确认', year: '2025' });
+    st.pending.push({
+      id: 501,
+      sub_id: sub.id,
+      tmdb_id: sub.tmdb_id,
+      media_type: 'tv',
+      title: '旧磁力待确认',
+      year: '2025',
+      poster: '',
+      cloud: '115',
+      // legacy row: source intentionally omitted
+      url: `magnet:?xt=urn:btih:${legacyHash}`,
+      pw: '',
+      note: '旧磁力待确认 S01E01 1080p',
+      score: 0.72,
+      reason: '分数擦边',
+      ai_verdict: '待核验',
+      state: 'wait',
+      created_at: Math.floor(Date.now() / 1000),
+    });
+
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        return new Response(
+          JSON.stringify({ state: true, info_hash: legacyHash, name: '旧磁力待确认.mkv' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
+    registerPendingRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+    } as any);
+    const h = postHandlers.get('/api/pending/act');
+    assert.ok(h);
+
+    let statusCode = 200;
+    let body: any = null;
+    await h(
+      { body: { id: 501, act: 'go' } },
+      {
+        status(code: number) { statusCode = code; return this; },
+        json(p: any) { body = p; return this; },
+      }
+    );
+    assert.equal(statusCode, 200);
+    assert.equal(body.ok, true);
+    const task = st.offlineTasks.find((t) => t.info_hash === legacyHash);
+    assert.ok(task);
+    assert.equal(task.source, 'mikan', 'legacy magnet pending item without explicit source must resolve to mikan via resolvePendingItemSource');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------

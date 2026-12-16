@@ -236,6 +236,7 @@ export function parseMikanRssXml(xml: string, kw: string, limit = MIKAN_DEFAULT_
       id: `mk_${infoHash.slice(0, 12)}`,
       cloud: '115',
       source: 'mikan',
+      link_type: 'magnet',
       url: magnet,
       pw: '',
       note,
@@ -294,6 +295,7 @@ export function parseMikanHtmlSearch(html: string, kw: string, limit = MIKAN_DEF
       id: `mk_${infoHash.slice(0, 12)}`,
       cloud: '115',
       source: 'mikan',
+      link_type: 'magnet',
       url: rawMagnet,
       pw: '',
       note,
@@ -314,8 +316,10 @@ async function fetchTextWithRetry(params: {
   proxyUrl?: string;
   accept: string;
   timeoutMs?: number;
+  maxAttempts?: number;
 }): Promise<{ ok: boolean; status: number; text: string; error?: string }> {
   const timeoutMs = params.timeoutMs ?? MIKAN_REQUEST_TIMEOUT_MS;
+  const maxAttempts = Math.max(1, Math.min(3, Math.floor(params.maxAttempts ?? 2)));
   const proxy = String(params.proxyUrl || '').trim();
   const headers: Record<string, string> = {
     'User-Agent': UA_WEB,
@@ -326,7 +330,7 @@ async function fetchTextWithRetry(params: {
   let lastError = '';
   let lastStatus = 0;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (attempt > 0) {
       await sleep(MIKAN_RETRY_DELAY_MS);
     }
@@ -366,6 +370,8 @@ export async function searchMikanReal(params: {
   limit?: number;
   proxyUrl?: string;
   forceRefresh?: boolean;
+  timeoutMs?: number;
+  maxAttempts?: number;
 }): Promise<{ ok: boolean; items: PanSouItem[]; fromCache?: boolean; error?: string }> {
   const kw = String(params.kw || '').trim();
   if (!kw) {
@@ -394,6 +400,8 @@ export async function searchMikanReal(params: {
     url: rssUrl,
     proxyUrl,
     accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+    timeoutMs: params.timeoutMs,
+    maxAttempts: params.maxAttempts,
   });
 
   if (rssRes.ok) {

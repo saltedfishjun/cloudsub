@@ -467,7 +467,7 @@ export interface OfflineDownloadTask {
   tmdb_id?: number;
   media_type?: MediaType;
   sub_title: string;
-  source: 'mikan' | 'manual' | 'other';
+  source: 'mikan' | 'pansou' | 'manual' | 'other';
   magnet: string;
   info_hash: string;
   note: string;
@@ -487,10 +487,17 @@ export interface OfflineDownloadTask {
   retry_count?: number;
 }
 
+export type CandidateLinkType = 'share' | 'magnet';
+
+export type CandidateChannel = '115' | 'aliyun' | 'magnet';
+
+export type ResourceChannelFilter = 'all' | CandidateChannel;
+
 export interface PanSouItem {
   id: string;
   cloud: CloudKind;
   source?: CandidateSource;
+  link_type?: CandidateLinkType;
   url: string;
   pw: string;
   note: string;
@@ -500,6 +507,29 @@ export interface PanSouItem {
   score: number;
   size_gb?: number;
   tags: string[];
+}
+
+export interface DetailResourceSourceMeta {
+  enabled: boolean;
+  queried: boolean;
+  ok: boolean;
+  count: number;
+  share_count?: number;
+  magnet_count?: number;
+  skipped_reason?: string;
+  error?: string;
+  keywords?: string[];
+}
+
+export interface DetailResourceSearchResponse {
+  items: PanSouItem[];
+  source: 'mixed' | 'pansou' | 'mikan' | 'demo';
+  searched_keywords: string[];
+  sources: {
+    pansou: DetailResourceSourceMeta;
+    mikan: DetailResourceSourceMeta;
+  };
+  category?: MediaCategory;
 }
 
 export interface PendingStagedFileRef {

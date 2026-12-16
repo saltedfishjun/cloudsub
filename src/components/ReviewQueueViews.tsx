@@ -450,7 +450,7 @@ export function PendingView({
               }`}
             >
               待处理
-              <span className="font-mono tabular-nums text-[11px] opacity-80">{stats.total}</span>
+              <span className="font-mono tabular-nums text-[11px] opacity-80">{visibleItems.length}</span>
             </button>
             <button
               type="button"
@@ -504,7 +504,11 @@ export function PendingView({
               <>
             <button
               type="button"
-              disabled={checkingAll || pruningDead || visibleItems.length === 0}
+              disabled={
+                checkingAll ||
+                pruningDead ||
+                filteredWaitItems.filter((x) => !x.from_staging && !isMagnetLikeUrl(x.url)).length === 0
+              }
               onClick={() => void handleCheckAll(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
             >
@@ -566,12 +570,31 @@ export function PendingView({
       </div>
 
       {activeTab === 'history' ? (
-        filteredHistory.length === 0 ? (
+        localHistory.length === 0 ? (
           <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
-            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无匹配的处理与 AI 核验记录</p>
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无处理与 AI 核验记录</p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               AI 自动拦截、自动放行、合集拆包、人工忽略与死链剔除的明细均会持久化保留于此，随时可核查与恢复。
             </p>
+          </div>
+        ) : filteredHistory.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+              当前筛选条件下暂无匹配的处理与 AI 核验记录
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              共有 {localHistory.length} 条历史记录，可重置来源与核验类型筛选查看全部。
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSourceFilter('all');
+                setHistoryFilter('all');
+              }}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              重置筛选
+            </button>
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -602,6 +625,9 @@ export function PendingView({
                         ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300'
                         : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
 
+                const histSource = resolvePendingItemSource(item);
+                const histIsMagnet = isMagnetLikeUrl(item.url);
+
                 return (
                   <div key={item.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
                     <div className="min-w-0 flex-1 space-y-1.5">
@@ -609,13 +635,26 @@ export function PendingView({
                         <span className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${badgeCls}`}>
                           {badgeLabel}
                         </span>
+                        {histSource === 'mikan' ? (
+                          <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                            Mikan · 115 云下载
+                          </span>
+                        ) : histIsMagnet ? (
+                          <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                            PanSou · 磁力离线
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                            PanSou
+                          </span>
+                        )}
                         <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {item.title}
                         </span>
                         <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                           {item.year || '—'} ·{' '}
-                          {resolvePendingItemSource(item) === 'mikan'
-                            ? 'Mikan · 115 云下载'
+                          {histIsMagnet
+                            ? '磁力离线'
                             : item.cloud === '115'
                               ? '115 网盘'
                               : '阿里云盘'}{' '}
@@ -722,7 +761,7 @@ export function PendingView({
             const isInspectingThis = inspectingId === item.id;
             const isSplittingThis = splittingId === item.id;
             const itemSource = resolvePendingItemSource(item);
-            const isMagnetItem = itemSource === 'mikan';
+            const isMagnetItem = isMagnetLikeUrl(item.url);
             const detectedWorks = Array.isArray(item.detected_works) ? item.detected_works : [];
 
             return (
@@ -747,12 +786,15 @@ export function PendingView({
                       <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                         {item.title}
                       </h3>
-                      {isMagnetItem && (
+                      {itemSource === 'mikan' ? (
                         <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
                           Mikan · 115 云下载
                         </span>
-                      )}
-                      {!isMagnetItem && (
+                      ) : isMagnetItem ? (
+                        <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                          PanSou · 磁力离线
+                        </span>
+                      ) : (
                         <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
                           PanSou
                         </span>
@@ -1168,8 +1210,13 @@ export function SuspectView({
 
   const handleForceTransferSample = async (item: SuspectItem, sample: SuspectCandidateSample) => {
     const key = `${item.id}:${sample.url}`;
+    const isMag = isMagnetLikeUrl(sample.url);
     setForcingKey(key);
-    onToast(`正在高优先级强制转存该条候选至《${item.title}》…`);
+    onToast(
+      isMag
+        ? `正在提交该条磁力至 115 云下载（《${item.title}》）…`
+        : `正在高优先级强制转存该条候选至《${item.title}》…`
+    );
     try {
       const res = await apiRequest<{ ok: boolean; msg: string }>('/api/transfer', {
         method: 'POST',
@@ -1178,15 +1225,15 @@ export function SuspectView({
           title: item.title,
           year: item.year,
           media_type: item.media_type,
-          cloud: sample.cloud,
+          cloud: isMag ? '115' : sample.cloud,
           source: resolveSuspectSampleSource(sample),
           url: sample.url,
-          pw: sample.pw,
+          pw: isMag ? '' : sample.pw,
           note: sample.note,
           score: sample.score,
         }),
       });
-      onToast(res.msg || '强制转存完成');
+      onToast(res.msg || (isMag ? '已提交 115 云下载' : '强制转存完成'));
       await onRefresh();
     } catch (err) {
       onToast((err as Error).message, 'error');
@@ -1195,30 +1242,24 @@ export function SuspectView({
     }
   };
 
-  if (visibleItems.length === 0) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
-        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无疑似误判记录</p>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          当某订阅连续 ≥2 轮被跳过或命中候选却未达到匹配阈值时，跳过错漏巡检会汇总原链接与拦截依据供人工核验。
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-4">
-      {(visibleItems.length > 0 || activeSourceFilter !== 'all') && (
-        <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
-          <SourceFilterBar
-            value={activeSourceFilter}
-            counts={sourceCounts}
-            onChange={setActiveSourceFilter}
-            className="text-xs"
-          />
+      <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+        <SourceFilterBar
+          value={activeSourceFilter}
+          counts={sourceCounts}
+          onChange={setActiveSourceFilter}
+          className="text-xs"
+        />
+      </div>
+      {visibleItems.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无疑似误判记录</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            当某订阅连续 ≥2 轮被跳过或命中候选却未达到匹配阈值时，跳过错漏巡检会汇总原链接与拦截依据供人工核验。
+          </p>
         </div>
-      )}
-      {filteredItems.length === 0 ? (
+      ) : filteredItems.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
           <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
             当前来源（{activeSourceFilter === 'mikan' ? 'Mikan' : 'PanSou'}）暂无疑似误判记录
@@ -1242,10 +1283,15 @@ export function SuspectView({
             ? samples
             : samples.filter((sm) => resolveSuspectSampleSource(sm) === activeSourceFilter);
         const isExpanded = expandedIds.has(item.id);
-        const primaryUrl = item.last_url || samples[0]?.url || '';
-        const primaryPw = item.last_pw || samples[0]?.pw || '';
-        const primaryCloud = item.last_cloud || samples[0]?.cloud;
-        const primaryScore = item.last_score ?? samples[0]?.score;
+        const preferredSample =
+          activeSourceFilter !== 'all' && visibleSamples.length > 0 ? visibleSamples[0] : undefined;
+        const primaryUrl = preferredSample?.url || item.last_url || samples[0]?.url || '';
+        const primaryPw = preferredSample ? preferredSample.pw || '' : item.last_pw || samples[0]?.pw || '';
+        const primaryCloud = preferredSample?.cloud || item.last_cloud || samples[0]?.cloud;
+        const primaryScore = preferredSample?.score ?? item.last_score ?? samples[0]?.score;
+        const primaryNote = preferredSample?.note || item.last_note;
+        const primaryGateDetail = preferredSample?.failed_detail || preferredSample?.failed_gate || item.last_gate_detail;
+        const primaryIsMagnet = isMagnetLikeUrl(primaryUrl);
 
         return (
           <div
@@ -1284,9 +1330,13 @@ export function SuspectView({
                       <AlertTriangle className="h-3 w-3" />
                       {item.kind === 'skip' ? '连续规则跳过' : '连续未达阈值'} · {item.rounds} 轮
                     </span>
-                    {primaryCloud && (
+                    {(primaryCloud || primaryIsMagnet) && (
                       <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {primaryCloud === '115' ? '115 网盘' : '阿里云盘'}
+                        {primaryIsMagnet
+                          ? '115 云下载 · 磁力离线'
+                          : primaryCloud === '115'
+                            ? '115 网盘'
+                            : '阿里云盘'}
                         {typeof primaryScore === 'number'
                           ? ` · 得分 ${(primaryScore * 100).toFixed(0)}%`
                           : ''}
@@ -1310,12 +1360,12 @@ export function SuspectView({
                     最近被拦截候选（完整标题与原分享链接）
                   </div>
                   <div className="break-all font-mono text-xs text-slate-800 dark:text-slate-200">
-                    {item.last_note}
+                    {primaryNote}
                     {primaryPw ? `  (提取码: ${primaryPw})` : ''}
                   </div>
-                  {item.last_gate_detail && (
+                  {primaryGateDetail && (
                     <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                      闸口拦截详情：{item.last_gate_detail}
+                      闸口拦截详情：{primaryGateDetail}
                     </div>
                   )}
                   {primaryUrl ? (
@@ -1393,7 +1443,9 @@ export function SuspectView({
                     )}
                     {isExpanded
                       ? '收起拦截详情'
-                      : `查看核验详情 (${samples.length} 条原链接)`}
+                      : activeSourceFilter !== 'all'
+                        ? `查看核验详情 (${visibleSamples.length}/${samples.length} 条原链接)`
+                        : `查看核验详情 (${samples.length} 条原链接)`}
                   </button>
 
                   <button
@@ -1446,7 +1498,9 @@ export function SuspectView({
 
                 {visibleSamples.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-slate-300 bg-white px-4 py-5 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
-                    暂无历史候选取样；点击上方「立即重扫」后会记录本轮所有被拦截候选的原链接与各闸口打分明细。
+                    {samples.length > 0 && activeSourceFilter !== 'all'
+                      ? '当前来源筛选下无对应样本，可切回「全部」来源查看完整记录。'
+                      : '暂无历史候选取样；点击上方「立即重扫」后会记录本轮所有被拦截候选的原链接与各闸口打分明细。'}
                   </div>
                 ) : (
                   <div className="space-y-2.5">
@@ -1464,7 +1518,7 @@ export function SuspectView({
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                                  {sample.cloud === '115' ? '115' : '阿里'}
+                                  {sampleIsMagnet ? '磁力' : sample.cloud === '115' ? '115' : '阿里'}
                                 </span>
                                 <span
                                   className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
@@ -1560,7 +1614,13 @@ export function SuspectView({
                                   ) : (
                                     <Download className="h-3 w-3" />
                                   )}
-                                  {isForcing ? '转存中…' : sampleIsMagnet ? '确认无误 · 提交云下载' : '确认无误 · 强制转存'}
+                                  {isForcing
+                                    ? sampleIsMagnet
+                                      ? '提交中…'
+                                      : '转存中…'
+                                    : sampleIsMagnet
+                                      ? '确认无误 · 提交云下载'
+                                      : '确认无误 · 强制转存'}
                                 </button>
                               )}
                             </div>
@@ -1584,6 +1644,7 @@ interface ReviewCenterViewProps {
   pendingHistory?: PendingItem[];
   suspectItems: SuspectItem[];
   initialSubTab?: 'pending' | 'suspect';
+  initialSourceFilter?: ReviewSourceFilter;
   subTabNonce?: number;
   onRefresh: () => Promise<void>;
   onOpenSubById: (subId: number) => void;
@@ -1595,13 +1656,14 @@ export function ReviewCenterView({
   pendingHistory = [],
   suspectItems,
   initialSubTab = 'pending',
+  initialSourceFilter = 'all',
   subTabNonce = 0,
   onRefresh,
   onOpenSubById,
   onToast,
 }: ReviewCenterViewProps) {
   const [subTab, setSubTab] = useState<'pending' | 'suspect'>(initialSubTab);
-  const [sourceFilter, setSourceFilter] = useState<ReviewSourceFilter>('all');
+  const [sourceFilter, setSourceFilter] = useState<ReviewSourceFilter>(initialSourceFilter);
 
   useEffect(() => {
     setSubTab(initialSubTab);
