@@ -14,6 +14,7 @@ import type {
 import {
   extractMagnetInfoHash,
   extractTmdbEpisodeGroupId,
+  fetchMikanBangumiRssReal,
   fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
   fetchTmdbEpisodeGroupDetail,
@@ -22,14 +23,19 @@ import {
   fetchTmdbSeasonEpisodes,
   isValidMagnetUrl,
   MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_RESULTS_CAP,
+  parseMikanBangumiIdInput,
   searchMikanReal,
   searchPanSouReal,
 } from '../drivers.ts';
 import {
   buildPanSouSearchKeywords,
   classifyMediaCategory,
+  extractFansubGroupFromTitle,
   extractSafeTmdbAliases,
   inferSmartRegion,
+  matchPreferredSubgroup,
   mergeAliasStrings,
   normalizeText,
   splitAliasList,
@@ -1142,12 +1148,9 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
 
       const runMikan = async (): Promise<{ items: PanSouItem[]; keywords: string[] }> => {
         if (!shouldQueryMikan) return { items: [], keywords: [] };
-        const mikanLimit = Math.max(5, Math.min(60, Number(this.cfg.mikan_max_results || 20)));
-        const cjkAlias = splitAliasList(effectiveAlias).find(
-          (a) =>
-            normalizeText(a) !== normalizeText(kw) &&
-            /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
-            a.length >= 2
+        const mikanLimit = Math.max(
+          10,
+          Math.min(MIKAN_MAX_RESULTS_CAP, Number(this.cfg.mikan_max_results || MIKAN_DEFAULT_MAX_RESULTS))
         );
         const usedKws: string[] = [];
         const out: PanSouItem[] = [];
@@ -1156,32 +1159,133 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         let anyOk = false;
         let lastErr = '';
 
-        for (let idx = 0; idx < 2; idx += 1) {
-          const curKw = idx === 0 ? kw : cjkAlias;
-          if (!curKw) break;
-          if (idx === 1 && out.length >= 5) break;
-          usedKws.push(curKw);
-          const mkRes = await searchMikanReal({
-            baseUrl: mikanBase,
-            kw: curKw,
-            limit: mikanLimit,
-            proxyUrl: this.cfg.mikan_proxy,
-            forceRefresh,
-            timeoutMs: 8000,
-            maxAttempts: 1,
-          });
-          if (!mkRes.ok) {
-            lastErr = mkRes.error || 'Mikan 搜索失败';
-            continue;
-          }
-          anyOk = true;
-          for (const item of mkRes.items) {
+        const appendMikan = (items: PanSouItem[]) => {
+          for (const item of items) {
             const hash = extractMagnetInfoHash(item.url);
             if (seenUrls.has(item.url) || (hash && seenHashes.has(hash))) continue;
             seenUrls.add(item.url);
             if (hash) seenHashes.add(hash);
             out.push({ ...item, source: 'mikan', link_type: 'magnet' });
           }
+        };
+
+        const boundBangumiId = matchedSub?.mikan_bangumi_id
+          ? parseMikanBangumiIdInput(matchedSub.mikan_bangumi_id)
+          : '';
+        const selectedSgIds = String(matchedSub?.mikan_subgroup_ids || '')
+          .split(/[,，\s]+/)
+          .map((s) => s.trim())
+          .filter((s) => /^\d{1,8}$/.test(s))
+          .slice(0, 5);
+        const selectedSgNames = splitAliasList(matchedSub?.mikan_subgroup_names || '');
+        const sgMode = matchedSub?.mikan_subgroup_mode === 'only' ? 'only' : 'prefer';
+
+        const runKeywordFallback = async () => {
+          const cjkAlias = splitAliasList(effectiveAlias).find(
+            (a) =>
+              normalizeText(a) !== normalizeText(kw) &&
+              /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
+              a.length >= 2
+          );
+          for (let idx = 0; idx < 2; idx += 1) {
+            const curKw = idx === 0 ? kw : cjkAlias;
+            if (!curKw) break;
+            if (idx === 1 && out.length >= 5) break;
+            usedKws.push(curKw);
+            const mkRes = await searchMikanReal({
+              baseUrl: mikanBase,
+              kw: curKw,
+              limit: mikanLimit,
+              proxyUrl: this.cfg.mikan_proxy,
+              forceRefresh,
+              timeoutMs: 8000,
+              maxAttempts: 1,
+            });
+            if (!mkRes.ok) {
+              lastErr = mkRes.error || 'Mikan 搜索失败';
+              continue;
+            }
+            anyOk = true;
+            const filteredItems =
+              sgMode === 'only' && selectedSgNames.length > 0
+                ? mkRes.items.filter((it) => {
+                    const g = it.subgroup || extractFansubGroupFromTitle(it.note);
+                    return matchPreferredSubgroup(g, it.note, selectedSgNames).matched;
+                  })
+                : mkRes.items;
+            appendMikan(filteredItems);
+          }
+        };
+
+        if (boundBangumiId) {
+          if (selectedSgIds.length > 0) {
+            for (let i = 0; i < selectedSgIds.length; i += 1) {
+              const sgId = selectedSgIds[i];
+              const sgName = selectedSgNames[i] || undefined;
+              usedKws.push(`番组 #${boundBangumiId}${sgName ? ` (${sgName})` : ` (组#${sgId})`}`);
+              const rssRes = await fetchMikanBangumiRssReal({
+                baseUrl: mikanBase,
+                bangumiId: boundBangumiId,
+                subgroupId: sgId,
+                subgroupName: sgName,
+                limit: mikanLimit,
+                proxyUrl: this.cfg.mikan_proxy,
+                forceRefresh,
+                timeoutMs: 8000,
+                maxAttempts: 1,
+              });
+              if (!rssRes.ok) {
+                lastErr = rssRes.error || 'Mikan 番组字幕组 RSS 失败';
+                continue;
+              }
+              anyOk = true;
+              appendMikan(rssRes.items);
+            }
+            if (sgMode === 'prefer') {
+              const allRes = await fetchMikanBangumiRssReal({
+                baseUrl: mikanBase,
+                bangumiId: boundBangumiId,
+                limit: mikanLimit,
+                proxyUrl: this.cfg.mikan_proxy,
+                forceRefresh,
+                timeoutMs: 8000,
+                maxAttempts: 1,
+              });
+              if (allRes.ok) {
+                anyOk = true;
+                appendMikan(allRes.items);
+              }
+            }
+          } else {
+            usedKws.push(`番组 #${boundBangumiId}`);
+            const allRes = await fetchMikanBangumiRssReal({
+              baseUrl: mikanBase,
+              bangumiId: boundBangumiId,
+              limit: mikanLimit,
+              proxyUrl: this.cfg.mikan_proxy,
+              forceRefresh,
+              timeoutMs: 8000,
+              maxAttempts: 1,
+            });
+            if (allRes.ok) {
+              anyOk = true;
+              const filteredItems =
+                sgMode === 'only' && selectedSgNames.length > 0
+                  ? allRes.items.filter((it) => {
+                      const g = it.subgroup || extractFansubGroupFromTitle(it.note);
+                      return matchPreferredSubgroup(g, it.note, selectedSgNames).matched;
+                    })
+                  : allRes.items;
+              appendMikan(filteredItems);
+            } else {
+              lastErr = allRes.error || 'Mikan 番组 RSS 失败';
+            }
+          }
+          if (!anyOk && sgMode === 'prefer') {
+            await runKeywordFallback();
+          }
+        } else {
+          await runKeywordFallback();
         }
 
         mikanMeta.keywords = usedKws;

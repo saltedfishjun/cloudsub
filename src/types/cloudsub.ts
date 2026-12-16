@@ -388,6 +388,20 @@ export interface RankingItem {
   res: PanCounts;
 }
 
+export type MikanSubgroupMode = 'prefer' | 'only';
+
+export interface MikanBangumiSearchItem {
+  bangumiId: string;
+  title: string;
+  coverUrl?: string;
+}
+
+export interface MikanSubgroupOption {
+  id: string;
+  name: string;
+  updatedAt?: string;
+}
+
 export interface Subscription {
   id: number;
   tmdb_id: number;
@@ -416,6 +430,11 @@ export interface Subscription {
   season_map?: TmdbSeasonInfo[];
   tmdb_episode_group_id?: string;
   tmdb_episode_group_name?: string;
+  mikan_bangumi_id?: string;
+  mikan_bangumi_title?: string;
+  mikan_subgroup_ids?: string;
+  mikan_subgroup_names?: string;
+  mikan_subgroup_mode?: MikanSubgroupMode;
   tmdb_status?: string;
   /** B1: Smart polling schedule summary fields */
   next_air_date?: string;
@@ -507,6 +526,8 @@ export interface PanSouItem {
   score: number;
   size_gb?: number;
   tags: string[];
+  subgroup?: string;
+  subgroup_id?: string;
 }
 
 export interface DetailResourceSourceMeta {
@@ -685,11 +706,14 @@ export interface SuspectItem {
   updated_at: number;
 }
 
+export type FoundRecordSource = 'pansou' | 'mikan' | 'manual';
+
 export interface FoundRecord {
   id: number;
   sub_id: number;
   sub_title: string;
   cloud: CloudKind;
+  source?: FoundRecordSource;
   url: string;
   pw: string;
   note: string;
@@ -851,6 +875,10 @@ export interface CategoryDirConfig {
 export interface SafeConfig {
   poll_interval_min: number;
   smart_polling_enable: boolean;
+  poll_max_shares_per_run: number;
+  poll_max_offline_per_run: number;
+  poll_max_pending_per_run: number;
+  poll_dedup_episode_per_run: boolean;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
@@ -931,6 +959,7 @@ export interface SafeConfig {
   mikan_base_url: string;
   mikan_max_results: number;
   mikan_proxy: string;
+  mikan_preferred_subgroups: string;
   exclude_words: string;
   noise_words: string;
   llm_base: string;

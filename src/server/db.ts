@@ -6,12 +6,14 @@ import type {
   ArchiveLedgerEntry,
   EpisodeScheduleCacheRow,
   FoundRecord,
+  FoundRecordSource,
   IngestedItem,
   InstantIngestTask,
   JobStatusItem,
   LibraryItem,
   LogEntry,
   MediaType,
+  MikanSubgroupMode,
   OfflineDownloadTask,
   PendingItem,
   Subscription,
@@ -116,6 +118,11 @@ export class CloudSubDatabase {
         season_map_json TEXT NOT NULL DEFAULT '[]',
         tmdb_episode_group_id TEXT NOT NULL DEFAULT '',
         tmdb_episode_group_name TEXT NOT NULL DEFAULT '',
+        mikan_bangumi_id TEXT NOT NULL DEFAULT '',
+        mikan_bangumi_title TEXT NOT NULL DEFAULT '',
+        mikan_subgroup_ids TEXT NOT NULL DEFAULT '',
+        mikan_subgroup_names TEXT NOT NULL DEFAULT '',
+        mikan_subgroup_mode TEXT NOT NULL DEFAULT 'prefer',
         tmdb_status TEXT NOT NULL DEFAULT '',
         next_air_date TEXT NOT NULL DEFAULT '',
         next_air_ep TEXT NOT NULL DEFAULT '',
@@ -140,6 +147,7 @@ export class CloudSubDatabase {
         sub_id INTEGER NOT NULL DEFAULT 0,
         sub_title TEXT NOT NULL DEFAULT '',
         cloud TEXT NOT NULL DEFAULT '115',
+        source TEXT NOT NULL DEFAULT '',
         url TEXT NOT NULL,
         pw TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '',
@@ -284,6 +292,11 @@ export class CloudSubDatabase {
       ['season_map_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['tmdb_episode_group_id', "TEXT NOT NULL DEFAULT ''"],
       ['tmdb_episode_group_name', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_bangumi_id', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_bangumi_title', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_subgroup_ids', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_subgroup_names', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_subgroup_mode', "TEXT NOT NULL DEFAULT 'prefer'"],
       ['tmdb_status', "TEXT NOT NULL DEFAULT ''"],
       ['next_air_date', "TEXT NOT NULL DEFAULT ''"],
       ['next_air_ep', "TEXT NOT NULL DEFAULT ''"],
@@ -319,6 +332,7 @@ export class CloudSubDatabase {
     );
     const foundMigrations: Array<[string, string]> = [
       ['sub_title', "TEXT NOT NULL DEFAULT ''"],
+      ['source', "TEXT NOT NULL DEFAULT ''"],
       ['archive_path', "TEXT NOT NULL DEFAULT ''"],
       ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
@@ -467,6 +481,16 @@ export class CloudSubDatabase {
         season_map: seasonMap,
         tmdb_episode_group_id: String(r.tmdb_episode_group_id || '').trim() || undefined,
         tmdb_episode_group_name: String(r.tmdb_episode_group_name || '').trim() || undefined,
+        mikan_bangumi_id: String(r.mikan_bangumi_id || '').trim() || undefined,
+        mikan_bangumi_title: String(r.mikan_bangumi_title || '').trim() || undefined,
+        mikan_subgroup_ids: String(r.mikan_subgroup_ids || '').trim() || undefined,
+        mikan_subgroup_names: String(r.mikan_subgroup_names || '').trim() || undefined,
+        mikan_subgroup_mode:
+          r.mikan_subgroup_mode === 'only'
+            ? ('only' as MikanSubgroupMode)
+            : r.mikan_subgroup_mode === 'prefer'
+              ? ('prefer' as MikanSubgroupMode)
+              : undefined,
         tmdb_status: String(r.tmdb_status || '').trim() || undefined,
         next_air_date: String(r.next_air_date || '').trim() || undefined,
         next_air_ep: String(r.next_air_ep || '').trim() || undefined,
@@ -497,22 +521,28 @@ export class CloudSubDatabase {
     const foundRows = this.db.prepare('SELECT * FROM found ORDER BY updated_at DESC, id DESC LIMIT 500').all() as Array<
       Record<string, unknown>
     >;
-    const found: FoundRecord[] = foundRows.map((r) => ({
-      id: Number(r.id || 0),
-      sub_id: Number(r.sub_id || 0),
-      sub_title: String(r.sub_title || ''),
-      cloud: r.cloud === 'aliyun' ? 'aliyun' : '115',
-      url: String(r.url || ''),
-      pw: String(r.pw || ''),
-      note: String(r.note || ''),
-      score: Number(r.score || 0),
-      matched: Boolean(r.matched),
-      transferred: Boolean(r.transferred),
-      msg: String(r.msg || ''),
-      archive_path: String(r.archive_path || '') || undefined,
-      created_at: Number(r.created_at || 0),
-      updated_at: Number(r.updated_at || r.created_at || 0),
-    }));
+    const found: FoundRecord[] = foundRows.map((r) => {
+      const rawSrc = String(r.source || '').trim();
+      const source: FoundRecordSource | undefined =
+        rawSrc === 'mikan' || rawSrc === 'pansou' || rawSrc === 'manual' ? rawSrc : undefined;
+      return {
+        id: Number(r.id || 0),
+        sub_id: Number(r.sub_id || 0),
+        sub_title: String(r.sub_title || ''),
+        cloud: r.cloud === 'aliyun' ? 'aliyun' : '115',
+        source,
+        url: String(r.url || ''),
+        pw: String(r.pw || ''),
+        note: String(r.note || ''),
+        score: Number(r.score || 0),
+        matched: Boolean(r.matched),
+        transferred: Boolean(r.transferred),
+        msg: String(r.msg || ''),
+        archive_path: String(r.archive_path || '') || undefined,
+        created_at: Number(r.created_at || 0),
+        updated_at: Number(r.updated_at || r.created_at || 0),
+      };
+    });
 
     const parseJsonRows = <T>(table: string, orderBy: string): T[] => {
       const rows = this.db.prepare(`SELECT payload_json FROM ${table} ORDER BY ${orderBy}`).all() as Array<{
@@ -632,10 +662,11 @@ export class CloudSubDatabase {
           genres_json, region, category_override, status, state, state_detail, alias,
           include_words, exclude_words, year_strict, total_eps, aired_eps, have_eps,
           missing_eps, special_eps, extra_json, season_map_json, tmdb_episode_group_id, tmdb_episode_group_name,
+          mikan_bangumi_id, mikan_bangumi_title, mikan_subgroup_ids, mikan_subgroup_names, mikan_subgroup_mode,
           tmdb_status, next_air_date, next_air_ep, last_air_date, air_cadence_days, next_poll_due_at,
           quality_ceiling, upgrade_graduated, upgrade_graduated_reason, completed_at,
           skip_rounds, miss_rounds, py, pyi, sub_source, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -672,6 +703,11 @@ export class CloudSubDatabase {
           JSON.stringify(Array.isArray(s.season_map) ? s.season_map : []),
           s.tmdb_episode_group_id || '',
           s.tmdb_episode_group_name || '',
+          s.mikan_bangumi_id || '',
+          s.mikan_bangumi_title || '',
+          s.mikan_subgroup_ids || '',
+          s.mikan_subgroup_names || '',
+          s.mikan_subgroup_mode === 'only' ? 'only' : 'prefer',
           s.tmdb_status || '',
           s.next_air_date || '',
           s.next_air_ep || '',
@@ -699,9 +735,9 @@ export class CloudSubDatabase {
       this.db.exec('DELETE FROM found');
       const insFound = this.db.prepare(`
         INSERT INTO found (
-          id, sub_id, sub_title, cloud, url, pw, note, score,
+          id, sub_id, sub_title, cloud, source, url, pw, note, score,
           matched, transferred, msg, archive_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const f of foundSlice) {
         insFound.run(
@@ -709,6 +745,7 @@ export class CloudSubDatabase {
           f.sub_id,
           f.sub_title || '',
           f.cloud,
+          f.source || '',
           f.url,
           f.pw || '',
           f.note || '',

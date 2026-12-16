@@ -41,8 +41,11 @@ import { CloudSubDatabase } from './db.ts';
 import type { FunctionalAuditManager } from './functionalAudit.ts';
 import type { StandaloneSessionRecord } from './embyStandalone.ts';
 import {
+  extractMagnetInfoHash,
+  isValidMagnetUrl,
   MIKAN_DEFAULT_BASE_URL,
   MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_RESULTS_CAP,
   registerCloud115IndexBackend,
   set115AlertHook,
   setAliAlertHook,
@@ -93,6 +96,10 @@ interface InternalSecrets {
 export interface InternalConfig {
   poll_interval_min: number;
   smart_polling_enable: boolean;
+  poll_max_shares_per_run: number;
+  poll_max_offline_per_run: number;
+  poll_max_pending_per_run: number;
+  poll_dedup_episode_per_run: boolean;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
@@ -157,6 +164,7 @@ export interface InternalConfig {
   mikan_base_url: string;
   mikan_max_results: number;
   mikan_proxy: string;
+  mikan_preferred_subgroups: string;
   exclude_words: string;
   noise_words: string;
   llm_base: string;
@@ -391,6 +399,10 @@ export class CloudSubStore {
     this.cfg = {
       poll_interval_min: 30,
       smart_polling_enable: true,
+      poll_max_shares_per_run: 2,
+      poll_max_offline_per_run: 12,
+      poll_max_pending_per_run: 2,
+      poll_dedup_episode_per_run: true,
       min_score: 0.72,
       auto_transfer: true,
       done_action: 'keep',
@@ -460,6 +472,7 @@ export class CloudSubStore {
       mikan_base_url: (process.env.MIKAN_BASE_URL || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, ''),
       mikan_max_results: MIKAN_DEFAULT_MAX_RESULTS,
       mikan_proxy: (process.env.MIKAN_PROXY || '').trim(),
+      mikan_preferred_subgroups: '',
       exclude_words: '抢先版,解说,花絮,预告,合集广告',
       noise_words: '预告,花絮,解说,枪版,TC,TS,CAM,宣传片',
       llm_base: process.env.LLM_BASE || 'https://api.deepseek.com/v1',
@@ -1588,6 +1601,25 @@ export class CloudSubStore {
           strm_nfo_lockdata: rawSnapCfg.strm_nfo_lockdata !== false,
           strm_nfo_overwrite: Boolean(rawSnapCfg.strm_nfo_overwrite),
           smart_polling_enable: rawSnapCfg.smart_polling_enable !== false,
+          poll_max_shares_per_run:
+            typeof rawSnapCfg.poll_max_shares_per_run === 'number' &&
+            Number.isFinite(rawSnapCfg.poll_max_shares_per_run) &&
+            rawSnapCfg.poll_max_shares_per_run >= 1
+              ? Math.max(1, Math.min(10, Math.floor(rawSnapCfg.poll_max_shares_per_run)))
+              : 2,
+          poll_max_offline_per_run:
+            typeof rawSnapCfg.poll_max_offline_per_run === 'number' &&
+            Number.isFinite(rawSnapCfg.poll_max_offline_per_run) &&
+            rawSnapCfg.poll_max_offline_per_run >= 1
+              ? Math.max(1, Math.min(30, Math.floor(rawSnapCfg.poll_max_offline_per_run)))
+              : 12,
+          poll_max_pending_per_run:
+            typeof rawSnapCfg.poll_max_pending_per_run === 'number' &&
+            Number.isFinite(rawSnapCfg.poll_max_pending_per_run) &&
+            rawSnapCfg.poll_max_pending_per_run >= 1
+              ? Math.max(1, Math.min(10, Math.floor(rawSnapCfg.poll_max_pending_per_run)))
+              : 2,
+          poll_dedup_episode_per_run: rawSnapCfg.poll_dedup_episode_per_run !== false,
           quality_ceiling_defaults: normalizeQualityCeilingDefaults(rawSnapCfg.quality_ceiling_defaults),
           upgrade_reject_above_ceiling_remux: Boolean(rawSnapCfg.upgrade_reject_above_ceiling_remux),
           done_upgrade_max_days:
@@ -1605,9 +1637,13 @@ export class CloudSubStore {
             typeof rawSnapCfg.mikan_max_results === 'number' &&
             Number.isFinite(rawSnapCfg.mikan_max_results) &&
             rawSnapCfg.mikan_max_results >= 1
-              ? Math.max(5, Math.min(60, Math.floor(rawSnapCfg.mikan_max_results)))
+              ? Math.max(10, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(rawSnapCfg.mikan_max_results)))
               : MIKAN_DEFAULT_MAX_RESULTS,
           mikan_proxy: typeof rawSnapCfg.mikan_proxy === 'string' ? rawSnapCfg.mikan_proxy.trim() : '',
+          mikan_preferred_subgroups:
+            typeof rawSnapCfg.mikan_preferred_subgroups === 'string'
+              ? rawSnapCfg.mikan_preferred_subgroups.trim()
+              : '',
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(
@@ -1663,6 +1699,30 @@ export class CloudSubStore {
           : task
       );
       this.offlineTasks = Array.isArray(snap.offlineTasks) ? snap.offlineTasks : [];
+      // In-memory backfill for legacy found magnet records missing explicit source using offlineTasks by BTIH
+      if (this.found.length > 0 && this.offlineTasks.length > 0) {
+        const offlineSourceByHash = new Map<string, 'mikan' | 'pansou' | 'manual'>();
+        for (const task of this.offlineTasks) {
+          const h = (task.info_hash || extractMagnetInfoHash(task.magnet || '')).toLowerCase();
+          if (!h || offlineSourceByHash.has(h)) continue;
+          const mapped =
+            task.source === 'mikan'
+              ? 'mikan'
+              : task.source === 'pansou'
+                ? 'pansou'
+                : 'manual';
+          offlineSourceByHash.set(h, mapped);
+        }
+        for (const rec of this.found) {
+          if (!rec.source && isValidMagnetUrl(rec.url)) {
+            const h = extractMagnetInfoHash(rec.url).toLowerCase();
+            const inferred = h ? offlineSourceByHash.get(h) : undefined;
+            if (inferred) {
+              rec.source = inferred;
+            }
+          }
+        }
+      }
       this.logs = snap.logs || [];
       // Auto-heal any legacy stale '华语' region on unmistakably Western/JP-KR titles (e.g. 蜘蛛侠：崭新之日)
       let healedRegions = 0;

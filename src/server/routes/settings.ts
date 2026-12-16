@@ -1,5 +1,11 @@
 import type { Express } from 'express';
-import { MIKAN_DEFAULT_BASE_URL, searchMikanReal, validateServiceUrl } from '../drivers.ts';
+import {
+  MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_RESULTS_CAP,
+  searchMikanReal,
+  validateServiceUrl,
+} from '../drivers.ts';
 import { hashStandalonePassword } from '../embyStandalone.ts';
 import { normalizeVirtualViewKeys } from '../embyVirtual.ts';
 import { normalizeQualityCeilingDefaults } from '../../lib/qualityProfile.ts';
@@ -86,6 +92,9 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
 
     const numericFields = [
       'poll_interval_min',
+      'poll_max_shares_per_run',
+      'poll_max_offline_per_run',
+      'poll_max_pending_per_run',
       'min_score',
       'done_poll_hours',
       'done_upgrade_max_days',
@@ -154,13 +163,26 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       0,
       Math.min(3650, Math.round(Number(store.cfg.done_upgrade_max_days ?? 180)))
     );
+    store.cfg.poll_max_shares_per_run = Math.max(
+      1,
+      Math.min(10, Math.round(Number(store.cfg.poll_max_shares_per_run || 2)))
+    );
+    store.cfg.poll_max_offline_per_run = Math.max(
+      1,
+      Math.min(30, Math.round(Number(store.cfg.poll_max_offline_per_run || 12)))
+    );
+    store.cfg.poll_max_pending_per_run = Math.max(
+      1,
+      Math.min(10, Math.round(Number(store.cfg.poll_max_pending_per_run || 2)))
+    );
     store.cfg.mikan_max_results = Math.max(
-      5,
-      Math.min(60, Math.round(Number(store.cfg.mikan_max_results || 20)))
+      10,
+      Math.min(MIKAN_MAX_RESULTS_CAP, Math.round(Number(store.cfg.mikan_max_results || MIKAN_DEFAULT_MAX_RESULTS)))
     );
 
     const boolFields = [
       'smart_polling_enable',
+      'poll_dedup_episode_per_run',
       'auto_transfer',
       'lib_check',
       'emby_truth',
@@ -378,6 +400,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
     const optionalStringFields = [
       'emby_url',
       'pansou_url',
+      'mikan_preferred_subgroups',
       'exclude_words',
       'noise_words',
       'cloud_scan_exclude_dirs',

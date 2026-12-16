@@ -32,6 +32,7 @@ import {
   formatRelative,
   isSafeHttpHref,
 } from '../lib/api';
+import { isMagnetLikeUrl, resolveFoundRecordSource } from '../lib/reviewSource';
 import { evaluateSubscriptionOverflow } from '../lib/subscriptionAnomaly';
 import type {
   CloudEnrichJobState,
@@ -194,10 +195,36 @@ export function FoundView({ subs, initialItems }: FoundViewProps) {
                     {r.sub_title}
                   </td>
                   <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap dark:text-slate-300">
-                    {r.url.startsWith('magnet:') ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
-                        Mikan · 115云下载
-                      </span>
+                    {isMagnetLikeUrl(r.url) ? (
+                      (() => {
+                        const src = resolveFoundRecordSource(r);
+                        if (src === 'mikan') {
+                          return (
+                            <span className="inline-flex items-center gap-1 rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                              Mikan · 115云下载
+                            </span>
+                          );
+                        }
+                        if (src === 'pansou') {
+                          return (
+                            <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                              PanSou 磁力 · 115云下载
+                            </span>
+                          );
+                        }
+                        if (src === 'manual') {
+                          return (
+                            <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+                              手动磁力 · 115云下载
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            磁力 · 115云下载
+                          </span>
+                        );
+                      })()
                     ) : r.cloud === '115' ? (
                       '115'
                     ) : (

@@ -10,12 +10,16 @@ import type {
 import {
   detectTmdbCrossFormatConflictReal,
   extractMagnetInfoHash,
+  fetchMikanBangumiRssReal,
   get115RateLimitState,
   getAliRateLimitState,
   isValidCloudShareUrl,
   isValidMagnetUrl,
   isValidTransferSourceUrl,
   MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_RESULTS_CAP,
+  parseMikanBangumiIdInput,
   searchMikanReal,
   searchPanSouReal,
   searchTmdb,
@@ -26,11 +30,14 @@ import {
   classifyMediaCategory,
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
+  extractFansubGroupFromTitle,
   extractSafeTmdbAliases,
   isGenericCompanionContainerFolder,
   isNoiseOrEpisodeRangeTitle,
+  matchPreferredSubgroup,
   mergeAliasStrings,
   normalizeText,
+  parseCandidateEpisodeRange,
   parseWordsReplaceText,
   scoreCompanionTmdbCandidate,
   splitAliasList,
@@ -550,7 +557,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           checkLinks: true,
           maxKeywords: 3,
           includeMagnet: true,
-          magnetLimit: 30,
+          magnetLimit: 50,
         });
         if (!multiPs.ok) {
           pansouFailedErr = multiPs.error || 'PanSou 搜索失败';
@@ -656,7 +663,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             kw: englishFallback,
             checkLinks: true,
             includeMagnet: true,
-            magnetLimit: 20,
+            magnetLimit: 30,
           });
           queriedKeywords.push(englishFallback);
           if (engPs.ok && engPs.items.length > 0) {
@@ -708,7 +715,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           kw: animeSuffixKw,
           checkLinks: true,
           includeMagnet: true,
-          magnetLimit: 20,
+          magnetLimit: 30,
         });
         if (animePs.ok && animePs.items.length > 0) {
           appendPansouItems(animePs.items);
@@ -725,53 +732,46 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           kw: `${displayTitle} 电视剧`,
           checkLinks: true,
           includeMagnet: true,
-          magnetLimit: 20,
+          magnetLimit: 30,
         });
         if (dramaPs.ok && dramaPs.items.length > 0) {
           appendPansouItems(dramaPs.items);
         }
       }
 
+      const boundMikanBangumiId = parseMikanBangumiIdInput(sub.mikan_bangumi_id || '');
+      const selectedSubgroupIds = String(sub.mikan_subgroup_ids || '')
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^\d{1,8}$/.test(s))
+        .slice(0, 5);
+      const selectedSubgroupNames = splitAliasList(sub.mikan_subgroup_names || '');
+      const mikanSubgroupMode = sub.mikan_subgroup_mode === 'only' ? 'only' : 'prefer';
+      const globalPreferredSubgroups = splitAliasList(this.cfg.mikan_preferred_subgroups || '');
+
       // Mikan (蜜柑计划) anime source merge: runs alongside PanSou for anime subscriptions (category === '动漫')
       let mikanFoundCount = 0;
       if (hasMikan && subCls.category === '动漫') {
         const mikanBase = (this.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
-        const mikanLimit = Math.max(5, Math.min(60, Number(this.cfg.mikan_max_results || 20)));
-        const mikanKws: string[] = [displayTitle];
-        const cjkAlias = splitAliasList(effectiveAlias).find(
-          (a) =>
-            normalizeText(a) !== normalizeText(displayTitle) &&
-            /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
-            a.length >= 2
+        const mikanLimit = Math.max(
+          10,
+          Math.min(MIKAN_MAX_RESULTS_CAP, Number(this.cfg.mikan_max_results || MIKAN_DEFAULT_MAX_RESULTS))
         );
 
-        let mikanAnyOk = false;
-        let mikanLastErr = '';
-        for (let idx = 0; idx < 2; idx += 1) {
-          const kw = idx === 0 ? mikanKws[0] : cjkAlias;
-          if (!kw) break;
-          // Only query alias on Mikan if primary title returned very few hits (< 5)
-          if (idx === 1 && mikanFoundCount >= 5) break;
-          const mkRes = await searchMikanReal({
-            baseUrl: mikanBase,
-            kw,
-            limit: mikanLimit,
-            proxyUrl: this.cfg.mikan_proxy,
-          });
-          if (!mkRes.ok) {
-            mikanLastErr = mkRes.error || 'Mikan 搜索失败';
-            continue;
-          }
-          mikanAnyOk = true;
-          for (const item of mkRes.items) {
+        const mergeMikanItems = (items: PanSouItem[]): void => {
+          for (const item of items) {
             const hash = extractMagnetInfoHash(item.url);
             const prevIdx = hash ? existingMagnetHashIndex.get(hash) : undefined;
             if (prevIdx !== undefined) {
-              // If PanSou returned the same BTIH magnet earlier, upgrade it to Mikan (richer metadata & priority)
-              if (mergedItems[prevIdx]?.source !== 'mikan') {
+              // Upgrade PanSou magnet to Mikan (richer metadata & priority),
+              // but preserve already-merged subgroup_id Mikan entries when merging all-group fallback RSS.
+              const prev = mergedItems[prevIdx];
+              if (prev?.source !== 'mikan') {
                 mergedItems[prevIdx] = item;
                 existingUrlSet.add(item.url);
                 mikanFoundCount += 1;
+              } else if (!prev.subgroup_id && item.subgroup_id) {
+                mergedItems[prevIdx] = item;
               }
               continue;
             }
@@ -782,6 +782,112 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             if (hash) existingMagnetHashIndex.set(hash, nextIdx);
             mikanFoundCount += 1;
           }
+        };
+
+        let mikanAnyOk = false;
+        let mikanLastErr = '';
+
+        const runMikanKeywordSearch = async (): Promise<void> => {
+          const mikanKws: string[] = [displayTitle];
+          const cjkAlias = splitAliasList(effectiveAlias).find(
+            (a) =>
+              normalizeText(a) !== normalizeText(displayTitle) &&
+              /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
+              a.length >= 2
+          );
+          for (let idx = 0; idx < 2; idx += 1) {
+            const kw = idx === 0 ? mikanKws[0] : cjkAlias;
+            if (!kw) break;
+            // Only query alias on Mikan if primary title returned very few hits (< 5)
+            if (idx === 1 && mikanFoundCount >= 5) break;
+            const mkRes = await searchMikanReal({
+              baseUrl: mikanBase,
+              kw,
+              limit: mikanLimit,
+              proxyUrl: this.cfg.mikan_proxy,
+            });
+            if (!mkRes.ok) {
+              mikanLastErr = mkRes.error || 'Mikan 搜索失败';
+              continue;
+            }
+            mikanAnyOk = true;
+            const filteredItems =
+              mikanSubgroupMode === 'only' && selectedSubgroupNames.length > 0
+                ? mkRes.items.filter((it) => {
+                    const g = it.subgroup || extractFansubGroupFromTitle(it.note);
+                    return matchPreferredSubgroup(g, it.note, selectedSubgroupNames).matched;
+                  })
+                : mkRes.items;
+            mergeMikanItems(filteredItems);
+          }
+        };
+
+        if (boundMikanBangumiId) {
+          if (selectedSubgroupIds.length > 0) {
+            for (let i = 0; i < selectedSubgroupIds.length; i += 1) {
+              const sgId = selectedSubgroupIds[i];
+              const sgName = selectedSubgroupNames[i] || undefined;
+              const rssRes = await fetchMikanBangumiRssReal({
+                baseUrl: mikanBase,
+                bangumiId: boundMikanBangumiId,
+                subgroupId: sgId,
+                subgroupName: sgName,
+                limit: mikanLimit,
+                proxyUrl: this.cfg.mikan_proxy,
+              });
+              if (!rssRes.ok) {
+                mikanLastErr = rssRes.error || `Mikan 字幕组 #${sgId} RSS 拉取失败`;
+                continue;
+              }
+              mikanAnyOk = true;
+              mergeMikanItems(rssRes.items);
+            }
+            if (mikanSubgroupMode === 'prefer') {
+              const allRssRes = await fetchMikanBangumiRssReal({
+                baseUrl: mikanBase,
+                bangumiId: boundMikanBangumiId,
+                limit: mikanLimit,
+                proxyUrl: this.cfg.mikan_proxy,
+              });
+              if (allRssRes.ok) {
+                mikanAnyOk = true;
+                mergeMikanItems(allRssRes.items);
+              } else if (!mikanLastErr) {
+                mikanLastErr = allRssRes.error || 'Mikan 番组全组 RSS 拉取失败';
+              }
+            }
+          } else {
+            const allRssRes = await fetchMikanBangumiRssReal({
+              baseUrl: mikanBase,
+              bangumiId: boundMikanBangumiId,
+              limit: mikanLimit,
+              proxyUrl: this.cfg.mikan_proxy,
+            });
+            if (allRssRes.ok) {
+              mikanAnyOk = true;
+              const filteredItems =
+                mikanSubgroupMode === 'only' && selectedSubgroupNames.length > 0
+                  ? allRssRes.items.filter((it) => {
+                      const g = it.subgroup || extractFansubGroupFromTitle(it.note);
+                      return matchPreferredSubgroup(g, it.note, selectedSubgroupNames).matched;
+                    })
+                  : allRssRes.items;
+              mergeMikanItems(filteredItems);
+            } else {
+              mikanLastErr = allRssRes.error || 'Mikan 番组 RSS 拉取失败';
+            }
+          }
+
+          if (!mikanAnyOk && mikanSubgroupMode === 'prefer') {
+            this.addLog(
+              'WARN',
+              'Mikan搜源',
+              `《${displayTitle}》Mikan 番组 #${boundMikanBangumiId} RSS 不可用（${mikanLastErr || '请求失败'}），自动降级至关键词搜索`
+            );
+            await runMikanKeywordSearch();
+          }
+        } else {
+          await runMikanKeywordSearch();
         }
 
         if (!mikanAnyOk && mikanLastErr) {
@@ -800,6 +906,61 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       // are immediately reflected even before Emby finishes scanning (prevents double-transfer races).
       this.reconcileSubscriptionCountsFromLocalDisk(sub);
 
+      // Build exact existing episode key set (SxxExx) from local STRM or standalone cloud library
+      const existingEpisodeKeys = new Set<string>();
+      const localCounts = this.getRealLocalArchivedCounts(sub);
+      if (localCounts?.regularKeys?.length) {
+        for (const k of localCounts.regularKeys) {
+          if (/^S\d{2}E\d{2,}$/i.test(k)) {
+            existingEpisodeKeys.add(k.toUpperCase());
+          }
+        }
+      }
+      if (existingEpisodeKeys.size === 0 && sub.media_type === 'tv') {
+        const cloudTitles = this.getStandaloneCloudTitles();
+        const cloudMatch =
+          cloudTitles.find((t) => t.mediaType === 'tv' && sub.tmdb_id && t.tmdbId === sub.tmdb_id) ||
+          cloudTitles.find(
+            (t) =>
+              t.mediaType === 'tv' &&
+              t.title.trim().toLowerCase() === displayTitle.toLowerCase()
+          );
+        if (cloudMatch?.episodes?.length) {
+          for (const ep of cloudMatch.episodes) {
+            if (ep.seasonNumber >= 1 && ep.episodeNumber >= 1) {
+              existingEpisodeKeys.add(
+                `S${String(ep.seasonNumber).padStart(2, '0')}E${String(ep.episodeNumber).padStart(2, '0')}`
+              );
+            }
+          }
+        }
+      }
+
+      // Build exact in-flight episode key set (SxxExx) from active 115 offline tasks for this subscription
+      const inFlightEpisodeKeys = new Set<string>();
+      if (sub.media_type === 'tv') {
+        for (const task of this.offlineTasks) {
+          if (
+            task.sub_id !== sub.id ||
+            (task.status !== 'submitted' && task.status !== 'downloading' && task.status !== 'completed')
+          ) {
+            continue;
+          }
+          const primaryCov = task.p115_name
+            ? parseCandidateEpisodeRange(task.p115_name, 'tv')
+            : { kind: 'unknown' as const };
+          const cov =
+            primaryCov.kind === 'single' && primaryCov.episodeNum !== undefined
+              ? primaryCov
+              : parseCandidateEpisodeRange(task.note, 'tv');
+          if (cov.kind === 'single' && cov.episodeNum !== undefined) {
+            inFlightEpisodeKeys.add(
+              `S${String(cov.season || 1).padStart(2, '0')}E${String(cov.episodeNum).padStart(2, '0')}`
+            );
+          }
+        }
+      }
+
       const existingLib =
         this.library.find((l) => l.tmdb_id && sub.tmdb_id && l.tmdb_id === sub.tmdb_id) ||
         this.library.find(
@@ -809,11 +970,36 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             l.category === subCls.category &&
             l.title.trim().toLowerCase() === displayTitle.toLowerCase()
         );
-      const effectiveHaveEps = existingLib ? Math.max(sub.have_eps, existingLib.have_eps) : sub.have_eps;
+      const effectiveHaveEps = existingLib
+        ? Math.max(sub.have_eps, existingLib.have_eps, existingEpisodeKeys.size)
+        : Math.max(sub.have_eps, existingEpisodeKeys.size);
       const effectiveMissingEps =
         sub.total_eps > 0 ? Math.max(0, sub.total_eps - effectiveHaveEps) : sub.missing_eps;
       const { ceiling: effectiveCeiling } = this.getEffectiveQualityCeilingForSub(sub);
       const rejectRemuxGuard = Boolean(this.cfg.upgrade_reject_above_ceiling_remux);
+
+      const computeSubgroupPriorityBoost = (cand: PanSouItem): number => {
+        if (cand.subgroup_id && selectedSubgroupIds.length > 0) {
+          const idx = selectedSubgroupIds.indexOf(cand.subgroup_id);
+          if (idx >= 0) {
+            return Math.max(16, 28 - idx * 2);
+          }
+        }
+        const candGroup = cand.subgroup || extractFansubGroupFromTitle(cand.note);
+        if (selectedSubgroupNames.length > 0) {
+          const subHit = matchPreferredSubgroup(candGroup, cand.note, selectedSubgroupNames);
+          if (subHit.matched) {
+            return Math.max(16, 28 - subHit.rank * 2);
+          }
+        }
+        if (globalPreferredSubgroups.length > 0) {
+          const globalHit = matchPreferredSubgroup(candGroup, cand.note, globalPreferredSubgroups);
+          if (globalHit.matched) {
+            return Math.max(8, 18 - globalHit.rank * 2);
+          }
+        }
+        return 0;
+      };
 
       interface RankedCandidate {
         cand: PanSouItem;
@@ -851,6 +1037,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             sub_id: sub.id,
             sub_title: displayTitle,
             cloud: cand.cloud,
+            source: cand.source || (isValidMagnetUrl(cand.url) ? 'mikan' : 'pansou'),
             url: cand.url,
             pw: cand.pw,
             note: cand.note,
@@ -892,6 +1079,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           counterpartYear: crossConflict.conflictYear,
         });
 
+        const subgroupPriorityBoost = computeSubgroupPriorityBoost(cand);
         const decision = evaluateCandidatePriorityAndDedup({
           cloud: cand.cloud,
           source: cand.source,
@@ -904,6 +1092,9 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           haveEps: effectiveHaveEps,
           missingEps: effectiveMissingEps,
           existingQualityText: existingLib?.quality,
+          existingEpisodeKeys: existingEpisodeKeys.size > 0 ? existingEpisodeKeys : undefined,
+          inFlightEpisodeKeys: inFlightEpisodeKeys.size > 0 ? inFlightEpisodeKeys : undefined,
+          subgroupPriorityBoost,
         });
 
         if (evalRes.verdict === 'auto_transfer') {
@@ -915,6 +1106,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
               sub_id: sub.id,
               sub_title: displayTitle,
               cloud: cand.cloud,
+              source: cand.source || (isValidMagnetUrl(cand.url) ? 'mikan' : 'pansou'),
               url: cand.url,
               pw: cand.pw,
               note: cand.note,
@@ -977,13 +1169,59 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         }
       }
 
-      // Sort by composite priority (quality_rank + 115 bonus + alive bonus + new-ep bonus + match score), then newest datetime
+      // Sort by composite priority (quality_rank + 115 bonus + alive bonus + new-ep bonus + subgroup boost + match score), then newest datetime
       const sortByPriority = (a: RankedCandidate, b: RankedCandidate) => {
         if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
         return String(b.cand.datetime || '').localeCompare(String(a.cand.datetime || ''));
       };
       autoCandidates.sort(sortByPriority);
       pendingCandidates.sort(sortByPriority);
+
+      // Same-episode multi-subgroup best-only deduplication (suboptimal groups stay un-seen as failure fallbacks)
+      const dedupEpisodePerRun = this.cfg.poll_dedup_episode_per_run !== false;
+      const selectedEpisodeKeys = new Set<string>();
+      const primaryAutoCandidates: Array<{ item: RankedCandidate; epKey?: string }> = [];
+      const sameEpFallbacks = new Map<string, RankedCandidate[]>();
+      let dedupedSameEpCount = 0;
+
+      for (const item of autoCandidates) {
+        if (dedupEpisodePerRun && sub.media_type === 'tv' && !item.evalRes.is_special) {
+          const cov = parseCandidateEpisodeRange(item.cand.note, 'tv');
+          if (cov.kind === 'single' && cov.episodeNum !== undefined) {
+            const epKey = `S${String(cov.season || 1).padStart(2, '0')}E${String(cov.episodeNum).padStart(2, '0')}`;
+            if (selectedEpisodeKeys.has(epKey)) {
+              dedupedSameEpCount += 1;
+              const list = sameEpFallbacks.get(epKey) || [];
+              list.push(item);
+              sameEpFallbacks.set(epKey, list);
+              continue;
+            }
+            selectedEpisodeKeys.add(epKey);
+            primaryAutoCandidates.push({ item, epKey });
+            continue;
+          }
+        }
+        primaryAutoCandidates.push({ item });
+      }
+
+      const maxSharesPerRun = Math.max(1, Math.min(10, Number(this.cfg.poll_max_shares_per_run || 2)));
+      const maxOfflinePerRun = Math.max(1, Math.min(30, Number(this.cfg.poll_max_offline_per_run || 12)));
+      const maxPendingPerRun = Math.max(1, Math.min(10, Number(this.cfg.poll_max_pending_per_run || 2)));
+      const GLOBAL_INFLIGHT_OFFLINE_SOFT_CAP = 40;
+
+      let activeGlobalOfflineCount = this.offlineTasks.filter(
+        (t) => t.status === 'submitted' || t.status === 'downloading'
+      ).length;
+      let globalOfflineCapHit = false;
+      const queuedSingleEpKeys = new Set<string>();
+      const targetAiredCap =
+        sub.media_type === 'tv'
+          ? typeof sub.aired_eps === 'number' && sub.aired_eps > 0
+            ? sub.aired_eps
+            : sub.total_eps > 0
+              ? sub.total_eps
+              : 0
+          : 0;
 
       let transferred = 0;
       let offlineQueued = 0;
@@ -993,12 +1231,43 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       if (this.cfg.auto_transfer) {
         let failedAttempts = 0;
         const MAX_FAILED_ATTEMPTS_PER_POLL = 6;
-        for (const item of autoCandidates) {
-          if (transferred + offlineQueued >= 2 || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
+
+        const tryExecuteAutoItem = async (
+          item: RankedCandidate,
+          epKey?: string
+        ): Promise<'ok' | 'dup' | 'failed' | 'skip_channel' | 'break_all'> => {
+          const isMagnet = isValidMagnetUrl(item.cand.url);
+          if (isMagnet) {
+            if (offlineQueued >= maxOfflinePerRun) return 'skip_channel';
+            if (activeGlobalOfflineCount >= GLOBAL_INFLIGHT_OFFLINE_SOFT_CAP) {
+              if (!globalOfflineCapHit) {
+                globalOfflineCapHit = true;
+                this.addLog(
+                  'WARN',
+                  '115云下载防洪',
+                  `[#${sub.id} ${displayTitle}] 全局在途 115 云下载任务已达软上限（${activeGlobalOfflineCount}/${GLOBAL_INFLIGHT_OFFLINE_SOFT_CAP}），暂停本轮新增磁力提交`
+                );
+              }
+              return 'skip_channel';
+            }
+            if (!item.isUpgrade && epKey && targetAiredCap > 0) {
+              const coveredCount =
+                existingEpisodeKeys.size > 0
+                  ? new Set([...existingEpisodeKeys, ...inFlightEpisodeKeys, ...queuedSingleEpKeys]).size
+                  : effectiveHaveEps + inFlightEpisodeKeys.size + offlineQueued;
+              if (coveredCount >= targetAiredCap) {
+                return 'skip_channel';
+              }
+            }
+          } else {
+            if (transferred >= maxSharesPerRun) return 'skip_channel';
+          }
+
           const p115BackedOff = get115RateLimitState().backoffRemainingSec > 0;
           const aliBlocked = this.cfg.ali_auth_circuit_open || getAliRateLimitState().backoffRemainingSec > 0;
-          if (p115BackedOff) break; // Both 115 direct transfer and Aliyun->115 rapid transfer require 115
-          if (item.cand.cloud === 'aliyun' && aliBlocked) continue;
+          if (p115BackedOff) return 'break_all';
+          if (item.cand.cloud === 'aliyun' && aliBlocked) return 'skip_channel';
+
           const xfer = await this.executeTransferReal({
             subId: sub.id,
             tmdbId: sub.tmdb_id,
@@ -1008,7 +1277,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             genres: sub.genres,
             region: sub.region,
             cloud: item.cand.cloud,
-            source: item.cand.source || (isValidMagnetUrl(item.cand.url) ? 'mikan' : 'pansou'),
+            source: item.cand.source || (isMagnet ? 'mikan' : 'pansou'),
             url: item.cand.url,
             pw: item.cand.pw,
             note: item.cand.note,
@@ -1018,28 +1287,56 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           if (xfer.ok) {
             if (xfer.skippedDuplicate) {
               skippedByLib += 1;
-              continue;
+              return 'dup';
             }
             if (xfer.offlineQueued) {
               offlineQueued += 1;
-              continue;
+              activeGlobalOfflineCount += 1;
+              if (epKey) queuedSingleEpKeys.add(epKey);
+              return 'ok';
             }
             transferred += 1;
             if (item.isUpgrade) upgradedCount += 1;
             this.reconcileSubscriptionCountsFromLocalDisk(sub);
-            // Once a movie is archived or a TV series reaches total_eps, stop immediately instead of pulling a 2nd share in the same poll
             if (sub.media_type === 'movie' || (sub.total_eps > 0 && sub.have_eps >= sub.total_eps)) {
-              break;
+              return 'break_all';
             }
-          } else if (!xfer.skippedDuplicate) {
-            failedAttempts += 1;
+            return 'ok';
+          }
+          failedAttempts += 1;
+          return 'failed';
+        };
+
+        for (const entry of primaryAutoCandidates) {
+          const shareFull = transferred >= maxSharesPerRun;
+          const offlineFull = offlineQueued >= maxOfflinePerRun || globalOfflineCapHit;
+          if ((shareFull && offlineFull) || failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
+
+          const outcome = await tryExecuteAutoItem(entry.item, entry.epKey);
+          if (outcome === 'break_all') break;
+
+          // If the winning subgroup for an episode failed to submit (e.g. 115 offline error),
+          // immediately try suboptimal fallback subgroup(s) for that episode while leaving un-tried ones unseen.
+          if (outcome === 'failed' && entry.epKey) {
+            const backups = sameEpFallbacks.get(entry.epKey) || [];
+            for (const backup of backups) {
+              if (failedAttempts >= MAX_FAILED_ATTEMPTS_PER_POLL) break;
+              if (get115RateLimitState().backoffRemainingSec > 0) break;
+              const fbOutcome = await tryExecuteAutoItem(backup, entry.epKey);
+              if (fbOutcome === 'ok' || fbOutcome === 'dup' || fbOutcome === 'break_all' || fbOutcome === 'skip_channel') {
+                if (fbOutcome === 'break_all') {
+                  failedAttempts = MAX_FAILED_ATTEMPTS_PER_POLL;
+                }
+                break;
+              }
+            }
           }
         }
       }
 
       let droppedDeadPending = 0;
       for (const item of pendingCandidates) {
-        if (queuedPending >= 2) break;
+        if (queuedPending >= maxPendingPerRun) break;
         const isMagnet = isValidMagnetUrl(item.cand.url);
         const magnetHash = isMagnet ? extractMagnetInfoHash(item.cand.url) : '';
         if (
@@ -1164,6 +1461,8 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       if (pansouMagnetCount > 0) extraNotes.push(`含 PanSou 磁力 ${pansouMagnetCount} 条`);
       if (mikanFoundCount > 0) extraNotes.push(`含 Mikan ${mikanFoundCount} 条`);
       if (offlineQueued > 0) extraNotes.push(`提交 115 云下载 ${offlineQueued} 条`);
+      if (dedupedSameEpCount > 0) extraNotes.push(`同集去重跳过 ${dedupedSameEpCount} 条`);
+      if (globalOfflineCapHit) extraNotes.push(`触及全局在途云下载软上限(${GLOBAL_INFLIGHT_OFFLINE_SOFT_CAP})`);
       if (upgradedCount > 0) extraNotes.push(`含洗版 ${upgradedCount} 条`);
       if (skippedByLib > 0) extraNotes.push(`Emby 去重跳过 ${skippedByLib} 条`);
       if (droppedDeadPending > 0) extraNotes.push(`验活拦截死链 ${droppedDeadPending} 条`);

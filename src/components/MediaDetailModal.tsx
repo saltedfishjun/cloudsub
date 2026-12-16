@@ -36,6 +36,9 @@ import type {
   MediaCategory,
   MediaRegion,
   MediaType,
+  MikanBangumiSearchItem,
+  MikanSubgroupMode,
+  MikanSubgroupOption,
   PanSouItem,
   RankingItem,
   ResourceChannelFilter,
@@ -115,6 +118,15 @@ export function MediaDetailModal({
   const [episodeGroupInput, setEpisodeGroupInput] = useState('');
   const [availableEpGroups, setAvailableEpGroups] = useState<TmdbEpisodeGroupSummary[]>([]);
   const [loadingEpGroups, setLoadingEpGroups] = useState(false);
+  const [mikanBangumiInput, setMikanBangumiInput] = useState('');
+  const [mikanBangumiTitle, setMikanBangumiTitle] = useState('');
+  const [mikanSubgroupIds, setMikanSubgroupIds] = useState<string[]>([]);
+  const [mikanSubgroupNames, setMikanSubgroupNames] = useState<string[]>([]);
+  const [mikanSubgroupMode, setMikanSubgroupMode] = useState<MikanSubgroupMode>('prefer');
+  const [mikanBangumiResults, setMikanBangumiResults] = useState<MikanBangumiSearchItem[]>([]);
+  const [mikanSubgroupOptions, setMikanSubgroupOptions] = useState<MikanSubgroupOption[]>([]);
+  const [loadingMikanSearch, setLoadingMikanSearch] = useState(false);
+  const [loadingMikanSubgroups, setLoadingMikanSubgroups] = useState(false);
 
   useEffect(() => {
     if (!media) return;
@@ -289,6 +301,23 @@ export function MediaDetailModal({
       setQualityCeiling(subscription.quality_ceiling || 'inherit');
       setEpisodeGroupInput(subscription.tmdb_episode_group_id || '');
       setAvailableEpGroups([]);
+      setMikanBangumiInput(subscription.mikan_bangumi_id || '');
+      setMikanBangumiTitle(subscription.mikan_bangumi_title || '');
+      setMikanSubgroupIds(
+        String(subscription.mikan_subgroup_ids || '')
+          .split(/[,，\s]+/)
+          .map((s) => s.trim())
+          .filter((s) => /^\d{1,8}$/.test(s))
+      );
+      setMikanSubgroupNames(
+        String(subscription.mikan_subgroup_names || '')
+          .split(/[,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      setMikanSubgroupMode(subscription.mikan_subgroup_mode === 'only' ? 'only' : 'prefer');
+      setMikanBangumiResults([]);
+      setMikanSubgroupOptions([]);
     }
   }, [subscription]);
 
@@ -406,6 +435,90 @@ export function MediaDetailModal({
     }
   };
 
+  const extractMikanBangumiIdClient = (raw: string): string => {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^\d{1,8}$/.test(s)) return s;
+    const m1 = s.match(/\/Home\/Bangumi\/(\d{1,8})(?:[/?#]|$)/i);
+    if (m1) return m1[1];
+    const m2 = s.match(/[?&]bangumiId=(\d{1,8})(?:[&#]|$)/i);
+    if (m2) return m2[1];
+    return '';
+  };
+
+  const handleSearchMikanBangumi = async () => {
+    const kw = (effectivePanSouKw || title || '').trim();
+    if (!kw) return;
+    setLoadingMikanSearch(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; items: MikanBangumiSearchItem[]; msg?: string }>(
+        `/api/mikan/bangumi/search?kw=${encodeURIComponent(kw)}`
+      );
+      const list = Array.isArray(res.items) ? res.items : [];
+      setMikanBangumiResults(list);
+      if (list.length === 0) {
+        onToast('Mikan 未检索到对应番组，可手动粘贴 Mikan 番组链接或数字 ID');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setLoadingMikanSearch(false);
+    }
+  };
+
+  const handleFetchMikanSubgroups = async (explicitId?: string) => {
+    const cleanId = extractMikanBangumiIdClient(explicitId ?? mikanBangumiInput);
+    if (!cleanId) {
+      onToast('请先输入有效的 Mikan 番组数字 ID 或粘贴番组链接', 'error');
+      return;
+    }
+    setLoadingMikanSubgroups(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        bangumiId: string;
+        title: string;
+        subgroups: MikanSubgroupOption[];
+        msg?: string;
+      }>(`/api/mikan/bangumi/${encodeURIComponent(cleanId)}/subgroups`);
+      setMikanBangumiInput(res.bangumiId || cleanId);
+      if (res.title) setMikanBangumiTitle(res.title);
+      const list = Array.isArray(res.subgroups) ? res.subgroups : [];
+      setMikanSubgroupOptions(list);
+      if (list.length === 0) {
+        onToast('未从该番组页面解析到字幕组列表');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setLoadingMikanSubgroups(false);
+    }
+  };
+
+  const handleToggleMikanSubgroup = (sg: MikanSubgroupOption) => {
+    const idx = mikanSubgroupIds.indexOf(sg.id);
+    if (idx >= 0) {
+      const nextIds = mikanSubgroupIds.filter((id) => id !== sg.id);
+      const nextNames = mikanSubgroupNames.filter((n) => n !== sg.name);
+      setMikanSubgroupIds(nextIds);
+      setMikanSubgroupNames(nextNames);
+    } else {
+      const nextIds = [...mikanSubgroupIds, sg.id];
+      const nextNames = mikanSubgroupNames.includes(sg.name)
+        ? mikanSubgroupNames
+        : [...mikanSubgroupNames, sg.name];
+      setMikanSubgroupIds(nextIds);
+      setMikanSubgroupNames(nextNames);
+    }
+  };
+
+  const isAnimeForMikan =
+    media.media_type === 'tv' &&
+    (categoryOverride === '动漫' ||
+      subscription?.category_override === '动漫' ||
+      isBangumiSynthetic ||
+      (subscription?.genres || detail?.genres || []).some((g) => /动画|动漫|番剧|animation|anime/i.test(g)));
+
   const handleSaveRules = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!subscription) return;
@@ -424,6 +537,13 @@ export function MediaDetailModal({
       };
       if (media.media_type === 'tv' && !isSyntheticId) {
         payload.tmdb_episode_group_id = episodeGroupInput.trim();
+      }
+      if (isAnimeForMikan && mikanEnabled) {
+        payload.mikan_bangumi_id = mikanBangumiInput.trim();
+        payload.mikan_bangumi_title = mikanBangumiTitle.trim();
+        payload.mikan_subgroup_ids = mikanSubgroupIds.join(',');
+        payload.mikan_subgroup_names = mikanSubgroupNames.join(',');
+        payload.mikan_subgroup_mode = mikanSubgroupMode;
       }
       const res = await apiRequest<{ ok: boolean; msg?: string }>('/api/subscriptions/update', {
         method: 'POST',
@@ -1534,6 +1654,167 @@ export function MediaDetailModal({
                         )}
                       </div>
                     )}
+                  </div>
+                )}
+
+                {isAnimeForMikan && mikanEnabled && (
+                  <div className="space-y-2.5 rounded-lg border border-violet-200/80 bg-violet-50/40 p-3 sm:col-span-2 dark:border-violet-500/30 dark:bg-violet-950/20">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                          Mikan 番组与字幕组分组（精准全季 RSS）
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          绑定 Mikan 番组 ID 与偏好字幕组后，轮询与资源页将直连单组全季 RSS，不受关键词搜索条数截断与同名异番干扰。
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={loadingMikanSearch}
+                          onClick={() => void handleSearchMikanBangumi()}
+                          className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-white px-2.5 py-1 text-xs font-medium text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50 dark:border-violet-500/40 dark:bg-slate-900 dark:text-violet-300 dark:hover:bg-violet-950/40"
+                        >
+                          <Search className={`h-3 w-3 ${loadingMikanSearch ? 'animate-pulse' : ''}`} />
+                          {loadingMikanSearch ? '检索中…' : '检索 Mikan 番组'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loadingMikanSubgroups || !mikanBangumiInput.trim()}
+                          onClick={() => void handleFetchMikanSubgroups()}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loadingMikanSubgroups ? 'animate-spin' : ''}`} />
+                          {loadingMikanSubgroups ? '拉取中…' : '拉取字幕组'}
+                        </button>
+                        {(mikanBangumiInput.trim() ||
+                          mikanSubgroupIds.length > 0 ||
+                          mikanSubgroupNames.length > 0 ||
+                          subscription?.mikan_bangumi_id) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMikanBangumiInput('');
+                              setMikanBangumiTitle('');
+                              setMikanSubgroupIds([]);
+                              setMikanSubgroupNames([]);
+                              setMikanSubgroupOptions([]);
+                            }}
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            清除绑定
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <input
+                      value={mikanBangumiInput}
+                      onChange={(e) => setMikanBangumiInput(e.target.value)}
+                      placeholder="粘贴 Mikan 番组链接或数字 ID，如 4059 或 https://mikanani.me/Home/Bangumi/4059"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-violet-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+
+                    {mikanBangumiResults.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          点击选定番组并自动拉取字幕组：
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {mikanBangumiResults.map((b) => {
+                            const selected = extractMikanBangumiIdClient(mikanBangumiInput) === b.bangumiId;
+                            return (
+                              <button
+                                key={b.bangumiId}
+                                type="button"
+                                onClick={() => {
+                                  setMikanBangumiInput(b.bangumiId);
+                                  setMikanBangumiTitle(b.title);
+                                  setMikanSubgroupIds([]);
+                                  setMikanSubgroupNames([]);
+                                  void handleFetchMikanSubgroups(b.bangumiId);
+                                }}
+                                className={`rounded-md border px-2.5 py-1 text-left text-xs transition-colors ${
+                                  selected
+                                    ? 'border-violet-500 bg-violet-100 text-violet-900 dark:border-violet-400 dark:bg-violet-500/25 dark:text-violet-100'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:border-violet-300 hover:bg-violet-50/60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <span className="font-medium">{b.title}</span>
+                                <span className="ml-1.5 font-mono text-[11px] opacity-70">#{b.bangumiId}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {mikanSubgroupOptions.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          可选字幕组（支持多选，按点击顺序优先）：
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {mikanSubgroupOptions.map((sg) => {
+                            const selected = mikanSubgroupIds.includes(sg.id);
+                            return (
+                              <button
+                                key={sg.id}
+                                type="button"
+                                onClick={() => handleToggleMikanSubgroup(sg)}
+                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                                  selected
+                                    ? 'border-violet-500 bg-violet-100 font-medium text-violet-900 dark:border-violet-400 dark:bg-violet-500/25 dark:text-violet-100'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:border-violet-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                }`}
+                              >
+                                {selected && <Check className="h-3 w-3" />}
+                                <span>{sg.name}</span>
+                                {sg.updatedAt && (
+                                  <span className="font-mono text-[10px] opacity-65">{sg.updatedAt}</span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          字幕组策略：
+                        </span>
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-xs text-slate-700 dark:text-slate-200">
+                          <input
+                            type="radio"
+                            name={`mikan-sg-mode-${subscription?.id ?? media.tmdb_id}`}
+                            checked={mikanSubgroupMode === 'prefer'}
+                            onChange={() => setMikanSubgroupMode('prefer')}
+                            className="text-violet-600 focus:ring-violet-500"
+                          />
+                          偏好优先（推荐，缺集自动兜底）
+                        </label>
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-xs text-slate-700 dark:text-slate-200">
+                          <input
+                            type="radio"
+                            name={`mikan-sg-mode-${subscription?.id ?? media.tmdb_id}`}
+                            checked={mikanSubgroupMode === 'only'}
+                            onChange={() => setMikanSubgroupMode('only')}
+                            className="text-violet-600 focus:ring-violet-500"
+                          />
+                          仅限所选字幕组
+                        </label>
+                      </div>
+                      {(mikanSubgroupNames.length > 0 || mikanBangumiTitle || subscription?.mikan_bangumi_id) && (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                          {mikanBangumiInput.trim()
+                            ? `番组 #${extractMikanBangumiIdClient(mikanBangumiInput) || mikanBangumiInput.trim()}${mikanBangumiTitle ? `「${mikanBangumiTitle}」` : ''}`
+                            : '未绑定番组'}
+                          {mikanSubgroupNames.length > 0 && ` · 已选：${mikanSubgroupNames.join('、')}`}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

@@ -1,5 +1,6 @@
 import type { Express } from 'express';
 import {
+  extractMagnetInfoHash,
   isValidCloudShareUrl,
   isValidMagnetUrl,
   runWith115Priority,
@@ -454,9 +455,33 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           r.sub_title.toLowerCase().includes(kw)
       );
     }
+    const slice = rows.slice(off, off + lim);
+    // Live backfill legacy magnet FoundRecord rows missing explicit `source` via offlineTasks BTIH lookup
+    let offlineSourceByHash: Map<string, 'mikan' | 'pansou' | 'manual'> | null = null;
+    const enriched = slice.map((r) => {
+      if (r.source || !isValidMagnetUrl(r.url)) return r;
+      if (!offlineSourceByHash) {
+        offlineSourceByHash = new Map<string, 'mikan' | 'pansou' | 'manual'>();
+        for (const task of store.offlineTasks) {
+          const h = (task.info_hash || extractMagnetInfoHash(task.magnet || '')).toLowerCase();
+          if (!h || offlineSourceByHash.has(h)) continue;
+          offlineSourceByHash.set(
+            h,
+            task.source === 'mikan'
+              ? 'mikan'
+              : task.source === 'pansou'
+                ? 'pansou'
+                : 'manual'
+          );
+        }
+      }
+      const h = extractMagnetInfoHash(r.url).toLowerCase();
+      const inferred = h ? offlineSourceByHash.get(h) : undefined;
+      return inferred ? { ...r, source: inferred } : r;
+    });
     res.json({
       total: rows.length,
-      items: rows.slice(off, off + lim),
+      items: enriched,
     });
   });
 }

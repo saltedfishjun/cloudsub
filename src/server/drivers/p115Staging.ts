@@ -405,6 +405,7 @@ export async function archive115StagingReal(params: {
 
   let matchedCount = 0;
   let unmatchedCount = 0;
+  const safetyBlockedReasons: string[] = [];
 
   for (const entry of videos) {
     const ext = entry.file.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
@@ -420,6 +421,7 @@ export async function archive115StagingReal(params: {
 
     let bestSub: Subscription | null = null;
     let bestEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
+    let blockedReason = '';
 
     for (const sub of params.subs) {
       const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
@@ -455,7 +457,7 @@ export async function archive115StagingReal(params: {
           (v) =>
             v.parentCid === entry.parentCid &&
             v.file.fid !== entry.file.fid &&
-            /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9]))/i.test(
+            /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9])|[\[\【]\s*\d{1,4}(?:\.5)?(?:v\d)?\s*[\]\】]|(?:^|[\s._])[-–—]\s*\d{1,4}(?:\.5)?(?=$|[\s._\[\(（【]))/i.test(
               v.file.name
             )
         );
@@ -476,6 +478,8 @@ export async function archive115StagingReal(params: {
       if (safety.ok && ev.verdict === 'auto_transfer' && (!bestEval || ev.score > bestEval.score)) {
         bestSub = sub;
         bestEval = ev;
+      } else if (!safety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {
+        blockedReason = `[#${sub.id} ${sub.official || sub.title}] ${safety.reason || '安全闸口拦截'}`;
       }
     }
 
@@ -561,12 +565,20 @@ export async function archive115StagingReal(params: {
           targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
           if (ev.season_dir) targetSegments.push(ev.season_dir);
           finalName = ev.formatted_file;
+        } else if (!tmdbSafety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {
+          blockedReason = `[TMDB #${tmdbHit.tmdb_id} ${tmdbHit.title}] ${tmdbSafety.reason || '安全闸口拦截'}`;
         }
       }
     }
 
     if (targetSegments.length === 0) {
       unmatchedCount += 1;
+      if (blockedReason) {
+        console.warn(`[CloudSub:staging] 暂存文件留置（安全拦截）：${blockedReason}`);
+        if (safetyBlockedReasons.length < 10) {
+          safetyBlockedReasons.push(blockedReason);
+        }
+      }
       continue;
     }
 
@@ -780,6 +792,9 @@ export async function archive115StagingReal(params: {
   if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 STRM`);
   if (upgradedCleaned > 0) extras.push(`清理重复/旧版 ${upgradedCleaned} 个`);
   if (unmatchedCount > 0) extras.push(`未识别保留 ${unmatchedCount} 个`);
+  if (safetyBlockedReasons.length > 0) {
+    extras.push(`安全闸口拦截留置 ${safetyBlockedReasons.length} 个（如：${safetyBlockedReasons[0]}）`);
+  }
   if (rateLimitErr) extras.push(`中途触发限流保护：${rateLimitErr}`);
   const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
 

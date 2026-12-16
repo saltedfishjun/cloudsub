@@ -1,5 +1,10 @@
-import type { PanSouItem } from '../../types/cloudsub.ts';
+import type {
+  MikanBangumiSearchItem,
+  MikanSubgroupOption,
+  PanSouItem,
+} from '../../types/cloudsub.ts';
 import { parseQualityProfile } from '../../lib/qualityProfile.ts';
+import { extractFansubGroupFromTitle } from '../matcher.ts';
 import { tmdbFetch } from '../tmdbHttp.ts';
 import { sleep, UA_WEB } from './common.ts';
 import { extractMagnetInfoHash, isValidMagnetUrl } from './share.ts';
@@ -10,11 +15,14 @@ import { validateServiceUrl } from './urlSafety.ts';
 // ============================================================================
 
 export const MIKAN_DEFAULT_BASE_URL = 'https://mikanani.me';
-export const MIKAN_DEFAULT_MAX_RESULTS = 20;
+export const MIKAN_DEFAULT_MAX_RESULTS = 100;
+export const MIKAN_MAX_RESULTS_CAP = 200;
 
 const MIKAN_REQUEST_TIMEOUT_MS = 15_000;
+const MIKAN_DISCOVERY_TIMEOUT_MS = 10_000;
 const MIKAN_RETRY_DELAY_MS = 600;
 const MIKAN_CACHE_TTL_MS = 5 * 60 * 1000;
+const MIKAN_DISCOVERY_CACHE_TTL_MS = 10 * 60 * 1000;
 const MIKAN_CACHE_MAX = 120;
 
 /**
@@ -35,9 +43,34 @@ export const MIKAN_DEFAULT_TRACKERS: readonly string[] = [
 ];
 
 const mikanSearchCache = new Map<string, { items: PanSouItem[]; cachedAt: number }>();
+const mikanBangumiSearchCache = new Map<string, { items: MikanBangumiSearchItem[]; cachedAt: number }>();
+const mikanBangumiSubgroupsCache = new Map<
+  string,
+  { title: string; subgroups: MikanSubgroupOption[]; cachedAt: number }
+>();
+const mikanBangumiRssCache = new Map<string, { items: PanSouItem[]; cachedAt: number }>();
 
 export function clearMikanSearchCache(): void {
   mikanSearchCache.clear();
+  mikanBangumiSearchCache.clear();
+  mikanBangumiSubgroupsCache.clear();
+  mikanBangumiRssCache.clear();
+}
+
+/**
+ * Extracts a safe numeric Mikan Bangumi ID (`1..8` digits) from either a raw ID (`4059`),
+ * a Mikan bangumi page URL (`https://mikanani.me/Home/Bangumi/4059`), or a Mikan RSS URL
+ * (`/RSS/Bangumi?bangumiId=4059&subgroupid=611`). Rejects any non-numeric or unsafe input.
+ */
+export function parseMikanBangumiIdInput(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{1,8}$/.test(s)) return s;
+  const pageMatch = s.match(/\/Home\/Bangumi\/(\d{1,8})(?:[/?#]|$)/i);
+  if (pageMatch) return pageMatch[1];
+  const rssMatch = s.match(/[?&]bangumiId=(\d{1,8})(?:[&#]|$)/i);
+  if (rssMatch) return rssMatch[1];
+  return '';
 }
 
 export function decodeXmlEntities(raw: string): string {
@@ -182,13 +215,20 @@ function readXmlTag(block: string, tagName: string): string {
  * Deduplicates by normalized BTIH info_hash and produces `PanSouItem`-compatible candidates
  * targeting 115 Cloud Download (`cloud: '115'`, `source: 'mikan'`, `url: 'magnet:?...'`).
  */
-export function parseMikanRssXml(xml: string, kw: string, limit = MIKAN_DEFAULT_MAX_RESULTS): PanSouItem[] {
+export function parseMikanRssXml(
+  xml: string,
+  kw: string,
+  limit = MIKAN_DEFAULT_MAX_RESULTS,
+  opts?: { subgroupId?: string; subgroupName?: string }
+): PanSouItem[] {
   const rawXml = String(xml || '');
   if (!rawXml || !/<item[\s>]/i.test(rawXml)) return [];
 
-  const maxItems = Math.max(1, Math.min(60, Math.floor(limit || MIKAN_DEFAULT_MAX_RESULTS)));
+  const maxItems = Math.max(1, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(limit || MIKAN_DEFAULT_MAX_RESULTS)));
   const items: PanSouItem[] = [];
   const seenHashes = new Set<string>();
+  const optSgId = String(opts?.subgroupId || '').trim();
+  const optSgName = String(opts?.subgroupName || '').trim();
 
   const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   let match: RegExpExecArray | null;
@@ -231,6 +271,7 @@ export function parseMikanRssXml(xml: string, kw: string, limit = MIKAN_DEFAULT_
     const sizeGb = parseMikanSizeGb(`${description} ${title}`, contentLengthBytes);
     const datetime = formatMikanDatetime(pubDate);
     const tags = extractMikanQualityTags(note);
+    const subgroup = optSgName || extractFansubGroupFromTitle(note) || undefined;
 
     items.push({
       id: `mk_${infoHash.slice(0, 12)}`,
@@ -246,6 +287,8 @@ export function parseMikanRssXml(xml: string, kw: string, limit = MIKAN_DEFAULT_
       score: 0.78,
       size_gb: sizeGb,
       tags,
+      subgroup,
+      subgroup_id: optSgId || undefined,
     });
   }
 
@@ -260,7 +303,7 @@ export function parseMikanHtmlSearch(html: string, kw: string, limit = MIKAN_DEF
   const rawHtml = String(html || '');
   if (!rawHtml || !/magnet:\?xt=urn:btih:/i.test(rawHtml)) return [];
 
-  const maxItems = Math.max(1, Math.min(60, Math.floor(limit || MIKAN_DEFAULT_MAX_RESULTS)));
+  const maxItems = Math.max(1, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(limit || MIKAN_DEFAULT_MAX_RESULTS)));
   const items: PanSouItem[] = [];
   const seenHashes = new Set<string>();
 
@@ -305,10 +348,168 @@ export function parseMikanHtmlSearch(html: string, kw: string, limit = MIKAN_DEF
       score: 0.78,
       size_gb: parseMikanSizeGb(sizeText),
       tags: extractMikanQualityTags(note),
+      subgroup: extractFansubGroupFromTitle(note) || undefined,
     });
   }
 
   return items;
+}
+
+/**
+ * Parses Bangumi search entries from Mikan `/Home/Search?searchstr=<kw>` HTML.
+ */
+export function parseMikanBangumiSearchHtml(html: string): MikanBangumiSearchItem[] {
+  const rawHtml = String(html || '');
+  if (!rawHtml || !/\/Home\/Bangumi\/\d+/i.test(rawHtml)) return [];
+
+  const byId = new Map<string, MikanBangumiSearchItem>();
+  const linkRe =
+    /<a\b([^>]*href=["'](?:https?:\/\/[^"']*)?\/Home\/Bangumi\/(\d{1,8})(?:[?#][^"']*)?["'][^>]*)>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = linkRe.exec(rawHtml)) !== null) {
+    const attrs = match[1] || '';
+    const bangumiId = match[2];
+    const inner = match[3] || '';
+
+    const anTextTitleAttr =
+      inner.match(/class=["'][^"']*an-text[^"']*["'][^>]*\btitle=["']([^"']+)["']/i)?.[1] ||
+      inner.match(/\btitle=["']([^"']+)["'][^>]*class=["'][^"']*an-text[^"']*["']/i)?.[1];
+    const anTextBody = inner.match(/class=["'][^"']*an-text[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|span|p)>/i)?.[1];
+    const aTitleAttr = attrs.match(/\btitle=["']([^"']+)["']/i)?.[1];
+    const fallbackText = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+    const title = decodeXmlEntities(
+      anTextTitleAttr || (anTextBody ? anTextBody.replace(/<[^>]+>/g, ' ') : '') || aTitleAttr || fallbackText
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const coverMatch = inner.match(/\b(?:data-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']/i);
+    const coverUrl = coverMatch ? decodeXmlEntities(coverMatch[1]) : undefined;
+
+    const existing = byId.get(bangumiId);
+    if (!existing) {
+      if (title) {
+        byId.set(bangumiId, { bangumiId, title, coverUrl });
+      }
+    } else {
+      if (!existing.title && title) existing.title = title;
+      if (!existing.coverUrl && coverUrl) existing.coverUrl = coverUrl;
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+/**
+ * Parses Bangumi main title and all available fansub subgroups from Mikan `/Home/Bangumi/<id>` HTML.
+ * Supports both sidebar (`leftbar-item` + `data-anchor="#<sgid>"`) and body RSS links
+ * (`/RSS/Bangumi?bangumiId=<id>&subgroupid=<sgid>`), deduplicated by subgroup ID.
+ */
+export function parseMikanBangumiSubgroupsHtml(
+  html: string,
+  bangumiId: string
+): { title: string; subgroups: MikanSubgroupOption[] } {
+  const rawHtml = String(html || '');
+  if (!rawHtml) return { title: '', subgroups: [] };
+
+  let title = '';
+  const pTitleMatch = rawHtml.match(/<p[^>]*class=["'][^"']*bangumi-title[^"']*["'][^>]*>([\s\S]*?)<\/p>/i);
+  if (pTitleMatch) {
+    title = decodeXmlEntities(
+      pTitleMatch[1]
+        .replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
+  }
+  if (!title) {
+    const docTitleMatch = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (docTitleMatch) {
+      title = decodeXmlEntities(docTitleMatch[1])
+        .replace(/\s*[-–—|]\s*(?:Mikan\s*Project|蜜柑计划).*$/i, '')
+        .trim();
+    }
+  }
+
+  const byId = new Map<string, MikanSubgroupOption>();
+  const upsert = (id: string, name: string, updatedAt?: string) => {
+    const cleanId = String(id || '').trim();
+    if (!/^\d{1,8}$/.test(cleanId)) return;
+    const cleanName = decodeXmlEntities(String(name || '').replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    const cleanDate = updatedAt
+      ? decodeXmlEntities(updatedAt.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim()
+      : undefined;
+    const prev = byId.get(cleanId);
+    if (!prev) {
+      byId.set(cleanId, {
+        id: cleanId,
+        name: cleanName || `字幕组 #${cleanId}`,
+        updatedAt: cleanDate || undefined,
+      });
+    } else {
+      if (cleanName && (prev.name.startsWith('字幕组 #') || !prev.name)) {
+        prev.name = cleanName;
+      }
+      if (cleanDate && !prev.updatedAt) {
+        prev.updatedAt = cleanDate;
+      }
+    }
+  };
+
+  // 1. Sidebar <li class="leftbar-item"> entries
+  const leftItemRe = /<li\b[^>]*class=["'][^"']*leftbar-item[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = leftItemRe.exec(rawHtml)) !== null) {
+    const block = m[1];
+    const anchorMatch =
+      block.match(/data-anchor=["']#(\d{1,8})["'][^>]*>([\s\S]*?)<\/a>/i) ||
+      block.match(/<a\b[^>]*class=["'][^"']*subgroup-name[^"']*["'][^>]*data-anchor=["']#(\d{1,8})["'][^>]*>([\s\S]*?)<\/a>/i) ||
+      block.match(/<a\b[^>]*data-anchor=["']#(\d{1,8})["'][^>]*class=["'][^"']*subgroup-name[^"']*["'][^>]*>([\s\S]*?)<\/a>/i);
+    if (!anchorMatch) continue;
+    const dateMatch = block.match(/class=["'][^"']*date[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
+    upsert(anchorMatch[1], anchorMatch[2], dateMatch?.[1]);
+  }
+
+  // 2. Main section <div class="subgroup-text" id="<sgid>"> headers
+  const headerRe = /<div\b[^>]*class=["'][^"']*subgroup-text[^"']*["'][^>]*\bid=["'](\d{1,8})["'][^>]*>([\s\S]*?)<\/div>/gi;
+  while ((m = headerRe.exec(rawHtml)) !== null) {
+    const sgId = m[1];
+    const body = m[2];
+    const pubLink = body.match(/<a\b[^>]*href=["'][^"']*PublishGroup[^"']*["'][^>]*>([\s\S]*?)<\/a>/i);
+    const nameText = pubLink
+      ? pubLink[1]
+      : body
+          .replace(/<a\b[^>]*class=["'][^"']*mikan-rss[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, ' ')
+          .replace(/<span\b[^>]*class=["'][^"']*subscribed[^"']*["'][^>]*>[\s\S]*?<\/span>/gi, ' ');
+    upsert(sgId, nameText);
+  }
+  // Also support id before class attribute order
+  const headerAltRe = /<div\b[^>]*\bid=["'](\d{1,8})["'][^>]*class=["'][^"']*subgroup-text[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi;
+  while ((m = headerAltRe.exec(rawHtml)) !== null) {
+    const sgId = m[1];
+    const body = m[2];
+    const pubLink = body.match(/<a\b[^>]*href=["'][^"']*PublishGroup[^"']*["'][^>]*>([\s\S]*?)<\/a>/i);
+    const nameText = pubLink
+      ? pubLink[1]
+      : body.replace(/<a\b[^>]*class=["'][^"']*mikan-rss[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, ' ');
+    upsert(sgId, nameText);
+  }
+
+  // 3. Fallback: discover any subgroupid from /RSS/Bangumi?bangumiId=<id>&subgroupid=<sgid>
+  const escapedId = String(bangumiId || '').replace(/[^\d]/g, '');
+  const rssLinkRe = new RegExp(
+    `\\/RSS\\/Bangumi\\?bangumiId=${escapedId || '\\d{1,8}'}&(?:amp;)?subgroupid=(\\d{1,8})`,
+    'gi'
+  );
+  while ((m = rssLinkRe.exec(rawHtml)) !== null) {
+    upsert(m[1], '');
+  }
+
+  return { title, subgroups: Array.from(byId.values()) };
 }
 
 async function fetchTextWithRetry(params: {
@@ -383,7 +584,7 @@ export async function searchMikanReal(params: {
     return { ok: false, items: [], error: `Mikan 地址无效：${chk.reason}` };
   }
 
-  const limit = Math.max(1, Math.min(60, Math.floor(params.limit || MIKAN_DEFAULT_MAX_RESULTS)));
+  const limit = Math.max(1, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(params.limit || MIKAN_DEFAULT_MAX_RESULTS)));
   const proxyUrl = String(params.proxyUrl || '').trim();
   const cacheKey = `${base}|${proxyUrl}|${kw.toLowerCase()}`;
   const now = Date.now();
@@ -405,7 +606,7 @@ export async function searchMikanReal(params: {
   });
 
   if (rssRes.ok) {
-    const parsedRss = parseMikanRssXml(rssRes.text, kw, 60);
+    const parsedRss = parseMikanRssXml(rssRes.text, kw, MIKAN_MAX_RESULTS_CAP);
     // If endpoint returned valid RSS XML (even with 0 items), trust it and cache briefly
     if (/<rss[\s>]|<channel[\s>]/i.test(rssRes.text)) {
       if (mikanSearchCache.size >= MIKAN_CACHE_MAX) {
@@ -416,7 +617,7 @@ export async function searchMikanReal(params: {
       return { ok: true, items: parsedRss.slice(0, limit) };
     }
     // Some mirror/proxy endpoints may return HTML directly
-    const parsedHtml = parseMikanHtmlSearch(rssRes.text, kw, 60);
+    const parsedHtml = parseMikanHtmlSearch(rssRes.text, kw, MIKAN_MAX_RESULTS_CAP);
     if (parsedHtml.length > 0) {
       if (mikanSearchCache.size >= MIKAN_CACHE_MAX) {
         const oldestKey = mikanSearchCache.keys().next().value;
@@ -429,4 +630,179 @@ export async function searchMikanReal(params: {
   }
 
   return { ok: false, items: [], error: rssRes.error || 'Mikan 搜索失败' };
+}
+
+/**
+ * Searches Mikan Bangumi catalog via `/Home/Search?searchstr=<kw>` (10m cache).
+ */
+export async function searchMikanBangumiReal(params: {
+  baseUrl?: string;
+  kw: string;
+  proxyUrl?: string;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; items: MikanBangumiSearchItem[]; error?: string }> {
+  const kw = String(params.kw || '').trim();
+  if (!kw) {
+    return { ok: false, items: [], error: '番组搜索关键词不能为空' };
+  }
+  const base = (params.baseUrl || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  const chk = validateServiceUrl(base, { allowLan: true });
+  if (!chk.ok) {
+    return { ok: false, items: [], error: `Mikan 地址无效：${chk.reason}` };
+  }
+
+  const proxyUrl = String(params.proxyUrl || '').trim();
+  const cacheKey = `${base}|${proxyUrl}|${kw.toLowerCase()}`;
+  const now = Date.now();
+  const cached = mikanBangumiSearchCache.get(cacheKey);
+  if (cached && now - cached.cachedAt < MIKAN_DISCOVERY_CACHE_TTL_MS) {
+    return { ok: true, items: cached.items };
+  }
+
+  const res = await fetchTextWithRetry({
+    url: `${base}/Home/Search?searchstr=${encodeURIComponent(kw)}`,
+    proxyUrl,
+    accept: 'text/html, application/xhtml+xml;q=0.9, */*;q=0.8',
+    timeoutMs: params.timeoutMs ?? MIKAN_DISCOVERY_TIMEOUT_MS,
+    maxAttempts: 2,
+  });
+  if (!res.ok) {
+    return { ok: false, items: [], error: res.error || 'Mikan 番组搜索失败' };
+  }
+  const items = parseMikanBangumiSearchHtml(res.text);
+  if (mikanBangumiSearchCache.size >= MIKAN_CACHE_MAX) {
+    const oldestKey = mikanBangumiSearchCache.keys().next().value;
+    if (oldestKey) mikanBangumiSearchCache.delete(oldestKey);
+  }
+  mikanBangumiSearchCache.set(cacheKey, { items, cachedAt: now });
+  return { ok: true, items };
+}
+
+/**
+ * Fetches available fansub subgroups for a Mikan Bangumi ID via `/Home/Bangumi/<id>` (10m cache).
+ */
+export async function fetchMikanBangumiSubgroupsReal(params: {
+  baseUrl?: string;
+  bangumiId: string;
+  proxyUrl?: string;
+  forceRefresh?: boolean;
+  timeoutMs?: number;
+}): Promise<{
+  ok: boolean;
+  bangumiId: string;
+  title: string;
+  subgroups: MikanSubgroupOption[];
+  error?: string;
+}> {
+  const cleanId = parseMikanBangumiIdInput(params.bangumiId);
+  if (!cleanId) {
+    return { ok: false, bangumiId: '', title: '', subgroups: [], error: '无效的 Mikan 番组 ID（需为纯数字或 Mikan 番组链接）' };
+  }
+  const base = (params.baseUrl || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  const chk = validateServiceUrl(base, { allowLan: true });
+  if (!chk.ok) {
+    return { ok: false, bangumiId: cleanId, title: '', subgroups: [], error: `Mikan 地址无效：${chk.reason}` };
+  }
+
+  const proxyUrl = String(params.proxyUrl || '').trim();
+  const cacheKey = `${base}|${proxyUrl}|${cleanId}`;
+  const now = Date.now();
+  if (!params.forceRefresh) {
+    const cached = mikanBangumiSubgroupsCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < MIKAN_DISCOVERY_CACHE_TTL_MS) {
+      return { ok: true, bangumiId: cleanId, title: cached.title, subgroups: cached.subgroups };
+    }
+  }
+
+  const res = await fetchTextWithRetry({
+    url: `${base}/Home/Bangumi/${cleanId}`,
+    proxyUrl,
+    accept: 'text/html, application/xhtml+xml;q=0.9, */*;q=0.8',
+    timeoutMs: params.timeoutMs ?? MIKAN_DISCOVERY_TIMEOUT_MS,
+    maxAttempts: 2,
+  });
+  if (!res.ok) {
+    return { ok: false, bangumiId: cleanId, title: '', subgroups: [], error: res.error || '拉取 Mikan 番组页面失败' };
+  }
+  const parsed = parseMikanBangumiSubgroupsHtml(res.text, cleanId);
+  if (mikanBangumiSubgroupsCache.size >= MIKAN_CACHE_MAX) {
+    const oldestKey = mikanBangumiSubgroupsCache.keys().next().value;
+    if (oldestKey) mikanBangumiSubgroupsCache.delete(oldestKey);
+  }
+  mikanBangumiSubgroupsCache.set(cacheKey, {
+    title: parsed.title,
+    subgroups: parsed.subgroups,
+    cachedAt: now,
+  });
+  return { ok: true, bangumiId: cleanId, title: parsed.title, subgroups: parsed.subgroups };
+}
+
+/**
+ * Fetches complete Bangumi RSS (`/RSS/Bangumi?bangumiId=<id>[&subgroupid=<sgid>]`) without the
+ * 100-item mixed-search truncation (5m cache).
+ */
+export async function fetchMikanBangumiRssReal(params: {
+  baseUrl?: string;
+  bangumiId: string;
+  subgroupId?: string;
+  subgroupName?: string;
+  limit?: number;
+  proxyUrl?: string;
+  forceRefresh?: boolean;
+  timeoutMs?: number;
+  maxAttempts?: number;
+}): Promise<{ ok: boolean; items: PanSouItem[]; fromCache?: boolean; error?: string }> {
+  const cleanId = parseMikanBangumiIdInput(params.bangumiId);
+  if (!cleanId) {
+    return { ok: false, items: [], error: '无效的 Mikan 番组 ID' };
+  }
+  const cleanSgId = String(params.subgroupId || '').trim();
+  if (cleanSgId && !/^\d{1,8}$/.test(cleanSgId)) {
+    return { ok: false, items: [], error: '无效的 Mikan 字幕组 ID' };
+  }
+  const base = (params.baseUrl || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  const chk = validateServiceUrl(base, { allowLan: true });
+  if (!chk.ok) {
+    return { ok: false, items: [], error: `Mikan 地址无效：${chk.reason}` };
+  }
+
+  const limit = Math.max(1, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(params.limit || MIKAN_DEFAULT_MAX_RESULTS)));
+  const proxyUrl = String(params.proxyUrl || '').trim();
+  const cacheKey = `${base}|${proxyUrl}|${cleanId}|${cleanSgId}`;
+  const now = Date.now();
+
+  if (!params.forceRefresh) {
+    const cached = mikanBangumiRssCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < MIKAN_CACHE_TTL_MS) {
+      return { ok: true, items: cached.items.slice(0, limit), fromCache: true };
+    }
+  }
+
+  const rssUrl = cleanSgId
+    ? `${base}/RSS/Bangumi?bangumiId=${cleanId}&subgroupid=${cleanSgId}`
+    : `${base}/RSS/Bangumi?bangumiId=${cleanId}`;
+  const res = await fetchTextWithRetry({
+    url: rssUrl,
+    proxyUrl,
+    accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+    timeoutMs: params.timeoutMs,
+    maxAttempts: params.maxAttempts,
+  });
+  if (!res.ok) {
+    return { ok: false, items: [], error: res.error || 'Mikan 番组 RSS 拉取失败' };
+  }
+  if (!/<rss[\s>]|<channel[\s>]/i.test(res.text)) {
+    return { ok: false, items: [], error: 'Mikan 番组 RSS 返回格式异常（可能被拦截或需要代理）' };
+  }
+
+  const parsed = parseMikanRssXml(res.text, cleanId, MIKAN_MAX_RESULTS_CAP, {
+    subgroupId: cleanSgId || undefined,
+    subgroupName: params.subgroupName,
+  });
+  if (mikanBangumiRssCache.size >= MIKAN_CACHE_MAX) {
+    const oldestKey = mikanBangumiRssCache.keys().next().value;
+    if (oldestKey) mikanBangumiRssCache.delete(oldestKey);
+  }
+  mikanBangumiRssCache.set(cacheKey, { items: parsed, cachedAt: now });
+  return { ok: true, items: parsed.slice(0, limit) };
 }

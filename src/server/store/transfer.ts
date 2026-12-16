@@ -3,6 +3,7 @@ import type {
   ArchivedWorkReceipt,
   CandidateSource,
   FoundRecord,
+  FoundRecordSource,
   MediaCategory,
   MediaRegion,
   MediaType,
@@ -42,6 +43,7 @@ export interface TransferStoreMethods {
     subId: number;
     subTitle: string;
     cloud: '115' | 'aliyun';
+    source?: FoundRecordSource;
     url: string;
     pw: string;
     note: string;
@@ -191,6 +193,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       subId: number;
       subTitle: string;
       cloud: '115' | 'aliyun';
+      source?: FoundRecordSource;
       url: string;
       pw: string;
       note: string;
@@ -281,6 +284,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         sub_id: sub?.id ?? params.subId,
         sub_title: params.subTitle,
         cloud: params.cloud,
+        source: params.source || (isValidMagnetUrl(params.url) ? 'manual' : 'pansou'),
         url: params.url,
         pw: params.pw,
         note: params.note,
@@ -670,6 +674,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           sub_id: sub?.id ?? params.subId,
           sub_title: params.subTitle,
           cloud: '115',
+          source: resolvedOfflineSource,
           url: params.url,
           pw: '',
           note: params.note,
@@ -751,6 +756,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           sub_id: params.subId,
           sub_title: params.subTitle,
           cloud: params.cloud,
+          source: params.source || (isValidMagnetUrl(params.url) ? 'manual' : 'pansou'),
           url: params.url,
           pw: params.pw,
           note: params.note,
@@ -1676,7 +1682,12 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         mediaType: task.media_type,
         subTitle: task.sub_title,
         cloud: '115',
-        source: task.source === 'mikan' ? 'mikan' : undefined,
+        source:
+          task.source === 'mikan'
+            ? 'mikan'
+            : task.source === 'pansou'
+              ? 'pansou'
+              : undefined,
         url: task.magnet,
         pw: '',
         note: task.note,

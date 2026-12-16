@@ -25,6 +25,7 @@ import {
   get115RateLimitState,
   getAliRateLimitState,
   list115FilesReal,
+  parseMikanBangumiIdInput,
   refreshAliTokenReal,
   searchTmdb,
   validateServiceUrl,
@@ -328,6 +329,9 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
 
         const numKeys = [
           'poll_interval_min',
+          'poll_max_shares_per_run',
+          'poll_max_offline_per_run',
+          'poll_max_pending_per_run',
           'min_score',
           'done_poll_hours',
           'done_upgrade_max_days',
@@ -363,6 +367,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
         const boolKeys = [
           'auto_transfer',
           'smart_polling_enable',
+          'poll_dedup_episode_per_run',
           'lib_check',
           'emby_truth',
           'emby_auto_refresh',
@@ -468,6 +473,7 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           'pansou_url',
           'mikan_base_url',
           'mikan_proxy',
+          'mikan_preferred_subgroups',
           'exclude_words',
           'noise_words',
           'cloud_scan_exclude_dirs',
@@ -595,6 +601,32 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
               typeof s.tmdb_episode_group_name === 'string' && s.tmdb_episode_group_name.trim()
                 ? s.tmdb_episode_group_name.trim().slice(0, 120)
                 : undefined,
+            mikan_bangumi_id:
+              typeof s.mikan_bangumi_id === 'string' && s.mikan_bangumi_id.trim()
+                ? parseMikanBangumiIdInput(s.mikan_bangumi_id) || undefined
+                : undefined,
+            mikan_bangumi_title:
+              typeof s.mikan_bangumi_title === 'string' && s.mikan_bangumi_title.trim()
+                ? s.mikan_bangumi_title.trim().slice(0, 120)
+                : undefined,
+            mikan_subgroup_ids:
+              typeof s.mikan_subgroup_ids === 'string' && s.mikan_subgroup_ids.trim()
+                ? s.mikan_subgroup_ids
+                    .split(/[,，\s]+/)
+                    .map((x) => x.trim())
+                    .filter((x) => /^\d{1,8}$/.test(x))
+                    .join(',') || undefined
+                : undefined,
+            mikan_subgroup_names:
+              typeof s.mikan_subgroup_names === 'string' && s.mikan_subgroup_names.trim()
+                ? s.mikan_subgroup_names.trim().slice(0, 240)
+                : undefined,
+            mikan_subgroup_mode:
+              s.mikan_subgroup_mode === 'only'
+                ? 'only'
+                : s.mikan_subgroup_mode === 'prefer'
+                  ? 'prefer'
+                  : undefined,
             tmdb_status: typeof s.tmdb_status === 'string' ? s.tmdb_status.slice(0, 40) : undefined,
             skip_rounds: Math.max(0, Number(s.skip_rounds || 0)),
             miss_rounds: Math.max(0, Number(s.miss_rounds || 0)),

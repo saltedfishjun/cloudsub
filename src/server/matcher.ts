@@ -90,8 +90,6 @@ export const WORDS_REPLACE_DEFAULT: Array<[string, string]> = [
   ['第(\\d{1,2})季', 'S$1'],
   ['年番(\\d+)', '年番$1'],
   ['国漫', ''],
-  ['【[^】]{1,20}】', ''],
-  ['\\[[^\\]]{1,24}\\]', ''],
 ];
 
 const RESIDUAL_EMOJI_RE = /\p{Extended_Pictographic}|\uFE0F|\u200D/gu;
@@ -282,9 +280,287 @@ export function normalizeText(raw: string): string {
     .trim();
 }
 
+const SEASON_ANIME_BRACKET_RE =
+  /^(?:[★☆\s]*)?(?:(?:\d{4}\s*年?\s*)?\d{1,2}\s*月新番|新番|[春夏秋冬]季新番)(?:[★☆\s]*)?$/i;
+
+const FANSUB_GROUP_KEYWORD_RE =
+  /(?:字幕组|字幕社|压制组|汉化组|搬运组?|制作组|发布组|动画组|字幕委员会|Fansub|Raws?$|Subs?$)/i;
+
+const BRACKET_EPISODE_OR_RANGE_RE =
+  /^(?:第\s*)?(?:(?:S\d{1,2}\s*)?EP?\s*)?\d{1,4}(?:\.5)?(?:\s*v\d)?(?:\s*(?:END|FIN|完|完结|话|話|集|期|回))?$|^(?:第\s*)?(?:EP?)?\s*\d{1,4}\s*[-~～至到_]\s*(?:EP?)?\s*\d{1,4}(?:\s*(?:END|FIN|完|完结|话|話|集|合集|全集))?$|^(?:全\s*\d{1,4}\s*[集话]|更新至?\s*\d{1,4}\s*[集话]?|全集|合集|完结|连载中?)$/i;
+
+const PURE_SPEC_TOKEN_RE =
+  /^(?:8k|4k|2k|uhd|fhd|hd|sd|\d{3,4}[pi]|\d{3,4}x\d{3,4}|hevc|avc|h\.?26[45]|x26[45]|av1|vc1|mpeg\d?|12bit|10bit|8bit|hi10p|hi444pp|ma10p|yuv420p10|web-?dl|web-?rip|webrip|bd-?rip|bdrip|brrip|blu-?ray|bluray|remux|bdmv|dvdrip|hdtv(?:rip)?|tvrip|raw|mp4|mkv|avi|ts|m2ts|mov|webm|flac|flacx\d+|aac|aacx\d+|ac3|eac3|ddp|dd\+|dts(?:-?hd)?|ma|truehd|atmos|opus|vorbis|mp3|pcm|lpcm|alac|ass|srt|ssa|pgs|sup|assx\d+|subx\d+|hdr|hdr10\+?|hdrvivid|dv|dovi|hlg|60fps|120fps|24fps|30fps|60帧|5\.1|7\.1|2\.0|2\.1|gb|big5|chs|cht|sc|tc|jp|jpn|jap|eng|en|zh|chi|zho|cn|tw|hk|简|繁|简中|繁中|简繁|简体|繁体|简日|繁日|中日|中英|双语|多语|内封|内嵌|外挂|软字幕|硬字幕|特效字幕|中字|中文字幕|国语|國語|粤语|日语|无字|生肉|熟肉|baha|bilibili|b-global|cr|crunchyroll|nf|netflix|amzn|amazon|dsnp|disney\+?|at-x|atx|abema|sentai|hidive|iqiyi|youku|wetv|tx|qq|mgtv|vrv|funimation|funi|vostfr|multi|dual|audio|sub|subs|dub|uncensored|unrated|repack|proper|v\d+|end|fin|new|hot|高码|高码率|无修|无修版|未删减|未删减版|纯净版|蓝光|原盘|蓝光原盘|高清|超清|官种|官组|\d+(?:\.\d+)?(?:tb|tib|gb|gib|mb|mib|kb|kib|kbps|mbps)|(?:19|20)\d{2}|\d{6,8})$/i;
+
+const COMPOUND_SPEC_STRIP_RE =
+  /(?:8k|4k|2k|uhd|fhd|1920x1080|1280x720|3840x2160|\d{3,4}[pi]|hevc|avc|h\.?26[45]|x26[45]|av1|12bit|10bit|8bit|web-?dl|web-?rip|webrip|bd-?rip|bdrip|blu-?ray|bluray|remux|bdmv|mp4|mkv|flac(?:x\d+)?|aac(?:x\d+)?|ass(?:x\d+)?|srt|hdr10\+?|hdr|dovi|dv|60fps|60帧|简繁(?:日|英)?|简中|繁中|简日|繁日|中日|中英|双语|内封|内嵌|外挂|特效|字幕|中字|国语|粤语|日语|高码率?|无修版?|未删减版?|纯净版|蓝光原盘|蓝光|原盘|高清|超清|baha|bilibili|gb|big5|chs|cht|v\d)/gi;
+
+function isExplicitBracketNoise(inner: string): boolean {
+  const s = String(inner || '').trim();
+  if (!s) return true;
+  if (SEASON_ANIME_BRACKET_RE.test(s)) return true;
+  if (BRACKET_EPISODE_OR_RANGE_RE.test(s)) return true;
+  if (AD_PROMO_DETECT_RE.test(s)) return true;
+  if (FANSUB_GROUP_KEYWORD_RE.test(s)) return true;
+
+  const tokens = s.split(/[\s._\-/|+＋&＆,，、:：()（）]+/).filter(Boolean);
+  if (tokens.length > 0 && tokens.every((tok) => PURE_SPEC_TOKEN_RE.test(tok))) {
+    return true;
+  }
+  const residual = s
+    .replace(COMPOUND_SPEC_STRIP_RE, ' ')
+    .replace(/[\s._\-/|+＋&＆,，、:：()（）]+/g, '')
+    .trim();
+  if (!residual) return true;
+  return false;
+}
+
+/**
+ * Semantically strips noise brackets (`[10月新番]`, `[1080p]`, `[爱恋&漫猫字幕组]`, `[11]`,
+ * `[WebRip 1080p HEVC-10bit AAC ASSx2]`) while preserving real titles inside all-bracket
+ * fansub releases (e.g. `[爱恋&漫猫字幕组][10月新番][FX战士久留美][10][1080p][MP4][GB]`)
+ * and bracket-titled works (e.g. `【我推的孩子】[05][1080p]`).
+ */
+export function stripBracketNoiseSmart(raw: string): string {
+  const src = String(raw || '');
+  if (!src || !/[\[【]/.test(src)) return src;
+
+  type BracketSpan = {
+    start: number;
+    end: number;
+    inner: string;
+    isNoise: boolean;
+  };
+
+  const spans: BracketSpan[] = [];
+  const re = /\[([^\]]{0,160})\]|【([^】]{0,160})】/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const inner = (m[1] ?? m[2] ?? '').trim();
+    spans.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      inner,
+      isNoise: isExplicitBracketNoise(inner),
+    });
+  }
+  if (spans.length === 0) return src;
+
+  // Measure whether substantive title text exists OUTSIDE all brackets
+  let outsideRaw = '';
+  let cur = 0;
+  for (const sp of spans) {
+    outsideRaw += src.slice(cur, sp.start) + ' ';
+    cur = sp.end;
+  }
+  outsideRaw += src.slice(cur);
+
+  const outsideSubstantive = outsideRaw
+    .replace(VIDEO_FILE_EXT_RE, ' ')
+    .replace(/(?<![A-Za-z0-9])S\d{1,2}\s*E\d{1,6}(?:\.5)?(?!\d)/gi, ' ')
+    .replace(/第\s*\d{1,6}(?:\.5)?\s*[集话話期回]/g, ' ')
+    .replace(/(?<![A-Za-z0-9])EP?\s*\d{1,6}(?:\.5)?(?![A-Za-z0-9])/gi, ' ')
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(SEASON_SEGMENT_STRIP_RE, ' ')
+    .replace(/\b(19|20)\d{2}\b/g, ' ')
+    .replace(/[\d\s._\-–—/\\()（）:：·•+＋&＆,，!！?？~～]+/g, '')
+    .trim();
+
+  const outsideCjk = (outsideSubstantive.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  const outsideLatin = (outsideSubstantive.match(/[A-Za-z]/g) || []).length;
+  const hasOutsideTitle = outsideCjk >= 2 || outsideLatin >= 4;
+
+  // Find character bounds of substantive outside text to distinguish leading/trailing brackets
+  let firstOutsideIdx = src.length;
+  let lastOutsideIdx = -1;
+  if (hasOutsideTitle) {
+    let cursor = 0;
+    for (let i = 0; i <= spans.length; i++) {
+      const segStart = cursor;
+      const segEnd = i < spans.length ? spans[i].start : src.length;
+      const seg = src.slice(segStart, segEnd);
+      if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z]{2,}/.test(seg)) {
+        if (firstOutsideIdx === src.length) firstOutsideIdx = segStart;
+        lastOutsideIdx = segEnd;
+      }
+      if (i < spans.length) cursor = spans[i].end;
+    }
+  }
+
+  const nonNoiseIndices = spans
+    .map((sp, idx) => (sp.isNoise ? -1 : idx))
+    .filter((idx) => idx >= 0);
+
+  let out = '';
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i];
+    out += src.slice(cursor, sp.start);
+    let action: 'drop' | 'unwrap' = 'unwrap';
+
+    if (sp.isNoise) {
+      action = 'drop';
+    } else if (hasOutsideTitle) {
+      // Outside title exists (e.g. "[Studio GreenTea] FX Senshi Kurumi-chan [11][1080p]"):
+      // drop leading fansub/prefix brackets and short trailing release-tag brackets.
+      const isLeading = sp.end <= firstOutsideIdx;
+      const isTrailing = sp.start >= lastOutsideIdx;
+      if ((isLeading || isTrailing) && sp.inner.length <= 40) {
+        action = 'drop';
+      } else {
+        action = 'unwrap';
+      }
+    } else {
+      // All-bracket format (e.g. "[LoliHouse][FX战士久留美][11][1080p]" or "【我推的孩子】[05][1080p]"):
+      // drop the first leading bracket ONLY if it starts near position 0 AND another non-noise bracket follows.
+      const isLeadingGroupCandidate =
+        i === 0 &&
+        src.slice(0, sp.start).trim() === '' &&
+        nonNoiseIndices.some((idx) => idx > i) &&
+        sp.inner.length <= 36;
+      action = isLeadingGroupCandidate ? 'drop' : 'unwrap';
+    }
+
+    out += action === 'drop' ? ' ' : ` ${sp.inner} `;
+    cursor = sp.end;
+  }
+  out += src.slice(cursor);
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeSubgroupKey(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\s._\-/\\()（）\[\]【】<>《》"'`~!@#$%^*+=?,:：·•&＆]+/g, '')
+    .trim();
+}
+
+/**
+ * Extracts the primary fansub / release group name from a candidate release title,
+ * skipping seasonal/spec/episode brackets (e.g. `[10月新番]`, `[4K]`, `[BDRip]`) and avoiding
+ * misidentifying sole bracketed show titles like `【我推的孩子】[05]`.
+ */
+export function extractFansubGroupFromTitle(raw: string): string {
+  const src = String(raw || '').trim();
+  if (!src) return '';
+
+  const spans: Array<{ start: number; end: number; inner: string }> = [];
+  const re = /\[([^\]]{1,60})\]|【([^】]{1,60})】/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const inner = (m[1] ?? m[2] ?? '').trim();
+    if (inner) spans.push({ start: m.index, end: m.index + m[0].length, inner });
+  }
+  if (spans.length === 0) return '';
+
+  // Check if substantive text exists outside brackets
+  let outsideRaw = '';
+  let cur = 0;
+  for (const sp of spans) {
+    outsideRaw += src.slice(cur, sp.start) + ' ';
+    cur = sp.end;
+  }
+  outsideRaw += src.slice(cur);
+  const outsideClean = outsideRaw
+    .replace(VIDEO_FILE_EXT_RE, ' ')
+    .replace(QUAL_STRIP_RE, ' ')
+    .replace(/[\d\s._\-–—/\\()（）:：·•+＋&＆,，]+/g, '')
+    .trim();
+  const hasOutside =
+    (outsideClean.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length >= 2 ||
+    (outsideClean.match(/[A-Za-z]/g) || []).length >= 4;
+
+  // Inspect only leading/early brackets (before the main title body)
+  for (let i = 0; i < Math.min(spans.length, 3); i++) {
+    const sp = spans[i];
+    const inner = sp.inner;
+    if (SEASON_ANIME_BRACKET_RE.test(inner)) continue;
+    if (BRACKET_EPISODE_OR_RANGE_RE.test(inner)) continue;
+    if (AD_PROMO_DETECT_RE.test(inner)) continue;
+
+    // Explicit fansub keyword (e.g. 爱恋&漫猫字幕组, 北宇治字幕组, 幻樱字幕组)
+    if (FANSUB_GROUP_KEYWORD_RE.test(inner)) {
+      return inner;
+    }
+
+    // Pure technical/spec bracket is never a fansub group
+    if (isExplicitBracketNoise(inner)) continue;
+
+    // Must appear at the beginning (only preceded by whitespace or skipped seasonal brackets)
+    const before = src.slice(0, sp.start).replace(/\[[^\]]*\]|【[^】]*】/g, '').trim();
+    if (before.length > 0) continue;
+
+    // Avoid mistaking a sole bracketed title like "【我推的孩子】[05][1080p]" for a fansub group
+    const hasAnotherContentBracket = spans
+      .slice(i + 1)
+      .some((next) => !isExplicitBracketNoise(next.inner));
+    if (!hasOutside && !hasAnotherContentBracket) {
+      return '';
+    }
+    return inner;
+  }
+
+  return '';
+}
+
+/**
+ * Matches a candidate's extracted fansub group (and raw title fallback) against an ordered
+ * preferred subgroup list (index 0 = highest priority).
+ */
+export function matchPreferredSubgroup(
+  candGroup: string,
+  candNote: string,
+  preferredList: string[]
+): { matched: boolean; rank: number; matchedName: string } {
+  if (!Array.isArray(preferredList) || preferredList.length === 0) {
+    return { matched: false, rank: -1, matchedName: '' };
+  }
+  const groupNorm = normalizeSubgroupKey(candGroup);
+  const noteRaw = String(candNote || '');
+  const noteLower = noteRaw.toLowerCase();
+  const noteBracketNorms = Array.from(noteRaw.matchAll(/\[([^\]]{1,60})\]|【([^】]{1,60})】/g))
+    .slice(0, 3)
+    .map((m) => normalizeSubgroupKey(m[1] ?? m[2] ?? ''))
+    .filter(Boolean);
+
+  for (let i = 0; i < preferredList.length; i++) {
+    const pref = String(preferredList[i] || '').trim();
+    if (!pref) continue;
+    const prefNorm = normalizeSubgroupKey(pref);
+    if (!prefNorm) continue;
+
+    if (groupNorm) {
+      if (
+        groupNorm === prefNorm ||
+        (prefNorm.length >= 2 && groupNorm.includes(prefNorm)) ||
+        (groupNorm.length >= 2 && prefNorm.includes(groupNorm))
+      ) {
+        return { matched: true, rank: i, matchedName: pref };
+      }
+    }
+
+    if (
+      noteBracketNorms.some(
+        (bn) =>
+          bn === prefNorm ||
+          (prefNorm.length >= 2 && bn.includes(prefNorm)) ||
+          (bn.length >= 2 && prefNorm.includes(bn))
+      )
+    ) {
+      return { matched: true, rank: i, matchedName: pref };
+    }
+
+    if (pref.length >= 2 && noteLower.includes(pref.toLowerCase())) {
+      return { matched: true, rank: i, matchedName: pref };
+    }
+  }
+
+  return { matched: false, rank: -1, matchedName: '' };
+}
+
 export function applyWordsReplace(input: string, customRules: Array<[string, string]>): string {
   // User custom rules run before default emoji restoration if they explicitly target an emoji,
-  // then built-in emoji restoration + Chinese season normalization + default rules + custom rules again.
+  // then built-in emoji restoration + Chinese season normalization + smart bracket cleaning + default rules + custom rules again.
   let out = String(input || '');
   for (const [pat, rep] of customRules) {
     try {
@@ -305,6 +581,7 @@ export function applyWordsReplace(input: string, customRules: Array<[string, str
   });
   // Separate glued numeric season + episode like "第2季05" -> "S2 05"
   out = out.replace(/第\s*(\d{1,2})\s*季(?=\d)/g, 'S$1 ');
+  out = stripBracketNoiseSmart(out);
   for (const [pat, rep] of [...WORDS_REPLACE_DEFAULT, ...customRules]) {
     try {
       out = out.replace(new RegExp(pat, 'gi'), rep);
@@ -470,6 +747,12 @@ export const LIVE_ACTION_RESOURCE_HINT_RE =
   /(真人版?|电视剧版?|国产剧|大陆剧|内地剧|陆剧|国剧|古装剧|现代剧|都市剧|言情剧|甜宠剧|权谋剧|悬疑剧|仙侠剧|武侠剧|轻喜剧|偶像剧|网剧|剧版|连续剧|短剧|微短剧|竖屏短?剧|TV剧|日剧|韩剧|美剧|英剧|港剧|台剧|泰剧|真人电影|影版|主演|领衔主演|执导|电视剧)/i;
 
 export const SHORT_DRAMA_HINT_RE = /(短剧|微短剧|竖屏短?剧|动态漫|漫剧|有声漫)/i;
+
+export const NON_VIDEO_RESOURCE_HINT_RE =
+  /(?:漫画|单行本|电子书|轻小说|小说全集|同人志|画集|设定集|原声带|无损音乐|(?<![A-Za-z0-9])(?:OST|EPUB|MOBI|AZW3|CBZ|CBR|PDF)(?![A-Za-z0-9]))/i;
+
+const EXPLICIT_VIDEO_RESOURCE_SPEC_RE =
+  /(?:(?<![A-Za-z0-9])(?:1080p|2160p|720p|4k|8k|hevc|avc|x264|x265|h\.?26[45]|web-?dl|webrip|bdrip|remux|mkv|mp4|avi|ts|m2ts)(?![A-Za-z0-9])|动画|动漫|番剧|第\s*\d+\s*[集话話]|(?<![A-Za-z0-9])S\d{1,2}\s*E\d+(?!\d))/i;
 
 export const MULTI_SEASON_HINT_RE =
   /(第\s*[2-9二三四五六七八九十]\s*[季部]|S0?[2-9]|S1\d|Season\s*[2-9]|年番|全\s*[2-9]\s*季|[12]\s*[-~至到]\s*[2-9]\s*季|全季|多季|全系列|系列合集)/i;
@@ -693,7 +976,7 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
 
   // Case 1: The entire raw filename stem is purely digits (e.g. "01", "146", "720", "1100", "12.5")
   // Note: pure "720.mkv" or "1080.mkv" has NO "p" suffix and IS episode 720/1080 in long-running anime like One Piece / Conan.
-  const exactPure = rawBase.match(/^[\[\(（【]?\s*(\d{1,4}(?:\.5)?)\s*[\]\)）】]?$/);
+  const exactPure = rawBase.match(/^[\[\(（【]?\s*(\d{1,4}(?:\.5)?)(?:\s*v\d)?\s*[\]\)）】]?$/i);
   if (exactPure) {
     const num = Math.floor(Number(exactPure[1]));
     if (num >= 1 && num <= 2500 && !(num >= 1950 && num <= 2039)) {
@@ -701,10 +984,44 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
     }
   }
 
-  // Case 2: Strip dates, audio channel specs, bitrates, season markers, quality/codec/fps/audio/year/release tags
-  // so dates like "2025-05-12" or audio channels like "5.1" / "7.1" are never misread as episode numbers.
+  // Case 1.5: Standalone bracketed episode number (e.g. "[11]", "【03】", "[11v2]", "[11 END]", "[11.5]", "[第11话]")
+  // Extracted BEFORE stripping brackets so short "[11]" is never wiped out.
+  const bracketMatches = Array.from(rawBase.matchAll(/\[([^\]]{1,24})\]|【([^】]{1,24})】/g));
+  const standaloneEpCandidates: Array<{ ep: string; isFirstAtStart: boolean }> = [];
+  for (let i = 0; i < bracketMatches.length; i++) {
+    const bm = bracketMatches[i];
+    const inner = (bm[1] ?? bm[2] ?? '').trim();
+    if (!inner) continue;
+    const epM = inner.match(
+      /^(?:第\s*)?(?:EP?\s*)?(\d{1,4}(?:\.5)?)(?:\s*v\d)?(?:\s*(?:END|FIN|完|完结|话|話|集))?$/i
+    );
+    if (!epM) continue;
+    const epStr = epM[1];
+    const num = Math.floor(Number(epStr));
+    if (!Number.isFinite(num) || num < 1 || num > 2500) continue;
+    if (RESOLUTION_NUMS.has(num) || (num >= 1950 && num <= 2039)) continue;
+    standaloneEpCandidates.push({
+      ep: epStr,
+      isFirstAtStart: i === 0 && (bm.index ?? 0) === 0,
+    });
+  }
+  if (standaloneEpCandidates.length > 0) {
+    const afterStart = standaloneEpCandidates.filter((c) => !c.isFirstAtStart);
+    const chosen = afterStart.length > 0 ? afterStart[afterStart.length - 1] : standaloneEpCandidates[0];
+    return chosen.ep;
+  }
+
+  // Case 2: Strip bracketed tags (including long technical brackets >32 chars like "[WebRip 1080p HEVC-10bit AAC ASSx2]"),
+  // technical round-paren blocks, dates, audio channels, bitrates, season markers, quality/codec/fps/audio/year tags.
   const stripped = rawBase
-    .replace(/\[[^\]]{2,32}\]|【[^】]{2,32}】/g, ' ')
+    .replace(/\[[^\]]{1,120}\]|【[^】]{1,120}】/g, ' ')
+    .replace(/[（(][^）)]{2,120}[）)]/g, (m) =>
+      /(?:1080|720|2160|4k|8k|hevc|avc|x26[45]|h\.?26[45]|10bit|8bit|aac|flac|web-?dl|webrip|bdrip|baha|bilibili|chs|cht|gb|big5|简|繁|内封|内嵌|双语|mkv|mp4|1920x1080|1280x720)/i.test(
+        m
+      )
+        ? ' '
+        : m
+    )
     .replace(/(?:^|[^\d])(?:19|20)\d{2}[-._/]\d{1,2}[-._/]\d{1,2}(?!\d)/g, ' ')
     .replace(/(?:^|[\s._\-\[\(（【])(?:2\.[01]|5\.1|7\.1)(?=$|[\s._\-\]\)）】])/g, ' ')
     .replace(/\b\d+(?:\.\d+)?\s*(?:kbps|mbps|kb|mb|gb)\b/gi, ' ')
@@ -714,6 +1031,7 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
     .replace(/\b\d{1,3}\s*(?:fps|帧|bit|声道|ch)\b/gi, ' ')
     .replace(/\b(?:aac|ddp|ac3|dts|flac)\s*\d(?:\.\d)?\b/gi, ' ')
     .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
+    .replace(/(\d{1,4}(?:\.5)?)v[2-9]\b/gi, '$1')
     .replace(/\bv\d\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -729,6 +1047,17 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
     }
   }
 
+  // Dash-separated episode number (handles "Show - 11", "Show - 11v2", "Show - 11 END", "Show - 11 Episode Title")
+  const dashEpMatch = stripped.match(
+    /(?:^|[\s._])[-–—]\s*(\d{1,4}(?:\.5)?)(?:\s*v\d)?(?=$|[\s._\[\(（【]|END|FIN|完)/i
+  );
+  if (dashEpMatch) {
+    const num = Math.floor(Number(dashEpMatch[1]));
+    if (num >= 1 && num <= 2500 && !RESOLUTION_NUMS.has(num) && !(num >= 1950 && num <= 2039)) {
+      return dashEpMatch[1];
+    }
+  }
+
   // Leading bare episode number followed by title separator: "01 - 第一回" / "012_初入江湖"
   const leadingMatch = stripped.match(/^[\[\(（【]?\s*(\d{1,4}(?:\.5)?)\s*[\]\)）】]?(?:\s*[-–—_.]\s*|\s+)(?!\d{3,4}[pP])/);
   if (leadingMatch) {
@@ -738,8 +1067,8 @@ export function extractBareEpisodeFromFileName(fileName: string): string | null 
     }
   }
 
-  // Trailing separated number: "剑来 - 05", "海贼王 1100", "吞噬星空_146"
-  const trailingMatch = stripped.match(/(?:^|[\s._\-–—\[\(（【])(\d{1,4}(?:\.5)?)(?:[\]\)）】]|\s*(?:END|完结))?$/i);
+  // Trailing separated number: "剑来 - 05", "海贼王 1100", "吞噬星空_146", "Show 11 END"
+  const trailingMatch = stripped.match(/(?:^|[\s._\-–—\[\(（【])(\d{1,4}(?:\.5)?)(?:[\]\)）】]|\s*(?:END|FIN|完结|完))?$/i);
   if (trailingMatch) {
     const num = Math.floor(Number(trailingMatch[1]));
     if (num >= 1 && num <= 2500 && !RESOLUTION_NUMS.has(num) && !(num >= 1950 && num <= 2039)) {
@@ -932,19 +1261,22 @@ function parseSeasonAndEpisode(
   const hitSoftSpecial = SPECIAL_SOFT_RE.test(specialCheckText);
   const hitPreviewSpecial = PREVIEW_SPECIAL_RE.test(specialCheckText);
 
-  const isSpecial =
+  let isSpecial =
     hasExplicitSeasonZero ||
     hasHalfEpisode ||
     (hitPreviewSpecial && !hasExplicitRegularSE) ||
     (hitStrongSpecial && !hasExplicitRegularSE) ||
     (hitSoftSpecial && !hasExplicitSeason && !hasExplicitRegularSE);
 
-  // Fallback for pure numeric filenames inside a named show folder (e.g. "01.mkv", "146.mp4", "[12].mkv")
+  // Fallback for pure numeric / bracketed / dash-separated filenames (e.g. "01.mkv", "[11][1080p].mp4", "- 11v2")
   if (!episode && !isSpecial) {
     const candidateName = options?.fileNameOnly || note.split(/[\\/]/).pop() || note;
     const bareEp = extractBareEpisodeFromFileName(candidateName);
     if (bareEp) {
       episode = bareEp;
+      if (bareEp.endsWith('.5')) {
+        isSpecial = true;
+      }
     }
   }
 
@@ -1347,8 +1679,11 @@ export function checkPerFileIngestSafety(params: {
         reason: bounds.reason || `集号 ${epTag} 超出订阅已知总集数范围，疑似分季错位或异剧混包`,
       };
     }
-    // 4. Prevent unnumbered non-special files in a multi-episode TV pack (or promo clips) from silently becoming S01E01
-    if (!episode && (hasNumberedSiblingInBatch || BONUS_EXTRA_CLIP_RE.test(lowerNoExt))) {
+    // 4. Prevent unnumbered non-special files in a multi-episode TV series (even standalone offline downloads!) from silently becoming S01E01
+    const isMultiEpisodeSeries =
+      (typeof totalEps === 'number' && totalEps > 1) ||
+      (Array.isArray(seasonMap) && seasonMap.some((s) => s.season_number >= 1 && s.episode_count > 1));
+    if (!episode && (hasNumberedSiblingInBatch || isMultiEpisodeSeries || BONUS_EXTRA_CLIP_RE.test(lowerNoExt))) {
       return { ok: false, reason: `剧集文件缺少有效集号（${fileName}），已拦截防误改名为 S01E01` };
     }
   }
@@ -1474,6 +1809,8 @@ export function evaluateMatchAndNaming(params: {
   const noteHasLiveAction = LIVE_ACTION_RESOURCE_HINT_RE.test(note);
   const noteHasAnime = ANIME_TEXT_HINT_RE.test(note);
   const noteHasShortDrama = SHORT_DRAMA_HINT_RE.test(note);
+  const noteIsNonVideoResource =
+    NON_VIDEO_RESOURCE_HINT_RE.test(note) && !EXPLICIT_VIDEO_RESOURCE_SPEC_RE.test(note);
   const noteHasMultiSeason = MULTI_SEASON_HINT_RE.test(note);
   const noteHasStrongEpisodicTv =
     /(?<![A-Za-z0-9])S\d{1,2}\s*E\d{1,6}(?!\d)|(?:更新至|更至|连载至)\s*(?:第|EP?)?\s*\d{1,5}|全\s*第?\s*\d{1,5}\s*[集话期回]|第\s*\d{1,5}\s*[集话話期回]|第\s*[1-9一二三四五六七八九十]\s*季|\bSeason\s*\d{1,2}\b|年番/i.test(
@@ -1488,7 +1825,9 @@ export function evaluateMatchAndNaming(params: {
   let formatConflict = '';
   let formatSuspicious = '';
 
-  if (noteHasShortDrama && !subAllowsShortDrama) {
+  if (noteIsNonVideoResource) {
+    formatConflict = '候选为漫画/电子书/音乐等非视频资源，已拦截';
+  } else if (noteHasShortDrama && !subAllowsShortDrama) {
     formatConflict = '候选为短剧/微短剧/动态漫，与正片订阅不符';
   } else if (mediaType === 'movie' && (noteHasStrongEpisodicTv || noteHasMultiSeason)) {
     formatConflict = '订阅为电影，候选包含明确分集/多季/连载剧集标识，已拦截防止剧集混入电影';
@@ -1933,8 +2272,26 @@ export function evaluateCandidatePriorityAndDedup(params: {
   haveEps: number;
   missingEps: number;
   existingQualityText?: string;
+  existingEpisodeKeys?: ReadonlySet<string>;
+  inFlightEpisodeKeys?: ReadonlySet<string>;
+  subgroupPriorityBoost?: number;
 }): PriorityAndDedupDecision {
-  const { cloud, source, linkType, valid, note, mediaType, evalRes, libCheck, haveEps, missingEps, existingQualityText } = params;
+  const {
+    cloud,
+    source,
+    linkType,
+    valid,
+    note,
+    mediaType,
+    evalRes,
+    libCheck,
+    haveEps,
+    missingEps,
+    existingQualityText,
+    existingEpisodeKeys,
+    inFlightEpisodeKeys,
+    subgroupPriorityBoost = 0,
+  } = params;
 
   // Prefer instant 115 share (+10) > Mikan 115 offline (+2) > Aliyun rapid (+0) > PanSou magnet (-4) at equal quality
   const isPansouMagnet = source !== 'mikan' && linkType === 'magnet';
@@ -1948,9 +2305,32 @@ export function evaluateCandidatePriorityAndDedup(params: {
           : 0;
   const aliveBonus = valid === 'ok' ? 6 : 0;
   const scoreBonus = Math.round(evalRes.score * 15);
-  const priorityScore = evalRes.quality_rank + cloudBonus + aliveBonus + scoreBonus;
+  const priorityScore = evalRes.quality_rank + cloudBonus + aliveBonus + scoreBonus + (subgroupPriorityBoost || 0);
 
-  if (!libCheck || haveEps <= 0) {
+  const cov = mediaType === 'tv' ? parseCandidateEpisodeRange(note, mediaType) : { kind: 'unknown' as const };
+
+  // In-flight 115 offline task dedup applies even when local library currently has 0 archived episodes
+  if (
+    mediaType === 'tv' &&
+    !evalRes.is_special &&
+    cov.kind === 'single' &&
+    cov.episodeNum !== undefined &&
+    inFlightEpisodeKeys &&
+    inFlightEpisodeKeys.size > 0
+  ) {
+    const epKey = `S${String(cov.season || 1).padStart(2, '0')}E${String(cov.episodeNum).padStart(2, '0')}`;
+    if (inFlightEpisodeKeys.has(epKey)) {
+      return {
+        priorityScore,
+        allow: false,
+        isUpgrade: false,
+        skipReason: `该集（${epKey}）已有进行中的 115 云下载任务，跳过重复提交`,
+      };
+    }
+  }
+
+  const hasExactKeys = Boolean(existingEpisodeKeys && existingEpisodeKeys.size > 0);
+  if (!libCheck || (haveEps <= 0 && !hasExactKeys)) {
     return { priorityScore, allow: true, isUpgrade: false };
   }
 
@@ -1975,8 +2355,6 @@ export function evaluateCandidatePriorityAndDedup(params: {
     return { priorityScore, allow: true, isUpgrade: false };
   }
 
-  const cov = parseCandidateEpisodeRange(note, mediaType);
-
   // If library already has all known episodes (missingEps === 0), only allow clear quality upgrades
   if (missingEps === 0 && haveEps > 0) {
     if (isQualityUpgrade) {
@@ -1990,32 +2368,79 @@ export function evaluateCandidatePriorityAndDedup(params: {
     };
   }
 
-  // Single episode already covered by haveEps (only safe for Season 1 / unseasoned episodes; never skip S02+!)
-  if (cov.kind === 'single' && cov.episodeNum !== undefined && (cov.season || 1) <= 1 && cov.episodeNum <= haveEps) {
-    if (isQualityUpgrade) {
-      return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+  // Exact episode-key dedup when actual archived SxxExx keys are known (eliminates the haveEps=1 skipping E01 bug when library only holds E11!)
+  if (hasExactKeys && existingEpisodeKeys) {
+    if (cov.kind === 'single' && cov.episodeNum !== undefined) {
+      const epKey = `S${String(cov.season || 1).padStart(2, '0')}E${String(cov.episodeNum).padStart(2, '0')}`;
+      if (existingEpisodeKeys.has(epKey)) {
+        if (isQualityUpgrade) {
+          return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+        }
+        return {
+          priorityScore,
+          allow: false,
+          isUpgrade: false,
+          skipReason: `本地/媒体库已存在 ${epKey} 且非洗版升级，跳过`,
+        };
+      }
+      // Missing episode confirmed NOT in library -> allow with new-episode priority boost!
+      return {
+        priorityScore: priorityScore + 10,
+        allow: true,
+        isUpgrade: isQualityUpgrade,
+      };
     }
-    return {
-      priorityScore,
-      allow: false,
-      isUpgrade: false,
-      skipReason: `Emby 库已有前 ${haveEps} 集，候选为旧集 E${String(cov.episodeNum).padStart(2, '0')} 且非洗版升级，跳过`,
-    };
-  }
 
-  // Pack whose upper episode count is already <= haveEps
-  // CRITICAL: Only apply when pack is Season 1 or unseasoned cumulative! Never skip a Season 2+ pack
-  // (e.g. "灵笼 第二季 更新至12集") just because 12 <= Season 1's haveEps (16)!
-  if (cov.kind === 'pack' && cov.maxEp !== undefined && (cov.season || 1) <= 1 && cov.maxEp <= haveEps) {
-    if (isQualityUpgrade) {
-      return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+    if (cov.kind === 'pack' && cov.maxEp !== undefined && (cov.season || 1) <= 1) {
+      const seasonPrefix = `S${String(cov.season || 1).padStart(2, '0')}`;
+      let allCovered = cov.maxEp > 0;
+      for (let ep = 1; ep <= cov.maxEp; ep += 1) {
+        if (!existingEpisodeKeys.has(`${seasonPrefix}E${String(ep).padStart(2, '0')}`)) {
+          allCovered = false;
+          break;
+        }
+      }
+      if (allCovered) {
+        if (isQualityUpgrade) {
+          return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+        }
+        return {
+          priorityScore,
+          allow: false,
+          isUpgrade: false,
+          skipReason: `本地/媒体库已完整覆盖前 ${cov.maxEp} 集且非洗版升级，跳过`,
+        };
+      }
     }
-    return {
-      priorityScore,
-      allow: false,
-      isUpgrade: false,
-      skipReason: `Emby 库已有 ${haveEps} 集，候选合集仅更新至第 ${cov.maxEp} 集且非洗版升级，跳过`,
-    };
+  } else {
+    // Fallback heuristic when exact episode keys are unavailable (e.g. STRM disabled & no cloud episode list)
+    // Single episode already covered by haveEps (only safe for Season 1 / unseasoned episodes; never skip S02+!)
+    if (cov.kind === 'single' && cov.episodeNum !== undefined && (cov.season || 1) <= 1 && cov.episodeNum <= haveEps) {
+      if (isQualityUpgrade) {
+        return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+      }
+      return {
+        priorityScore,
+        allow: false,
+        isUpgrade: false,
+        skipReason: `Emby 库已有前 ${haveEps} 集，候选为旧集 E${String(cov.episodeNum).padStart(2, '0')} 且非洗版升级，跳过`,
+      };
+    }
+
+    // Pack whose upper episode count is already <= haveEps
+    // CRITICAL: Only apply when pack is Season 1 or unseasoned cumulative! Never skip a Season 2+ pack
+    // (e.g. "灵笼 第二季 更新至12集") just because 12 <= Season 1's haveEps (16)!
+    if (cov.kind === 'pack' && cov.maxEp !== undefined && (cov.season || 1) <= 1 && cov.maxEp <= haveEps) {
+      if (isQualityUpgrade) {
+        return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+      }
+      return {
+        priorityScore,
+        allow: false,
+        isUpgrade: false,
+        skipReason: `Emby 库已有 ${haveEps} 集，候选合集仅更新至第 ${cov.maxEp} 集且非洗版升级，跳过`,
+      };
+    }
   }
 
   // New episode(s) or pack extending beyond haveEps (or any Season 2+ release when episodes are still missing) -> boost priority

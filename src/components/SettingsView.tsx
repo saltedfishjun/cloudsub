@@ -1555,18 +1555,34 @@ export function SettingsView({
                 </label>
                 <label className="space-y-1.5">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    单次最大候选数（5–60）
+                    单次最大候选数（10–200）
                   </span>
                   <input
                     type="number"
-                    min={5}
-                    max={60}
-                    value={form.mikan_max_results ?? 20}
+                    min={10}
+                    max={200}
+                    value={form.mikan_max_results ?? 100}
                     onChange={(e) =>
-                      setForm({ ...form, mikan_max_results: Number(e.target.value || 20) })
+                      setForm({ ...form, mikan_max_results: Number(e.target.value || 100) })
                     }
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
+                </label>
+              </div>
+              <div className="mt-3">
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    全局偏好字幕组（逗号分隔，按优先级加权）
+                  </span>
+                  <input
+                    value={form.mikan_preferred_subgroups || ''}
+                    onChange={(e) => setForm({ ...form, mikan_preferred_subgroups: e.target.value })}
+                    placeholder="LoliHouse,北宇治字幕组,ANi,喵萌奶茶屋,桜都字幕组"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    越靠前的字幕组在同集去重与排序中权重越高；也可在单个动漫订阅的「筛选规则」中单独绑定 Mikan 番组与指定字幕组。
+                  </p>
                 </label>
               </div>
             </div>
@@ -1802,6 +1818,11 @@ export function SettingsView({
                   onChange={(e) => setForm({ ...form, poll_interval_min: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
                 />
+                {form.smart_polling_enable !== false && Number(form.poll_interval_min || 0) >= 240 && (
+                  <p className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] leading-snug text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                    当前已开启 T1–T5 智能分层，T3/T4 会自动停搜；此处间隔仅影响缺集（T1）与热窗（T2），建议设为 30–60 分钟
+                  </p>
+                )}
               </label>
               <label className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">自动匹配阈值 (0.50-0.95)</span>
@@ -1836,6 +1857,71 @@ export function SettingsView({
                   <option value="true">开启（旧版移入 115 回收站）</option>
                 </select>
               </label>
+            </div>
+
+            {/* Per-channel Poll Limits & Same-Episode Dedup */}
+            <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  单轮磁力云下载上限（1–30）
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  value={form.poll_max_offline_per_run ?? 12}
+                  onChange={(e) =>
+                    setForm({ ...form, poll_max_offline_per_run: Number(e.target.value || 12) })
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  单轮网盘分享转存上限（1–10）
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={form.poll_max_shares_per_run ?? 2}
+                  onChange={(e) =>
+                    setForm({ ...form, poll_max_shares_per_run: Number(e.target.value || 2) })
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <label className="space-y-1.5">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  单轮待确认入队上限（1–10）
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={form.poll_max_pending_per_run ?? 2}
+                  onChange={(e) =>
+                    setForm({ ...form, poll_max_pending_per_run: Number(e.target.value || 2) })
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <div className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  同集多字幕组自动去重
+                </span>
+                <label className="mt-1.5 inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={form.poll_dedup_episode_per_run !== false}
+                    onChange={(e) =>
+                      setForm({ ...form, poll_dedup_episode_per_run: e.target.checked })
+                    }
+                    className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                  />
+                  {form.poll_dedup_episode_per_run !== false ? '仅选最优 1 条（推荐）' : '已关闭（允许同集多组）'}
+                </label>
+              </div>
             </div>
 
             {/* B1 Smart Tiered Polling Switch */}

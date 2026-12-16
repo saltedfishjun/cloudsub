@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { PanSouItem } from '../../types/cloudsub.ts';
+import { extractFansubGroupFromTitle } from '../matcher.ts';
 import { UA_WEB } from './common.ts';
 import { parseMikanSizeGb } from './mikan.ts';
 import { extractMagnetInfoHash, isValidMagnetUrl } from './share.ts';
@@ -47,7 +48,7 @@ export async function searchPanSouReal(params: {
   }
 
   const includeMagnet = Boolean(params.includeMagnet);
-  const magnetLimit = Math.max(1, Math.min(60, Math.floor(params.magnetLimit ?? 30)));
+  const magnetLimit = Math.max(1, Math.min(100, Math.floor(params.magnetLimit ?? 30)));
 
   try {
     const qs = new URLSearchParams({
@@ -102,6 +103,7 @@ export async function searchPanSouReal(params: {
           score: 0.78,
           size_gb: parseMikanSizeGb(note),
           tags: extractPanSouTags(note),
+          subgroup: extractFansubGroupFromTitle(note) || undefined,
         });
         cloudCount += 1;
       }
@@ -133,6 +135,7 @@ export async function searchPanSouReal(params: {
           score: 0.78,
           size_gb: parseMikanSizeGb(note),
           tags: extractPanSouTags(note),
+          subgroup: extractFansubGroupFromTitle(note) || undefined,
         });
       }
     }

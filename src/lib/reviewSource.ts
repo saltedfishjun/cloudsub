@@ -1,6 +1,7 @@
 import type {
   CandidateChannel,
   CandidateSource,
+  FoundRecord,
   PanSouItem,
   PendingItem,
   ResourceChannelFilter,
@@ -217,4 +218,25 @@ export function countDetailResources(
     bySource: { all: pansou + mikan, pansou, mikan },
     byChannel: { all: c115 + cAli + cMag, '115': c115, aliyun: cAli, magnet: cMag },
   };
+}
+
+export type ResolvedFoundRecordSource = 'mikan' | 'pansou' | 'manual' | 'unknown_magnet';
+
+/**
+ * Resolves the true display source of a FoundRecord without ever mislabeling unknown
+ * historical magnet links as Mikan.
+ */
+export function resolveFoundRecordSource(
+  rec: Pick<FoundRecord, 'source' | 'url' | 'msg'>
+): ResolvedFoundRecordSource {
+  if (rec.source === 'mikan' || rec.source === 'pansou' || rec.source === 'manual') {
+    return rec.source;
+  }
+  if (!isMagnetLikeUrl(rec.url)) {
+    return 'pansou';
+  }
+  const msg = String(rec.msg || '');
+  if (/pansou/i.test(msg)) return 'pansou';
+  if (/mikan|蜜柑/i.test(msg)) return 'mikan';
+  return 'unknown_magnet';
 }

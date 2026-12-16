@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { apiRequest, resolveDefaultApiTimeoutMs, validateSettingsForm } from '../src/lib/api.ts';
 import {
   clearStoredFallbackToken,
@@ -29,6 +30,7 @@ import {
   parseReviewSourceFilter,
   resolveCandidateChannel,
   resolveCandidateSource,
+  resolveFoundRecordSource,
   resolvePendingItemSource,
   resolveSuspectItemSources,
   resolveSuspectSampleSource,
@@ -70,6 +72,7 @@ import {
   SIGN_SECRET_KV_KEY,
 } from '../src/server/routes/auth.ts';
 import { registerPendingRoutes } from '../src/server/routes/pending.ts';
+import { registerSettingsRoutes } from '../src/server/routes/settings.ts';
 import { registerTmdbRoutes } from '../src/server/routes/tmdb.ts';
 import { registerTransferRoutes } from '../src/server/routes/transfer.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
@@ -86,8 +89,13 @@ import {
   isValidCloudShareUrl,
   isValidMagnetUrl,
   isValidTransferSourceUrl,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_RESULTS_CAP,
   parse115OfflineAddResponse,
   parse115OfflineTaskListResponse,
+  parseMikanBangumiIdInput,
+  parseMikanBangumiSearchHtml,
+  parseMikanBangumiSubgroupsHtml,
   parseMikanHtmlSearch,
   parseMikanRssXml,
   parseMikanSizeGb,
@@ -108,12 +116,15 @@ import {
   evaluateCandidatePriorityAndDedup,
   evaluateMatchAndNaming,
   extractBareEpisodeFromFileName,
+  extractFansubGroupFromTitle,
   extractReleaseTags,
   hasShareEntryFormatOrYearConflict,
   isWildlyOutOfRangeEpisodeForSeries,
   mapAbsoluteEpisodeToTmdbSeason,
+  matchPreferredSubgroup,
   parseCandidateEpisodeRange,
   shouldRemapExplicitSeasonAsAbsolute,
+  stripBracketNoiseSmart,
 } from '../src/server/matcher.ts';
 import {
   createRectifyShowResolver,
@@ -7106,6 +7117,1070 @@ test('pending act route (P1 #5): legacy magnet pending item missing source resol
     assert.equal(task.source, 'mikan', 'legacy magnet pending item without explicit source must resolve to mikan via resolvePendingItemSource');
   } finally {
     globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// FX Poll Fix Regressions (7 groups per plan-fx-poll-fix.md §5)
+// ---------------------------------------------------------------------------
+
+// Group 1: Bracket episode parsing, long-bracket handling & anti-silent-S01E01 ingest guard
+test('FX-1: bracket episode numbers, long tech brackets, negative guards & checkPerFileIngestSafety no silent S01E01', () => {
+  // 1) Square / CJK brackets, long trailing tech brackets, v2 revisions & hyphen forms
+  assert.equal(
+    extractBareEpisodeFromFileName('[Studio GreenTea] FX Senshi Kurumi-chan [11][1080p][HEVC].mp4'),
+    '11'
+  );
+  assert.equal(
+    extractBareEpisodeFromFileName('[LoliHouse] FX Senshi Kurumi-chan - 11 [WebRip 1080p HEVC-10bit AAC ASSx2].mkv'),
+    '11'
+  );
+  assert.equal(
+    extractBareEpisodeFromFileName('[北宇治字幕组] FX战士久留美 [11v2][1080p][简繁内封].mkv'),
+    '11'
+  );
+  assert.equal(
+    extractBareEpisodeFromFileName('[绿茶字幕组] FX战士久留美 【03】【1080P】.mp4'),
+    '03'
+  );
+  assert.equal(
+    extractBareEpisodeFromFileName('[ANi] FX战士久留美 - 11 [1080P][Baha][WEB-DL].mp4'),
+    '11'
+  );
+
+  // Full naming verification for the production E11 -> S01E01 bug case
+  const greenTeaEval = evaluateMatchAndNaming({
+    subTitle: 'FX战士久留美',
+    alias: 'FX Senshi Kurumi-chan, 股票战士久留美',
+    subYear: '2026',
+    tmdbId: 311842,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 24,
+    airedEps: 11,
+    note: '[Studio GreenTea] FX Senshi Kurumi-chan [11][1080p][HEVC].mp4',
+    fileNameOnly: '[Studio GreenTea] FX Senshi Kurumi-chan [11][1080p][HEVC].mp4',
+    ext: 'mp4',
+  });
+  assert.equal(greenTeaEval.episode, '11');
+  assert.match(greenTeaEval.formatted_file, /S01E11/);
+
+  // 2) Negative cases: resolutions, bit depths, years, and season packs must NOT be misparsed as single episodes
+  assert.equal(
+    extractBareEpisodeFromFileName('[LoliHouse] 葬送的芙莉莲 [1080p][10bit][2026].mkv'),
+    null
+  );
+  assert.equal(
+    extractBareEpisodeFromFileName('[VCB-Studio] XXX [01-12][1080p].mkv'),
+    null
+  );
+  const packCov = parseCandidateEpisodeRange('[VCB-Studio] XXX [01-12][1080p]', 'tv');
+  assert.equal(packCov.kind, 'pack');
+  assert.equal(packCov.maxEp, 12);
+
+  // 3) checkPerFileIngestSafety: standalone unnumbered file in multi-episode TV must be blocked (never silent S01E01)
+  const blockedStandalone = checkPerFileIngestSafety({
+    fileName: '[WeirdGroup] FX Senshi Kurumi-chan [1080p][HEVC].mp4',
+    mediaType: 'tv',
+    season: 1,
+    episode: null,
+    isSpecial: false,
+    totalEps: 24,
+    hasNumberedSiblingInBatch: false,
+  });
+  assert.equal(blockedStandalone.ok, false, 'multi-episode TV file without episode number must be blocked even without numbered siblings');
+  assert.ok(blockedStandalone.reason?.includes('S01E01'));
+
+  // Single-episode TV / movie still allowed
+  const okSingleEpTv = checkPerFileIngestSafety({
+    fileName: 'SpecialShow [1080p].mkv',
+    mediaType: 'tv',
+    season: 1,
+    episode: null,
+    isSpecial: false,
+    totalEps: 1,
+    hasNumberedSiblingInBatch: false,
+  });
+  assert.equal(okSingleEpTv.ok, true);
+
+  const okMovie = checkPerFileIngestSafety({
+    fileName: 'Interstellar.2014.1080p.HEVC.mkv',
+    mediaType: 'movie',
+    season: 1,
+    episode: null,
+    isSpecial: false,
+    totalEps: 1,
+    hasNumberedSiblingInBatch: false,
+  });
+  assert.equal(okMovie.ok, true);
+});
+
+// Group 2: All-bracket fansub title scoring & non-video (manga/novel/OST) Gate 1 blocking
+test('FX-2: all-bracket fansub title matching (>=0.78) & non-video resource Gate 1 blocking', () => {
+  // 1) All-bracket Chinese fansub releases must preserve the embedded title and pass auto_transfer
+  const ailian = evaluateMatchAndNaming({
+    subTitle: 'FX战士久留美',
+    alias: 'FX Senshi Kurumi-chan',
+    subYear: '2026',
+    tmdbId: 311842,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 24,
+    airedEps: 11,
+    minScore: 0.72,
+    note: '[爱恋&漫猫字幕组][10月新番][FX战士久留美][11][1080P][MP4][GB]',
+  });
+  assert.equal(ailian.verdict, 'auto_transfer', `Expected auto_transfer for 爱恋&漫猫, got ${ailian.verdict} (score=${ailian.score})`);
+  assert.ok(ailian.score >= 0.78, `Expected score >= 0.78, got ${ailian.score}`);
+  assert.equal(ailian.episode, '11');
+
+  const huanying = evaluateMatchAndNaming({
+    subTitle: 'FX战士久留美',
+    alias: 'FX Senshi Kurumi-chan',
+    subYear: '2026',
+    tmdbId: 311842,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 24,
+    airedEps: 11,
+    minScore: 0.72,
+    note: '[幻樱字幕组][4月新番][FX战士久留美][01][GB_MP4][1920X1080]',
+  });
+  assert.equal(huanying.verdict, 'auto_transfer');
+  assert.ok(huanying.score >= 0.78);
+  assert.equal(huanying.episode, '01');
+
+  // Bracket-titled work protection: 【我推的孩子】
+  assert.ok(stripBracketNoiseSmart('【我推的孩子】[05][1080p]').includes('我推的孩子'));
+  const oshi = evaluateMatchAndNaming({
+    subTitle: '【我推的孩子】',
+    alias: '我推的孩子, Oshi no Ko',
+    subYear: '2023',
+    tmdbId: 203737,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 11,
+    airedEps: 11,
+    minScore: 0.72,
+    note: '【我推的孩子】[05][1080p]',
+  });
+  assert.equal(oshi.verdict, 'auto_transfer');
+  assert.ok(oshi.score >= 0.85, `Expected 【我推的孩子】 score >= 0.85, got ${oshi.score}`);
+  assert.equal(oshi.episode, '05');
+
+  // 2) Non-video resources (manga / light novel / OST) must be rejected at Gate 1
+  for (const nonVideoNote of [
+    'FX战士久留美 漫画 1-7卷 单行本 EPUB',
+    'FX战士久留美 轻小说 全集 PDF',
+    'FX战士久留美 原声带 OST 无损音乐',
+  ]) {
+    const res = evaluateMatchAndNaming({
+      subTitle: 'FX战士久留美',
+      subYear: '2026',
+      tmdbId: 311842,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      totalEps: 24,
+      airedEps: 11,
+      minScore: 0.72,
+      note: nonVideoNote,
+    });
+    assert.equal(res.verdict, 'rejected', `Non-video candidate should be rejected: ${nonVideoNote}`);
+    assert.equal(res.gates[0].passed, false, `Gate 1 should fail for non-video candidate: ${nonVideoNote}`);
+  }
+
+  // 3) Legitimate manga-adapted anime with video markers must NOT be falsely blocked
+  const animeAdaptation = evaluateMatchAndNaming({
+    subTitle: 'FX战士久留美',
+    subYear: '2026',
+    tmdbId: 311842,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '日韩',
+    totalEps: 24,
+    airedEps: 11,
+    minScore: 0.72,
+    note: 'FX战士久留美 漫改动画 第05集 1080P HEVC',
+  });
+  assert.equal(animeAdaptation.verdict, 'auto_transfer');
+  assert.equal(animeAdaptation.episode, '05');
+});
+
+// Group 3: Exact owned-episode dedup, multi-subgroup best-only selection, per-channel cap & failure fallback
+test('FX-3: exact owned-episode dedup (have E11 -> allow E01, skip E11), same-ep best subgroup, per-channel cap (10 in 1 run) & failure fallback', async () => {
+  // 1) Unit check on evaluateCandidatePriorityAndDedup with exact existingEpisodeKeys & inFlightEpisodeKeys
+  const evalNote = (note: string) =>
+    evaluateMatchAndNaming({
+      subTitle: 'FX战士久留美',
+      alias: 'FX Senshi Kurumi-chan',
+      subYear: '2026',
+      tmdbId: 311842,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '日韩',
+      totalEps: 24,
+      airedEps: 11,
+      minScore: 0.72,
+      note,
+    });
+
+  const existingKeys = new Set(['S01E11']);
+  const inFlightKeys = new Set(['S01E10']);
+
+  const e01Note = '[LoliHouse] FX战士久留美 - 01 [1080p][HEVC]';
+  const e01Dec = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    source: 'mikan',
+    linkType: 'magnet',
+    valid: 'ok',
+    note: e01Note,
+    mediaType: 'tv',
+    evalRes: evalNote(e01Note),
+    libCheck: true,
+    haveEps: 1,
+    missingEps: 23,
+    existingEpisodeKeys: existingKeys,
+    inFlightEpisodeKeys: inFlightKeys,
+  });
+  assert.equal(e01Dec.allow, true, 'E01 must be allowed when library only holds E11 (fixes haveEps=1 bug)');
+
+  const e11Note = '[LoliHouse] FX战士久留美 - 11 [1080p][HEVC]';
+  const e11Dec = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    source: 'mikan',
+    linkType: 'magnet',
+    valid: 'ok',
+    note: e11Note,
+    mediaType: 'tv',
+    evalRes: evalNote(e11Note),
+    libCheck: true,
+    haveEps: 1,
+    missingEps: 23,
+    existingEpisodeKeys: existingKeys,
+    inFlightEpisodeKeys: inFlightKeys,
+  });
+  assert.equal(e11Dec.allow, false, 'E11 already in existingEpisodeKeys must be skipped when not an upgrade');
+
+  const e10Note = '[LoliHouse] FX战士久留美 - 10 [1080p][HEVC]';
+  const e10Dec = evaluateCandidatePriorityAndDedup({
+    cloud: '115',
+    source: 'mikan',
+    linkType: 'magnet',
+    valid: 'ok',
+    note: e10Note,
+    mediaType: 'tv',
+    evalRes: evalNote(e10Note),
+    libCheck: true,
+    haveEps: 1,
+    missingEps: 23,
+    existingEpisodeKeys: existingKeys,
+    inFlightEpisodeKeys: inFlightKeys,
+  });
+  assert.equal(e10Dec.allow, false, 'E10 already in inFlightEpisodeKeys must be skipped');
+  assert.ok(e10Dec.skipReason?.includes('云下载'));
+
+  // 2) Full poll simulation: 22 Mikan candidates (E01-E11 x 2 subgroups), E11 already on local STRM
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx3-poll-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const strmRoot = path.join(tmpDir, 'strm');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    clearMikanSearchCache();
+    reset115RateLimitState();
+
+    // Seed local STRM with ONLY S01E11 (simulating the post-fix library state)
+    const s01Dir = path.join(strmRoot, '动漫', '日本动漫', 'FX战士久留美 (2026) {tmdb-311842}', 'Season 01');
+    fs.mkdirSync(s01Dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(s01Dir, 'FX战士久留美 (2026) - S01E11.1080P.WEBRIP.HEVC.AAC.strm'),
+      'http://127.0.0.1:3000/api/strm/play?pc=pcfx000000011\n',
+      'utf8'
+    );
+
+    st = new CloudSubStore();
+    st.cfg.pansou_url = '';
+    st.cfg.mikan_enable = true;
+    st.cfg.mikan_base_url = 'https://mikanani.me';
+    st.cfg.mikan_max_results = 100;
+    st.cfg.mikan_preferred_subgroups = 'LoliHouse';
+    st.cfg.poll_max_offline_per_run = 12;
+    st.cfg.poll_dedup_episode_per_run = true;
+    st.cfg.auto_transfer = true;
+    st.cfg.strm_enable = true;
+    st.cfg.strm_dir = strmRoot;
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    // Build 22 Mikan RSS items (E01..E11 for both LoliHouse & Studio GreenTea)
+    const rssItemsXml: string[] = [];
+    for (let ep = 1; ep <= 11; ep += 1) {
+      const epStr = String(ep).padStart(2, '0');
+      const loliHash = `11111111111111111111111111111111111111${epStr}`;
+      const gtHash = `22222222222222222222222222222222222222${epStr}`;
+      rssItemsXml.push(
+        `<item><title>[Studio GreenTea] FX战士久留美 [${epStr}][1080p][HEVC]</title><link>https://mikanani.me/Home/Episode/${gtHash}</link><pubDate>Tue, 15 Dec 2026 10:${epStr}:00 GMT</pubDate></item>`,
+        `<item><title>[LoliHouse] FX战士久留美 - ${epStr} [WebRip 1080p HEVC-10bit AAC ASSx2]</title><link>https://mikanani.me/Home/Episode/${loliHash}</link><pubDate>Tue, 15 Dec 2026 10:${epStr}:00 GMT</pubDate></item>`
+      );
+    }
+
+    const fbPrimaryHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01';
+    const fbBackupHash = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb01';
+    const submittedHashes: string[] = [];
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('mikanani.me/RSS/Search')) {
+        if (u.includes(encodeURIComponent('故障回退测试番'))) {
+          const fbXml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>
+            <item><title>[LoliHouse] 故障回退测试番 - 01 [1080p][HEVC]</title><link>https://mikanani.me/Home/Episode/${fbPrimaryHash}</link><pubDate>Tue, 15 Dec 2026 12:00:00 GMT</pubDate></item>
+            <item><title>[北宇治字幕组] 故障回退测试番 [01][1080p][HEVC]</title><link>https://mikanani.me/Home/Episode/${fbBackupHash}</link><pubDate>Tue, 15 Dec 2026 11:00:00 GMT</pubDate></item>
+          </channel></rss>`;
+          return new Response(fbXml, { status: 200, headers: { 'content-type': 'application/xml' } });
+        }
+        const xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>${rssItemsXml.join('')}</channel></rss>`;
+        return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const bodyText = String(init?.body || '');
+        const decoded = decodeURIComponent(bodyText);
+        const hMatch = decoded.match(/btih:([0-9a-fA-F]{40})/i);
+        const hash = hMatch ? hMatch[1].toLowerCase() : '';
+        submittedHashes.push(hash);
+        if (hash === fbPrimaryHash) {
+          return new Response(
+            JSON.stringify({ state: false, errcode: 10004, error_msg: '模拟最优字幕组磁力离线失败' }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ state: true, info_hash: hash, name: `task_${hash.slice(-4)}.mkv` }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const subFx = st.addSubscription({
+      tmdb_id: 311842,
+      media_type: 'tv',
+      title: 'FX战士久留美',
+      alias: 'FX Senshi Kurumi-chan',
+      year: '2026',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    subFx.total_eps = 24;
+    subFx.aired_eps = 11;
+    subFx.have_eps = 1;
+    subFx.missing_eps = 23;
+
+    const pollRes = await st.pollSubscriptionReal(subFx.id);
+    assert.equal(pollRes.ok, true);
+
+    const fxTasks = st.offlineTasks.filter((t) => t.sub_id === subFx.id);
+    assert.equal(fxTasks.length, 10, `Expected 10 episodes (E01-E10) submitted in one round, got ${fxTasks.length}`);
+    assert.ok(
+      fxTasks.every((t) => t.note.includes('[LoliHouse]')),
+      'All 10 selected tasks must be from preferred subgroup LoliHouse'
+    );
+    assert.equal(
+      fxTasks.some((t) => t.info_hash.endsWith('11')),
+      false,
+      'Owned E11 must NOT be submitted again'
+    );
+
+    // 3) Failure fallback: preferred LoliHouse fails 115 offline add -> backup subgroup automatically takes over
+    const subFb = st.addSubscription({
+      tmdb_id: 311999,
+      media_type: 'tv',
+      title: '故障回退测试番',
+      year: '2026',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    subFb.total_eps = 12;
+    subFb.aired_eps = 1;
+    subFb.have_eps = 0;
+    subFb.missing_eps = 12;
+    const fbRes = await st.pollSubscriptionReal(subFb.id);
+    assert.equal(fbRes.ok, true);
+    assert.ok(submittedHashes.includes(fbPrimaryHash), 'Preferred subgroup should be attempted first');
+    assert.ok(submittedHashes.includes(fbBackupHash), 'Suboptimal backup subgroup should take over after primary fails');
+    const fbTasks = st.offlineTasks.filter((t) => t.sub_id === subFb.id);
+    assert.equal(fbTasks.length, 1);
+    assert.equal(fbTasks[0].info_hash, fbBackupHash);
+    assert.ok(fbTasks[0].note.includes('北宇治字幕组'));
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Group 4: Mikan item limit expansion (100/200 no longer truncated at 60) + settings route clamping
+test('FX-4: Mikan result cap expansion (100/200 no longer truncated at 60) & POST /api/settings validation/clamping', async () => {
+  assert.equal(MIKAN_DEFAULT_MAX_RESULTS, 100);
+  assert.equal(MIKAN_MAX_RESULTS_CAP, 200);
+
+  const items105 = Array.from({ length: 105 }, (_, i) => {
+    const hash = String(i + 1).padStart(40, 'a');
+    return `<item><title>[LoliHouse] 长番测试 - ${String(i + 1).padStart(2, '0')} [1080p]</title><link>https://mikanani.me/Home/Episode/${hash}</link><pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate></item>`;
+  }).join('');
+  const xml105 = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan</title>${items105}</channel></rss>`;
+
+  const res100 = parseMikanRssXml(xml105, '长番测试', 100);
+  assert.equal(res100.length, 100, 'parseMikanRssXml(xml, kw, 100) must return 100 items without truncating at 60');
+  const res200 = parseMikanRssXml(xml105, '长番测试', 200);
+  assert.equal(res200.length, 105, 'parseMikanRssXml(xml, kw, 200) must return all 105 items');
+
+  // Client-side form validation checks
+  assert.equal(validateSettingsForm({ mikan_max_results: 100 }), null);
+  assert.equal(validateSettingsForm({ mikan_max_results: 200 }), null);
+  assert.notEqual(validateSettingsForm({ mikan_max_results: 201 }), null);
+  assert.notEqual(validateSettingsForm({ mikan_max_results: 5 }), null);
+
+  // Server-side POST /api/settings route persistence & clamping [10, 200]
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx4-settings-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
+    registerSettingsRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+      embyProxyManager: { getStatus: () => ({ running: false }), clearMediaCache: () => {} } as any,
+      reconcileEmbyProxy: async () => {},
+    } as any);
+    const saveSettings = postHandlers.get('/api/settings');
+    assert.ok(saveSettings);
+
+    const invokeSave = async (body: Record<string, unknown>) => {
+      let status = 200;
+      let payload: any = null;
+      await saveSettings(
+        { body },
+        {
+          status(code: number) { status = code; return this; },
+          json(p: any) { payload = p; return this; },
+        }
+      );
+      return { status, payload };
+    };
+
+    const r100 = await invokeSave({ mikan_max_results: 100 });
+    assert.equal(r100.status, 200);
+    assert.equal(st.cfg.mikan_max_results, 100);
+
+    const r200 = await invokeSave({ mikan_max_results: 200 });
+    assert.equal(r200.status, 200);
+    assert.equal(st.cfg.mikan_max_results, 200);
+
+    const rOver = await invokeSave({ mikan_max_results: 999 });
+    assert.equal(rOver.status, 200);
+    assert.equal(st.cfg.mikan_max_results, 200, 'mikan_max_results above 200 must clamp to 200');
+
+    const rUnder = await invokeSave({ mikan_max_results: 3 });
+    assert.equal(rUnder.status, 200);
+    assert.equal(st.cfg.mikan_max_results, 10, 'mikan_max_results below 10 must clamp to 10');
+  } finally {
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Group 5: Mikan bangumi discovery, subgroup HTML parsing, ID input sanitization & prefer/only RSS polling
+test('FX-5: Mikan bangumi discovery, subgroup HTML parsing, ID validation & prefer/only RSS polling modes', async () => {
+  // 1) Pure HTML parsers & ID sanitizer
+  const searchHtml = `
+    <ul class="list-inline an-ul">
+      <li>
+        <a href="/Home/Bangumi/4059" target="_blank">
+          <span data-src="/images/Bangumi/202604/fx.jpg" class="b-lazy"></span>
+          <div class="an-text" title="FX战士久留美">FX战士久留美</div>
+        </a>
+      </li>
+      <li>
+        <a href="/Home/Bangumi/4059" title="FX战士久留美">重复链接去重</a>
+      </li>
+      <li>
+        <a href="/Home/Bangumi/4060" target="_blank">
+          <div class="an-text" title="另一部番">另一部番</div>
+        </a>
+      </li>
+    </ul>
+  `;
+  const bangumiList = parseMikanBangumiSearchHtml(searchHtml);
+  assert.equal(bangumiList.length, 2);
+  assert.equal(bangumiList[0].bangumiId, '4059');
+  assert.equal(bangumiList[0].title, 'FX战士久留美');
+  assert.equal(bangumiList[0].coverUrl, '/images/Bangumi/202604/fx.jpg');
+
+  const bangumiPageHtml = `
+    <html><head><title>Mikan Project - FX战士久留美</title></head><body>
+      <p class="bangumi-title">FX战士久留美 <a class="mikan-rss" href="/RSS/Bangumi?bangumiId=4059">RSS</a></p>
+      <ul>
+        <li class="leftbar-item">
+          <a class="subgroup-name" data-anchor="#611">北宇治字幕组</a>
+          <span class="date">2026/06/20</span>
+        </li>
+        <li class="leftbar-item">
+          <a class="subgroup-name" data-anchor="#370">LoliHouse</a>
+          <span class="date">2026/06/21</span>
+        </li>
+      </ul>
+      <div class="subgroup-text" id="611"><a href="/Home/PublishGroup/611">北宇治字幕组</a></div>
+      <a href="/RSS/Bangumi?bangumiId=4059&amp;subgroupid=611">RSS</a>
+      <a href="/RSS/Bangumi?bangumiId=4059&amp;subgroupid=370">RSS</a>
+      <a href="/RSS/Bangumi?bangumiId=4059&amp;subgroupid=999">RSS</a>
+    </body></html>
+  `;
+  const parsedSg = parseMikanBangumiSubgroupsHtml(bangumiPageHtml, '4059');
+  assert.equal(parsedSg.title, 'FX战士久留美');
+  assert.equal(parsedSg.subgroups.length, 3, 'Should deduplicate 611/370 and include fallback 999');
+  assert.equal(parsedSg.subgroups.find((s) => s.id === '611')?.name, '北宇治字幕组');
+  assert.equal(parsedSg.subgroups.find((s) => s.id === '370')?.name, 'LoliHouse');
+
+  assert.equal(parseMikanBangumiIdInput('4059'), '4059');
+  assert.equal(parseMikanBangumiIdInput('https://mikanani.me/Home/Bangumi/4059'), '4059');
+  assert.equal(parseMikanBangumiIdInput('/RSS/Bangumi?bangumiId=4059&subgroupid=611'), '4059');
+  assert.equal(parseMikanBangumiIdInput('https://evil.example/ssrf?url=http://169.254.169.254'), '');
+  assert.equal(parseMikanBangumiIdInput('../etc/passwd'), '');
+  assert.equal(parseMikanBangumiIdInput('not-a-number'), '');
+
+  // Also verify fansub extraction & preferred subgroup matcher helpers
+  assert.equal(extractFansubGroupFromTitle('[北宇治字幕组] FX战士久留美 [01][1080p]'), '北宇治字幕组');
+  assert.equal(matchPreferredSubgroup('北宇治字幕组', '[北宇治字幕组] FX战士久留美 [01]', ['LoliHouse', '北宇治字幕组']).rank, 1);
+
+  // 2) Poll integration: prefer vs only modes
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx5-subgroup-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    clearMikanSearchCache();
+    reset115RateLimitState();
+
+    st = new CloudSubStore();
+    st.cfg.pansou_url = '';
+    st.cfg.mikan_enable = true;
+    st.cfg.mikan_base_url = 'https://mikanani.me';
+    st.cfg.auto_transfer = true;
+    st.cfg.poll_max_offline_per_run = 12;
+    st.cfg.poll_dedup_episode_per_run = true;
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    const sg611E01Hash = '6110000000000000000000000000000000000001';
+    const otherE01Hash = '3700000000000000000000000000000000000001';
+    const otherE02Hash = '3700000000000000000000000000000000000002';
+    const requestedUrls: string[] = [];
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('mikanani.me/')) {
+        requestedUrls.push(u);
+        if (u.includes('RSS/Bangumi?bangumiId=4059&subgroupid=611')) {
+          const xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan 611</title>
+            <item><title>[北宇治字幕组] FX战士久留美 [01][1080p][HEVC]</title><link>https://mikanani.me/Home/Episode/${sg611E01Hash}</link><pubDate>Tue, 15 Dec 2026 10:00:00 GMT</pubDate></item>
+          </channel></rss>`;
+          return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+        }
+        if (u.includes('RSS/Bangumi?bangumiId=4059') && !u.includes('subgroupid=')) {
+          const xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Mikan All</title>
+            <item><title>[LoliHouse] FX战士久留美 - 01 [1080p][HEVC]</title><link>https://mikanani.me/Home/Episode/${otherE01Hash}</link><pubDate>Tue, 15 Dec 2026 11:00:00 GMT</pubDate></item>
+            <item><title>[LoliHouse] FX战士久留美 - 02 [1080p][HEVC]</title><link>https://mikanani.me/Home/Episode/${otherE02Hash}</link><pubDate>Tue, 15 Dec 2026 11:05:00 GMT</pubDate></item>
+          </channel></rss>`;
+          return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+        }
+        return new Response('', { status: 404 });
+      }
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const decoded = decodeURIComponent(String(init?.body || ''));
+        const hMatch = decoded.match(/btih:([0-9a-fA-F]{40})/i);
+        const hash = hMatch ? hMatch[1].toLowerCase() : '';
+        return new Response(
+          JSON.stringify({ state: true, info_hash: hash, name: `sg_${hash.slice(-4)}.mkv` }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    // Mode A: prefer (requests subgroup 611 + all-group fallback; E01 picks 611, E02 falls back to LoliHouse)
+    const subPrefer = st.addSubscription({
+      tmdb_id: 311842,
+      media_type: 'tv',
+      title: 'FX战士久留美',
+      year: '2026',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    subPrefer.total_eps = 12;
+    subPrefer.aired_eps = 2;
+    subPrefer.mikan_bangumi_id = '4059';
+    subPrefer.mikan_subgroup_ids = '611';
+    subPrefer.mikan_subgroup_names = '北宇治字幕组';
+    subPrefer.mikan_subgroup_mode = 'prefer';
+    const resPrefer = await st.pollSubscriptionReal(subPrefer.id);
+    assert.equal(resPrefer.ok, true);
+    assert.ok(
+      requestedUrls.some((u) => u.includes('/RSS/Bangumi?bangumiId=4059&subgroupid=611')),
+      'prefer mode must query subgroup 611 RSS'
+    );
+    assert.ok(
+      requestedUrls.some((u) => u.endsWith('/RSS/Bangumi?bangumiId=4059')),
+      'prefer mode must also query full bangumi RSS as fallback'
+    );
+    const preferTasks = st.offlineTasks.filter((t) => t.sub_id === subPrefer.id);
+    assert.equal(preferTasks.length, 2, 'prefer mode must submit E01 (from 611) + E02 (fallback from LoliHouse)');
+    assert.ok(preferTasks.some((t) => t.info_hash === sg611E01Hash), 'E01 must pick preferred subgroup 611');
+    assert.ok(preferTasks.some((t) => t.info_hash === otherE02Hash), 'E02 missing in 611 must fall back to LoliHouse');
+    assert.equal(preferTasks.some((t) => t.info_hash === otherE01Hash), false, 'LoliHouse E01 must be deduped in favor of 611');
+
+    // Mode B: only (ONLY requests subgroup 611 RSS; never queries all-group RSS or /RSS/Search; only E01 queued)
+    requestedUrls.length = 0;
+    clearMikanSearchCache();
+    st.offlineTasks = [];
+    st.found = [];
+    const subOnly = st.addSubscription({
+      tmdb_id: 311843,
+      media_type: 'tv',
+      title: 'FX战士久留美',
+      year: '2026',
+      genres: ['动画'],
+      region: '日韩',
+    });
+    subOnly.total_eps = 12;
+    subOnly.aired_eps = 2;
+    subOnly.mikan_bangumi_id = '4059';
+    subOnly.mikan_subgroup_ids = '611';
+    subOnly.mikan_subgroup_names = '北宇治字幕组';
+    subOnly.mikan_subgroup_mode = 'only';
+    const resOnly = await st.pollSubscriptionReal(subOnly.id);
+    assert.equal(resOnly.ok, true);
+    assert.deepEqual(
+      requestedUrls,
+      ['https://mikanani.me/RSS/Bangumi?bangumiId=4059&subgroupid=611'],
+      'only mode must strictly fetch ONLY subgroupid=611 RSS'
+    );
+    const onlyTasks = st.offlineTasks.filter((t) => t.sub_id === subOnly.id);
+    assert.equal(onlyTasks.length, 1);
+    assert.equal(onlyTasks[0].info_hash, sg611E01Hash);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Group 6: Found source field (mikan/pansou/manual), retryOfflineTaskReal preserving pansou & legacy source backfill
+test('FX-6: FoundRecord.source persistence (mikan/pansou/manual), retryOfflineTaskReal preserving pansou & GET /api/found backfill', async () => {
+  // 1) Pure resolveFoundRecordSource checks
+  assert.equal(resolveFoundRecordSource({ source: 'mikan', url: 'magnet:?xt=urn:btih:1111', msg: '' }), 'mikan');
+  assert.equal(resolveFoundRecordSource({ source: 'pansou', url: 'magnet:?xt=urn:btih:1111', msg: '' }), 'pansou');
+  assert.equal(resolveFoundRecordSource({ source: 'manual', url: 'magnet:?xt=urn:btih:1111', msg: '' }), 'manual');
+  assert.equal(resolveFoundRecordSource({ url: 'https://115cdn.com/s/sw123', msg: '' }), 'pansou');
+  assert.equal(
+    resolveFoundRecordSource({ url: 'magnet:?xt=urn:btih:1111111111111111111111111111111111111111', msg: '已提交 115 云下载' }),
+    'unknown_magnet',
+    'Historical magnet without explicit source or vendor keyword must return unknown_magnet, NEVER mikan'
+  );
+
+  // 2) Full store + SQLite + retryOfflineTaskReal + GET /api/found route checks
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx6-found-src-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=1001_A1_1; CID=testcid; SEID=testseid';
+    st.cfg.cdir_cid = '998877';
+    st.cfg.library_root_cid = '112233';
+
+    const mikanHash = '1212121212121212121212121212121212121212';
+    const pansouHash = '3434343434343434343434343434343434343434';
+    const manualHash = '5656565656565656565656565656565656565656';
+    const legacyBackfillHash = '7878787878787878787878787878787878787878';
+    const legacyOrphanHash = '9090909090909090909090909090909090909090';
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = String(input);
+      if (u.includes('/web/lixian/?ct=lixian&ac=add_task_url')) {
+        const decoded = decodeURIComponent(String(init?.body || ''));
+        const hMatch = decoded.match(/btih:([0-9a-fA-F]{40})/i);
+        const hash = hMatch ? hMatch[1].toLowerCase() : '';
+        return new Response(
+          JSON.stringify({ state: true, info_hash: hash, name: `video_${hash.slice(0, 6)}.mkv` }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const sub = st.addSubscription({
+      tmdb_id: 311842,
+      media_type: 'tv',
+      title: 'FX战士久留美',
+      year: '2026',
+      genres: ['动画'],
+      region: '日韩',
+    });
+
+    await st.executeTransferReal({
+      subId: sub.id,
+      tmdbId: sub.tmdb_id,
+      mediaType: 'tv',
+      subTitle: sub.title,
+      cloud: '115',
+      source: 'mikan',
+      url: `magnet:?xt=urn:btih:${mikanHash}`,
+      pw: '',
+      note: '[LoliHouse] FX战士久留美 - 01 [1080p]',
+      score: 0.9,
+    });
+    await st.executeTransferReal({
+      subId: sub.id,
+      tmdbId: sub.tmdb_id,
+      mediaType: 'tv',
+      subTitle: sub.title,
+      cloud: '115',
+      source: 'pansou',
+      url: `magnet:?xt=urn:btih:${pansouHash}`,
+      pw: '',
+      note: 'FX战士久留美 S01E02 1080p PanSou磁力',
+      score: 0.9,
+    });
+    await st.executeTransferReal({
+      subId: sub.id,
+      tmdbId: sub.tmdb_id,
+      mediaType: 'tv',
+      subTitle: sub.title,
+      cloud: '115',
+      // source omitted -> manual
+      url: `magnet:?xt=urn:btih:${manualHash}`,
+      pw: '',
+      note: 'FX战士久留美 S01E03 手动提交磁力',
+      score: 0.9,
+    });
+
+    assert.equal(st.found.find((f) => f.url.includes(mikanHash))?.source, 'mikan');
+    assert.equal(st.found.find((f) => f.url.includes(pansouHash))?.source, 'pansou');
+    assert.equal(st.found.find((f) => f.url.includes(manualHash))?.source, 'manual');
+
+    // Verify SQLite persistence round-trip
+    st.flushPersist();
+    const checkDb = new CloudSubDatabase(dbPath);
+    const snap = checkDb.loadSnapshot();
+    assert.equal(snap.found?.find((f) => f.url.includes(mikanHash))?.source, 'mikan');
+    assert.equal(snap.found?.find((f) => f.url.includes(pansouHash))?.source, 'pansou');
+    assert.equal(snap.found?.find((f) => f.url.includes(manualHash))?.source, 'manual');
+    checkDb.close();
+
+    // Retry failed PanSou offline task -> must keep source === 'pansou'
+    const psTask = st.offlineTasks.find((t) => t.info_hash === pansouHash)!;
+    assert.ok(psTask);
+    assert.equal(psTask.source, 'pansou');
+    psTask.status = 'failed';
+    const retryRes = await st.retryOfflineTaskReal(psTask.id);
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.task?.source, 'pansou', 'retryOfflineTaskReal must preserve pansou source');
+    const retriedFound = st.found.find((f) => f.url.includes(pansouHash));
+    assert.equal(retriedFound?.source, 'pansou');
+
+    // GET /api/found live backfill for legacy magnet records missing source
+    st.offlineTasks.push({
+      id: 9901,
+      sub_id: sub.id,
+      tmdb_id: sub.tmdb_id,
+      media_type: 'tv',
+      sub_title: sub.title,
+      info_hash: legacyBackfillHash,
+      magnet: `magnet:?xt=urn:btih:${legacyBackfillHash}`,
+      note: '历史 PanSou 磁力',
+      source: 'pansou',
+      target_cid: '998877',
+      status: 'archived',
+      percent: 100,
+      msg: '已归档',
+      created_at: 1700000000,
+      updated_at: 1700000000,
+      last_checked_at: 1700000000,
+    });
+    st.found.unshift(
+      {
+        id: 8801,
+        sub_id: sub.id,
+        sub_title: sub.title,
+        cloud: '115',
+        // source intentionally omitted (legacy row)
+        url: `magnet:?xt=urn:btih:${legacyBackfillHash}`,
+        pw: '',
+        note: '历史 PanSou 磁力',
+        score: 0.9,
+        matched: true,
+        transferred: true,
+        msg: '已提交 115 云下载',
+        created_at: 1700000001,
+        updated_at: 1700000001,
+      },
+      {
+        id: 8802,
+        sub_id: sub.id,
+        sub_title: sub.title,
+        cloud: '115',
+        // source intentionally omitted and no matching offlineTask
+        url: `magnet:?xt=urn:btih:${legacyOrphanHash}`,
+        pw: '',
+        note: '无关联旧磁力',
+        score: 0.9,
+        matched: true,
+        transferred: true,
+        msg: '已提交 115 云下载',
+        created_at: 1700000002,
+        updated_at: 1700000002,
+      }
+    );
+
+    const getHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: (r: string, h: any) => getHandlers.set(r, h), post: () => {} };
+    registerPendingRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+    } as any);
+    const getFound = getHandlers.get('/api/found');
+    assert.ok(getFound);
+
+    let foundPayload: any = null;
+    await getFound({ query: { limit: '50', offset: '0' } }, { json(p: any) { foundPayload = p; return this; } });
+    const rowBackfilled = foundPayload.items.find((r: any) => r.id === 8801);
+    const rowOrphan = foundPayload.items.find((r: any) => r.id === 8802);
+    assert.equal(rowBackfilled?.source, 'pansou', 'GET /api/found must backfill legacy magnet source from offlineTasks');
+    assert.equal(rowOrphan?.source, undefined, 'Orphan legacy magnet without offlineTask must NOT be fabricated as mikan');
+    assert.equal(resolveFoundRecordSource(rowOrphan), 'unknown_magnet');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db?.close?.();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Group 7: SQLite legacy schema auto-migration + backup export/restore compatibility
+test('FX-7: SQLite legacy schema auto-migration (missing subs.mikan_* & found.source) and backup round-trip', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-fx7-migrate-'));
+  const dbPath = path.join(tmpDir, 'legacy.db');
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  let st: CloudSubStore | null = null;
+  try {
+    // 1) Construct a legacy SQLite DB missing subs.mikan_* and found.source
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+      CREATE TABLE subs (
+        id INTEGER PRIMARY KEY,
+        tmdb_id INTEGER NOT NULL DEFAULT 0,
+        media_type TEXT NOT NULL DEFAULT 'tv',
+        title TEXT NOT NULL,
+        official TEXT NOT NULL DEFAULT '',
+        year TEXT NOT NULL DEFAULT '',
+        poster TEXT NOT NULL DEFAULT '',
+        overview TEXT NOT NULL DEFAULT '',
+        genres_json TEXT NOT NULL DEFAULT '[]',
+        region TEXT NOT NULL DEFAULT '其他',
+        category_override TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        state TEXT NOT NULL DEFAULT 'tracking',
+        state_detail TEXT NOT NULL DEFAULT '',
+        alias TEXT NOT NULL DEFAULT '',
+        include_words TEXT NOT NULL DEFAULT '',
+        exclude_words TEXT NOT NULL DEFAULT '',
+        year_strict INTEGER NOT NULL DEFAULT 0,
+        total_eps INTEGER NOT NULL DEFAULT 1,
+        aired_eps INTEGER NOT NULL DEFAULT -1,
+        have_eps INTEGER NOT NULL DEFAULT 0,
+        missing_eps INTEGER NOT NULL DEFAULT 1,
+        special_eps INTEGER NOT NULL DEFAULT 0,
+        extra_json TEXT NOT NULL DEFAULT '[]',
+        season_map_json TEXT NOT NULL DEFAULT '[]',
+        py TEXT NOT NULL DEFAULT '',
+        pyi TEXT NOT NULL DEFAULT '',
+        sub_source TEXT NOT NULL DEFAULT 'manual',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        last_poll_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE found (
+        id INTEGER PRIMARY KEY,
+        sub_id INTEGER NOT NULL DEFAULT 0,
+        sub_title TEXT NOT NULL DEFAULT '',
+        cloud TEXT NOT NULL DEFAULT '115',
+        url TEXT NOT NULL,
+        pw TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        score REAL NOT NULL DEFAULT 0,
+        matched INTEGER NOT NULL DEFAULT 0,
+        transferred INTEGER NOT NULL DEFAULT 0,
+        msg TEXT NOT NULL DEFAULT '',
+        archive_path TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    rawDb.prepare('INSERT INTO kv(k, v) VALUES(?, ?)').run('initialized_v2', 'true');
+    rawDb.prepare('INSERT INTO kv(k, v) VALUES(?, ?)').run('cfg', JSON.stringify({ mikan_max_results: 20 }));
+    rawDb
+      .prepare(
+        'INSERT INTO subs(id, tmdb_id, media_type, title, official, year, genres_json, region, total_eps, have_eps, missing_eps, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(114, 311842, 'tv', 'FX战士久留美', 'FX战士久留美', '2026', '["动画"]', '日韩', 24, 1, 23, 1700000000);
+    rawDb
+      .prepare(
+        'INSERT INTO found(id, sub_id, sub_title, cloud, url, note, score, matched, transferred, msg, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        1,
+        114,
+        'FX战士久留美',
+        '115',
+        'magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        '旧库磁力记录',
+        0.9,
+        1,
+        1,
+        '已提交 115 云下载',
+        1700000000,
+        1700000000
+      );
+    rawDb.close();
+
+    // 2) Re-open via CloudSubDatabase and verify automatic ALTER TABLE migration
+    const migratedDb = new CloudSubDatabase(dbPath);
+    const snap1 = migratedDb.loadSnapshot();
+    assert.equal(snap1.subs?.length, 1);
+    assert.equal(snap1.subs?.[0].id, 114);
+    assert.equal(snap1.subs?.[0].title, 'FX战士久留美');
+    assert.equal(snap1.found?.length, 1);
+    assert.equal(snap1.found?.[0].source, undefined, 'Legacy empty found.source column should deserialize as undefined');
+
+    // Verify new columns exist and persist values across reopen
+    const updatedSub: Subscription = {
+      ...snap1.subs![0],
+      mikan_bangumi_id: '4059',
+      mikan_bangumi_title: 'FX战士久留美',
+      mikan_subgroup_ids: '611,370',
+      mikan_subgroup_names: '北宇治字幕组,LoliHouse',
+      mikan_subgroup_mode: 'only',
+    };
+    migratedDb.saveAll({
+      cfg: snap1.cfg || {},
+      secrets: {},
+      wordsReplaceText: '',
+      subs: [updatedSub],
+      found: [{ ...snap1.found![0], source: 'pansou' }],
+      pending: [],
+      suspects: [],
+      library: [],
+      ingested: [],
+      archiveLedger: [],
+      instantTasks: [],
+      offlineTasks: [],
+      logs: [],
+      jobs: [],
+    });
+    migratedDb.close();
+
+    const reopenedDb = new CloudSubDatabase(dbPath);
+    const snap2 = reopenedDb.loadSnapshot();
+    assert.equal(snap2.subs?.[0].mikan_bangumi_id, '4059');
+    assert.equal(snap2.subs?.[0].mikan_bangumi_title, 'FX战士久留美');
+    assert.equal(snap2.subs?.[0].mikan_subgroup_ids, '611,370');
+    assert.equal(snap2.subs?.[0].mikan_subgroup_names, '北宇治字幕组,LoliHouse');
+    assert.equal(snap2.subs?.[0].mikan_subgroup_mode, 'only');
+    assert.equal(snap2.found?.[0].source, 'pansou');
+    reopenedDb.close();
+
+    // 3) Store load + backup export/restore compatibility
+    process.env.CLOUDSUB_DB = dbPath;
+    delete process.env.CLOUDSUB_CLEAN_START;
+    st = new CloudSubStore();
+    assert.equal(st.subs.length, 1);
+    assert.equal(st.subs[0].mikan_bangumi_id, '4059');
+    assert.equal(st.cfg.poll_max_offline_per_run, 12, 'Missing new cfg keys must fall back to defaults');
+    assert.equal(st.cfg.poll_max_shares_per_run, 2);
+    assert.equal(st.cfg.poll_max_pending_per_run, 2);
+    assert.equal(st.cfg.poll_dedup_episode_per_run, true);
+
+    st.cfg.poll_max_offline_per_run = 16;
+    st.cfg.poll_max_shares_per_run = 4;
+    st.cfg.poll_max_pending_per_run = 5;
+    st.cfg.poll_dedup_episode_per_run = false;
+    st.cfg.mikan_preferred_subgroups = '北宇治字幕组,LoliHouse';
+    const exported = st.exportBackup();
+
+    // Reset in-memory values and restore from exported backup
+    st.cfg.poll_max_offline_per_run = 12;
+    st.cfg.poll_max_shares_per_run = 2;
+    st.cfg.poll_max_pending_per_run = 2;
+    st.cfg.poll_dedup_episode_per_run = true;
+    st.cfg.mikan_preferred_subgroups = '';
+    st.subs = [];
+
+    const restored = st.restoreBackup(exported);
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restoredSubs, 1);
+    assert.equal(st.cfg.poll_max_offline_per_run, 16);
+    assert.equal(st.cfg.poll_max_shares_per_run, 4);
+    assert.equal(st.cfg.poll_max_pending_per_run, 5);
+    assert.equal(st.cfg.poll_dedup_episode_per_run, false);
+    assert.equal(st.cfg.mikan_preferred_subgroups, '北宇治字幕组,LoliHouse');
+    assert.equal(st.subs[0].mikan_bangumi_id, '4059');
+    assert.equal(st.subs[0].mikan_subgroup_ids, '611,370');
+    assert.equal(st.subs[0].mikan_subgroup_mode, 'only');
+  } finally {
     if (st) st.db?.close?.();
     if (prevDb === undefined) delete process.env.CLOUDSUB_DB; else process.env.CLOUDSUB_DB = prevDb;
     if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START; else process.env.CLOUDSUB_CLEAN_START = prevClean;
