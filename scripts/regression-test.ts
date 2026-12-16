@@ -85,6 +85,7 @@ import {
   clear115DirCache,
   clearMikanSearchCache,
   decodeXmlEntities,
+  extractEpisodeKeyFromFile,
   extractMagnetInfoHash,
   extractMikanInfoHash,
   extractMikanQualityTags,
@@ -131,6 +132,7 @@ import { LibraryRectifyService } from '../src/server/libraryRectifyService.ts';
 import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server/localStrmRectify.ts';
 import {
   checkPerFileIngestSafety,
+  compareSubscriptionMatchCandidates,
   computeTitleSimilarityFast,
   detectNonVideoResource,
   detectOverflowingSeasonBatches,
@@ -10401,6 +10403,375 @@ test('FX-18: History Cat 第九季第11第 parses S09E11, 合集篇 stays blocke
     assert.equal(drive.nodes.has(f2), true, 'Folder f2 holding 合集篇 must remain intact');
     assert.equal(drive.nodes.has('952010'), true, '合集篇 video must remain in staging, never deleted or archived as S01E01');
     assert.equal(drive.nodes.get('952010')?.pid, f2);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+  }
+});
+
+// FX-19: Order-independent subscription tie-break (#65 火之灰烬 tv vs #73 九劫焚天 movie) + movie dedup protection
+test('FX-19: Subscription tie-break selects #65 火之灰烬 regardless of subs order and movie dedup preserves distinct files', async () => {
+  const pwFireSeasonMap: TmdbSeasonInfo[] = [{ season_number: 1, episode_count: 4, aired_episode_count: 4 }];
+  const subPwFire: Subscription = {
+    id: 65,
+    title: '完美世界剧场版 火之灰烬',
+    official: '完美世界剧场版 火之灰烬',
+    alias: '',
+    year: '2024',
+    tmdb_id: 271413,
+    media_type: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    total_eps: 4,
+    aired_eps: 4,
+    season_map: pwFireSeasonMap,
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+  } as Subscription;
+
+  const subPwJiuJie: Subscription = {
+    id: 73,
+    title: '完美世界剧场版 九劫焚天',
+    official: '完美世界剧场版 九劫焚天',
+    alias: '',
+    year: '2026',
+    tmdb_id: 1598732,
+    media_type: 'movie',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    total_eps: 1,
+    aired_eps: 1,
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+  } as Subscription;
+
+  // 1) Verify both subs produce the exact same score on untitled 完美世界剧场版01..03,
+  //    and compareSubscriptionMatchCandidates strictly prefers #65 (TV with parsed episode) in BOTH directions.
+  for (const ep of ['01', '02', '03']) {
+    const fn = `完美世界剧场版${ep}.2160p.WEB-DL.H265.AAC.mp4`;
+    const note = `完美世界剧场版.2160p ${fn}`;
+    const evFire = evaluateMatchAndNaming({
+      subTitle: subPwFire.official,
+      subYear: subPwFire.year,
+      tmdbId: subPwFire.tmdb_id,
+      mediaType: 'tv',
+      genres: subPwFire.genres,
+      region: subPwFire.region,
+      totalEps: subPwFire.total_eps,
+      airedEps: subPwFire.aired_eps,
+      seasonMap: subPwFire.season_map,
+      minScore: 0.72,
+      note,
+      fileNameOnly: fn,
+      ext: 'mp4',
+    });
+    const evJiuJie = evaluateMatchAndNaming({
+      subTitle: subPwJiuJie.official,
+      subYear: subPwJiuJie.year,
+      tmdbId: subPwJiuJie.tmdb_id,
+      mediaType: 'movie',
+      genres: subPwJiuJie.genres,
+      region: subPwJiuJie.region,
+      minScore: 0.72,
+      note,
+      fileNameOnly: fn,
+      ext: 'mp4',
+    });
+    assert.equal(evFire.verdict, 'auto_transfer');
+    assert.equal(evJiuJie.verdict, 'auto_transfer');
+    assert.equal(evFire.score, evJiuJie.score, `EP${ep} should tie in raw score (${evFire.score} vs ${evJiuJie.score})`);
+    assert.ok(
+      compareSubscriptionMatchCandidates(
+        { sub: subPwFire, ev: evFire, fileName: fn },
+        { sub: subPwJiuJie, ev: evJiuJie, fileName: fn }
+      ) > 0,
+      `EP${ep}: #65 tv must beat #73 movie`
+    );
+    assert.ok(
+      compareSubscriptionMatchCandidates(
+        { sub: subPwJiuJie, ev: evJiuJie, fileName: fn },
+        { sub: subPwFire, ev: evFire, fileName: fn }
+      ) < 0,
+      `EP${ep}: comparator must be antisymmetric`
+    );
+  }
+
+  // Full-title subtitle hit must beat main-title-only hit even if scores were equal
+  const fnJiuJie = '完美世界剧场版 九劫焚天.2160p.WEB-DL.H265.mp4';
+  const evFireOnJiuJie = evaluateMatchAndNaming({
+    subTitle: subPwFire.official,
+    subYear: subPwFire.year,
+    tmdbId: subPwFire.tmdb_id,
+    mediaType: 'tv',
+    genres: subPwFire.genres,
+    region: subPwFire.region,
+    note: fnJiuJie,
+    fileNameOnly: fnJiuJie,
+    ext: 'mp4',
+  });
+  const evJiuJieOnJiuJie = evaluateMatchAndNaming({
+    subTitle: subPwJiuJie.official,
+    subYear: subPwJiuJie.year,
+    tmdbId: subPwJiuJie.tmdb_id,
+    mediaType: 'movie',
+    genres: subPwJiuJie.genres,
+    region: subPwJiuJie.region,
+    note: fnJiuJie,
+    fileNameOnly: fnJiuJie,
+    ext: 'mp4',
+  });
+  assert.ok(
+    compareSubscriptionMatchCandidates(
+      { sub: subPwJiuJie, ev: { ...evJiuJieOnJiuJie, score: 0.9 }, fileName: fnJiuJie },
+      { sub: subPwFire, ev: { ...evFireOnJiuJie, score: 0.9, episode: '01' }, fileName: fnJiuJie }
+    ) > 0,
+    'Exact full-title subtitle match must beat partial main-title match on equal score'
+  );
+
+  // 2) Full mocked archive115StagingReal with BOTH subs orders: [#65, #73] AND [#73, #65]
+  //    Pre-populate #73 九劫焚天 directory in library with its existing 4K movie to replicate the production incident.
+  const origFetch = globalThis.fetch;
+  for (const [label, subsOrder] of [
+    ['[#65, #73]', [subPwFire, subPwJiuJie]],
+    ['[#73, #65]', [subPwJiuJie, subPwFire]],
+  ] as Array<[string, Subscription[]]>) {
+    const drive = createMock115Drive();
+    const stagingCid = drive.addDir('970001', '0', '中转暂存');
+    const libraryCid = drive.addDir('980001', '0', '媒体库');
+    // Existing movie directory for #73 九劫焚天 with 1 existing 4K file
+    const movieCatCid = drive.addDir('980101', libraryCid, '电影');
+    const aniMovieCid = drive.addDir('980102', movieCatCid, '动画电影');
+    const jiuJieDirCid = drive.addDir('980103', aniMovieCid, '完美世界剧场版 九劫焚天 (2026) {tmdb-1598732}');
+    const jiuJieExistingFid = drive.addFile(
+      '980201',
+      jiuJieDirCid,
+      '完美世界剧场版 九劫焚天 (2026).4K.WEB-DL.H265.mp4',
+      2_400_000_000,
+      'SHA_JIUJIE_4K'
+    );
+
+    // 6 staging files: 01/02/03 in both 1080p (listed first) and 2160p
+    const dir1080 = drive.addDir('971001', stagingCid, '完美世界剧场版');
+    const dir2160 = drive.addDir('971002', stagingCid, '完美世界剧场版.2160p');
+    for (let i = 1; i <= 3; i++) {
+      const ep = String(i).padStart(2, '0');
+      drive.addFile(String(972000 + i), dir1080, `完美世界剧场版${ep}.1080p.WEB-DL.H264.AAC.mp4`, 650_000_000, `SHA_FX19_1080_${ep}`);
+      drive.addFile(String(973000 + i), dir2160, `完美世界剧场版${ep}.2160p.WEB-DL.H265.AAC.mp4`, 1_900_000_000, `SHA_FX19_2160_${ep}`);
+    }
+
+    try {
+      registerCloud115IndexBackend(null);
+      clear115DirCache();
+      reset115RateLimitState();
+      globalThis.fetch = drive.mockFetch;
+
+      const res = await runWith115Priority('high', () =>
+        archive115StagingReal({
+          cookie: `UID=mock_fx19_${label}`,
+          stagingCid,
+          libraryRootCid: libraryCid,
+          subs: subsOrder,
+          categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+          minScore: 0.72,
+          upgradeDeleteOld: false,
+          dry: false,
+        })
+      );
+
+      assert.equal(res.ok, true, `${label}: ${res.msg}`);
+      assert.equal(res.scannedVideos, 6, `${label}: scannedVideos`);
+      assert.equal(res.archivedCount, 3, `${label}: must archive 3 winning 2160p episodes to #65, not delete all 6`);
+      assert.equal(res.unmatchedCount, 0, `${label}: unmatchedCount`);
+      assert.equal(
+        res.preview.every((p) => p.matchedBy === '订阅 #65' && p.targetPath.endsWith('完美世界剧场版 火之灰烬 (2024) {tmdb-271413}/Season 01')),
+        true,
+        `${label}: every preview item must match #65 火之灰烬 Season 01, got ${JSON.stringify(res.preview)}`
+      );
+      // 1080p dupes skipped/deleted; 2160p files kept and renamed to S01E01-E03
+      assert.equal(drive.deletedFids.includes('972001'), true, `${label}: 1080p E01 skipped`);
+      assert.equal(drive.deletedFids.includes('972002'), true, `${label}: 1080p E02 skipped`);
+      assert.equal(drive.deletedFids.includes('972003'), true, `${label}: 1080p E03 skipped`);
+      assert.equal(drive.deletedFids.includes('973001'), false, `${label}: 2160p E01 must NOT be deleted`);
+      assert.equal(drive.deletedFids.includes('973002'), false, `${label}: 2160p E02 must NOT be deleted`);
+      assert.equal(drive.deletedFids.includes('973003'), false, `${label}: 2160p E03 must NOT be deleted`);
+
+      const allFiles = [...drive.nodes.values()].filter((n) => !n.isDir);
+      assert.equal(allFiles.length, 4, `${label}: 3 archived #65 episodes + 1 untouched #73 movie`);
+      const fireFiles = allFiles.filter((f) => f.pid !== jiuJieDirCid).map((f) => f.name).sort();
+      assert.deepEqual(fireFiles, [
+        '完美世界剧场版 火之灰烬 (2024) - S01E01.2160P.WEB-DL.H265.AAC.mp4',
+        '完美世界剧场版 火之灰烬 (2024) - S01E02.2160P.WEB-DL.H265.AAC.mp4',
+        '完美世界剧场版 火之灰烬 (2024) - S01E03.2160P.WEB-DL.H265.AAC.mp4',
+      ]);
+
+      // #73 九劫焚天 directory and its existing 4K movie must be completely untouched
+      assert.equal(drive.nodes.has(jiuJieDirCid), true, `${label}: #73 folder must remain intact`);
+      assert.equal(drive.nodes.has(jiuJieExistingFid), true, `${label}: #73 existing 4K file must NOT be deleted`);
+      assert.equal(drive.listChildren(jiuJieDirCid).length, 1, `${label}: #73 folder must still contain only its 1 original movie`);
+      assert.equal(drive.listChildren(stagingCid).length, 0, `${label}: staging folders must be emptied`);
+    } finally {
+      globalThis.fetch = origFetch;
+      reset115RateLimitState();
+    }
+  }
+
+  // 3) Movie dedup protection: extractEpisodeKeyFromFile returns null for movie;
+  //    classifyIncomingAgainstExisting115Folder & archive115StagingReal MUST NOT delete distinct movie files in same folder,
+  //    while still deduplicating exact same-SHA1 and exact same-stem copies.
+  assert.equal(extractEpisodeKeyFromFile('完美世界剧场版 九劫焚天 (2026).4K.mp4', 'movie'), null);
+
+  const existingMovieFiles = [
+    {
+      fid: 'm_ex_1',
+      cid: 'm_dir',
+      pickCode: 'pc_m_ex_1',
+      name: '完美世界剧场版 九劫焚天 (2026).4K.WEB-DL.H265.mp4',
+      isDir: false,
+      size: 2_400_000_000,
+      sha1: 'SHA_MOVIE_ORIGINAL',
+    },
+  ];
+  const movieDedupRes = classifyIncomingAgainstExisting115Folder(
+    [
+      {
+        // Different video / another edition or another movie landing in same directory -> MUST KEEP!
+        file: {
+          fid: 'm_in_diff',
+          cid: 'st_dir',
+          pickCode: 'pc_m_in_diff',
+          name: '另一部剧场版.2160p.mp4',
+          isDir: false,
+          size: 1_800_000_000,
+          sha1: 'SHA_MOVIE_DIFFERENT',
+        },
+        finalName: '另一部剧场版 (2025).2160P.mp4',
+        isVideo: true,
+      },
+      {
+        // Different resolution / distinct stem -> MUST KEEP (never treated as same epKey='movie')
+        file: {
+          fid: 'm_in_1080',
+          cid: 'st_dir',
+          pickCode: 'pc_m_in_1080',
+          name: '完美世界剧场版 九劫焚天.1080p.mp4',
+          isDir: false,
+          size: 1_100_000_000,
+          sha1: 'SHA_MOVIE_1080P',
+        },
+        finalName: '完美世界剧场版 九劫焚天 (2026).1080P.mp4',
+        isVideo: true,
+      },
+      {
+        // Exact same SHA-1 -> MUST SKIP
+        file: {
+          fid: 'm_in_same_sha',
+          cid: 'st_dir',
+          pickCode: 'pc_m_in_same_sha',
+          name: 'copy_same_sha.mp4',
+          isDir: false,
+          size: 2_400_000_000,
+          sha1: 'SHA_MOVIE_ORIGINAL',
+        },
+        finalName: '不同文件名但同SHA1.mp4',
+        isVideo: true,
+      },
+      {
+        // Exact same canonical stem (with (1) collision suffix) & similar size -> MUST SKIP
+        file: {
+          fid: 'm_in_same_stem',
+          cid: 'st_dir',
+          pickCode: 'pc_m_in_same_stem',
+          name: '完美世界剧场版 九劫焚天 (2026).4K.WEB-DL.H265(1).mp4',
+          isDir: false,
+          size: 2_380_000_000,
+          sha1: 'SHA_MOVIE_STEM_COLLISION',
+        },
+        finalName: '完美世界剧场版 九劫焚天 (2026).4K.WEB-DL.H265(1).mp4',
+        isVideo: true,
+      },
+    ],
+    existingMovieFiles,
+    'movie'
+  );
+  assert.deepEqual(
+    movieDedupRes.keepItems.map((x) => x.file.fid).sort(),
+    ['m_in_1080', 'm_in_diff'],
+    'Movie dedup must keep distinct movie files in same target directory'
+  );
+  assert.deepEqual(
+    movieDedupRes.skipItems.map((x) => x.file.fid).sort(),
+    ['m_in_same_sha', 'm_in_same_stem'],
+    'Movie dedup must still skip exact same-SHA1 and exact same-stem duplicates'
+  );
+
+  // Also verify select115DuplicateEpisodeDeletions never deletes a distinct second video in a movie folder even with deleteLowerQuality=true
+  const movieFolderDels = select115DuplicateEpisodeDeletions(
+    [
+      existingMovieFiles[0],
+      {
+        fid: 'm_other_1',
+        cid: 'm_dir',
+        pickCode: 'pc_m_other_1',
+        name: '完美世界剧场版 九劫焚天 (2026).1080P.mp4',
+        isDir: false,
+        size: 1_100_000_000,
+        sha1: 'SHA_MOVIE_1080P',
+      },
+    ],
+    'movie',
+    { deleteLowerQuality: true }
+  );
+  assert.equal(movieFolderDels.length, 0, 'select115DuplicateEpisodeDeletions must not delete distinct videos in a movie folder');
+
+  // 4) E2E archive115StagingReal movie folder test: existing 1 file in movie target dir, ingest another distinct video -> kept, NOT deleted
+  const driveMovie = createMock115Drive();
+  const stMovieCid = driveMovie.addDir('990001', '0', '中转暂存');
+  const libMovieCid = driveMovie.addDir('991001', '0', '媒体库');
+  const mCatCid = driveMovie.addDir('991101', libMovieCid, '电影');
+  const mSubCatCid = driveMovie.addDir('991102', mCatCid, '动画电影');
+  const mTargetDirCid = driveMovie.addDir('991103', mSubCatCid, '完美世界剧场版 九劫焚天 (2026) {tmdb-1598732}');
+  driveMovie.addFile(
+    '991201',
+    mTargetDirCid,
+    '完美世界剧场版 九劫焚天 (2026).4K.WEB-DL.H265.mp4',
+    2_400_000_000,
+    'SHA_MOVIE_E2E_EX'
+  );
+  driveMovie.addFile(
+    '990201',
+    stMovieCid,
+    '完美世界剧场版 九劫焚天.1080p.WEB-DL.H264.AAC.mp4',
+    1_100_000_000,
+    'SHA_MOVIE_E2E_NEW'
+  );
+
+  try {
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = driveMovie.mockFetch;
+
+    const movieRes = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx19_movie',
+        stagingCid: stMovieCid,
+        libraryRootCid: libMovieCid,
+        subs: [subPwJiuJie],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        minScore: 0.72,
+        upgradeDeleteOld: true,
+        dry: false,
+      })
+    );
+    assert.equal(movieRes.ok, true, movieRes.msg);
+    assert.equal(movieRes.archivedCount, 1, 'Distinct incoming movie file must be archived, not dropped as duplicate');
+    assert.equal(driveMovie.deletedFids.includes('990201'), false, 'Incoming distinct movie file must NOT be deleted');
+    assert.equal(driveMovie.deletedFids.includes('991201'), false, 'Existing movie file must NOT be deleted');
+    assert.equal(driveMovie.listChildren(mTargetDirCid).length, 2, 'Both distinct movie files must coexist in movie folder');
   } finally {
     globalThis.fetch = origFetch;
     reset115RateLimitState();

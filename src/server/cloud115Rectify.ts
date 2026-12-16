@@ -33,6 +33,7 @@ import {
 import {
   classifyMediaCategory,
   cleanTitleForDiscovery,
+  compareSubscriptionMatchCandidates,
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
   hasShareEntryFormatOrYearConflict,
@@ -1189,7 +1190,16 @@ export async function scan115LibraryAuditReal(params: {
             ext: ext.replace(/^\./, ''),
             customReplaceRules: params.customReplaceRules,
           });
-          if (ev.verdict !== 'rejected' && ev.score >= 0.68 && (!bestEval || ev.score > bestEval.score)) {
+          if (
+            ev.verdict !== 'rejected' &&
+            ev.score >= 0.68 &&
+            (!bestSub ||
+              !bestEval ||
+              compareSubscriptionMatchCandidates(
+                { sub: s, ev, fileName: vid.name },
+                { sub: bestSub, ev: bestEval, fileName: vid.name }
+              ) > 0)
+          ) {
             bestSub = s;
             bestEval = ev;
           }

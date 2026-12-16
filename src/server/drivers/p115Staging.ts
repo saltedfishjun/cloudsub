@@ -8,6 +8,7 @@ import {
   checkPerFileIngestSafety,
   classifyMediaCategory,
   cleanTitleForDiscovery,
+  compareSubscriptionMatchCandidates,
   computeQualityRank,
   detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
@@ -542,7 +543,16 @@ export async function archive115StagingReal(params: {
         excludeWords: subExclude,
         hasNumberedSiblingInBatch: hasNumberedSibling,
       });
-      if (safety.ok && ev.verdict === 'auto_transfer' && (!bestEval || ev.score > bestEval.score)) {
+      if (
+        safety.ok &&
+        ev.verdict === 'auto_transfer' &&
+        (!bestSub ||
+          !bestEval ||
+          compareSubscriptionMatchCandidates(
+            { sub, ev, fileName: cleanFileName || entry.file.name },
+            { sub: bestSub, ev: bestEval, fileName: cleanFileName || entry.file.name }
+          ) > 0)
+      ) {
         bestSub = sub;
         bestEval = ev;
       } else if (!safety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {

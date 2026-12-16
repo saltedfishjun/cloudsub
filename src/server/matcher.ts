@@ -2429,6 +2429,143 @@ export function evaluateMatchAndNaming(params: {
   };
 }
 
+export interface SubscriptionMatchCandidate {
+  sub: {
+    id: number;
+    title: string;
+    official?: string;
+    alias?: string;
+    media_type: MediaType;
+    status?: SubStatus;
+  };
+  ev: MatcherResult;
+  fileName: string;
+}
+
+/**
+ * Measures how completely a subscription's canonical title / aliases match the normalized candidate note:
+ * - level 2: full canonical title or alias appears verbatim in normalized candidate note (longer match wins)
+ * - level 1: explicit subtitle segment (after colon or theatrical/special marker) appears in note
+ * - level 0: only shared main-title prefix or fuzzy similarity matched
+ */
+function computeTitleMatchCompleteness(
+  sub: SubscriptionMatchCandidate['sub'],
+  strippedNote: string
+): { level: number; matchedLen: number } {
+  const normNote = normalizeText(strippedNote);
+  if (!normNote) return { level: 0, matchedLen: 0 };
+
+  const rawNames = [
+    sub.official || sub.title,
+    sub.title && sub.title !== sub.official ? sub.title : '',
+    ...splitAliasList(sub.alias),
+  ].filter(Boolean);
+
+  let bestLevel = 0;
+  let bestLen = 0;
+
+  for (const rawName of rawNames) {
+    const fullNorm = normalizeText(rawName);
+    if (fullNorm && normNote.includes(fullNorm)) {
+      if (bestLevel < 2 || (bestLevel === 2 && fullNorm.length > bestLen)) {
+        bestLevel = 2;
+        bestLen = fullNorm.length;
+      }
+      continue;
+    }
+
+    let subPart = '';
+    const colonIdx = rawName.search(/[:：]/);
+    if (colonIdx > 0) {
+      subPart = rawName.slice(colonIdx + 1).trim();
+    } else {
+      const spaceSubMatch = rawName.match(/^.{2,}?(?:剧场版|大电影|电影版|特别篇)\s+(.{2,})$/);
+      if (spaceSubMatch) subPart = spaceSubMatch[1].trim();
+    }
+    const subNorm = normalizeText(subPart);
+    if (subNorm.length >= 2 && normNote.includes(subNorm)) {
+      if (bestLevel < 1 || (bestLevel === 1 && subNorm.length > bestLen)) {
+        bestLevel = 1;
+        bestLen = subNorm.length;
+      }
+    }
+  }
+
+  return { level: bestLevel, matchedLen: bestLen };
+}
+
+function fileNameHasValidEpisodeSignal(fileName: string, subTitle?: string): boolean {
+  const fn = String(fileName || '').trim();
+  if (!fn) return false;
+  if (
+    /(?<![A-Za-z0-9])S\d{1,2}\s*E\d{1,6}(?:\.5)?(?!\d)/i.test(fn) ||
+    /第\s*\d{1,6}(?:\.5)?\s*[集话話期回]/.test(fn) ||
+    /(?<![A-Za-z0-9])EP?\s*\d{1,6}(?:\.5)?(?![A-Za-z0-9])/i.test(fn) ||
+    /第\s*[0-9一二三四五六七八九十]+\s*季[\s._\-]*第\s*\d{1,4}(?:\.5)?(?![\d\-~～至到季部卷年月日天弹次名个位代届层页帧秒分时周pPkKmMgGbB])/i.test(
+      fn
+    )
+  ) {
+    return true;
+  }
+  return extractBareEpisodeFromFileName(fn, subTitle) !== null;
+}
+
+function computeFormatAlignmentRank(cand: SubscriptionMatchCandidate): number {
+  const { sub, ev, fileName } = cand;
+  if (sub.media_type === 'tv') {
+    if (!ev.is_special && ev.episode) {
+      return fileNameHasValidEpisodeSignal(fileName, sub.official || sub.title) ? 4 : 3;
+    }
+    if (ev.is_special) return 1;
+    return 0;
+  }
+  return 2;
+}
+
+function subStatusPriority(status?: SubStatus): number {
+  if (status === 'active') return 2;
+  if (status === 'done') return 1;
+  return 0;
+}
+
+/**
+ * Strict, array-order-independent comparator for competing subscription matches on the same video file.
+ * Returns > 0 if candidate `a` is strictly preferred over candidate `b`, < 0 if `b` is preferred, 0 if identical.
+ *
+ * Tie-break priority (never depends on `params.subs` iteration order):
+ * 1. Higher matcher score
+ * 2. More complete title/subtitle match (full title variant > subtitle match > shared main-title prefix only)
+ * 3. Episodic format alignment (TV sub parsing a valid regular episode from filename > TV episode from note > movie > unnumbered TV)
+ * 4. Formatted output carrying explicit SxxExx
+ * 5. Active subscription status > done > paused
+ * 6. Deterministic ID order (smaller subscription ID wins)
+ */
+export function compareSubscriptionMatchCandidates(
+  a: SubscriptionMatchCandidate,
+  b: SubscriptionMatchCandidate
+): number {
+  if (a.ev.score !== b.ev.score) return a.ev.score - b.ev.score;
+
+  const compA = computeTitleMatchCompleteness(a.sub, a.ev.stripped_note);
+  const compB = computeTitleMatchCompleteness(b.sub, b.ev.stripped_note);
+  if (compA.level !== compB.level) return compA.level - compB.level;
+  if (compA.matchedLen !== compB.matchedLen) return compA.matchedLen - compB.matchedLen;
+
+  const alignA = computeFormatAlignmentRank(a);
+  const alignB = computeFormatAlignmentRank(b);
+  if (alignA !== alignB) return alignA - alignB;
+
+  const hasFormattedSeA = /S\d{2}E\d{2,4}/i.test(a.ev.formatted_file) ? 1 : 0;
+  const hasFormattedSeB = /S\d{2}E\d{2,4}/i.test(b.ev.formatted_file) ? 1 : 0;
+  if (hasFormattedSeA !== hasFormattedSeB) return hasFormattedSeA - hasFormattedSeB;
+
+  const statA = subStatusPriority(a.sub.status);
+  const statB = subStatusPriority(b.sub.status);
+  if (statA !== statB) return statA - statB;
+
+  return b.sub.id - a.sub.id;
+}
+
 export interface CandidateEpisodeCoverage {
   kind: 'pack' | 'single' | 'unknown';
   season?: number;
