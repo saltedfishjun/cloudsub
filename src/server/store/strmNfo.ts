@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import type {
+  FunctionalAuditFinding,
   MediaType,
   StrmNfoJobState,
   StrmNfoMode,
@@ -17,15 +19,71 @@ import {
 } from '../drivers.ts';
 import { parseWordsReplaceText } from '../matcher.ts';
 import {
+  cleanOutOfRangeStrmsReal,
   countStrmFiles,
   reconcileStrmFromCloud115DbReal,
   sync115LibraryToStrmReal,
+  type CleanOutOfRangeStrmsResult,
+  type OutOfRangeStrmFinding,
+  type StrmBlockedForeignEpisodeInfo,
 } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
 
+const HYGIENE_EMBY_REFRESH_DEBOUNCE_MS = 30_000;
+const lastStrmEmbyRefreshAt = new WeakMap<CloudSubStore, number>();
+
+async function triggerDebouncedStrmEmbyRefresh(store: CloudSubStore): Promise<boolean> {
+  if (
+    !store.cfg.emby_auto_refresh ||
+    !store.cfg.emby_url ||
+    !store.secrets.emby_api_key ||
+    store.cfg.emby_server_mode === 'pure_standalone'
+  ) {
+    return false;
+  }
+  const now = Date.now();
+  const prev = lastStrmEmbyRefreshAt.get(store) || 0;
+  if (now - prev < HYGIENE_EMBY_REFRESH_DEBOUNCE_MS) {
+    return false;
+  }
+  lastStrmEmbyRefreshAt.set(store, now);
+  try {
+    const res = await triggerEmbyRefreshReal({
+      embyUrl: store.cfg.emby_url,
+      apiKey: store.secrets.emby_api_key,
+    });
+    return Boolean(res.ok);
+  } catch {
+    return false;
+  }
+}
+
+export interface StrmHygieneDeadLinksPlaceholder {
+  ok: boolean;
+  notImplemented: boolean;
+  dry: boolean;
+  msg: string;
+}
+
+export interface StrmHygieneResult {
+  ok: boolean;
+  dry: boolean;
+  cleanOutOfRange: boolean;
+  checkDeadLinks: boolean;
+  outOfRange?: CleanOutOfRangeStrmsResult;
+  deadLinks?: StrmHygieneDeadLinksPlaceholder;
+  reconciledCounts: boolean;
+  embyRefreshed: boolean;
+  strmCount: number;
+  msg: string;
+}
+
 export interface StrmNfoStoreMethods {
-  syncStrmLibraryReal(opts?: { mode?: 'auto' | 'db' | 'cloud' }): Promise<{
+  syncStrmLibraryReal(opts?: {
+    mode?: 'auto' | 'db' | 'cloud';
+    cleanOutOfRange?: boolean;
+  }): Promise<{
     ok: boolean;
     mode?: 'db_reconcile' | 'cloud_full';
     scannedDirs: number;
@@ -35,10 +93,23 @@ export interface StrmNfoStoreMethods {
     prunedOrphans: number;
     syncedSubtitles: number;
     deletedCloudFiles: number;
+    blockedForeignCount?: number;
+    outOfRangeCleaned?: number;
+    outOfRangeResult?: CleanOutOfRangeStrmsResult;
     circuitBroken?: boolean;
     strmCount: number;
     msg: string;
   }>;
+  runStrmHygieneReal(opts?: {
+    dry?: boolean;
+    cleanOutOfRange?: boolean;
+    checkDeadLinks?: boolean;
+    onlyTmdbIds?: number[];
+    confirmedDeadPickCodes?: ReadonlySet<string>;
+    confirmedDeadRelPaths?: ReadonlySet<string>;
+    reconcileCounts?: boolean;
+    triggerEmbyRefresh?: boolean;
+  }): Promise<StrmHygieneResult>;
   getStrmNfoJobState(): StrmNfoJobState;
   getStrmNfoSummary(): {
     mode: StrmNfoMode;
@@ -83,7 +154,10 @@ declare module '../store.ts' {
 
 export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
   class StrmNfoStoreMixin extends Target {
-    async syncStrmLibraryReal(opts?: { mode?: 'auto' | 'db' | 'cloud' }): Promise<{
+    async syncStrmLibraryReal(opts?: {
+      mode?: 'auto' | 'db' | 'cloud';
+      cleanOutOfRange?: boolean;
+    }): Promise<{
       ok: boolean;
       mode?: 'db_reconcile' | 'cloud_full';
       scannedDirs: number;
@@ -93,12 +167,38 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
       prunedOrphans: number;
       syncedSubtitles: number;
       deletedCloudFiles: number;
+      blockedForeignCount?: number;
+      outOfRangeCleaned?: number;
+      outOfRangeResult?: CleanOutOfRangeStrmsResult;
       circuitBroken?: boolean;
       strmCount: number;
       msg: string;
     }> {
       const mode = opts?.mode || 'cloud';
       const skipTopDirs = [this.cfg.instant_temp_subdir || '_temp'];
+      const shouldCleanOutOfRange =
+        typeof opts?.cleanOutOfRange === 'boolean'
+          ? opts.cleanOutOfRange
+          : this.cfg.strm_auto_clean_out_of_range !== false;
+
+      const blockedSamples: StrmBlockedForeignEpisodeInfo[] = [];
+      const handleBlockedForeign = (info: StrmBlockedForeignEpisodeInfo) => {
+        if (blockedSamples.length < 5) blockedSamples.push(info);
+      };
+      const flushBlockedForeignLog = (totalBlocked: number) => {
+        if (totalBlocked <= 0) return;
+        const preview = blockedSamples
+          .map(
+            (b) =>
+              `${b.subTitle} S${String(b.parsedSeason).padStart(2, '0')}E${b.parsedEpisode} (${b.fileName})`
+          )
+          .join('、');
+        this.addLog(
+          'WARN',
+          'STRM写门禁',
+          `已拦截 ${totalBlocked} 个 Tier 1 假集号 STRM 写回磁盘${preview ? `（示例：${preview}）` : ''}`
+        );
+      };
 
       if (mode === 'auto' || mode === 'db') {
         const indexedFolders = this.db.countCloud115IndexedFoldersWithPath();
@@ -110,22 +210,31 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
             baseUrl: this.cfg.strm_base_url,
             secret: this.secrets.strm_secret,
             skipTopDirs,
+            subs: this.subs,
+            onBlockedForeignEpisode: handleBlockedForeign,
           });
+          flushBlockedForeignLog(res.blockedForeignCount || 0);
           this.addLog('INFO', 'STRM核对', res.msg);
-          if (res.ok && (res.createdOrUpdated > 0 || res.prunedOrphans > 0)) {
-            this.reconcileAllSubscriptionsRealCounts({ silent: true });
-          }
-          if (
-            res.ok &&
-            res.createdOrUpdated > 0 &&
-            this.cfg.emby_auto_refresh &&
-            this.cfg.emby_url &&
-            this.secrets.emby_api_key
-          ) {
-            await triggerEmbyRefreshReal({
-              embyUrl: this.cfg.emby_url,
-              apiKey: this.secrets.emby_api_key,
+
+          let outOfRangeResult: CleanOutOfRangeStrmsResult | undefined;
+          let outOfRangeCleaned = 0;
+          if (res.ok && shouldCleanOutOfRange) {
+            const hygiene = await this.runStrmHygieneReal({
+              dry: false,
+              cleanOutOfRange: true,
+              checkDeadLinks: false,
+              reconcileCounts: false,
+              triggerEmbyRefresh: false,
             });
+            outOfRangeResult = hygiene.outOfRange;
+            outOfRangeCleaned = outOfRangeResult?.deletedStrmCount || 0;
+          }
+
+          const anyDiskChanges =
+            res.createdOrUpdated > 0 || res.prunedOrphans > 0 || outOfRangeCleaned > 0;
+          if (res.ok && anyDiskChanges) {
+            this.reconcileAllSubscriptionsRealCounts({ silent: true });
+            await triggerDebouncedStrmEmbyRefresh(this);
           }
           if (
             res.ok &&
@@ -140,9 +249,16 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
             });
           }
           this.persist();
+          const finalMsg =
+            outOfRangeCleaned > 0
+              ? `${res.msg}；自动清理假集号 STRM ${outOfRangeCleaned} 个`
+              : res.msg;
           return {
             ...res,
+            outOfRangeCleaned,
+            outOfRangeResult,
             strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
+            msg: finalMsg,
           };
         }
 
@@ -159,6 +275,8 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
             prunedOrphans: 0,
             syncedSubtitles: 0,
             deletedCloudFiles: 0,
+            blockedForeignCount: 0,
+            outOfRangeCleaned: 0,
             strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
             msg,
           };
@@ -181,22 +299,34 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
         syncSubtitles: this.cfg.strm_sync_subtitles !== false,
         deleteCloudOnMissing: Boolean(this.cfg.strm_delete_cloud_on_missing),
         skipTopDirs,
+        subs: this.subs,
+        onBlockedForeignEpisode: handleBlockedForeign,
       });
+      flushBlockedForeignLog(res.blockedForeignCount || 0);
       this.addLog(res.ok && !res.circuitBroken ? 'INFO' : 'WARN', 'STRM同步', res.msg);
-      if (res.ok && (res.createdOrUpdated > 0 || res.prunedOrphans > 0 || res.deletedCloudFiles > 0)) {
-        this.reconcileAllSubscriptionsRealCounts({ silent: true });
-      }
-      if (
-        res.ok &&
-        (res.createdOrUpdated > 0 || res.prunedOrphans > 0 || res.deletedCloudFiles > 0) &&
-        this.cfg.emby_auto_refresh &&
-        this.cfg.emby_url &&
-        this.secrets.emby_api_key
-      ) {
-        await triggerEmbyRefreshReal({
-          embyUrl: this.cfg.emby_url,
-          apiKey: this.secrets.emby_api_key,
+
+      let outOfRangeResult: CleanOutOfRangeStrmsResult | undefined;
+      let outOfRangeCleaned = 0;
+      if (res.ok && shouldCleanOutOfRange) {
+        const hygiene = await this.runStrmHygieneReal({
+          dry: false,
+          cleanOutOfRange: true,
+          checkDeadLinks: false,
+          reconcileCounts: false,
+          triggerEmbyRefresh: false,
         });
+        outOfRangeResult = hygiene.outOfRange;
+        outOfRangeCleaned = outOfRangeResult?.deletedStrmCount || 0;
+      }
+
+      const anyDiskChanges =
+        res.createdOrUpdated > 0 ||
+        res.prunedOrphans > 0 ||
+        res.deletedCloudFiles > 0 ||
+        outOfRangeCleaned > 0;
+      if (res.ok && anyDiskChanges) {
+        this.reconcileAllSubscriptionsRealCounts({ silent: true });
+        await triggerDebouncedStrmEmbyRefresh(this);
       }
       if (
         res.ok &&
@@ -211,10 +341,178 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
         });
       }
       this.persist();
+      const finalMsg =
+        outOfRangeCleaned > 0
+          ? `${res.msg}；自动清理假集号 STRM ${outOfRangeCleaned} 个`
+          : res.msg;
       return {
         ...res,
         mode: 'cloud_full',
+        outOfRangeCleaned,
+        outOfRangeResult,
         strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
+        msg: finalMsg,
+      };
+    }
+
+    async runStrmHygieneReal(opts?: {
+      dry?: boolean;
+      cleanOutOfRange?: boolean;
+      checkDeadLinks?: boolean;
+      onlyTmdbIds?: number[];
+      confirmedDeadPickCodes?: ReadonlySet<string>;
+      confirmedDeadRelPaths?: ReadonlySet<string>;
+      reconcileCounts?: boolean;
+      triggerEmbyRefresh?: boolean;
+    }): Promise<StrmHygieneResult> {
+      const dry = opts?.dry !== false;
+      const checkDeadLinks = opts?.checkDeadLinks === true;
+      const cleanOutOfRange =
+        typeof opts?.cleanOutOfRange === 'boolean' ? opts.cleanOutOfRange : !checkDeadLinks;
+      const skipTopDirs = [this.cfg.instant_temp_subdir || '_temp'];
+
+      let outOfRange: CleanOutOfRangeStrmsResult | undefined;
+      let deadLinks: StrmHygieneDeadLinksPlaceholder | undefined;
+      let reconciledCounts = false;
+      let embyRefreshed = false;
+
+      if (cleanOutOfRange) {
+        outOfRange = cleanOutOfRangeStrmsReal({
+          strmRoot: this.cfg.strm_dir,
+          subs: this.subs,
+          dry,
+          skipTopDirs,
+          onlyTmdbIds: opts?.onlyTmdbIds,
+          confirmedDeadPickCodes: opts?.confirmedDeadPickCodes,
+          confirmedDeadRelPaths: opts?.confirmedDeadRelPaths,
+          onDeleteCloudIndex: ({ pickCodes, fids }) =>
+            this.db.deleteCloud115FilesByPickCodesOrFids({ pickCodes, fids }),
+          onWarn: (m) => {
+            if (!dry) this.addLog('WARN', 'STRM假集号清理', m);
+          },
+        });
+
+        if (!dry) {
+          // Record Tier 3 protected overflow findings to audit_findings + WARN log (never auto-deleted)
+          const protectedByShow = new Map<string, OutOfRangeStrmFinding[]>();
+          for (const f of outOfRange.protectedFindings) {
+            const list = protectedByShow.get(f.showRelDir) || [];
+            list.push(f);
+            protectedByShow.set(f.showRelDir, list);
+          }
+          const ts = nowSec();
+          for (const [showRelDir, list] of protectedByShow.entries()) {
+            const first = list[0];
+            const eps = list.map((x) => `S${String(x.parsedSeason).padStart(2, '0')}E${x.parsedEpisode}`);
+            const fp = crypto
+              .createHash('sha1')
+              .update(`tier3:${showRelDir}:${list.map((x) => x.relPath).sort().join('|')}`)
+              .digest('hex')
+              .slice(0, 16);
+            const finding: FunctionalAuditFinding = {
+              id: `strm_hygiene_tier3:${fp}`,
+              entityKey: `local_strm:${showRelDir}`,
+              entityType: 'library_item',
+              scope: 'local_strm',
+              severity: 'medium',
+              category: 'mixed_files',
+              title: `《${first.showTitle}》温和超集保护（${list.length} 个未删，请检查 TMDB 剧集组）`,
+              currentPath: `/${showRelDir}`,
+              boundTmdbId: first.tmdbId,
+              boundTitle: first.showTitle,
+              videoCount: list.length,
+              sampleFiles: list.slice(0, 5).map((x) => x.fileName),
+              detail: `检测到 ${list.length} 个超出 TMDB 默认分季上限的 STRM（${eps.slice(0, 6).join('、')}${eps.length > 6 ? ' 等' : ''}），因未绑定 TMDB 剧集组或云端文件仍存活，已按 Tier 3 规则保护跳过自动删除；建议在订阅详情中绑定对应 TMDB 剧集组后重扫。`,
+              fingerprint: fp,
+              status: 'open',
+              detectedBy: 'rule',
+              updatedAt: ts,
+            };
+            this.db.upsertAuditFinding(finding);
+            this.addLog(
+              'WARN',
+              'STRM假集号保护',
+              `《${first.showTitle}》保留 ${list.length} 个 Tier 3 温和溢出 STRM（${eps.slice(0, 5).join('、')}${eps.length > 5 ? ' 等' : ''}），请检查或绑定 TMDB 剧集组`
+            );
+          }
+
+          // Record circuit-broken shows to audit_findings
+          for (const show of outOfRange.shows) {
+            if (!show.circuitBroken || !show.circuitBreakReason) continue;
+            const fp = crypto
+              .createHash('sha1')
+              .update(`fuse:${show.showRelDir}:${show.tier2Count}:${show.totalLocalStrms}`)
+              .digest('hex')
+              .slice(0, 16);
+            const finding: FunctionalAuditFinding = {
+              id: `strm_hygiene_fuse:${fp}`,
+              entityKey: `local_strm:${show.showRelDir}`,
+              entityType: 'library_item',
+              scope: 'local_strm',
+              severity: 'high',
+              category: 'mixed_files',
+              title: `《${show.showTitle}》假集号清理触发防误删熔断`,
+              currentPath: `/${show.showRelDir}`,
+              boundTmdbId: show.tmdbId,
+              boundTitle: show.showTitle,
+              videoCount: show.tier2Count,
+              detail: show.circuitBreakReason,
+              fingerprint: fp,
+              status: 'open',
+              detectedBy: 'rule',
+              updatedAt: ts,
+            };
+            this.db.upsertAuditFinding(finding);
+          }
+
+          if (outOfRange.deletedStrmCount > 0 || outOfRange.circuitBrokenShows > 0) {
+            this.addLog(
+              outOfRange.circuitBrokenShows > 0 ? 'WARN' : 'INFO',
+              'STRM假集号清理',
+              outOfRange.msg
+            );
+          }
+
+          if (outOfRange.deletedStrmCount > 0) {
+            if (opts?.reconcileCounts !== false) {
+              this.reconcileAllSubscriptionsRealCounts({ silent: true });
+              reconciledCounts = true;
+            }
+            if (opts?.triggerEmbyRefresh !== false) {
+              embyRefreshed = await triggerDebouncedStrmEmbyRefresh(this);
+            }
+            this.persist();
+          }
+        }
+      }
+
+      if (checkDeadLinks) {
+        deadLinks = {
+          ok: true,
+          notImplemented: true,
+          dry,
+          msg: '502 死链 STRM 自动检测尚未启用（将于 Phase 4 实现，当前为占位返回）',
+        };
+      }
+
+      const msgParts: string[] = [];
+      if (outOfRange) msgParts.push(outOfRange.msg);
+      if (deadLinks) msgParts.push(deadLinks.msg);
+      if (msgParts.length === 0) {
+        msgParts.push('未启用任何 STRM 巡检子项（请指定 cleanOutOfRange 或 checkDeadLinks）');
+      }
+
+      return {
+        ok: outOfRange ? outOfRange.ok : true,
+        dry,
+        cleanOutOfRange,
+        checkDeadLinks,
+        outOfRange,
+        deadLinks,
+        reconciledCounts,
+        embyRefreshed,
+        strmCount: countStrmFiles(this.cfg.strm_dir, skipTopDirs),
+        msg: msgParts.join('；'),
       };
     }
 

@@ -79,6 +79,7 @@ import { registerLibraryRoutes } from '../src/server/routes/library.ts';
 import { registerPendingRoutes } from '../src/server/routes/pending.ts';
 import { registerRectifyRoutes } from '../src/server/routes/rectify.ts';
 import { registerSettingsRoutes } from '../src/server/routes/settings.ts';
+import { registerStrmRoutes } from '../src/server/routes/strm.ts';
 import { registerTmdbRoutes } from '../src/server/routes/tmdb.ts';
 import { registerTransferRoutes } from '../src/server/routes/transfer.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
@@ -177,8 +178,14 @@ import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/sche
 import { CloudSubStore, store } from '../src/server/store.ts';
 import {
   deleteLocalStrmRelPaths,
+  cleanOutOfRangeStrmsReal,
+  loadStrmManifest,
+  reconcileStrmFromCloud115DbReal,
   removeStrmFilesInFolder,
+  saveStrmManifest,
+  sync115LibraryToStrmReal,
   syncLocalStrmForRectifiedPlansReal,
+  writeStrmFile,
 } from '../src/server/strm.ts';
 import {
   buildEpisodeNfoXml,
@@ -12318,6 +12325,584 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
       assert.equal(mergeJob?.last_status, 'ok');
     } finally {
       store.runSpecialsMergeToTvS00Real = origRunSpecialsMerge;
+      store.secrets.cookie115 = origStoreCookie;
+      store.cfg = origStoreCfg;
+      resetSchedulerStateForTest();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-23: Round 5 Phase 3 — out-of-range fake-episode STRM 3-tier cleanup, circuit breaker, write gate, hygiene API & strm_sync trigger', async () => {
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx23-hygiene-'));
+  const strmDir = path.join(tmpDir, 'strm');
+  const dbPath = path.join(tmpDir, 'cloudsub.db');
+  let st: CloudSubStore | null = null;
+
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=mock_fx23_hygiene';
+    st.secrets.tmdb_api_key = '';
+    st.secrets.strm_secret = 'fx23_test_secret';
+    st.secrets.emby_api_key = 'fx23_emby_key';
+    st.cfg.library_root_cid = '950001';
+    st.cfg.strm_enable = true;
+    st.cfg.strm_dir = strmDir;
+    st.cfg.strm_base_url = 'http://127.0.0.1:3000';
+    st.cfg.strm_nfo_mode = 'off';
+    st.cfg.emby_url = 'http://127.0.0.1:8096';
+    st.cfg.emby_auto_refresh = true;
+    st.cfg.emby_server_mode = 'proxy';
+    st.cfg.strm_auto_clean_out_of_range = true;
+
+    const baseSub = {
+      media_type: 'tv' as const,
+      alias: '',
+      poster: '',
+      overview: '',
+      genres: ['动画'],
+      region: '华语' as const,
+      status: 'active' as const,
+      state: '追更中',
+      state_detail: '',
+      include_words: '',
+      exclude_words: '',
+      year_strict: false,
+      have_eps: 0,
+      missing_eps: 0,
+      special_eps: 0,
+      extra_list: [],
+      py: 't',
+      pyi: 't',
+      created_at: 1700000000,
+      last_poll_at: 0,
+    };
+
+    // 1) 斗破苍穹 (5 seasons, total 220 eps; S05 has 52 normal + 91 fake S05E1041..S05E1131 + Season 00/S00E01)
+    const dpSub: Subscription = {
+      ...baseSub,
+      id: 20,
+      tmdb_id: 77333,
+      title: '斗破苍穹',
+      official: '斗破苍穹',
+      year: '2017',
+      total_eps: 220,
+      aired_eps: 220,
+      have_eps: 143,
+      missing_eps: 77,
+      special_eps: 1,
+      tmdb_status: 'Returning Series',
+      season_map: [
+        { season_number: 1, episode_count: 12, aired_episode_count: 12 },
+        { season_number: 2, episode_count: 12, aired_episode_count: 12 },
+        { season_number: 3, episode_count: 12, aired_episode_count: 12 },
+        { season_number: 4, episode_count: 24, aired_episode_count: 24 },
+        { season_number: 5, episode_count: 160, aired_episode_count: 160 },
+      ],
+    };
+
+    // 2) 灵笼 (no episode group bound; TMDB default S01=12, S02=12; local has S01E01..16 + S02E01..12 -> Tier 3 protected!)
+    const llSub: Subscription = {
+      ...baseSub,
+      id: 21,
+      tmdb_id: 95566,
+      title: '灵笼',
+      official: '灵笼',
+      year: '2019',
+      total_eps: 24,
+      aired_eps: 24,
+      have_eps: 28,
+      missing_eps: 0,
+      tmdb_status: 'Returning Series',
+      season_map: [
+        { season_number: 1, episode_count: 12, aired_episode_count: 12 },
+        { season_number: 2, episode_count: 12, aired_episode_count: 12 },
+      ],
+    };
+
+    // 3) Ended show with bound episode group + 2 mild overflow eps -> Tier 2 eligible (below circuit breaker)
+    const endedEgSub: Subscription = {
+      ...baseSub,
+      id: 22,
+      tmdb_id: 88001,
+      title: '完结剧集组测试',
+      official: '完结剧集组测试',
+      year: '2022',
+      total_eps: 12,
+      aired_eps: 12,
+      have_eps: 14,
+      tmdb_status: 'Ended',
+      tmdb_episode_group_id: 'eg_ended_1',
+      tmdb_episode_group_name: '默认剧集组',
+      season_map: [{ season_number: 1, episode_count: 12, aired_episode_count: 12 }],
+    };
+
+    // 4) Ended show with bound episode group + 12 live overflow eps out of 17 (>50% && >=10) -> circuit breaker!
+    const fuseSub: Subscription = {
+      ...baseSub,
+      id: 23,
+      tmdb_id: 88002,
+      title: '熔断保护测试剧',
+      official: '熔断保护测试剧',
+      year: '2022',
+      total_eps: 10,
+      aired_eps: 10,
+      have_eps: 17,
+      tmdb_status: 'Ended',
+      tmdb_episode_group_id: 'eg_fuse_1',
+      tmdb_episode_group_name: '熔断剧集组',
+      season_map: [{ season_number: 1, episode_count: 10, aired_episode_count: 10 }],
+    };
+
+    // 5) Unbound show with 1 confirmed-dead overflow ep -> Tier 2 eligible + DB index deletion
+    const deadOverflowSub: Subscription = {
+      ...baseSub,
+      id: 24,
+      tmdb_id: 88003,
+      title: '死链溢出测试剧',
+      official: '死链溢出测试剧',
+      year: '2023',
+      total_eps: 12,
+      aired_eps: 12,
+      have_eps: 13,
+      tmdb_status: 'Returning Series',
+      season_map: [{ season_number: 1, episode_count: 12, aired_episode_count: 12 }],
+    };
+
+    st.subs = [dpSub, llSub, endedEgSub, fuseSub, deadOverflowSub];
+
+    const manifest: Record<string, { relPath: string; fid: string; pickCode: string; fileName: string; syncedAt: number }> = {};
+    const addLocalStrm = (
+      relSegments: string[],
+      mediaFileName: string,
+      pickCode: string,
+      fid: string,
+      withSidecars: { nfo?: boolean; thumb?: boolean } = {}
+    ): string => {
+      const wr = writeStrmFile({
+        strmRoot: strmDir,
+        baseUrl: st!.cfg.strm_base_url,
+        secret: st!.secrets.strm_secret,
+        relativeSegments: relSegments,
+        mediaFileName,
+        pickCode,
+      });
+      assert.equal(wr.ok, true);
+      const strmPath = wr.strmPath!;
+      const relPath = path.relative(strmDir, strmPath).split(path.sep).join('/');
+      manifest[relPath] = { relPath, fid, pickCode, fileName: mediaFileName, syncedAt: 1700000000 };
+      const stem = strmPath.replace(/\.strm$/i, '');
+      if (withSidecars.nfo) fs.writeFileSync(`${stem}.nfo`, '<episodedetails/>', 'utf8');
+      if (withSidecars.thumb) fs.writeFileSync(`${stem}-thumb.jpg`, 'MOCK_JPG', 'utf8');
+      return relPath;
+    };
+
+    // Populate 斗破苍穹: 52 normal S05 + 91 fake S05E1041..S05E1131 (each with .nfo + -thumb.jpg) + Season 00/S00E01
+    const dpSegsS05 = ['动漫', '国产动画', '斗破苍穹 (2017) {tmdb-77333}', 'Season 05'];
+    const dpSegsS00 = ['动漫', '国产动画', '斗破苍穹 (2017) {tmdb-77333}', 'Season 00'];
+    for (let ep = 1; ep <= 52; ep++) {
+      const epTag = String(ep).padStart(2, '0');
+      addLocalStrm(dpSegsS05, `斗破苍穹 (2017) - S05E${epTag}.2160P.mp4`, `dpnorm${String(ep).padStart(4, '0')}`, `fid_dpn_${ep}`, { nfo: true });
+    }
+    const fakeDpRels: string[] = [];
+    for (let ep = 1041; ep <= 1131; ep++) {
+      const rel = addLocalStrm(
+        dpSegsS05,
+        `斗破苍穹 (2017) - S05E${ep}.2160P.mp4`,
+        `dpfake${ep}`,
+        `fid_dpf_${ep}`,
+        { nfo: true, thumb: true }
+      );
+      fakeDpRels.push(rel);
+    }
+    assert.equal(fakeDpRels.length, 91);
+    const dpSpecialRel = addLocalStrm(dpSegsS00, '斗破苍穹 (2017) - S00E01.2160P.mp4', 'dpspec0001', 'fid_dps_1', { nfo: true });
+
+    // Populate 灵笼: S01E01..16 + S02E01..12
+    const llSegsS01 = ['动漫', '国产动画', '灵笼 (2019) {tmdb-95566}', 'Season 01'];
+    const llSegsS02 = ['动漫', '国产动画', '灵笼 (2019) {tmdb-95566}', 'Season 02'];
+    for (let ep = 1; ep <= 16; ep++) {
+      addLocalStrm(llSegsS01, `灵笼 (2019) - S01E${String(ep).padStart(2, '0')}.2160P.mp4`, `lls1e${String(ep).padStart(4, '0')}`, `fid_ll1_${ep}`);
+    }
+    for (let ep = 1; ep <= 12; ep++) {
+      addLocalStrm(llSegsS02, `灵笼 (2019) - S02E${String(ep).padStart(2, '0')}.2160P.mp4`, `lls2e${String(ep).padStart(4, '0')}`, `fid_ll2_${ep}`);
+    }
+
+    // Populate 完结剧集组测试: S01E01..12 + S01E13..14 (Tier 2)
+    const egSegs = ['剧集', '国产剧', '完结剧集组测试 (2022) {tmdb-88001}', 'Season 01'];
+    for (let ep = 1; ep <= 14; ep++) {
+      addLocalStrm(egSegs, `完结剧集组测试 (2022) - S01E${String(ep).padStart(2, '0')}.1080P.mp4`, `egep00${String(ep).padStart(4, '0')}`, `fid_eg_${ep}`, { nfo: true });
+    }
+
+    // Populate 熔断保护测试剧: S01E01..05 + S01E11..22 (12 live Tier 2 out of 17 -> circuit broken!)
+    const fuseSegs = ['剧集', '国产剧', '熔断保护测试剧 (2022) {tmdb-88002}', 'Season 01'];
+    for (let ep = 1; ep <= 5; ep++) {
+      addLocalStrm(fuseSegs, `熔断保护测试剧 (2022) - S01E${String(ep).padStart(2, '0')}.1080P.mp4`, `fusenm${String(ep).padStart(4, '0')}`, `fid_fn_${ep}`);
+    }
+    for (let ep = 11; ep <= 22; ep++) {
+      addLocalStrm(fuseSegs, `熔断保护测试剧 (2022) - S01E${String(ep).padStart(2, '0')}.1080P.mp4`, `fuseov${String(ep).padStart(4, '0')}`, `fid_fo_${ep}`);
+    }
+
+    // Populate 死链溢出测试剧: S01E01..12 + S01E13 (dead pickCode)
+    const deadSegs = ['剧集', '国产剧', '死链溢出测试剧 (2023) {tmdb-88003}', 'Season 01'];
+    for (let ep = 1; ep <= 13; ep++) {
+      addLocalStrm(deadSegs, `死链溢出测试剧 (2023) - S01E${String(ep).padStart(2, '0')}.1080P.mp4`, `deadep${String(ep).padStart(4, '0')}`, `fid_de_${ep}`, { nfo: true });
+    }
+    saveStrmManifest(strmDir, manifest);
+
+    // Mock Emby refresh fetch to count debounced refreshes (0 real network calls!)
+    let embyRefreshCount = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('/emby/Library/Refresh')) {
+        embyRefreshCount += 1;
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected fetch in FX-23: ${u}`);
+    }) as typeof fetch;
+
+    // Register POST /api/strm/hygiene via lightweight mock express app
+    type RouteHandler = (req: { body?: unknown }, res: { status: (c: number) => { json: (p: unknown) => void }; json: (p: unknown) => void }) => unknown;
+    const postRoutes = new Map<string, RouteHandler>();
+    const mockApp = {
+      get: () => {},
+      head: () => {},
+      post: (routePath: string, handler: RouteHandler) => {
+        postRoutes.set(routePath, handler);
+      },
+    } as unknown as import('express').Express;
+    let clearedProxyCache = 0;
+    registerStrmRoutes(mockApp, {
+      store: st,
+      embyProxyManager: {
+        clearMediaCache: () => {
+          clearedProxyCache += 1;
+        },
+        reconcile: () => {},
+        getStatus: () => ({ running: false, port: 8095 }),
+      } as unknown as import('../src/server/routes/types.ts').BaseRouteDeps['embyProxyManager'],
+      port: 3000,
+    });
+
+    const invokeHygienePost = async (body: Record<string, unknown>) => {
+      const handler = postRoutes.get('/api/strm/hygiene');
+      assert.ok(handler, 'POST /api/strm/hygiene must be registered');
+      let statusCode = 200;
+      let payload: unknown = null;
+      await handler(
+        { body },
+        {
+          status(c: number) {
+            statusCode = c;
+            return {
+              json(p: unknown) {
+                payload = p;
+              },
+            };
+          },
+          json(p: unknown) {
+            payload = p;
+          },
+        }
+      );
+      return { statusCode, payload: payload as Awaited<ReturnType<CloudSubStore['runStrmHygieneReal']>> };
+    };
+
+    // 1) POST /api/strm/hygiene with {} defaults to dry=true, cleanOutOfRange=true
+    const dryResp = await invokeHygienePost({});
+    assert.equal(dryResp.statusCode, 200);
+    assert.equal(dryResp.payload.dry, true, 'POST /api/strm/hygiene must default to dry=true');
+    assert.equal(dryResp.payload.cleanOutOfRange, true);
+    assert.equal(dryResp.payload.checkDeadLinks, false);
+    const dryOor = dryResp.payload.outOfRange!;
+    assert.equal(dryOor.tier1ForeignCount, 91, 'Dry-run must report exact 91 foreign_episode files on 斗破苍穹');
+    assert.equal(dryOor.deletedStrmCount, 0, 'Dry-run must delete 0 files');
+    assert.equal(dryOor.deletedSidecarCount, 0, 'Dry-run must delete 0 sidecars');
+    assert.equal(dryOor.circuitBrokenShows, 1, 'Dry-run must report 1 circuit-broken show (熔断保护测试剧)');
+    assert.equal(
+      dryOor.protectedFindings.filter((f) => f.tmdbId === 95566).length,
+      4,
+      '灵笼 S01E13..S01E16 must be classified as Tier 3 protected'
+    );
+    // Verify all 91 fake files still exist on disk after dry-run
+    for (const rel of fakeDpRels) {
+      assert.equal(fs.existsSync(path.join(strmDir, rel)), true);
+    }
+
+    // 1b) checkDeadLinks placeholder returns notImplemented=true
+    const deadPlaceholderResp = await invokeHygienePost({ dry: true, checkDeadLinks: true });
+    assert.equal(deadPlaceholderResp.statusCode, 200);
+    assert.equal(deadPlaceholderResp.payload.deadLinks?.notImplemented, true);
+
+    // 2) Apply via POST /api/strm/hygiene { dry: false, cleanOutOfRange: true }
+    const applyResp = await invokeHygienePost({ dry: false, cleanOutOfRange: true });
+    assert.equal(applyResp.statusCode, 200);
+    assert.equal(applyResp.payload.dry, false);
+    const applyOor = applyResp.payload.outOfRange!;
+    assert.equal(applyOor.tier1ForeignCount, 91);
+    assert.equal(applyOor.deletedStrmCount, 93, 'Should delete 91 Tier 1 (斗破) + 2 Tier 2 (完结剧集组测试) = 93 STRMs');
+    assert.equal(
+      applyOor.deletedSidecarCount,
+      91 * 2 + 2,
+      'Should delete 91*.nfo + 91*-thumb.jpg + 2*.nfo = 184 sidecars'
+    );
+    assert.equal(applyOor.removedManifestCount, 93, 'Should prune all 93 deleted entries from manifest');
+    assert.equal(applyOor.circuitBrokenShows, 1, '熔断保护测试剧 must trigger circuit breaker and delete 0');
+    assert.equal(applyResp.payload.reconciledCounts, true);
+    assert.equal(applyResp.payload.embyRefreshed, true);
+    assert.equal(embyRefreshCount, 1, 'Should trigger 1 debounced Emby refresh');
+    assert.equal(clearedProxyCache, 1);
+
+    // Verify 斗破苍穹 disk state & manifest & reconciled subscription counts
+    const afterManifest = loadStrmManifest(strmDir);
+    for (const rel of fakeDpRels) {
+      const full = path.join(strmDir, rel);
+      const stem = full.replace(/\.strm$/i, '');
+      assert.equal(fs.existsSync(full), false, `Fake STRM should be removed: ${rel}`);
+      assert.equal(fs.existsSync(`${stem}.nfo`), false, `Fake sidecar .nfo should be removed: ${rel}`);
+      assert.equal(fs.existsSync(`${stem}-thumb.jpg`), false, `Fake sidecar -thumb.jpg should be removed: ${rel}`);
+      assert.equal(afterManifest[rel], undefined, `Fake manifest entry should be removed: ${rel}`);
+    }
+    for (let ep = 1; ep <= 52; ep++) {
+      const epTag = String(ep).padStart(2, '0');
+      const full = path.join(strmDir, ...dpSegsS05, `斗破苍穹 (2017) - S05E${epTag}.2160P.strm`);
+      assert.equal(fs.existsSync(full), true, `Normal S05E${epTag} must be preserved`);
+      assert.equal(fs.existsSync(full.replace(/\.strm$/i, '.nfo')), true, `Normal S05E${epTag} .nfo must be preserved`);
+    }
+    assert.equal(fs.existsSync(path.join(strmDir, dpSpecialRel)), true, 'Season 00/S00E01 must be immune & preserved');
+    assert.equal(dpSub.have_eps, 52, '斗破苍穹 have_eps must be reconciled down to 52');
+    assert.equal(dpSub.special_eps, 1, '斗破苍穹 special_eps must remain 1');
+
+    // Verify 灵笼 mild overflow completely preserved + audit_findings recorded
+    for (let ep = 1; ep <= 16; ep++) {
+      assert.equal(
+        fs.existsSync(path.join(strmDir, ...llSegsS01, `灵笼 (2019) - S01E${String(ep).padStart(2, '0')}.2160P.strm`)),
+        true,
+        `灵笼 S01E${ep} must be protected by Tier 3`
+      );
+    }
+    const auditFindings = st.db.listAuditFindings<import('../src/types/cloudsub.ts').FunctionalAuditFinding>();
+    assert.ok(
+      auditFindings.some((f) => f.boundTmdbId === 95566 && f.id.startsWith('strm_hygiene_tier3:')),
+      '灵笼 Tier 3 protection must be recorded in audit_findings'
+    );
+    assert.ok(
+      auditFindings.some((f) => f.boundTmdbId === 88002 && f.id.startsWith('strm_hygiene_fuse:')),
+      '熔断保护测试剧 circuit breaker must be recorded in audit_findings'
+    );
+
+    // Verify 熔断保护测试剧 all 17 files intact (0 deleted)
+    for (let ep = 11; ep <= 22; ep++) {
+      assert.equal(
+        fs.existsSync(path.join(strmDir, ...fuseSegs, `熔断保护测试剧 (2022) - S01E${String(ep).padStart(2, '0')}.1080P.strm`)),
+        true,
+        `Circuit-broken live Tier 2 file S01E${ep} must NOT be deleted`
+      );
+    }
+
+    // 2b) Second apply run is idempotent (0 deletions)
+    const rerunResp = await invokeHygienePost({ dry: false, cleanOutOfRange: true });
+    assert.equal(rerunResp.payload.outOfRange?.deletedStrmCount, 0, 'Idempotent re-run must delete 0 files');
+    assert.equal(rerunResp.payload.outOfRange?.tier1ForeignCount, 0);
+
+    // 3) Tier 2 confirmed dead on 115 + db.deleteCloud115FilesByPickCodesOrFids + empty Season 09 dir prune
+    st.db.replaceCloud115FolderSnapshot(
+      'cid_dead_s01',
+      [
+        { fid: 'fid_de_12', cid: 'cid_dead_s01', pickCode: 'deadep0012', name: '死链溢出测试剧 (2023) - S01E12.1080P.mp4', size: 1000, sha1: 's12' },
+        { fid: 'fid_de_13', cid: 'cid_dead_s01', pickCode: 'deadep0013', name: '死链溢出测试剧 (2023) - S01E13.1080P.mp4', size: 1000, sha1: 's13' },
+      ],
+      deadSegs.join('/')
+    );
+    const dpSegsS09 = ['动漫', '国产动画', '斗破苍穹 (2017) {tmdb-77333}', 'Season 09'];
+    const s09Rel = addLocalStrm(dpSegsS09, '斗破苍穹 (2017) - S09E01.2160P.mp4', 'dps09fake1', 'fid_dps09_1', { nfo: true });
+    // Also verify cleanOutOfRangeStrmsReal directly in dry mode on Season 09
+    const directDryS09 = cleanOutOfRangeStrmsReal({
+      strmRoot: strmDir,
+      subs: st.subs,
+      dry: true,
+      onlyTmdbIds: [77333],
+    });
+    assert.equal(directDryS09.tier1ForeignCount, 1);
+    assert.equal(directDryS09.deletedStrmCount, 0);
+
+    const deadAndS09Res = await st.runStrmHygieneReal({
+      dry: false,
+      cleanOutOfRange: true,
+      onlyTmdbIds: [77333, 88003],
+      confirmedDeadPickCodes: new Set(['deadep0013']),
+    });
+    assert.equal(deadAndS09Res.outOfRange?.deletedStrmCount, 2, 'Should clean confirmed-dead Tier 2 S01E13 + Tier 1 S09E01');
+    assert.equal(deadAndS09Res.outOfRange?.deletedCloudIndexCount, 1, 'Should delete 1 dirty cloud115_files row by pickCode/fid');
+    assert.equal(fs.existsSync(path.join(strmDir, s09Rel)), false);
+    assert.equal(fs.existsSync(path.join(strmDir, ...dpSegsS09)), false, 'Empty Season 09 directory must be pruned');
+    // Emby refresh must be debounced within 30s window -> count stays 1!
+    assert.equal(embyRefreshCount, 1, 'Rapid follow-up Emby refresh must be debounced');
+    const remainingDeadFolderFiles = st.db.listCloud115FilesWithRelPath().filter((r) => r.cid === 'cid_dead_s01');
+    assert.equal(remainingDeadFolderFiles.length, 1);
+    assert.equal(remainingDeadFolderFiles[0].pickCode, 'deadep0012');
+
+    // Direct check of db.deleteCloud115FilesByPickCodes
+    assert.equal(st.db.deleteCloud115FilesByPickCodes(['deadep0012']), 1);
+    assert.equal(st.db.listCloud115FilesWithRelPath().filter((r) => r.cid === 'cid_dead_s01').length, 0);
+
+    // 4) Write gate: reconcileStrmFromCloud115DbReal refuses to write back S05E1041 while allowing valid S05E53 & S00E02
+    st.db.replaceCloud115FolderSnapshot(
+      'cid_dp_s05',
+      [
+        { fid: 'fid_dpf_1041', cid: 'cid_dp_s05', pickCode: 'dpfake1041', name: '斗破苍穹 (2017) - S05E1041.2160P.mp4', size: 2000, sha1: 'sf1041' },
+        { fid: 'fid_dpn_53', cid: 'cid_dp_s05', pickCode: 'dpnorm0053', name: '斗破苍穹 (2017) - S05E53.2160P.mp4', size: 2000, sha1: 'sn53' },
+      ],
+      dpSegsS05.join('/')
+    );
+    st.db.replaceCloud115FolderSnapshot(
+      'cid_dp_s00',
+      [
+        { fid: 'fid_dps_2', cid: 'cid_dp_s00', pickCode: 'dpspec0002', name: '斗破苍穹 (2017) - S00E02.2160P.mp4', size: 2000, sha1: 'sp2' },
+      ],
+      dpSegsS00.join('/')
+    );
+    const dbGateRes = reconcileStrmFromCloud115DbReal({
+      indexedFiles: st.db.listCloud115FilesWithRelPath(),
+      strmRoot: strmDir,
+      baseUrl: st.cfg.strm_base_url,
+      secret: st.secrets.strm_secret,
+      subs: st.subs,
+    });
+    assert.equal(dbGateRes.ok, true);
+    assert.equal(dbGateRes.blockedForeignCount, 1, 'db_reconcile write gate must block S05E1041');
+    assert.equal(
+      fs.existsSync(path.join(strmDir, ...dpSegsS05, '斗破苍穹 (2017) - S05E1041.2160P.strm')),
+      false,
+      'S05E1041 MUST NOT be written back by db_reconcile'
+    );
+    assert.equal(
+      fs.existsSync(path.join(strmDir, ...dpSegsS05, '斗破苍穹 (2017) - S05E53.2160P.strm')),
+      true,
+      'Valid S05E53 must be written normally'
+    );
+    assert.equal(
+      fs.existsSync(path.join(strmDir, ...dpSegsS00, '斗破苍穹 (2017) - S00E02.2160P.strm')),
+      true,
+      'Season 00 S00E02 must pass write gate'
+    );
+
+    // 4b) Write gate in sync115LibraryToStrmReal (mocked 115 drive listing with S05E1041 + S05E54)
+    const drive = createMock115Drive();
+    const rootCid = drive.addDir('950001', '0', '媒体库');
+    const c1 = drive.addDir('950100', rootCid, '动漫');
+    const c2 = drive.addDir('950101', c1, '国产动画');
+    const cShow = drive.addDir('950102', c2, '斗破苍穹 (2017) {tmdb-77333}');
+    const cS05 = drive.addDir('950103', cShow, 'Season 05');
+    const fakeFid = drive.addFile('950201', cS05, '斗破苍穹 (2017) - S05E1041.2160P.mp4', 2_000_000_000, 'SHAF1041');
+    drive.nodes.get(fakeFid)!.pc = 'dpfake1041';
+    const goodFid = drive.addFile('950202', cS05, '斗破苍穹 (2017) - S05E54.2160P.mp4', 2_000_000_000, 'SHAG0054');
+    drive.nodes.get(goodFid)!.pc = 'dpnorm0054';
+    globalThis.fetch = drive.mockFetch as unknown as typeof fetch;
+    const cloudGateRes = await sync115LibraryToStrmReal({
+      cookie: st.secrets.cookie115,
+      libraryRootCid: rootCid,
+      strmRoot: strmDir,
+      baseUrl: st.cfg.strm_base_url,
+      secret: st.secrets.strm_secret,
+      pruneOrphans: false,
+      syncSubtitles: false,
+      subs: st.subs,
+    });
+    assert.equal(cloudGateRes.ok, true);
+    assert.equal(cloudGateRes.blockedForeignCount, 1, 'sync115LibraryToStrmReal write gate must block S05E1041');
+    assert.equal(
+      fs.existsSync(path.join(strmDir, ...dpSegsS05, '斗破苍穹 (2017) - S05E1041.2160P.strm')),
+      false,
+      'S05E1041 MUST NOT be written by cloud sync'
+    );
+    assert.equal(
+      fs.existsSync(path.join(strmDir, ...dpSegsS05, '斗破苍穹 (2017) - S05E54.2160P.strm')),
+      true,
+      'Valid S05E54 must be written by cloud sync'
+    );
+
+    // 5) strm_sync via store.syncStrmLibraryReal & scheduler respects strm_auto_clean_out_of_range
+    const strayFakeRel = addLocalStrm(dpSegsS05, '斗破苍穹 (2017) - S05E1099.2160P.mp4', 'dpfake1099', 'fid_dpf_1099');
+    st.cfg.strm_auto_clean_out_of_range = false;
+    const syncNoClean = await st.syncStrmLibraryReal({ mode: 'db' });
+    assert.equal(syncNoClean.ok, true);
+    assert.equal(syncNoClean.outOfRangeCleaned, 0, 'Toggle OFF must skip out-of-range auto clean');
+    assert.equal(fs.existsSync(path.join(strmDir, strayFakeRel)), true);
+
+    st.cfg.strm_auto_clean_out_of_range = true;
+    const syncWithClean = await st.syncStrmLibraryReal({ mode: 'db' });
+    assert.equal(syncWithClean.ok, true);
+    assert.equal(syncWithClean.outOfRangeCleaned, 1, 'Toggle ON must auto-clean stray S05E1099 at end of strm_sync');
+    assert.equal(fs.existsSync(path.join(strmDir, strayFakeRel)), false);
+    assert.ok(
+      st.logs.some((l) => l.stage === 'STRM写门禁' && l.level === 'WARN'),
+      'Write gate must emit WARN log in store.syncStrmLibraryReal'
+    );
+
+    // Verify scheduler strm_sync forwards strm_auto_clean_out_of_range flag
+    const origStoreCookie = store.secrets.cookie115;
+    const origStoreCfg = { ...store.cfg };
+    const origSyncStrm = store.syncStrmLibraryReal;
+    const capturedCleanFlags: Array<boolean | undefined> = [];
+    try {
+      resetSchedulerStateForTest();
+      store.cfg.jobs_enable = true;
+      store.cfg.pansou_url = '';
+      store.cfg.mikan_enable = false;
+      store.cfg.emby_url = '';
+      store.cfg.strm_enable = true;
+      store.cfg.emby_server_mode = 'proxy';
+      store.cfg.instant_enable = false;
+      store.cfg.cover_auto_enable = false;
+      store.cfg.checkin_115_enable = false;
+      store.cfg.special_merge_to_tv_s00 = false;
+      store.cfg.llm_base = '';
+      store.cfg.cdir_cid = '';
+      store.cfg.daily_report_last_date = '2099-12-31';
+      store.secrets.cookie115 = 'UID=mock_sched_strm_hygiene';
+      store.syncStrmLibraryReal = async (opts) => {
+        capturedCleanFlags.push(opts?.cleanOutOfRange);
+        return {
+          ok: true,
+          mode: 'db_reconcile',
+          scannedDirs: 1,
+          scannedVideos: 1,
+          createdOrUpdated: 0,
+          skipped: 1,
+          prunedOrphans: 0,
+          syncedSubtitles: 0,
+          deletedCloudFiles: 0,
+          outOfRangeCleaned: opts?.cleanOutOfRange ? 1 : 0,
+          strmCount: 1,
+          msg: 'mock strm sync ok',
+        };
+      };
+
+      store.cfg.strm_auto_clean_out_of_range = false;
+      const offRun = await runScheduledTick({ awaitAll: true, nowSecOverride: 1850000000 });
+      assert.equal(offRun.includes('strm_sync'), true);
+      assert.equal(capturedCleanFlags[0], false);
+
+      store.cfg.strm_auto_clean_out_of_range = true;
+      const onRun = await runScheduledTick({ awaitAll: true, nowSecOverride: 1850050000 });
+      assert.equal(onRun.includes('strm_sync'), true);
+      assert.equal(capturedCleanFlags[1], true);
+    } finally {
+      store.syncStrmLibraryReal = origSyncStrm;
       store.secrets.cookie115 = origStoreCookie;
       store.cfg = origStoreCfg;
       resetSchedulerStateForTest();

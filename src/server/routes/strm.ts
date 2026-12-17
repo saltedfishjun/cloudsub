@@ -538,5 +538,31 @@ export function registerStrmRoutes(
   app.get('/api/strm/hls', handleStrmHls);
   app.head('/api/strm/hls', handleStrmHls);
 
+  // Round 5 Phase 3: STRM hygiene endpoint (dry-run by default)
+  // Supports cleanOutOfRange (Phase 3) and checkDeadLinks (Phase 4 placeholder)
+  app.post('/api/strm/hygiene', async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const dry = body.dry === false ? false : true;
+    const checkDeadLinks = body.checkDeadLinks === true;
+    const cleanOutOfRange =
+      typeof body.cleanOutOfRange === 'boolean' ? body.cleanOutOfRange : !checkDeadLinks;
+    const onlyTmdbIds = Array.isArray(body.onlyTmdbIds)
+      ? body.onlyTmdbIds
+          .map((n) => Number(n))
+          .filter((n) => Number.isFinite(n) && n > 0)
+      : undefined;
+
+    const result = await store.runStrmHygieneReal({
+      dry,
+      cleanOutOfRange,
+      checkDeadLinks,
+      onlyTmdbIds,
+    });
+    if (!dry && (result.outOfRange?.deletedStrmCount || 0) > 0) {
+      embyProxyManager.clearMediaCache();
+    }
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
   return { reconcileEmbyProxy };
 }

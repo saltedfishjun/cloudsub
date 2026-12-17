@@ -236,6 +236,7 @@ export class CloudSubDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_cloud115_files_cid ON cloud115_files(cid);
       CREATE INDEX IF NOT EXISTS idx_cloud115_files_sha1 ON cloud115_files(sha1);
+      CREATE INDEX IF NOT EXISTS idx_cloud115_files_pick_code ON cloud115_files(pick_code);
 
       CREATE TABLE IF NOT EXISTS audit_watermarks (
         entity_key TEXT PRIMARY KEY,
@@ -1075,6 +1076,54 @@ export class CloudSubDatabase {
       // Non-fatal for the caller, but the index will keep listing files already deleted on 115.
       console.warn(`[CloudSub:db] 从 115 索引删除文件失败 (${clean.length} 个 fid):`, err);
     }
+  }
+
+  /**
+   * Deletes specific file rows from `cloud115_files` by `pick_code` (never deletes `cloud115_folders`).
+   * Used by STRM hygiene / dead-link cleanup so stale DB rows do not regenerate deleted `.strm` files.
+   */
+  deleteCloud115FilesByPickCodes(pickCodes: string[]): number {
+    return this.deleteCloud115FilesByPickCodesOrFids({ pickCodes });
+  }
+
+  /**
+   * Deletes specific file rows from `cloud115_files` by `pick_code` and/or `fid`
+   * without touching `cloud115_folders`. Returns total deleted row count.
+   */
+  deleteCloud115FilesByPickCodesOrFids(params: { pickCodes?: string[]; fids?: string[] }): number {
+    const cleanPcs = [...new Set((params.pickCodes || []).map((p) => String(p || '').trim()).filter(Boolean))];
+    const cleanFids = [...new Set((params.fids || []).map((f) => String(f || '').trim()).filter(Boolean))];
+    if (cleanPcs.length === 0 && cleanFids.length === 0) return 0;
+    let deleted = 0;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (cleanPcs.length > 0) {
+          const delByPc = this.db.prepare('DELETE FROM cloud115_files WHERE pick_code = ?');
+          for (const pc of cleanPcs) {
+            const r = delByPc.run(pc);
+            deleted += Number(r.changes || 0);
+          }
+        }
+        if (cleanFids.length > 0) {
+          const delByFid = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
+          for (const fid of cleanFids) {
+            const r = delByFid.run(fid);
+            deleted += Number(r.changes || 0);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch (err) {
+      console.warn(
+        `[CloudSub:db] 按 pick_code/fid 删除 115 索引行失败 (pc=${cleanPcs.length}, fid=${cleanFids.length}):`,
+        err
+      );
+    }
+    return deleted;
   }
 
   renameCloud115Files(entries: Array<{ fid: string; newName: string }>): void {

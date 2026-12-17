@@ -530,12 +530,18 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
       Boolean(store.cfg.strm_enable && store.secrets.cookie115.trim()) &&
       now - getEffectiveLastRun('strm_sync') >= strmInterval,
     async () => {
-      const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
+      const strmRes = await store.syncStrmLibraryReal({
+        mode: 'auto',
+        cleanOutOfRange: store.cfg.strm_auto_clean_out_of_range !== false,
+      });
       const doneAt = nowSecNow();
       const job = store.jobs.find((j) => j.key === 'strm_sync');
       if (job) {
         job.last_run_at = doneAt;
-        job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+        job.last_status =
+          strmRes.ok && !strmRes.circuitBroken && !(strmRes.outOfRangeResult?.circuitBrokenShows)
+            ? 'ok'
+            : 'warn';
         job.last_summary = strmRes.msg;
       }
     }

@@ -7,6 +7,7 @@ import {
   parseQualityProfile,
   type QualityProfile,
 } from '../lib/qualityProfile.ts';
+import type { Subscription } from '../types/cloudsub.ts';
 import {
   delete115Real,
   list115AllFilesReal,
@@ -16,6 +17,13 @@ import {
   type P115FileEntry,
 } from './drivers.ts';
 import { m115Decode, m115Encode, m115GenerateKey } from './m115Crypto.ts';
+import {
+  collectShowExistingSeasonEps,
+  evaluateTvFileEpisodeBounds,
+  parseSeasonFolderNumber,
+  type ResolvedRectifyShowMeta,
+  type TvEpisodeBoundsEval,
+} from './rectifyCore.ts';
 
 const UA_115 =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/27.0.6.7';
@@ -1394,6 +1402,9 @@ export async function sync115LibraryToStrmReal(params: {
   syncSubtitles?: boolean;
   deleteCloudOnMissing?: boolean;
   skipTopDirs?: string[];
+  subs?: Subscription[];
+  blockForeignEpisodes?: boolean;
+  onBlockedForeignEpisode?: (info: StrmBlockedForeignEpisodeInfo) => void;
 }): Promise<{
   ok: boolean;
   scannedDirs: number;
@@ -1403,6 +1414,7 @@ export async function sync115LibraryToStrmReal(params: {
   prunedOrphans: number;
   syncedSubtitles: number;
   deletedCloudFiles: number;
+  blockedForeignCount?: number;
   circuitBroken?: boolean;
   msg: string;
 }> {
@@ -1564,8 +1576,39 @@ export async function sync115LibraryToStrmReal(params: {
   // Step B: Write/update active .strm files and build next manifest
   const activeRelSet = new Set<string>();
   const nowSec = Math.floor(Date.now() / 1000);
+  const tvSubIndex =
+    params.subs && params.subs.length > 0 && params.blockForeignEpisodes !== false
+      ? buildTvSubBoundsLookupIndex(params.subs)
+      : null;
+  let blockedForeignCount = 0;
+
   for (const v of discoveredVideos) {
     if (deletedCloudRelSet.has(v.relPath)) continue;
+    if (tvSubIndex) {
+      const gate = checkStrmTier1ForeignEpisodeGate({
+        relSegments: v.relSegments,
+        fileName: v.item.name,
+        tvSubIndex,
+      });
+      if (gate.blocked && gate.sub && gate.eval) {
+        blockedForeignCount += 1;
+        const info: StrmBlockedForeignEpisodeInfo = {
+          relPath: v.relPath,
+          fileName: v.item.name,
+          subId: gate.sub.id,
+          subTitle: gate.sub.official || gate.sub.title,
+          tmdbId: gate.sub.tmdb_id,
+          parsedSeason: gate.eval.parsedSeason,
+          parsedEpisode: gate.eval.parsedEpisode,
+          reason: gate.eval.reason,
+        };
+        console.warn(
+          `[CloudSub:strm] 写门禁拦截 Tier 1 假集号 STRM（跳过写出）: ${v.relPath} (S${String(gate.eval.parsedSeason).padStart(2, '0')}E${gate.eval.parsedEpisode}, tmdb=${gate.sub.tmdb_id})`
+        );
+        params.onBlockedForeignEpisode?.(info);
+        continue;
+      }
+    }
     activeRelSet.add(v.relPath);
     const wr = writeStrmFile({
       strmRoot: rootResolved,
@@ -1649,6 +1692,7 @@ export async function sync115LibraryToStrmReal(params: {
 
   const extras: string[] = [];
   if (prunedOrphans > 0) extras.push(`清理孤立死链 ${prunedOrphans} 个`);
+  if (blockedForeignCount > 0) extras.push(`写门禁拦截假集号 ${blockedForeignCount} 个`);
   if (syncedSubtitles > 0) extras.push(`同步外挂字幕 ${syncedSubtitles} 个`);
   if (deletedCloudFiles > 0) extras.push(`同步移入 115 回收站 ${deletedCloudFiles} 个`);
   const extraStr = extras.length > 0 ? `，${extras.join('，')}` : '';
@@ -1662,6 +1706,7 @@ export async function sync115LibraryToStrmReal(params: {
     prunedOrphans,
     syncedSubtitles,
     deletedCloudFiles,
+    blockedForeignCount,
     circuitBroken,
     msg: `STRM 同步完成：扫描 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，新增或更新 ${createdOrUpdated} 个，已有跳过 ${skipped} 个${extraStr}${safetyGuardMsg}`,
   };
@@ -1687,6 +1732,9 @@ export function reconcileStrmFromCloud115DbReal(params: {
   baseUrl: string;
   secret: string;
   skipTopDirs?: string[];
+  subs?: Subscription[];
+  blockForeignEpisodes?: boolean;
+  onBlockedForeignEpisode?: (info: StrmBlockedForeignEpisodeInfo) => void;
 }): {
   ok: boolean;
   mode: 'db_reconcile';
@@ -1697,6 +1745,7 @@ export function reconcileStrmFromCloud115DbReal(params: {
   prunedOrphans: number;
   syncedSubtitles: number;
   deletedCloudFiles: number;
+  blockedForeignCount?: number;
   circuitBroken?: boolean;
   msg: string;
 } {
@@ -1756,9 +1805,39 @@ export function reconcileStrmFromCloud115DbReal(params: {
 
   let createdOrUpdated = 0;
   let skipped = 0;
+  let blockedForeignCount = 0;
   const nowSec = Math.floor(Date.now() / 1000);
+  const tvSubIndex =
+    params.subs && params.subs.length > 0 && params.blockForeignEpisodes !== false
+      ? buildTvSubBoundsLookupIndex(params.subs)
+      : null;
 
   for (const v of dedupByRelStrm.values()) {
+    if (tvSubIndex) {
+      const gate = checkStrmTier1ForeignEpisodeGate({
+        relSegments: v.relSegments,
+        fileName: v.name,
+        tvSubIndex,
+      });
+      if (gate.blocked && gate.sub && gate.eval) {
+        blockedForeignCount += 1;
+        const info: StrmBlockedForeignEpisodeInfo = {
+          relPath: v.relStrmPath,
+          fileName: v.name,
+          subId: gate.sub.id,
+          subTitle: gate.sub.official || gate.sub.title,
+          tmdbId: gate.sub.tmdb_id,
+          parsedSeason: gate.eval.parsedSeason,
+          parsedEpisode: gate.eval.parsedEpisode,
+          reason: gate.eval.reason,
+        };
+        console.warn(
+          `[CloudSub:strm] 写门禁拦截 Tier 1 假集号 STRM（db_reconcile 跳过写出）: ${v.relStrmPath} (S${String(gate.eval.parsedSeason).padStart(2, '0')}E${gate.eval.parsedEpisode}, tmdb=${gate.sub.tmdb_id})`
+        );
+        params.onBlockedForeignEpisode?.(info);
+        continue;
+      }
+    }
     const wr = writeStrmFile({
       strmRoot: rootResolved,
       baseUrl: params.baseUrl,
@@ -1790,10 +1869,12 @@ export function reconcileStrmFromCloud115DbReal(params: {
 
   const scannedDirs = dirCidSet.size;
   const scannedVideos = dedupByRelStrm.size;
+  const blockedSuffix =
+    blockedForeignCount > 0 ? `，写门禁拦截假集号 ${blockedForeignCount} 个` : '';
   const msg =
     createdOrUpdated > 0
-      ? `STRM 数据库核对补缺完成（0 次 115 请求）：核对 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，补齐或修复 ${createdOrUpdated} 个缺失 STRM，已有完好 ${skipped} 个`
-      : `STRM 数据库核对完成（0 次 115 请求）：核对 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，全部 ${skipped} 个 STRM 完好，无需补缺`;
+      ? `STRM 数据库核对补缺完成（0 次 115 请求）：核对 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，补齐或修复 ${createdOrUpdated} 个缺失 STRM，已有完好 ${skipped} 个${blockedSuffix}`
+      : `STRM 数据库核对完成（0 次 115 请求）：核对 ${scannedDirs} 个目录 / ${scannedVideos} 个视频，全部 ${skipped} 个 STRM 完好，无需补缺${blockedSuffix}`;
 
   return {
     ok: true,
@@ -1805,6 +1886,7 @@ export function reconcileStrmFromCloud115DbReal(params: {
     prunedOrphans: 0,
     syncedSubtitles: 0,
     deletedCloudFiles: 0,
+    blockedForeignCount,
     msg,
   };
 }
@@ -3103,6 +3185,680 @@ export async function syncLocalStrmForRectifiedPlansReal(params: {
     createdOrUpdated,
     removed,
     msg: summary,
+  };
+}
+
+// ============================================================================
+// Round 5 Phase 3: Out-of-Range / Fake-Episode STRM Cleanup & Tier 1 Write Gate
+// ============================================================================
+
+export interface StrmBlockedForeignEpisodeInfo {
+  relPath: string;
+  fileName: string;
+  subId: number;
+  subTitle: string;
+  tmdbId: number;
+  parsedSeason: number;
+  parsedEpisode: number;
+  reason: string;
+}
+
+interface TvSubBoundsEntry {
+  sub: Subscription;
+  meta: ResolvedRectifyShowMeta;
+}
+
+interface TvSubBoundsLookupIndex {
+  byTmdbId: Map<number, TvSubBoundsEntry>;
+  byNormTitle: Map<string, TvSubBoundsEntry[]>;
+}
+
+function extractTmdbIdFromSegment(raw: string): number {
+  const m = String(raw || '').match(/[\[{]tmdb(?:id)?[-=](\d+)[\]}]/i);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function isMoviePartitionRelSegments(relSegments: string[]): boolean {
+  const top = String(relSegments[0] || '').trim().toLowerCase();
+  const sub = String(relSegments[1] || '').trim().toLowerCase();
+  return /^(?:电影|movies?|film)$/i.test(top) || /电影/.test(sub);
+}
+
+function buildTvBoundsMetaFromSubscription(sub: Subscription): ResolvedRectifyShowMeta | null {
+  if (!sub || sub.media_type !== 'tv') return null;
+  if (!sub.tmdb_id || sub.tmdb_id <= 0) return null;
+  const hasRegularSeasons =
+    Array.isArray(sub.season_map) &&
+    sub.season_map.some((s) => s.season_number >= 1 && s.episode_count > 0);
+  if ((!sub.total_eps || sub.total_eps <= 0) && !hasRegularSeasons) {
+    return null;
+  }
+  return {
+    title: sub.official || sub.title,
+    alias: sub.alias || '',
+    year: sub.year || '',
+    tmdbId: sub.tmdb_id,
+    mediaType: 'tv',
+    genres: Array.isArray(sub.genres) ? sub.genres : [],
+    region: sub.region || '其他',
+    categoryOverride: sub.category_override,
+    overview: sub.overview || '',
+    seasonMap: sub.season_map,
+    totalEps: sub.total_eps,
+    airedEps: sub.aired_eps,
+    tmdbStatus: sub.tmdb_status,
+    episodeGroupId: sub.tmdb_episode_group_id,
+    episodeGroupName: sub.tmdb_episode_group_name,
+    source: sub.tmdb_episode_group_id
+      ? `订阅剧集组(${sub.tmdb_episode_group_name || sub.tmdb_episode_group_id})`
+      : '订阅元数据',
+  };
+}
+
+function buildTvSubBoundsLookupIndex(subs: Subscription[]): TvSubBoundsLookupIndex {
+  const byTmdbId = new Map<number, TvSubBoundsEntry>();
+  const byNormTitle = new Map<string, TvSubBoundsEntry[]>();
+
+  for (const sub of subs) {
+    const meta = buildTvBoundsMetaFromSubscription(sub);
+    if (!meta) continue;
+    const entry: TvSubBoundsEntry = { sub, meta };
+    if (!byTmdbId.has(sub.tmdb_id)) {
+      byTmdbId.set(sub.tmdb_id, entry);
+    }
+
+    const keys = new Set<string>();
+    const addKey = (raw?: string) => {
+      const k = normalizeFolderMatchKey(raw || '');
+      if (k && k.length >= 2) keys.add(k);
+    };
+    addKey(sub.official);
+    addKey(sub.title);
+    if (sub.alias) {
+      for (const part of sub.alias.split(/[/|、,，]/)) {
+        addKey(part);
+      }
+    }
+    for (const k of keys) {
+      const list = byNormTitle.get(k) || [];
+      if (!list.some((x) => x.sub.tmdb_id === sub.tmdb_id)) {
+        list.push(entry);
+        byNormTitle.set(k, list);
+      }
+    }
+  }
+
+  return { byTmdbId, byNormTitle };
+}
+
+function resolveTvSubBoundsFromRelSegments(
+  relSegments: string[],
+  index: TvSubBoundsLookupIndex
+): {
+  sub: Subscription;
+  meta: ResolvedRectifyShowMeta;
+  showRelDir: string;
+  isSeasonSubdir: boolean;
+  currentSeasonNum: number | null;
+} | null {
+  const cleanSegs = relSegments.map((s) => String(s || '').trim()).filter(Boolean);
+  if (cleanSegs.length === 0) return null;
+  if (isMoviePartitionRelSegments(cleanSegs)) return null;
+
+  const lastSeasonNum =
+    cleanSegs.length >= 2 ? parseSeasonFolderNumber(cleanSegs[cleanSegs.length - 1]) : null;
+  const isSeasonSubdir = lastSeasonNum !== null;
+  const showSegments = isSeasonSubdir ? cleanSegs.slice(0, -1) : cleanSegs;
+  if (showSegments.length === 0) return null;
+
+  const showFolderName = showSegments[showSegments.length - 1];
+  const showRelDir = showSegments.join('/');
+
+  // 1. Primary: explicit {tmdb-ID} tag on show folder (or ancestor segment)
+  let tmdbId = extractTmdbIdFromSegment(showFolderName);
+  if (tmdbId <= 0) {
+    for (let i = showSegments.length - 2; i >= 0; i--) {
+      const ancestorId = extractTmdbIdFromSegment(showSegments[i]);
+      if (ancestorId > 0) {
+        tmdbId = ancestorId;
+        break;
+      }
+    }
+  }
+  if (tmdbId > 0) {
+    const hit = index.byTmdbId.get(tmdbId);
+    if (!hit) return null;
+    return {
+      sub: hit.sub,
+      meta: hit.meta,
+      showRelDir,
+      isSeasonSubdir,
+      currentSeasonNum: lastSeasonNum,
+    };
+  }
+
+  // 2. Secondary (only when no explicit tmdb tag is present): exact unique title match
+  const normFolder = normalizeFolderMatchKey(showFolderName);
+  if (!normFolder || normFolder.length < 2) return null;
+  const hits = index.byNormTitle.get(normFolder);
+  if (!hits || hits.length !== 1) return null;
+  return {
+    sub: hits[0].sub,
+    meta: hits[0].meta,
+    showRelDir,
+    isSeasonSubdir,
+    currentSeasonNum: lastSeasonNum,
+  };
+}
+
+/**
+ * Write-gate helper shared by `reconcileStrmFromCloud115DbReal` and `sync115LibraryToStrmReal`.
+ * Blocks writing `.strm` files that hit Tier 1 `foreign_episode` (`parsedSeason >= 1`)
+ * according to the single source of truth `evaluateTvFileEpisodeBounds`.
+ */
+export function checkStrmTier1ForeignEpisodeGate(params: {
+  relSegments: string[];
+  fileName: string;
+  subs?: Subscription[];
+  tvSubIndex?: TvSubBoundsLookupIndex;
+}): {
+  blocked: boolean;
+  sub?: Subscription;
+  eval?: TvEpisodeBoundsEval;
+} {
+  const index =
+    params.tvSubIndex ||
+    (params.subs && params.subs.length > 0 ? buildTvSubBoundsLookupIndex(params.subs) : null);
+  if (!index) return { blocked: false };
+
+  const resolved = resolveTvSubBoundsFromRelSegments(params.relSegments, index);
+  if (!resolved) return { blocked: false };
+  // Season 00 / Specials is always immune
+  if (resolved.isSeasonSubdir && resolved.currentSeasonNum === 0) {
+    return { blocked: false };
+  }
+
+  const ev = evaluateTvFileEpisodeBounds({
+    meta: resolved.meta,
+    fileName: params.fileName,
+    isSeasonSubdir: resolved.isSeasonSubdir,
+    currentSeasonNum: resolved.currentSeasonNum,
+  });
+  if (ev && ev.anomaly === 'foreign_episode' && ev.parsedSeason >= 1) {
+    return { blocked: true, sub: resolved.sub, eval: ev };
+  }
+  return { blocked: false };
+}
+
+export type OutOfRangeStrmTier = 'tier1_foreign' | 'tier2_overflow' | 'tier3_protected';
+
+export interface OutOfRangeStrmFinding {
+  relPath: string;
+  showRelDir: string;
+  showTitle: string;
+  tmdbId: number;
+  subId: number;
+  fileName: string;
+  pickCode?: string;
+  fid?: string;
+  tier: OutOfRangeStrmTier;
+  anomaly: 'foreign_episode' | 'episode_overflow';
+  parsedSeason: number;
+  parsedEpisode: number;
+  maxSeasonEp?: number;
+  totalRegularEps: number;
+  cloudMissingConfirmed: boolean;
+  action: 'delete' | 'deleted' | 'protected' | 'circuit_broken';
+  reason: string;
+}
+
+export interface OutOfRangeShowSummary {
+  showRelDir: string;
+  showTitle: string;
+  tmdbId: number;
+  subId: number;
+  totalLocalStrms: number;
+  tier1Count: number;
+  tier2Count: number;
+  tier3Count: number;
+  deletedCount: number;
+  circuitBroken: boolean;
+  circuitBreakReason?: string;
+}
+
+export interface CleanOutOfRangeStrmsResult {
+  ok: boolean;
+  dry: boolean;
+  scannedShows: number;
+  scannedFiles: number;
+  tier1ForeignCount: number;
+  tier2OverflowCount: number;
+  tier3ProtectedCount: number;
+  plannedDeleteCount: number;
+  deletedStrmCount: number;
+  deletedSidecarCount: number;
+  removedManifestCount: number;
+  deletedCloudIndexCount: number;
+  circuitBrokenShows: number;
+  affectedSubIds: number[];
+  shows: OutOfRangeShowSummary[];
+  findings: OutOfRangeStrmFinding[];
+  protectedFindings: OutOfRangeStrmFinding[];
+  deletedRelPaths: string[];
+  deletedPickCodes: string[];
+  deletedFids: string[];
+  msg: string;
+}
+
+/**
+ * Scans local STRM TV show folders and classifies/cleans out-of-range episode STRMs
+ * using `rectifyCore.ts#evaluateTvFileEpisodeBounds` as the sole source of truth:
+ * - Tier 1 (`foreign_episode`, parsedSeason >= 1, Season 00 immune): auto-delete `.strm` + sidecars + manifest entry
+ * - Tier 2 (`episode_overflow` AND (confirmed missing on 115 OR (bound episode group AND (ended OR non-latest season)))):
+ *   allowed to auto-delete, guarded by per-show circuit breaker (>50% of show's local STRMs AND >=10 live files)
+ * - Tier 3 (mild overflow without episode group / still alive on cloud): NEVER auto-deleted; reported for audit/log
+ */
+export function cleanOutOfRangeStrmsReal(params: {
+  strmRoot: string;
+  subs: Subscription[];
+  dry?: boolean;
+  skipTopDirs?: string[];
+  onlyTmdbIds?: number[];
+  confirmedDeadPickCodes?: ReadonlySet<string>;
+  confirmedDeadRelPaths?: ReadonlySet<string>;
+  onDeleteCloudIndex?: (info: { pickCodes: string[]; fids: string[] }) => number;
+  onWarn?: (msg: string) => void;
+}): CleanOutOfRangeStrmsResult {
+  const dry = params.dry !== false;
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) {
+    return {
+      ok: true,
+      dry,
+      scannedShows: 0,
+      scannedFiles: 0,
+      tier1ForeignCount: 0,
+      tier2OverflowCount: 0,
+      tier3ProtectedCount: 0,
+      plannedDeleteCount: 0,
+      deletedStrmCount: 0,
+      deletedSidecarCount: 0,
+      removedManifestCount: 0,
+      deletedCloudIndexCount: 0,
+      circuitBrokenShows: 0,
+      affectedSubIds: [],
+      shows: [],
+      findings: [],
+      protectedFindings: [],
+      deletedRelPaths: [],
+      deletedPickCodes: [],
+      deletedFids: [],
+      msg: `本地 STRM 目录不存在，跳过假集号清理：${rootResolved}`,
+    };
+  }
+
+  const tvSubIndex = buildTvSubBoundsLookupIndex(params.subs || []);
+  const onlyTmdbSet =
+    params.onlyTmdbIds && params.onlyTmdbIds.length > 0 ? new Set(params.onlyTmdbIds) : null;
+  const skipTopDirs = params.skipTopDirs && params.skipTopDirs.length > 0 ? params.skipTopDirs : ['_temp'];
+  const allLocalRels = listLocalStrmRelPaths(rootResolved, skipTopDirs);
+  const manifest = loadStrmManifest(rootResolved);
+  const manifestLowerKeyMap = new Map<string, string>();
+  for (const key of Object.keys(manifest)) {
+    manifestLowerKeyMap.set(key.toLowerCase(), key);
+  }
+
+  interface ShowFileEntry {
+    relPath: string;
+    fileName: string;
+    isSeasonSubdir: boolean;
+    currentSeasonNum: number | null;
+    manifestKey?: string;
+    pickCode?: string;
+    fid?: string;
+  }
+
+  interface ShowGroup {
+    showRelDir: string;
+    sub: Subscription;
+    meta: ResolvedRectifyShowMeta;
+    files: ShowFileEntry[];
+  }
+
+  const showGroups = new Map<string, ShowGroup>();
+  const hasDeadPickCodeSet = Boolean(params.confirmedDeadPickCodes && params.confirmedDeadPickCodes.size > 0);
+
+  for (const relPath of allLocalRels) {
+    const parts = relPath.split('/').filter(Boolean);
+    if (parts.length < 2) continue;
+    const fileName = parts[parts.length - 1];
+    const dirSegments = parts.slice(0, -1);
+
+    const resolved = resolveTvSubBoundsFromRelSegments(dirSegments, tvSubIndex);
+    if (!resolved) continue;
+    if (onlyTmdbSet && !onlyTmdbSet.has(resolved.sub.tmdb_id)) continue;
+
+    const manifestKey = manifest[relPath] ? relPath : manifestLowerKeyMap.get(relPath.toLowerCase());
+    const manEntry = manifestKey ? manifest[manifestKey] : undefined;
+    let pickCode = manEntry?.pickCode || undefined;
+    if (!pickCode && hasDeadPickCodeSet) {
+      try {
+        const fullAbs = path.resolve(rootResolved, relPath);
+        if (fullAbs.startsWith(rootResolved + path.sep)) {
+          pickCode = extractPickCodeFromStrmContent(fs.readFileSync(fullAbs, 'utf8')) || undefined;
+        }
+      } catch {
+        // non-fatal read failure
+      }
+    }
+
+    let grp = showGroups.get(resolved.showRelDir);
+    if (!grp) {
+      grp = {
+        showRelDir: resolved.showRelDir,
+        sub: resolved.sub,
+        meta: resolved.meta,
+        files: [],
+      };
+      showGroups.set(resolved.showRelDir, grp);
+    }
+    grp.files.push({
+      relPath,
+      fileName,
+      isSeasonSubdir: resolved.isSeasonSubdir,
+      currentSeasonNum: resolved.currentSeasonNum,
+      manifestKey,
+      pickCode,
+      fid: manEntry?.fid || undefined,
+    });
+  }
+
+  let scannedShows = 0;
+  let scannedFiles = 0;
+  let tier1ForeignCount = 0;
+  let tier2OverflowCount = 0;
+  let tier3ProtectedCount = 0;
+  let plannedDeleteCount = 0;
+  let deletedStrmCount = 0;
+  let deletedSidecarCount = 0;
+  let removedManifestCount = 0;
+  let deletedCloudIndexCount = 0;
+  let circuitBrokenShows = 0;
+
+  const affectedSubIdSet = new Set<number>();
+  const shows: OutOfRangeShowSummary[] = [];
+  const findings: OutOfRangeStrmFinding[] = [];
+  const protectedFindings: OutOfRangeStrmFinding[] = [];
+  const deletedRelPaths: string[] = [];
+  const deletedPickCodes: string[] = [];
+  const deletedFids: string[] = [];
+  const deadIndexPickCodes: string[] = [];
+  const deadIndexFids: string[] = [];
+  let manifestDirty = false;
+
+  for (const grp of showGroups.values()) {
+    scannedShows += 1;
+    const totalLocalStrms = grp.files.length;
+    scannedFiles += totalLocalStrms;
+
+    const existingSeasonEps = collectShowExistingSeasonEps(
+      grp.files.map((f) => ({
+        fileName: f.fileName,
+        folderSeasonNum: f.isSeasonSubdir ? f.currentSeasonNum : null,
+      }))
+    );
+    const regularSeasons = (grp.meta.seasonMap || [])
+      .filter((s) => s.season_number >= 1 && s.episode_count > 0)
+      .sort((a, b) => a.season_number - b.season_number);
+    const maxSeasonNum =
+      regularSeasons.length > 0 ? regularSeasons[regularSeasons.length - 1].season_number : 1;
+    const isEnded = /^(?:ended|canceled|cancelled)$/i.test(grp.meta.tmdbStatus || '');
+    const hasEpisodeGroup = Boolean((grp.meta.episodeGroupId || '').trim());
+
+    const showTier1: Array<{ file: ShowFileEntry; finding: OutOfRangeStrmFinding }> = [];
+    const showTier2: Array<{ file: ShowFileEntry; finding: OutOfRangeStrmFinding }> = [];
+    const showTier3: OutOfRangeStrmFinding[] = [];
+
+    for (const file of grp.files) {
+      // Redline: Season 00 / Specials is always immune
+      if (file.isSeasonSubdir && file.currentSeasonNum === 0) continue;
+
+      const ev = evaluateTvFileEpisodeBounds({
+        meta: grp.meta,
+        fileName: file.fileName,
+        isSeasonSubdir: file.isSeasonSubdir,
+        currentSeasonNum: file.currentSeasonNum,
+        existingSeasonEps,
+      });
+      if (!ev) continue;
+      if (ev.parsedSeason < 1) continue;
+      if (ev.anomaly === 'preview_in_season') continue;
+
+      const cloudMissingConfirmed = Boolean(
+        (file.pickCode && params.confirmedDeadPickCodes?.has(file.pickCode)) ||
+          params.confirmedDeadRelPaths?.has(file.relPath)
+      );
+
+      if (ev.anomaly === 'foreign_episode') {
+        const finding: OutOfRangeStrmFinding = {
+          relPath: file.relPath,
+          showRelDir: grp.showRelDir,
+          showTitle: grp.meta.title,
+          tmdbId: grp.meta.tmdbId,
+          subId: grp.sub.id,
+          fileName: file.fileName,
+          pickCode: file.pickCode,
+          fid: file.fid,
+          tier: 'tier1_foreign',
+          anomaly: 'foreign_episode',
+          parsedSeason: ev.parsedSeason,
+          parsedEpisode: ev.parsedEpisode,
+          maxSeasonEp: ev.maxSeasonEp,
+          totalRegularEps: ev.totalRegularEps,
+          cloudMissingConfirmed,
+          action: 'delete',
+          reason: ev.reason,
+        };
+        showTier1.push({ file, finding });
+        continue;
+      }
+
+      // anomaly === 'episode_overflow'
+      const isNonLatestSeason = regularSeasons.length > 0 && ev.parsedSeason < maxSeasonNum;
+      const tier2Eligible =
+        cloudMissingConfirmed || (hasEpisodeGroup && (isEnded || isNonLatestSeason));
+
+      if (tier2Eligible) {
+        const tier2Why = cloudMissingConfirmed
+          ? '（已确认 115 云端不存在）'
+          : isEnded
+            ? '（已绑定 TMDB 剧集组且剧集已完结）'
+            : '（已绑定 TMDB 剧集组且非最新季）';
+        const finding: OutOfRangeStrmFinding = {
+          relPath: file.relPath,
+          showRelDir: grp.showRelDir,
+          showTitle: grp.meta.title,
+          tmdbId: grp.meta.tmdbId,
+          subId: grp.sub.id,
+          fileName: file.fileName,
+          pickCode: file.pickCode,
+          fid: file.fid,
+          tier: 'tier2_overflow',
+          anomaly: 'episode_overflow',
+          parsedSeason: ev.parsedSeason,
+          parsedEpisode: ev.parsedEpisode,
+          maxSeasonEp: ev.maxSeasonEp,
+          totalRegularEps: ev.totalRegularEps,
+          cloudMissingConfirmed,
+          action: 'delete',
+          reason: `${ev.reason}${tier2Why}`,
+        };
+        showTier2.push({ file, finding });
+      } else {
+        const finding: OutOfRangeStrmFinding = {
+          relPath: file.relPath,
+          showRelDir: grp.showRelDir,
+          showTitle: grp.meta.title,
+          tmdbId: grp.meta.tmdbId,
+          subId: grp.sub.id,
+          fileName: file.fileName,
+          pickCode: file.pickCode,
+          fid: file.fid,
+          tier: 'tier3_protected',
+          anomaly: 'episode_overflow',
+          parsedSeason: ev.parsedSeason,
+          parsedEpisode: ev.parsedEpisode,
+          maxSeasonEp: ev.maxSeasonEp,
+          totalRegularEps: ev.totalRegularEps,
+          cloudMissingConfirmed: false,
+          action: 'protected',
+          reason: `${ev.reason}（Tier 3 温和溢出保护：未绑定 TMDB 剧集组或云端文件仍存活，绝不自动删除）`,
+        };
+        showTier3.push(finding);
+      }
+    }
+
+    // Per-show circuit breaker (non-Tier-1 live files > 50% of show's local STRM total AND >= 10)
+    const liveTier2 = showTier2.filter((x) => !x.finding.cloudMissingConfirmed);
+    let showCircuitBroken = false;
+    let circuitBreakReason: string | undefined;
+    if (liveTier2.length >= 10 && liveTier2.length > totalLocalStrms * 0.5) {
+      showCircuitBroken = true;
+      circuitBrokenShows += 1;
+      circuitBreakReason = `《${grp.meta.title}》拟自动清理 ${liveTier2.length}/${totalLocalStrms} 个存活溢出 STRM（超过 50% 且 ≥10，非 Tier 1），触发单剧防误删熔断，本次仅记录不删除`;
+      params.onWarn?.(circuitBreakReason);
+      for (const item of liveTier2) {
+        item.finding.action = 'circuit_broken';
+        item.finding.reason = `${item.finding.reason}（触发熔断跳过删除）`;
+      }
+    }
+
+    tier1ForeignCount += showTier1.length;
+    tier2OverflowCount += showTier2.length;
+    tier3ProtectedCount += showTier3.length;
+
+    const toDelete = [...showTier1, ...showTier2].filter((x) => x.finding.action === 'delete');
+    plannedDeleteCount += toDelete.length;
+
+    let showDeleted = 0;
+    if (!dry && toDelete.length > 0) {
+      for (const { file, finding } of toDelete) {
+        const fullAbs = path.resolve(rootResolved, file.relPath);
+        if (!fullAbs.startsWith(rootResolved + path.sep)) continue;
+        let pc = file.pickCode;
+        if (!pc) {
+          try {
+            pc = extractPickCodeFromStrmContent(fs.readFileSync(fullAbs, 'utf8')) || undefined;
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          if (fs.existsSync(fullAbs) && fs.statSync(fullAbs).isFile()) {
+            fs.unlinkSync(fullAbs);
+            deletedStrmCount += 1;
+            showDeleted += 1;
+            deletedSidecarCount += removeCompanionSidecarsForStrm(rootResolved, fullAbs);
+          }
+          if (file.manifestKey && manifest[file.manifestKey]) {
+            delete manifest[file.manifestKey];
+            manifestDirty = true;
+            removedManifestCount += 1;
+          }
+          finding.action = 'deleted';
+          finding.pickCode = pc;
+          deletedRelPaths.push(file.relPath);
+          if (pc) deletedPickCodes.push(pc);
+          if (file.fid) deletedFids.push(file.fid);
+          if (finding.cloudMissingConfirmed) {
+            if (pc) deadIndexPickCodes.push(pc);
+            if (file.fid) deadIndexFids.push(file.fid);
+          }
+          affectedSubIdSet.add(grp.sub.id);
+        } catch (err) {
+          const errMsg = `清理假集号 STRM 失败 (${file.relPath}): ${(err as Error).message}`;
+          console.warn(`[CloudSub:strm] ${errMsg}`);
+          params.onWarn?.(errMsg);
+        }
+      }
+    }
+
+    for (const item of showTier1) findings.push(item.finding);
+    for (const item of showTier2) findings.push(item.finding);
+    for (const f of showTier3) {
+      findings.push(f);
+      protectedFindings.push(f);
+    }
+
+    if (showTier1.length > 0 || showTier2.length > 0 || showTier3.length > 0) {
+      shows.push({
+        showRelDir: grp.showRelDir,
+        showTitle: grp.meta.title,
+        tmdbId: grp.meta.tmdbId,
+        subId: grp.sub.id,
+        totalLocalStrms,
+        tier1Count: showTier1.length,
+        tier2Count: showTier2.length,
+        tier3Count: showTier3.length,
+        deletedCount: showDeleted,
+        circuitBroken: showCircuitBroken,
+        circuitBreakReason,
+      });
+    }
+  }
+
+  if (!dry) {
+    if (manifestDirty) {
+      saveStrmManifest(rootResolved, manifest);
+    }
+    if (deletedStrmCount > 0) {
+      pruneEmptyLocalDirs(rootResolved, rootResolved);
+    }
+    if ((deadIndexPickCodes.length > 0 || deadIndexFids.length > 0) && params.onDeleteCloudIndex) {
+      deletedCloudIndexCount = params.onDeleteCloudIndex({
+        pickCodes: deadIndexPickCodes,
+        fids: deadIndexFids,
+      });
+    }
+  }
+
+  const affectedSubIds = [...affectedSubIdSet];
+  const detailParts: string[] = [];
+  if (tier1ForeignCount > 0) detailParts.push(`Tier 1 假集号 ${tier1ForeignCount} 个`);
+  if (tier2OverflowCount > 0) detailParts.push(`Tier 2 可清溢出 ${tier2OverflowCount} 个`);
+  if (tier3ProtectedCount > 0) detailParts.push(`Tier 3 保护跳过 ${tier3ProtectedCount} 个`);
+  if (circuitBrokenShows > 0) detailParts.push(`触发单剧熔断 ${circuitBrokenShows} 部`);
+
+  const msg = dry
+    ? `假集号 STRM 演练扫描完成（0 删除）：检查 ${scannedShows} 部剧 / ${scannedFiles} 个 STRM，拟清理 ${plannedDeleteCount} 个${detailParts.length > 0 ? `（${detailParts.join('，')}）` : ''}`
+    : deletedStrmCount > 0
+      ? `假集号 STRM 自动清理完成：检查 ${scannedShows} 部剧 / ${scannedFiles} 个 STRM，删除 ${deletedStrmCount} 个 STRM + ${deletedSidecarCount} 个伴生文件（摘除 manifest ${removedManifestCount} 条${deletedCloudIndexCount > 0 ? `，清理云端脏索引 ${deletedCloudIndexCount} 条` : ''}）${detailParts.length > 0 ? `；明细：${detailParts.join('，')}` : ''}`
+      : `假集号 STRM 巡检完成：检查 ${scannedShows} 部剧 / ${scannedFiles} 个 STRM，无需自动删除${detailParts.length > 0 ? `（${detailParts.join('，')}）` : ''}`;
+
+  return {
+    ok: true,
+    dry,
+    scannedShows,
+    scannedFiles,
+    tier1ForeignCount,
+    tier2OverflowCount,
+    tier3ProtectedCount,
+    plannedDeleteCount,
+    deletedStrmCount,
+    deletedSidecarCount,
+    removedManifestCount,
+    deletedCloudIndexCount,
+    circuitBrokenShows,
+    affectedSubIds,
+    shows,
+    findings,
+    protectedFindings,
+    deletedRelPaths,
+    deletedPickCodes,
+    deletedFids,
+    msg,
   };
 }
 
