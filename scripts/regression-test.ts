@@ -177,14 +177,21 @@ import { readBoundedByteRangeResponse } from '../src/server/rapid115.ts';
 import { resetSchedulerStateForTest, runScheduledTick } from '../src/server/scheduler.ts';
 import { CloudSubStore, store } from '../src/server/store.ts';
 import {
-  deleteLocalStrmRelPaths,
   cleanOutOfRangeStrmsReal,
+  classify115ResolveFailure,
+  deleteLocalStrmRelPaths,
   loadStrmManifest,
   reconcileStrmFromCloud115DbReal,
   removeStrmFilesInFolder,
+  resolve115DirectUrlReal,
+  resolve115ProDirectUrlReal,
+  resolve115VideoPlayReal,
   saveStrmManifest,
+  setM115ProApiDecoderForTest,
+  signPickCode,
   sync115LibraryToStrmReal,
   syncLocalStrmForRectifiedPlansReal,
+  verifyAndPruneDeadStrmsReal,
   writeStrmFile,
 } from '../src/server/strm.ts';
 import {
@@ -12642,10 +12649,11 @@ test('FX-23: Round 5 Phase 3 — out-of-range fake-episode STRM 3-tier cleanup, 
       assert.equal(fs.existsSync(path.join(strmDir, rel)), true);
     }
 
-    // 1b) checkDeadLinks placeholder returns notImplemented=true
-    const deadPlaceholderResp = await invokeHygienePost({ dry: true, checkDeadLinks: true });
-    assert.equal(deadPlaceholderResp.statusCode, 200);
-    assert.equal(deadPlaceholderResp.payload.deadLinks?.notImplemented, true);
+    // 1b) checkDeadLinks is implemented in Phase 4 (covered in FX-24); verify dry=true with cleanOutOfRange=false does not delete out-of-range files
+    const dryOnlyCheckEmpty = await invokeHygienePost({ dry: true, cleanOutOfRange: false, checkDeadLinks: false });
+    assert.equal(dryOnlyCheckEmpty.statusCode, 200);
+    assert.equal(dryOnlyCheckEmpty.payload.cleanOutOfRange, false);
+    assert.equal(dryOnlyCheckEmpty.payload.checkDeadLinks, false);
 
     // 2) Apply via POST /api/strm/hygiene { dry: false, cleanOutOfRange: true }
     const applyResp = await invokeHygienePost({ dry: false, cleanOutOfRange: true });
@@ -12908,6 +12916,961 @@ test('FX-23: Round 5 Phase 3 — out-of-range fake-episode STRM 3-tier cleanup, 
       resetSchedulerStateForTest();
     }
   } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// FX-24a: 115 errorKind classifier, auth_expired/rate_limited/batch fuses (0 delete),
+//         30 dead-link STRM removal + idempotency + done reopen + reseek unlock
+//         (while dead_magnet_hashes & permanent expired shares stay blocked)
+// ===========================================================================
+test('FX-24a: 115 errorKind classification, circuit breakers (0 delete), 30 dead STRMs cleanup + reopen/reseek closure', async () => {
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx24a-'));
+  const strmDir = path.join(tmpDir, 'strm');
+  const dbPath = path.join(tmpDir, 'cloudsub.db');
+  let st: CloudSubStore | null = null;
+
+  try {
+    // 1) Pure classifier classify115ResolveFailure coverage
+    assert.equal(classify115ResolveFailure({ errno: 99 }), 'auth_expired');
+    assert.equal(classify115ResolveFailure({ errno: 990001 }), 'auth_expired');
+    assert.equal(classify115ResolveFailure({ message: '请重新登录 115 网盘' }), 'auth_expired');
+    assert.equal(classify115ResolveFailure({ message: '未登录，无法获取直链' }), 'auth_expired');
+    assert.equal(classify115ResolveFailure({ message: 'invalid cookie' }), 'auth_expired');
+    assert.equal(classify115ResolveFailure({ emptyCookie: true }), 'auth_expired');
+    assert.equal(classify115ResolveFailure({ httpStatus: 401 }), 'auth_expired');
+
+    assert.equal(classify115ResolveFailure({ httpStatus: 405 }), 'rate_limited');
+    assert.equal(classify115ResolveFailure({ httpStatus: 429 }), 'rate_limited');
+    assert.equal(classify115ResolveFailure({ message: '操作过于频繁，请稍后再试' }), 'rate_limited');
+    assert.equal(classify115ResolveFailure({ message: '触发安全风控，请输入验证码' }), 'rate_limited');
+    assert.equal(classify115ResolveFailure({ message: '接口限流中' }), 'rate_limited');
+
+    assert.equal(classify115ResolveFailure({ fileStatus: 0 }), 'not_transcoded');
+    assert.equal(classify115ResolveFailure({ fileStatus: 2 }), 'not_transcoded');
+    assert.equal(classify115ResolveFailure({ message: '115 云端视频仍在转码' }), 'not_transcoded');
+
+    assert.equal(classify115ResolveFailure({ message: '文件不存在' }), 'not_found');
+    assert.equal(classify115ResolveFailure({ message: '目标文件已被删除或移入回收站' }), 'not_found');
+    assert.equal(classify115ResolveFailure({ invalidPickCode: true }), 'not_found');
+    assert.equal(classify115ResolveFailure({ proApiStateTrueEmptyOrFalseUrl: true }), 'not_found');
+
+    assert.equal(classify115ResolveFailure({ httpStatus: 502 }), 'transient');
+    assert.equal(classify115ResolveFailure({ httpStatus: 500 }), 'transient');
+    assert.equal(classify115ResolveFailure({ networkError: true, message: 'fetch failed: ETIMEDOUT' }), 'transient');
+    assert.equal(classify115ResolveFailure({ message: '文件大小超出限制，请使用115电脑端下载' }), 'transient');
+
+    // Safety priority: auth_expired & rate_limited MUST beat not_found
+    assert.equal(
+      classify115ResolveFailure({ errno: 99, message: '文件不存在', proApiStateTrueEmptyOrFalseUrl: true }),
+      'auth_expired'
+    );
+    assert.equal(
+      classify115ResolveFailure({ httpStatus: 429, message: '文件不存在', proApiStateTrueEmptyOrFalseUrl: true }),
+      'rate_limited'
+    );
+
+    // 2) Live resolver errorKind checks (offline mocked fetch + mocked ProAPI decoder)
+    setM115ProApiDecoderForTest((data) => Buffer.from(data, 'base64').toString('utf8'));
+    let proMode: 'alive' | 'empty' | 'url_false' | 'auth990001' | 'http429' | 'timeout' = 'url_false';
+    let downloadMode: 'size_limit' | 'not_found' | 'auth99' = 'not_found';
+    let videoMode: 'not_transcoded' | 'not_found' | 'rate_limit' = 'not_transcoded';
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('proapi.115.com/app/chrome/downurl')) {
+        if (proMode === 'timeout') throw new Error('AbortError: request timed out');
+        if (proMode === 'auth990001') {
+          return new Response(JSON.stringify({ state: false, errno: 990001, msg: '登录失效' }), { status: 200 });
+        }
+        if (proMode === 'http429') {
+          return new Response(JSON.stringify({ state: false, msg: 'too many requests' }), { status: 429 });
+        }
+        if (proMode === 'empty') {
+          return new Response(JSON.stringify({ state: true, data: Buffer.from('{}').toString('base64') }), { status: 200 });
+        }
+        if (proMode === 'url_false') {
+          const payload = JSON.stringify({ f1: { file_name: 'a.mp4', file_size: 100, url: false } });
+          return new Response(JSON.stringify({ state: true, data: Buffer.from(payload).toString('base64') }), { status: 200 });
+        }
+        const okPayload = JSON.stringify({
+          f1: { file_name: 'a.mp4', file_size: 100, url: { url: 'https://cdn.115cdn.net/ok.mp4?t=1999999999' } },
+        });
+        return new Response(JSON.stringify({ state: true, data: Buffer.from(okPayload).toString('base64') }), { status: 200 });
+      }
+      if (u.includes('webapi.115.com/files/download')) {
+        if (downloadMode === 'auth99') {
+          return new Response(JSON.stringify({ state: false, errno: 99, msg: '请重新登录' }), { status: 200 });
+        }
+        if (downloadMode === 'size_limit') {
+          return new Response(JSON.stringify({ state: false, msg: '文件大小超出限制，请使用115电脑端下载' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ state: false, msg: '文件不存在' }), { status: 200 });
+      }
+      if (u.includes('webapi.115.com/files/video')) {
+        if (videoMode === 'not_transcoded') {
+          return new Response(JSON.stringify({ state: true, file_status: 0, video_url: '' }), { status: 200 });
+        }
+        if (videoMode === 'rate_limit') {
+          return new Response(JSON.stringify({ state: false, msg: '请求过于频繁，请稍后再试' }), { status: 405 });
+        }
+        return new Response(JSON.stringify({ state: false, msg: '文件已被删除' }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch in FX-24a step 2: ${u}`);
+    }) as typeof fetch;
+
+    proMode = 'empty';
+    const rEmpty = await resolve115ProDirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000001', forceRefresh: true });
+    assert.equal(rEmpty.ok, false);
+    assert.equal(rEmpty.errorKind, 'not_found');
+
+    proMode = 'url_false';
+    const rUrlFalse = await resolve115ProDirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000002', forceRefresh: true });
+    assert.equal(rUrlFalse.ok, false);
+    assert.equal(rUrlFalse.errorKind, 'not_found');
+
+    proMode = 'auth990001';
+    const rAuth = await resolve115ProDirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000003', forceRefresh: true });
+    assert.equal(rAuth.ok, false);
+    assert.equal(rAuth.errorKind, 'auth_expired');
+
+    proMode = 'http429';
+    const rRate = await resolve115ProDirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000004', forceRefresh: true });
+    assert.equal(rRate.ok, false);
+    assert.equal(rRate.errorKind, 'rate_limited');
+
+    proMode = 'timeout';
+    const rTimeout = await resolve115ProDirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000005', forceRefresh: true });
+    assert.equal(rTimeout.ok, false);
+    assert.equal(rTimeout.errorKind, 'transient');
+
+    downloadMode = 'size_limit';
+    const rDlSize = await resolve115DirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000006', forceRefresh: true });
+    assert.equal(rDlSize.errorKind, 'transient', 'Legacy download size limit MUST be transient, never not_found');
+    downloadMode = 'not_found';
+    const rDlNf = await resolve115DirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000007', forceRefresh: true });
+    assert.equal(rDlNf.errorKind, 'not_found');
+    downloadMode = 'auth99';
+    const rDlAuth = await resolve115DirectUrlReal({ cookie: 'UID=u1', pickCode: 'pc000008', forceRefresh: true });
+    assert.equal(rDlAuth.errorKind, 'auth_expired');
+
+    videoMode = 'not_transcoded';
+    const rVidNt = await resolve115VideoPlayReal({ cookie: 'UID=u1', pickCode: 'pc000009', forceRefresh: true });
+    assert.equal(rVidNt.notTranscoded, true);
+    assert.equal(rVidNt.errorKind, 'not_transcoded');
+    videoMode = 'not_found';
+    const rVidNf = await resolve115VideoPlayReal({ cookie: 'UID=u1', pickCode: 'pc000010', forceRefresh: true });
+    assert.equal(rVidNf.errorKind, 'not_found');
+    videoMode = 'rate_limit';
+    const rVidRl = await resolve115VideoPlayReal({ cookie: 'UID=u1', pickCode: 'pc000011', forceRefresh: true });
+    assert.equal(rVidRl.errorKind, 'rate_limited');
+
+    // 3) Full store + 200 STRM library (170 live + 30 dead) for auth/rate fuse, batch fuse, 30-dead cleanup & reseek
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=mock_fx24a_cookie';
+    st.secrets.tmdb_api_key = '';
+    st.secrets.strm_secret = 'fx24a_secret';
+    st.secrets.emby_api_key = 'fx24a_emby_key';
+    st.cfg.strm_enable = true;
+    st.cfg.strm_dir = strmDir;
+    st.cfg.strm_base_url = 'http://127.0.0.1:3000';
+    st.cfg.strm_nfo_mode = 'off';
+    st.cfg.strm_dead_check_enable = true;
+    st.cfg.emby_url = 'http://127.0.0.1:8096';
+    st.cfg.emby_auto_refresh = true;
+    st.cfg.emby_server_mode = 'proxy';
+    st.cfg.pansou_url = 'http://127.0.0.1:18888';
+    st.cfg.mikan_enable = false;
+    st.cfg.auto_transfer = true;
+    st.cfg.lib_check = true;
+
+    const nowTs = 1860000000;
+    // Done subscription (total 200 eps, 30 of them S01E01..S01E30 are 502 dead links, S01E31..S01E200 are live)
+    const mainSub: Subscription = {
+      id: 41,
+      tmdb_id: 91041,
+      media_type: 'tv',
+      title: '死链补集测试剧',
+      official: '死链补集测试剧',
+      alias: '',
+      year: '2024',
+      poster: '',
+      overview: '',
+      genres: ['动画'],
+      region: '华语',
+      status: 'done',
+      state: 'complete',
+      state_detail: '已完结 · 齐集 (200/200)',
+      include_words: '',
+      exclude_words: '',
+      year_strict: false,
+      total_eps: 200,
+      aired_eps: 200,
+      have_eps: 200,
+      missing_eps: 0,
+      special_eps: 0,
+      tmdb_status: 'Ended',
+      upgrade_graduated: true,
+      upgrade_graduated_reason: '全部 200 集均已达 2160P',
+      next_poll_due_at: nowTs + 86400 * 7,
+      skip_rounds: 2,
+      miss_rounds: 3,
+      season_map: [{ season_number: 1, episode_count: 200, aired_episode_count: 200 }],
+      extra_list: [],
+      py: 'sl',
+      pyi: 'sl',
+      created_at: nowTs - 86400,
+      last_poll_at: nowTs - 3600,
+    };
+    st.subs = [mainSub];
+    st.suspects = [
+      {
+        id: 1,
+        sub_id: 41,
+        title: '死链补集测试剧',
+        year: '2024',
+        media_type: 'tv',
+        poster: '',
+        kind: 'miss',
+        rounds: 3,
+        reason: 'old suspect',
+        last_note: 'old',
+        updated_at: nowTs - 1000,
+      },
+    ];
+
+    const deadMagnetHash = 'abcdef0123456789abcdef0123456789abcdef01';
+    const deadMagnetUrl = `magnet:?xt=urn:btih:${deadMagnetHash}`;
+    st.db.upsertDeadMagnetHash({
+      info_hash: deadMagnetHash,
+      reason: '60s 无进度死磁力',
+      sub_id: 41,
+      note: '死链补集测试剧 S01E05 死磁力',
+      created_at: nowTs - 600,
+      expires_at: nowTs + 86400 * 14,
+    });
+
+    const libExistSkipUrl = 'https://115cdn.com/s/sw_alive_reseek01';
+    const deletedEpTransferredUrl = 'https://115cdn.com/s/sw_ep05_reseek02';
+    const healthyEpTransferredUrl = 'https://115cdn.com/s/sw_ep50_keep03';
+    const permanentExpiredUrl = 'https://115cdn.com/s/sw_expired_stay04';
+
+    st.found = [
+      {
+        id: 501,
+        sub_id: 41,
+        sub_title: '死链补集测试剧',
+        cloud: '115',
+        source: 'pansou',
+        url: libExistSkipUrl,
+        pw: '1111',
+        note: '死链补集测试剧 S01E01-E30 2160P',
+        score: 0.95,
+        matched: false,
+        transferred: false,
+        msg: 'Emby 库已存在，跳过重复转存',
+        created_at: nowTs - 5000,
+        updated_at: nowTs - 5000,
+      },
+      {
+        id: 502,
+        sub_id: 41,
+        sub_title: '死链补集测试剧',
+        cloud: '115',
+        source: 'pansou',
+        url: deletedEpTransferredUrl,
+        pw: '2222',
+        note: '死链补集测试剧 S01E05 2160P',
+        score: 0.95,
+        matched: true,
+        transferred: true,
+        msg: '115 转存 → 规范改名 → 归档完成',
+        created_at: nowTs - 4000,
+        updated_at: nowTs - 4000,
+      },
+      {
+        id: 503,
+        sub_id: 41,
+        sub_title: '死链补集测试剧',
+        cloud: '115',
+        source: 'pansou',
+        url: healthyEpTransferredUrl,
+        pw: '3333',
+        note: '死链补集测试剧 S01E50 2160P',
+        score: 0.95,
+        matched: true,
+        transferred: true,
+        msg: '115 转存 → 规范改名 → 归档完成',
+        created_at: nowTs - 3000,
+        updated_at: nowTs - 3000,
+      },
+      {
+        id: 504,
+        sub_id: 41,
+        sub_title: '死链补集测试剧',
+        cloud: '115',
+        source: 'pansou',
+        url: permanentExpiredUrl,
+        pw: '4444',
+        note: '死链补集测试剧 S01E01-E30 过期分享',
+        score: 0.92,
+        matched: false,
+        transferred: false,
+        msg: '链接已过期 / 分享已取消',
+        created_at: nowTs - 2000,
+        updated_at: nowTs - 2000,
+      },
+      {
+        id: 505,
+        sub_id: 41,
+        sub_title: '死链补集测试剧',
+        cloud: '115',
+        source: 'mikan',
+        url: deadMagnetUrl,
+        pw: '',
+        note: '死链补集测试剧 S01E05 死磁力',
+        score: 0.9,
+        matched: false,
+        transferred: false,
+        msg: 'Emby 库已存在，跳过重复转存',
+        created_at: nowTs - 1000,
+        updated_at: nowTs - 1000,
+      },
+    ];
+
+    const showSegs = ['动漫', '国产动画', '死链补集测试剧 (2024) {tmdb-91041}', 'Season 01'];
+    const manifest: Record<string, { relPath: string; fid: string; pickCode: string; fileName: string; syncedAt: number }> = {};
+    const deadPickCodes = new Set<string>();
+    const deadRels: string[] = [];
+    const dbFolderItems: Array<{ fid: string; cid: string; pickCode: string; name: string; size: number; sha1: string }> = [];
+
+    for (let ep = 1; ep <= 200; ep++) {
+      const epTag = String(ep).padStart(3, '0');
+      const fileName = `死链补集测试剧 (2024) - S01E${epTag}.2160P.mp4`;
+      const pc = ep <= 30 ? `deadpc${String(ep).padStart(4, '0')}` : `livepc${String(ep).padStart(4, '0')}`;
+      const fid = `fid_fx24_${ep}`;
+      const wr = writeStrmFile({
+        strmRoot: strmDir,
+        baseUrl: st.cfg.strm_base_url,
+        secret: st.secrets.strm_secret,
+        relativeSegments: showSegs,
+        mediaFileName: fileName,
+        pickCode: pc,
+      });
+      assert.equal(wr.ok, true);
+      const strmAbs = wr.strmPath!;
+      const relPath = path.relative(strmDir, strmAbs).split(path.sep).join('/');
+      // Give dead STRMs older syncedAt so targeted probe batch of 30 hits them deterministically
+      manifest[relPath] = { relPath, fid, pickCode: pc, fileName, syncedAt: ep <= 30 ? 1700000000 + ep : 1800000000 + ep };
+      const stem = strmAbs.replace(/\.strm$/i, '');
+      fs.writeFileSync(`${stem}.nfo`, '<episodedetails/>', 'utf8');
+      fs.writeFileSync(`${stem}-thumb.jpg`, 'MOCK_THUMB', 'utf8');
+      if (ep <= 30) {
+        deadPickCodes.add(pc);
+        deadRels.push(relPath);
+      }
+      dbFolderItems.push({ fid, cid: 'cid_fx24_s01', pickCode: pc, name: fileName, size: 1_000_000, sha1: `SHA${ep}` });
+    }
+    saveStrmManifest(strmDir, manifest);
+    st.db.replaceCloud115FolderSnapshot('cid_fx24_s01', dbFolderItems, showSegs.join('/'));
+
+    // Track probe behavior & sleep intervals
+    let faultMode: 'normal' | 'auth_on_3rd' | 'rate_on_3rd' = 'auth_on_3rd';
+    let proProbeCallCount = 0;
+    let embyRefreshCount = 0;
+    const sleepIntervals: number[] = [];
+    const mockSleep = async (ms: number) => {
+      sleepIntervals.push(ms);
+    };
+
+    const installProApiMock = () => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes('/emby/Library/Refresh')) {
+          embyRefreshCount += 1;
+          return new Response(null, { status: 204 });
+        }
+        if (u.includes('proapi.115.com/app/chrome/downurl')) {
+          proProbeCallCount += 1;
+          void init;
+          if (faultMode === 'auth_on_3rd' && proProbeCallCount === 3) {
+            return new Response(JSON.stringify({ state: false, errno: 990001, msg: 'cookie已失效请重新登录' }), { status: 200 });
+          }
+          if (faultMode === 'rate_on_3rd' && proProbeCallCount === 3) {
+            return new Response(JSON.stringify({ state: false, msg: '操作过于频繁' }), { status: 429 });
+          }
+          // For batch of 30 oldest (ep 1..30), return state:true with url:false -> not_found
+          const payload = JSON.stringify({ f: { file_name: 'x.mp4', file_size: 10, url: false } });
+          return new Response(JSON.stringify({ state: true, data: Buffer.from(payload).toString('base64') }), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch in FX-24a: ${u}`);
+      }) as typeof fetch;
+    };
+
+    // 3a) auth_expired mid-batch -> global circuit break, 0 deletions, ERROR log!
+    reset115RateLimitState();
+    proProbeCallCount = 0;
+    faultMode = 'auth_on_3rd';
+    installProApiMock();
+    const authRes = await st.runStrmHygieneReal({
+      dry: false,
+      cleanOutOfRange: false,
+      checkDeadLinks: true,
+      maxProbes: 30,
+      sleepFn: mockSleep,
+      nowSecOverride: nowTs,
+    });
+    assert.equal(authRes.ok, false);
+    assert.equal(authRes.deadLinks?.circuitBroken, true);
+    assert.equal(authRes.deadLinks?.abortedReason, 'auth_expired');
+    assert.equal(authRes.deadLinks?.deletedStrmCount, 0, 'auth_expired MUST delete 0 STRMs even after earlier not_found hits');
+    assert.equal(proProbeCallCount, 3, 'Must stop probing immediately upon auth_expired');
+    assert.ok(st.logs.some((l) => l.level === 'ERROR' && l.stage === '死链STRM检测'), 'auth_expired MUST log ERROR');
+    for (const rel of deadRels) {
+      assert.equal(fs.existsSync(path.join(strmDir, rel)), true, 'All STRMs must remain untouched on auth_expired');
+    }
+
+    // 3b) rate_limited mid-batch -> abort batch + backoff, 0 deletions!
+    reset115RateLimitState();
+    proProbeCallCount = 0;
+    faultMode = 'rate_on_3rd';
+    installProApiMock();
+    const rateRes = await st.runStrmHygieneReal({
+      dry: false,
+      cleanOutOfRange: false,
+      checkDeadLinks: true,
+      maxProbes: 30,
+      sleepFn: mockSleep,
+      nowSecOverride: nowTs,
+    });
+    assert.equal(rateRes.ok, false);
+    assert.equal(rateRes.deadLinks?.circuitBroken, true);
+    assert.equal(rateRes.deadLinks?.abortedReason, 'rate_limited');
+    assert.equal(rateRes.deadLinks?.deletedStrmCount, 0, 'rate_limited MUST delete 0 STRMs');
+    assert.equal(proProbeCallCount, 3, 'Must abort batch immediately upon rate_limited');
+
+    // 3c) Batch circuit breaker (> max(20, total * 15%) when non-cloud_full) -> 0 deletions!
+    reset115RateLimitState();
+    const smallStrmDir = path.join(tmpDir, 'strm-small');
+    const smallSegs = ['动漫', '国产动画', '小库熔断剧 (2024) {tmdb-91042}', 'Season 01'];
+    for (let ep = 1; ep <= 25; ep++) {
+      writeStrmFile({
+        strmRoot: smallStrmDir,
+        baseUrl: st.cfg.strm_base_url,
+        secret: st.secrets.strm_secret,
+        relativeSegments: smallSegs,
+        mediaFileName: `小库熔断剧 (2024) - S01E${String(ep).padStart(2, '0')}.mp4`,
+        pickCode: `smpc${String(ep).padStart(6, '0')}`,
+      });
+    }
+    faultMode = 'normal';
+    proProbeCallCount = 0;
+    const smallFuseRes = await verifyAndPruneDeadStrmsReal({
+      cookie: st.secrets.cookie115,
+      strmRoot: smallStrmDir,
+      dry: false,
+      cloudFullConfirmed: false,
+      maxProbes: 25,
+      sleepFn: mockSleep,
+    });
+    assert.equal(smallFuseRes.circuitBroken, true, '25/25 > max(20, 25*0.15) must trip batch circuit breaker');
+    assert.equal(smallFuseRes.abortedReason, 'batch_circuit_breaker');
+    assert.equal(smallFuseRes.deletedStrmCount, 0, 'Batch circuit breaker MUST delete 0 files');
+
+    // 3d) Dry-run via POST /api/strm/hygiene { dry: true, checkDeadLinks: true } -> 0 deletions
+    reset115RateLimitState();
+    faultMode = 'normal';
+    proProbeCallCount = 0;
+    sleepIntervals.length = 0;
+    const dryHygieneRes = await st.runStrmHygieneReal({
+      dry: true,
+      cleanOutOfRange: false,
+      checkDeadLinks: true,
+      maxProbes: 30,
+      sleepFn: mockSleep,
+      nowSecOverride: nowTs,
+    });
+    assert.equal(dryHygieneRes.ok, true);
+    assert.equal(dryHygieneRes.dry, true);
+    assert.equal(dryHygieneRes.deadLinks?.probedCount, 30);
+    assert.equal(dryHygieneRes.deadLinks?.confirmedDeadCount, 30);
+    assert.equal(dryHygieneRes.deadLinks?.deletedStrmCount, 0, 'dry: true must delete 0 files');
+    assert.equal(sleepIntervals.length, 29, '30 probes must sleep 29 times between requests');
+    assert.ok(sleepIntervals.every((ms) => ms >= 800), 'Every probe interval MUST be >= 800ms');
+
+    // 3e) Apply cleanup of 30 confirmed not_found dead STRMs (30 <= max(20, 200*0.15=30) -> allowed!)
+    proProbeCallCount = 0;
+    sleepIntervals.length = 0;
+    const applyRes = await st.runStrmHygieneReal({
+      dry: false,
+      cleanOutOfRange: false,
+      checkDeadLinks: true,
+      maxProbes: 30,
+      sleepFn: mockSleep,
+      nowSecOverride: nowTs,
+    });
+    assert.equal(applyRes.ok, true);
+    assert.equal(applyRes.deadLinks?.circuitBroken, false);
+    assert.equal(applyRes.deadLinks?.deletedStrmCount, 30, 'Must delete all 30 dead STRMs');
+    assert.equal(applyRes.deadLinks?.deletedSidecarCount, 60, 'Must delete 30 .nfo + 30 -thumb.jpg = 60 sidecars');
+    assert.equal(applyRes.deadLinks?.removedManifestCount, 30, 'Must remove 30 manifest entries');
+    assert.equal(applyRes.deadLinks?.deletedCloudIndexCount, 30, 'Must delete 30 cloud115_files dirty rows');
+    assert.equal(embyRefreshCount, 1, 'Must trigger debounced Emby refresh');
+
+    const manifestAfter = loadStrmManifest(strmDir);
+    for (const rel of deadRels) {
+      const abs = path.join(strmDir, rel);
+      const stem = abs.replace(/\.strm$/i, '');
+      assert.equal(fs.existsSync(abs), false, `Dead STRM removed: ${rel}`);
+      assert.equal(fs.existsSync(`${stem}.nfo`), false, `Dead .nfo removed: ${rel}`);
+      assert.equal(fs.existsSync(`${stem}-thumb.jpg`), false, `Dead -thumb.jpg removed: ${rel}`);
+      assert.equal(manifestAfter[rel], undefined, `Manifest entry removed: ${rel}`);
+    }
+    const remainingDbRows = st.db.listCloud115FilesWithRelPath().filter((r) => r.cid === 'cid_fx24_s01');
+    assert.equal(remainingDbRows.length, 170, '170 live cloud115_files rows must remain');
+    assert.ok(remainingDbRows.every((r) => !deadPickCodes.has(r.pickCode)));
+
+    // Verify done sub reopened + counts updated + upgrade_graduated cleared + next_poll_due_at due + suspects cleared
+    assert.equal(mainSub.status, 'active', 'done subscription MUST reopen to active');
+    assert.equal(mainSub.have_eps, 170, 'have_eps must drop 200 -> 170');
+    assert.equal(mainSub.missing_eps, 30, 'missing_eps must increase 0 -> 30');
+    assert.equal(mainSub.upgrade_graduated, false, 'upgrade_graduated MUST be cleared');
+    assert.equal(mainSub.next_poll_due_at, nowTs, 'next_poll_due_at MUST be set to now');
+    assert.equal(mainSub.skip_rounds, 0, 'skip_rounds MUST be zeroed');
+    assert.equal(mainSub.miss_rounds, 0, 'miss_rounds MUST be zeroed');
+    assert.equal(st.suspects.length, 0, 'suspects MUST be cleared');
+
+    // Verify reseek unlock preserves audit history & respects permanent blocks
+    assert.equal(st.found.length, 5, 'found audit history rows MUST NOT be deleted');
+    assert.equal(st.found.find((f) => f.id === 501)?.reseek, true, 'Emby库已存在跳过 record MUST be unlocked (reseek=true)');
+    assert.equal(st.found.find((f) => f.id === 502)?.reseek, true, 'Deleted-episode S01E05 transferred record MUST be unlocked');
+    assert.equal(st.found.find((f) => f.id === 503)?.reseek, undefined, 'Healthy-episode S01E50 record MUST stay locked');
+    assert.equal(st.found.find((f) => f.id === 504)?.reseek, undefined, 'Permanent expired share MUST NEVER be unlocked');
+    assert.equal(st.found.find((f) => f.id === 505)?.reseek, undefined, 'dead_magnet_hashes record MUST NEVER be unlocked');
+
+    // 3f) Idempotency: re-running with remaining 170 files alive deletes 0
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('proapi.115.com/app/chrome/downurl')) {
+        const okPayload = JSON.stringify({
+          f: { file_name: 'ok.mp4', file_size: 100, url: { url: 'https://cdn.115cdn.net/ok.mp4?t=1999999999' } },
+        });
+        return new Response(JSON.stringify({ state: true, data: Buffer.from(okPayload).toString('base64') }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch in FX-24a idempotent rerun: ${u}`);
+    }) as typeof fetch;
+
+    const idempRes = await st.runStrmHygieneReal({
+      dry: false,
+      cleanOutOfRange: false,
+      checkDeadLinks: true,
+      maxProbes: 30,
+      sleepFn: mockSleep,
+      nowSecOverride: nowTs + 60,
+    });
+    assert.equal(idempRes.ok, true);
+    assert.equal(idempRes.deadLinks?.deletedStrmCount, 0, 'Idempotent re-run must delete 0 files');
+    assert.equal(idempRes.deadLinks?.aliveCount, 30);
+
+    // 3g) Verify pollSubscriptionReal re-allows unlocked libExistSkipUrl while keeping dead_magnet_hashes & permanentExpiredUrl blocked!
+    const attemptedTransferUrls: string[] = [];
+    const origExecTransfer = st.executeTransferReal;
+    st.executeTransferReal = async (p) => {
+      attemptedTransferUrls.push(p.url);
+      return { ok: true, msg: 'mock ok' };
+    };
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('127.0.0.1:18888/api/search')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              merged_by_type: {
+                '115': [
+                  { url: libExistSkipUrl, password: '1111', note: '死链补集测试剧 S01E01-E30 2160P', datetime: '2026-12-17' },
+                  { url: permanentExpiredUrl, password: '4444', note: '死链补集测试剧 S01E01-E30 2160P', datetime: '2026-12-17' },
+                ],
+                magnet: [
+                  { url: deadMagnetUrl, password: '', note: '死链补集测试剧 S01E05 2160P', datetime: '2026-12-17' },
+                ],
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes('127.0.0.1:18888/api/check/links')) {
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+      }
+      if (u.includes('/emby/')) return new Response(null, { status: 204 });
+      throw new Error(`Unexpected fetch in FX-24a poll: ${u}`);
+    }) as typeof fetch;
+
+    try {
+      const pollRes = await st.pollSubscriptionReal(41);
+      assert.equal(pollRes.ok, true);
+      assert.equal(
+        attemptedTransferUrls.includes(libExistSkipUrl),
+        true,
+        'Previously skipped-as-existing link MUST be re-allowed after reseek unlock'
+      );
+      assert.equal(
+        attemptedTransferUrls.includes(deadMagnetUrl),
+        false,
+        'dead_magnet_hashes link MUST remain blocked even after reseek'
+      );
+      assert.equal(
+        attemptedTransferUrls.includes(permanentExpiredUrl),
+        false,
+        'Permanent expired share MUST remain blocked even after reseek'
+      );
+    } finally {
+      st.executeTransferReal = origExecTransfer;
+    }
+  } finally {
+    setM115ProApiDecoderForTest(null);
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// FX-24b: Passive 502 handleStrmPlay enqueue -> parent-dir single-request verify,
+//         orphan STRM >=60s + Cookie health probe, active 24h cloud_full upgrade
+//         & max-3 subscription wake cap (Boss Decision 3 Option A)
+// ===========================================================================
+test('FX-24b: Passive 502 verify (parent dir & orphan >=60s + cookie probe) + active 24h cloud_full + 3-sub wake cap', async () => {
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx24b-'));
+  const strmDir = path.join(tmpDir, 'strm');
+  const dbPath = path.join(tmpDir, 'cloudsub.db');
+  let st: CloudSubStore | null = null;
+
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.secrets.cookie115 = 'UID=mock_fx24b_cookie';
+    st.secrets.tmdb_api_key = '';
+    st.secrets.strm_secret = 'fx24b_secret';
+    st.cfg.library_root_cid = '960001';
+    st.cfg.strm_enable = true;
+    st.cfg.strm_dir = strmDir;
+    st.cfg.strm_base_url = 'http://127.0.0.1:3000';
+    st.cfg.strm_nfo_mode = 'off';
+    st.cfg.strm_dead_check_enable = true;
+    st.cfg.job_strm_cloud_reconcile_hours = 24;
+    st.cfg.strm_auto_clean_out_of_range = false;
+
+    const makeDoneSub = (id: number, tmdbId: number, title: string): Subscription => ({
+      id,
+      tmdb_id: tmdbId,
+      media_type: 'tv',
+      title,
+      official: title,
+      alias: '',
+      year: '2024',
+      poster: '',
+      overview: '',
+      genres: ['动画'],
+      region: '华语',
+      status: 'done',
+      state: 'complete',
+      state_detail: '已完结',
+      include_words: '',
+      exclude_words: '',
+      year_strict: false,
+      total_eps: 5,
+      aired_eps: 5,
+      have_eps: 5,
+      missing_eps: 0,
+      special_eps: 0,
+      tmdb_status: 'Ended',
+      upgrade_graduated: true,
+      next_poll_due_at: 1999999999,
+      skip_rounds: 1,
+      miss_rounds: 1,
+      season_map: [{ season_number: 1, episode_count: 5, aired_episode_count: 5 }],
+      extra_list: [],
+      py: 't',
+      pyi: 't',
+      created_at: 1700000000,
+      last_poll_at: 1700000000,
+    });
+
+    const subA = makeDoneSub(61, 96061, '被动死链剧甲');
+    const subB = makeDoneSub(62, 96062, '被动死链剧乙');
+    const subC = makeDoneSub(63, 96063, '被动死链剧丙');
+    const subD = makeDoneSub(64, 96064, '被动死链剧丁');
+    st.subs = [subA, subB, subC, subD];
+
+    // Setup 115 mock drive with 4 shows; subA S01E01 & S01E02 are dead on cloud (missing from cid_sA)
+    const drive = createMock115Drive();
+    const rootCid = drive.addDir('960001', '0', '媒体库');
+    const cAnime = drive.addDir('960100', rootCid, '动漫');
+    const cCn = drive.addDir('960101', cAnime, '国产动画');
+
+    const manifest: Record<string, { relPath: string; fid: string; pickCode: string; fileName: string; syncedAt: number }> = {};
+    const addStrmAndOptionalCloud = (
+      showDirName: string,
+      seasonCid: string,
+      ep: number,
+      pc: string,
+      fid: string,
+      aliveOnCloud: boolean
+    ) => {
+      const segs = ['动漫', '国产动画', showDirName, 'Season 01'];
+      const fn = `${showDirName.replace(/\s*\{tmdb-\d+\}/, '')} - S01E${String(ep).padStart(2, '0')}.2160P.mp4`;
+      const wr = writeStrmFile({
+        strmRoot: strmDir,
+        baseUrl: st!.cfg.strm_base_url,
+        secret: st!.secrets.strm_secret,
+        relativeSegments: segs,
+        mediaFileName: fn,
+        pickCode: pc,
+      });
+      const relPath = path.relative(strmDir, wr.strmPath!).split(path.sep).join('/');
+      manifest[relPath] = { relPath, fid, pickCode: pc, fileName: fn, syncedAt: 1700000000 };
+      if (aliveOnCloud) {
+        const f = drive.addFile(fid, seasonCid, fn, 1_000_000, `SHA_${fid}`);
+        drive.nodes.get(f)!.pc = pc;
+      }
+      return { relPath, fn, segs };
+    };
+
+    const showADir = '被动死链剧甲 (2024) {tmdb-96061}';
+    const cidShowA = drive.addDir('960201', cCn, showADir);
+    const cidSeasonA = drive.addDir('960202', cidShowA, 'Season 01');
+    const dbRowsA: Array<{ fid: string; cid: string; pickCode: string; name: string; size: number; sha1: string }> = [];
+    for (let ep = 1; ep <= 5; ep++) {
+      const pc = `passa0000${ep}`;
+      const fid = `fid_pa_${ep}`;
+      // E01 & E02 deleted on 115, E03..E05 alive
+      const { fn } = addStrmAndOptionalCloud(showADir, cidSeasonA, ep, pc, fid, ep >= 3);
+      dbRowsA.push({ fid, cid: cidSeasonA, pickCode: pc, name: fn, size: 1_000_000, sha1: `SHA_${fid}` });
+    }
+    st.db.replaceCloud115FolderSnapshot(cidSeasonA, dbRowsA, `动漫/国产动画/${showADir}/Season 01`);
+
+    // Add an orphan STRM (no DB row, no manifest entry -> unknown parentCid)
+    const orphanSegs = ['动漫', '国产动画', showADir, 'Season 02'];
+    const orphanWr = writeStrmFile({
+      strmRoot: strmDir,
+      baseUrl: st.cfg.strm_base_url,
+      secret: st.secrets.strm_secret,
+      relativeSegments: orphanSegs,
+      mediaFileName: '被动死链剧甲 (2024) - S02E01.2160P.mp4',
+      pickCode: 'orphanpc01',
+    });
+    const orphanRel = path.relative(strmDir, orphanWr.strmPath!).split(path.sep).join('/');
+    saveStrmManifest(strmDir, manifest);
+
+    // 1) Test passive handleStrmPlay 502 reporting via registerStrmRoutes
+    type PlayHandler = (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>;
+    let getPlayHandler: PlayHandler | null = null;
+    const mockApp = {
+      get: (routePath: string, h: PlayHandler) => {
+        if (routePath === '/api/strm/play') getPlayHandler = h;
+      },
+      head: () => {},
+      post: () => {},
+    } as unknown as import('express').Express;
+    registerStrmRoutes(mockApp, {
+      store: st,
+      embyProxyManager: {
+        clearMediaCache: () => {},
+        reconcile: () => {},
+        getStatus: () => ({ running: false, port: 8095 }),
+      } as unknown as import('../src/server/routes/types.ts').BaseRouteDeps['embyProxyManager'],
+      port: 3000,
+    });
+    assert.ok(getPlayHandler, 'GET /api/strm/play must be registered');
+
+    setM115ProApiDecoderForTest((data) => Buffer.from(data, 'base64').toString('utf8'));
+    let playFault: 'not_found' | 'auth_expired' = 'not_found';
+    let folderListCalls = 0;
+    let cookieHealthProbeCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('proapi.115.com/app/chrome/downurl')) {
+        if (playFault === 'auth_expired') {
+          return new Response(JSON.stringify({ state: false, errno: 99, msg: '未登录' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ state: true, data: Buffer.from('{}').toString('base64') }), { status: 200 });
+      }
+      if (u.includes('webapi.115.com/files/download') || u.includes('webapi.115.com/files/video')) {
+        if (playFault === 'auth_expired') {
+          return new Response(JSON.stringify({ state: false, errno: 99, msg: '未登录' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ state: false, msg: '文件不存在' }), { status: 200 });
+      }
+      if (u.includes('webapi.115.com/files?')) {
+        const parsed = new URL(u);
+        const cid = parsed.searchParams.get('cid');
+        const limit = parsed.searchParams.get('limit');
+        if (cid === '0' && limit === '1') {
+          cookieHealthProbeCalls += 1;
+          return new Response(JSON.stringify({ state: true, cid: '0', count: 1, data: [] }), { status: 200 });
+        }
+        folderListCalls += 1;
+        return drive.mockFetch(input, init);
+      }
+      throw new Error(`Unexpected fetch in FX-24b: ${u}`);
+    }) as typeof fetch;
+
+    const callPlay = async (pc: string) => {
+      const sig = signPickCode(pc, st!.secrets.strm_secret);
+      let statusCode = 0;
+      let body = '';
+      const req = {
+        url: `/api/strm/play?pc=${pc}&sign=${sig}`,
+        method: 'GET',
+        headers: { 'user-agent': 'MockPlayer/1.0' },
+      } as unknown as import('node:http').IncomingMessage;
+      const res = {
+        statusCode: 200,
+        setHeader: () => {},
+        end: (chunk?: string) => {
+          statusCode = res.statusCode;
+          body = String(chunk || '');
+        },
+      } as unknown as import('node:http').ServerResponse;
+      await getPlayHandler!(req, res);
+      // Let queueMicrotask run
+      await new Promise((r) => setImmediate(r));
+      return { statusCode, body };
+    };
+
+    // 1a) auth_expired 502 MUST NOT enqueue
+    playFault = 'auth_expired';
+    const authPlay = await callPlay('passa00001');
+    assert.equal(authPlay.statusCode, 502);
+    assert.equal(st.getDeadStrmVerifyQueueSize(), 0, 'auth_expired 502 MUST NOT enqueue dead verify');
+
+    // 1b) not_found 502 on two files in same parent folder -> both enqueued, verified with 1 single folder listing!
+    playFault = 'not_found';
+    const nf1 = await callPlay('passa00001');
+    const nf2 = await callPlay('passa00002');
+    assert.equal(nf1.statusCode, 502);
+    assert.equal(nf2.statusCode, 502);
+    assert.equal(st.getDeadStrmVerifyQueueSize(), 2);
+
+    const tBaseMs = 1861000000 * 1000;
+    const flushParentRes = await st.flushDeadStrmVerifyQueueReal({
+      nowMsOverride: tBaseMs,
+      nowSecOverride: Math.floor(tBaseMs / 1000),
+      sleepFn: async () => {},
+    });
+    assert.equal(flushParentRes.ok, true);
+    assert.equal(flushParentRes.parentDirsListed, 1, '2 pickCodes in same folder MUST use only 1 list115AllFilesReal call');
+    assert.equal(folderListCalls, 1);
+    assert.equal(flushParentRes.deletedStrmCount, 2, 'Both confirmed-missing files must be deleted');
+    assert.equal(subA.status, 'active', 'subA must reopen from done -> active');
+    assert.equal(subA.have_eps, 4, '3 remaining S01 eps + 1 orphan S02E01 = 4 local eps');
+    assert.equal(subA.missing_eps, 1);
+
+    // 2) Orphan STRM (unknown parentCid): deferred at < 60s, then confirmed at >= 60s after Cookie health probe!
+    st.enqueueDeadStrmVerify('orphanpc01', '502 not_found', tBaseMs);
+    const flushTooSoon = await st.flushDeadStrmVerifyQueueReal({
+      nowMsOverride: tBaseMs + 10_000,
+      nowSecOverride: Math.floor((tBaseMs + 10_000) / 1000),
+      sleepFn: async () => {},
+    });
+    assert.equal(flushTooSoon.orphanDeferredCount, 1, 'Orphan STRM < 60s MUST be deferred');
+    assert.equal(flushTooSoon.deletedStrmCount, 0);
+    assert.equal(fs.existsSync(path.join(strmDir, orphanRel)), true);
+
+    // Second report after >= 60s
+    st.enqueueDeadStrmVerify('orphanpc01', '502 not_found', tBaseMs + 65_000);
+    const flushAfter60s = await st.flushDeadStrmVerifyQueueReal({
+      nowMsOverride: tBaseMs + 65_000,
+      nowSecOverride: Math.floor((tBaseMs + 65_000) / 1000),
+      sleepFn: async () => {},
+    });
+    assert.equal(cookieHealthProbeCalls, 1, 'Orphan confirmation MUST run 1 lightweight Cookie health probe first');
+    assert.equal(flushAfter60s.deletedStrmCount, 1, 'Orphan STRM confirmed dead after >=60s + healthy cookie');
+    assert.equal(fs.existsSync(path.join(strmDir, orphanRel)), false);
+    assert.equal(subA.have_eps, 3, 'After orphan S02E01 deleted, subA have_eps drops to 3');
+    assert.equal(subA.missing_eps, 2);
+
+    // 3) Active periodic cloud_full (24h window) & max-3 subscription wake cap!
+    // Populate subB, subC, subD with 1 dead STRM each (missing on 115) + 4 live STRMs each, plus 1 more dead on subA
+    const extraShows = [
+      { sub: subB, dir: '被动死链剧乙 (2024) {tmdb-96062}', cidBase: '9603', pcPrefix: 'passb' },
+      { sub: subC, dir: '被动死链剧丙 (2024) {tmdb-96063}', cidBase: '9604', pcPrefix: 'passc' },
+      { sub: subD, dir: '被动死链剧丁 (2024) {tmdb-96064}', cidBase: '9605', pcPrefix: 'passd' },
+    ];
+    for (const sh of extraShows) {
+      const cShow = drive.addDir(`${sh.cidBase}01`, cCn, sh.dir);
+      const cS01 = drive.addDir(`${sh.cidBase}02`, cShow, 'Season 01');
+      const rows: Array<{ fid: string; cid: string; pickCode: string; name: string; size: number; sha1: string }> = [];
+      for (let ep = 1; ep <= 5; ep++) {
+        const pc = `${sh.pcPrefix}0000${ep}`;
+        const fid = `fid_${sh.pcPrefix}_${ep}`;
+        const { fn } = addStrmAndOptionalCloud(sh.dir, cS01, ep, pc, fid, ep >= 2); // ep 1 dead on 115
+        rows.push({ fid, cid: cS01, pickCode: pc, name: fn, size: 1_000_000, sha1: `SHA_${fid}` });
+      }
+      st.db.replaceCloud115FolderSnapshot(cS01, rows, `动漫/国产动画/${sh.dir}/Season 01`);
+    }
+    // Also add 1 more dead STRM on subA so 4 distinct subscriptions have dead links at once
+    const subAExtraDead = addStrmAndOptionalCloud(showADir, cidSeasonA, 1, 'passa00099', 'fid_pa_99', false);
+    assert.equal(fs.existsSync(path.join(strmDir, subAExtraDead.relPath)), true);
+
+    const t0Sec = 1862000000;
+    st.db.setKv('strm_last_cloud_full_at', t0Sec);
+
+    // 3a) At t0 + 6h (< 24h): mode: 'auto' MUST stay on db_reconcile (0 cloud directory requests!)
+    const prevListCalls = folderListCalls;
+    const sync6h = await st.syncStrmLibraryReal({ mode: 'auto', nowSecOverride: t0Sec + 6 * 3600 });
+    assert.equal(sync6h.ok, true);
+    assert.equal(sync6h.mode, 'db_reconcile', 'Before 24h window, mode: auto must stay db_reconcile');
+    assert.equal(sync6h.upgradedToCloudFull, false);
+    assert.equal(folderListCalls, prevListCalls, 'db_reconcile must make 0 115 API calls');
+
+    // 3b) At t0 + 25h (>= 24h): mode: 'auto' upgrades to cloud_full with pruneOrphans: true,
+    //     prunes all 4 dead STRMs across 4 subs, and caps wokenSubIds to <= 3!
+    const sync25h = await st.syncStrmLibraryReal({ mode: 'auto', nowSecOverride: t0Sec + 25 * 3600 });
+    assert.equal(sync25h.ok, true);
+    assert.equal(sync25h.mode, 'cloud_full', 'After 24h window, mode: auto MUST upgrade to cloud_full');
+    assert.equal(sync25h.upgradedToCloudFull, true);
+    assert.equal(sync25h.prunedOrphans, 4, 'cloud_full must prune all 4 orphan dead STRMs');
+    assert.equal(sync25h.deadRecovery?.affectedSubIds.length, 4, 'All 4 subs should be reconciled');
+    assert.equal(sync25h.deadRecovery?.wokenSubIds.length, 3, 'Wake cap MUST limit woken subs to at most 3 per batch');
+    assert.equal(subB.status, 'active');
+    assert.equal(subC.status, 'active');
+    assert.equal(subD.status, 'active');
+    assert.equal(subB.missing_eps, 1);
+
+    // 3c) At t0 + 30h (5h after that cloud_full): back to db_reconcile!
+    const listCallsAfter25h = folderListCalls;
+    const sync30h = await st.syncStrmLibraryReal({ mode: 'auto', nowSecOverride: t0Sec + 30 * 3600 });
+    assert.equal(sync30h.ok, true);
+    assert.equal(sync30h.mode, 'db_reconcile', 'After cloud_full recorded timestamp, next run within 24h returns to db_reconcile');
+    assert.equal(folderListCalls, listCallsAfter25h);
+  } finally {
+    setM115ProApiDecoderForTest(null);
     globalThis.fetch = origFetch;
     reset115RateLimitState();
     st?.db.close();

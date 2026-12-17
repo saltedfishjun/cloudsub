@@ -521,7 +521,7 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     }
   );
 
-  // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (0 115 API calls once indexed; skipped in pure_standalone mode)
+  // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (upgrades to cloud_full every job_strm_cloud_reconcile_hours)
   const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
   scheduleIfDue(
     'strm_sync',
@@ -533,6 +533,7 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
       const strmRes = await store.syncStrmLibraryReal({
         mode: 'auto',
         cleanOutOfRange: store.cfg.strm_auto_clean_out_of_range !== false,
+        nowSecOverride: opts?.nowSecOverride,
       });
       const doneAt = nowSecNow();
       const job = store.jobs.find((j) => j.key === 'strm_sync');

@@ -786,10 +786,28 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
       const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
       const deadMagnetHashes = this.getDeadMagnetHashSet();
+      const reseekUrlsForSub = new Set(
+        this.found
+          .filter((f) => f.sub_id === sub.id && f.reseek === true)
+          .map((f) => f.url)
+      );
+      const reseekMagnetHashesForSub = new Set<string>();
+      for (const u of reseekUrlsForSub) {
+        if (isValidMagnetUrl(u)) {
+          const h = extractMagnetInfoHash(u);
+          if (h && !deadMagnetHashes.has(h)) reseekMagnetHashesForSub.add(h);
+        }
+      }
       const seenUrls = new Set([
-        ...this.found.map((f) => f.url),
+        ...this.found
+          .filter((f) => !(f.sub_id === sub.id && f.reseek === true))
+          .map((f) => f.url),
         ...this.pending
-          .filter((p) => p.sub_id === sub.id && (p.state === 'ignored' || p.state === 'done'))
+          .filter(
+            (p) =>
+              p.sub_id === sub.id &&
+              (p.state === 'ignored' || (p.state === 'done' && !reseekUrlsForSub.has(p.url)))
+          )
           .map((p) => p.url),
       ]);
       const seenMagnetHashes = new Set<string>(deadMagnetHashes);
@@ -801,7 +819,16 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
       }
       for (const task of this.offlineTasks) {
         if (task.info_hash) {
-          seenMagnetHashes.add(task.info_hash.toLowerCase());
+          const h = task.info_hash.toLowerCase();
+          const isInFlight = task.status === 'submitted' || task.status === 'downloading';
+          const isUnlockedForReseek =
+            task.sub_id === sub.id &&
+            !isInFlight &&
+            reseekMagnetHashesForSub.has(h) &&
+            !deadMagnetHashes.has(h);
+          if (!isUnlockedForReseek) {
+            seenMagnetHashes.add(h);
+          }
         }
       }
 

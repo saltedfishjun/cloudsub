@@ -12,6 +12,7 @@ import {
   UA_115_PLAY,
   verifyHlsTargetUrl,
   verifyPickCodeSig,
+  type P115ResolveErrorKind,
 } from '../strm.ts';
 import type { BaseRouteDeps, ReconcileEmbyProxyFn } from './types.ts';
 
@@ -150,6 +151,8 @@ export function registerStrmRoutes(
       typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
     );
     let proError = '';
+    let proErrorKind: P115ResolveErrorKind | undefined;
+    let directErrorKind: P115ResolveErrorKind | undefined;
 
     // 1. Primary path: True original-quality 115 ProAPI (/app/chrome/downurl) with client UA passthrough
     //    In 302 mode (default), returns HTTP 302 straight to 115 CDN -> ZERO host video bandwidth!
@@ -176,6 +179,7 @@ export function registerStrmRoutes(
         return;
       }
       proError = proInfo.error || '';
+      proErrorKind = proInfo.errorKind;
 
       // 2. Fallback 1: Legacy /files/download (works for smaller files if ProAPI is temporarily unavailable)
       const directFallback = await resolve115DirectUrlReal({
@@ -197,6 +201,7 @@ export function registerStrmRoutes(
         await streamDirectUrlToClient(req, res, directFallback.url, clientUa, true);
         return;
       }
+      directErrorKind = directFallback.errorKind;
     }
 
     // 3. Fallback 2: 115 Online Play API (/files/video -> master m3u8 + authenticated HLS proxy)
@@ -264,13 +269,29 @@ export function registerStrmRoutes(
       }
     }
 
-    sendRawJson(res, videoInfo.notTranscoded ? 503 : 502, {
+    const statusCode = videoInfo.notTranscoded ? 503 : 502;
+    const errMsg =
+      proError ||
+      videoInfo.error ||
+      '无法解析 115 播放直链（请确认 115 登录有效且文件未被删除）';
+    sendRawJson(res, statusCode, {
       ok: false,
-      error:
-        proError ||
-        videoInfo.error ||
-        '无法解析 115 播放直链（请确认 115 登录有效且文件未被删除）',
+      error: errMsg,
     });
+
+    // Passive 502 dead-link reporting (strictly non-blocking, after HTTP response is ended)
+    if (statusCode === 502 && store.cfg.strm_dead_check_enable !== false) {
+      const kinds = [proErrorKind, directErrorKind, videoInfo.errorKind];
+      const hasBlockingKind = kinds.some(
+        (k) => k === 'auth_expired' || k === 'rate_limited' || k === 'not_transcoded'
+      );
+      const isNotFound = !hasBlockingKind && kinds.includes('not_found');
+      if (isNotFound) {
+        queueMicrotask(() => {
+          store.enqueueDeadStrmVerify(pc, errMsg);
+        });
+      }
+    }
   };
 
   const handleStrmHls = async (req: IncomingMessage, res: ServerResponse) => {
@@ -538,8 +559,8 @@ export function registerStrmRoutes(
   app.get('/api/strm/hls', handleStrmHls);
   app.head('/api/strm/hls', handleStrmHls);
 
-  // Round 5 Phase 3: STRM hygiene endpoint (dry-run by default)
-  // Supports cleanOutOfRange (Phase 3) and checkDeadLinks (Phase 4 placeholder)
+  // Round 5 Phase 3/4: STRM hygiene endpoint (dry-run by default)
+  // Supports cleanOutOfRange (Phase 3) and checkDeadLinks (Phase 4)
   app.post('/api/strm/hygiene', async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const dry = body.dry === false ? false : true;
@@ -551,14 +572,23 @@ export function registerStrmRoutes(
           .map((n) => Number(n))
           .filter((n) => Number.isFinite(n) && n > 0)
       : undefined;
+    const maxProbes =
+      typeof body.maxProbes === 'number' && Number.isFinite(body.maxProbes) && body.maxProbes > 0
+        ? Math.max(1, Math.min(30, Math.floor(body.maxProbes)))
+        : undefined;
 
     const result = await store.runStrmHygieneReal({
       dry,
       cleanOutOfRange,
       checkDeadLinks,
       onlyTmdbIds,
+      maxProbes,
     });
-    if (!dry && (result.outOfRange?.deletedStrmCount || 0) > 0) {
+    if (
+      !dry &&
+      ((result.outOfRange?.deletedStrmCount || 0) > 0 ||
+        (result.deadLinks?.deletedStrmCount || 0) > 0)
+    ) {
       embyProxyManager.clearMediaCache();
     }
     res.status(result.ok ? 200 : 400).json(result);

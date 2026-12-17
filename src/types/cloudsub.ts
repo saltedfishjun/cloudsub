@@ -760,6 +760,7 @@ export interface FoundRecord {
   score: number;
   matched: boolean;
   transferred: boolean;
+  reseek?: boolean;
   msg: string;
   archive_path?: string;
   created_at: number;

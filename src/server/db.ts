@@ -155,6 +155,7 @@ export class CloudSubDatabase {
         score REAL NOT NULL DEFAULT 0,
         matched INTEGER NOT NULL DEFAULT 0,
         transferred INTEGER NOT NULL DEFAULT 0,
+        reseek INTEGER NOT NULL DEFAULT 0,
         msg TEXT NOT NULL DEFAULT '',
         archive_path TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL DEFAULT 0,
@@ -346,6 +347,7 @@ export class CloudSubDatabase {
     const foundMigrations: Array<[string, string]> = [
       ['sub_title', "TEXT NOT NULL DEFAULT ''"],
       ['source', "TEXT NOT NULL DEFAULT ''"],
+      ['reseek', 'INTEGER NOT NULL DEFAULT 0'],
       ['archive_path', "TEXT NOT NULL DEFAULT ''"],
       ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
@@ -550,6 +552,7 @@ export class CloudSubDatabase {
         score: Number(r.score || 0),
         matched: Boolean(r.matched),
         transferred: Boolean(r.transferred),
+        reseek: r.reseek ? true : undefined,
         msg: String(r.msg || ''),
         archive_path: String(r.archive_path || '') || undefined,
         created_at: Number(r.created_at || 0),
@@ -749,8 +752,8 @@ export class CloudSubDatabase {
       const insFound = this.db.prepare(`
         INSERT INTO found (
           id, sub_id, sub_title, cloud, source, url, pw, note, score,
-          matched, transferred, msg, archive_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          matched, transferred, reseek, msg, archive_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const f of foundSlice) {
         insFound.run(
@@ -765,6 +768,7 @@ export class CloudSubDatabase {
           f.score,
           f.matched ? 1 : 0,
           f.transferred ? 1 : 0,
+          f.reseek ? 1 : 0,
           f.msg || '',
           f.archive_path || '',
           f.created_at,
@@ -1076,6 +1080,61 @@ export class CloudSubDatabase {
       // Non-fatal for the caller, but the index will keep listing files already deleted on 115.
       console.warn(`[CloudSub:db] 从 115 索引删除文件失败 (${clean.length} 个 fid):`, err);
     }
+  }
+
+  /**
+   * Looks up indexed `cloud115_files` rows (with parent `cid` and folder `rel_path`) by `pick_code`.
+   * Uses `idx_cloud115_files_pick_code` for O(1) indexed lookup during passive 502 verification.
+   */
+  findCloud115FilesByPickCodes(pickCodes: string[]): Array<{
+    fid: string;
+    cid: string;
+    pickCode: string;
+    name: string;
+    size: number;
+    relPath: string;
+  }> {
+    const cleanPcs = [...new Set(pickCodes.map((p) => String(p || '').trim()).filter(Boolean))];
+    if (cleanPcs.length === 0) return [];
+    const results: Array<{
+      fid: string;
+      cid: string;
+      pickCode: string;
+      name: string;
+      size: number;
+      relPath: string;
+    }> = [];
+    try {
+      const stmt = this.db.prepare(`
+        SELECT f.fid, f.cid, f.pick_code, f.name, f.size, COALESCE(d.rel_path, '') AS rel_path
+        FROM cloud115_files f
+        LEFT JOIN cloud115_folders d ON f.cid = d.cid
+        WHERE f.pick_code = ?
+      `);
+      for (const pc of cleanPcs) {
+        const rows = stmt.all(pc) as Array<{
+          fid: string;
+          cid: string;
+          pick_code: string;
+          name: string;
+          size: number;
+          rel_path: string;
+        }>;
+        for (const r of rows) {
+          results.push({
+            fid: String(r.fid || ''),
+            cid: String(r.cid || ''),
+            pickCode: String(r.pick_code || ''),
+            name: String(r.name || ''),
+            size: Number(r.size || 0),
+            relPath: String(r.rel_path || ''),
+          });
+        }
+      }
+    } catch {
+      return [];
+    }
+    return results;
   }
 
   /**

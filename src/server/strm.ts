@@ -10,7 +10,12 @@ import {
 import type { Subscription } from '../types/cloudsub.ts';
 import {
   delete115Real,
+  emit115Alert,
+  get115RateLimitState,
   list115AllFilesReal,
+  list115FilesReal,
+  notify115ExternalRateLimit,
+  runWith115Priority,
   saveCloud115FolderSnapshot,
   splitCloudPathSegments,
   type LibraryRectifyExecPlan,
@@ -44,6 +49,18 @@ export interface StrmManifestEntry {
 }
 
 export const UA_115_PLAY = UA_115;
+
+let m115ProApiDecoderOverride: ((data: string, key16: Buffer) => string) | null = null;
+
+/**
+ * Test-only hook to inject a plaintext decoder for mocked `proapi.115.com/app/chrome/downurl`
+ * responses (since 115's RSA private key is server-side). Pass `null` to restore production `m115Decode`.
+ */
+export function setM115ProApiDecoderForTest(
+  fn: ((data: string, key16: Buffer) => string) | null
+): void {
+  m115ProApiDecoderOverride = fn;
+}
 
 interface DirectLinkCacheEntry {
   url: string;
@@ -95,6 +112,28 @@ export function pruneExpiredStreamCaches(): number {
   sweep(proDirectLinkCache, MAX_PRO_LINK_CACHE);
   sweep(directLinkCache, MAX_DIRECT_LINK_CACHE);
   sweep(videoPlayCache, MAX_VIDEO_PLAY_CACHE);
+  return removed;
+}
+
+/**
+ * Evicts cached 115 direct/video URLs for removed dead-link pickCodes.
+ */
+export function clear115DirectLinkCachesForPickCodes(pickCodes: string[]): number {
+  const pcSet = new Set(pickCodes.map((p) => String(p || '').trim()).filter(Boolean));
+  if (pcSet.size === 0) return 0;
+  let removed = 0;
+  const evict = <T>(map: Map<string, T>) => {
+    for (const key of map.keys()) {
+      const prefix = key.split(':')[0];
+      if (pcSet.has(prefix)) {
+        map.delete(key);
+        removed += 1;
+      }
+    }
+  };
+  evict(proDirectLinkCache);
+  evict(directLinkCache);
+  evict(videoPlayCache);
   return removed;
 }
 
@@ -542,7 +581,7 @@ export function removeStrmFilesInFolder(params: {
   return removed;
 }
 
-function getStrmRootResolved(strmRoot: string): string {
+export function getStrmRootResolved(strmRoot: string): string {
   return path.resolve(strmRoot || path.resolve(process.cwd(), 'data', 'strm'));
 }
 
@@ -606,7 +645,7 @@ function resolveSafeSubtitlePath(strmRoot: string, relativeSegments: string[], s
   return targetPath;
 }
 
-function listLocalStrmRelPaths(strmRoot: string, skipTopDirs: string[] = ['_temp']): string[] {
+export function listLocalStrmRelPaths(strmRoot: string, skipTopDirs: string[] = ['_temp']): string[] {
   const root = getStrmRootResolved(strmRoot);
   if (!fs.existsSync(root)) return [];
   const skipSet = new Set(skipTopDirs.map((s) => s.toLowerCase()));
@@ -975,6 +1014,129 @@ export function resolvePickCodeFromEmbyMediaPath(params: {
   return null;
 }
 
+export type P115ResolveErrorKind =
+  | 'not_found'
+  | 'auth_expired'
+  | 'rate_limited'
+  | 'not_transcoded'
+  | 'transient';
+
+export interface Classify115ResolveFailureInput {
+  httpStatus?: number;
+  errno?: number | string | null;
+  message?: string | null;
+  fileStatus?: number | string | null;
+  proApiStateTrueEmptyOrFalseUrl?: boolean;
+  invalidPickCode?: boolean;
+  emptyCookie?: boolean;
+  networkError?: boolean;
+}
+
+const P115_AUTH_EXPIRED_ERRNOS = new Set([99, 990001]);
+const P115_RATE_LIMITED_ERRNOS = new Set([405, 429, 911, 990002, 50038]);
+const P115_NOT_FOUND_ERRNOS = new Set([20001, 20018, 20019, 50003, 50028, 70004]);
+
+const P115_AUTH_EXPIRED_MSG_RE =
+  /(?:重新登录|未登录|请先登录|登录已过期|登录失效|登录过期|请登录|cookie|invalid\s*cookie|auth\s*expired|not\s*logged\s*in)/i;
+const P115_RATE_LIMITED_MSG_RE =
+  /(?:频繁|风控|验证码|限流|操作过于频繁|请求过于频繁|请稍后再试|异常访问|人机验证|安全验证|滑块|频率保护|captcha|too\s*many\s*requests|rate\s*limit)/i;
+const P115_NOT_TRANSCODED_MSG_RE =
+  /(?:仍在转码|暂未生成在线播放流|未转码|not\s*transcoded|transcoding)/i;
+const P115_NOT_FOUND_MSG_RE =
+  /(?:文件不存在|已被删除|已删除|移入回收站|在回收站|回收站|无效的?\s*(?:文件\s*)?pick\s*code|pick\s*code.*(?:无效|不存在)|找不到该?文件|目标文件不存在|file\s*not\s*found|file\s*deleted|invalid\s*pick\s*code|no\s*such\s*file)/i;
+
+/**
+ * Pure semantic classifier for 115 playback / direct-link resolution failures.
+ * Priority is safety-first so auth expiry and risk/rate limits ALWAYS dominate `not_found`:
+ *   auth_expired > rate_limited > not_transcoded > not_found > transient
+ */
+export function classify115ResolveFailure(
+  input: Classify115ResolveFailureInput
+): P115ResolveErrorKind {
+  const msg = String(input.message || '').trim();
+  const status = typeof input.httpStatus === 'number' && Number.isFinite(input.httpStatus)
+    ? input.httpStatus
+    : undefined;
+  const rawErrno = input.errno;
+  const errnoNum =
+    rawErrno !== undefined && rawErrno !== null && String(rawErrno).trim() !== ''
+      ? Number(rawErrno)
+      : NaN;
+
+  // 1. Auth / cookie expiry -> global circuit break (0 deletions)
+  if (
+    input.emptyCookie ||
+    status === 401 ||
+    (Number.isFinite(errnoNum) && P115_AUTH_EXPIRED_ERRNOS.has(errnoNum)) ||
+    P115_AUTH_EXPIRED_MSG_RE.test(msg)
+  ) {
+    return 'auth_expired';
+  }
+
+  // 2. Rate limit / risk control -> abort batch + backoff (0 deletions)
+  if (
+    status === 405 ||
+    status === 429 ||
+    (Number.isFinite(errnoNum) && P115_RATE_LIMITED_ERRNOS.has(errnoNum)) ||
+    P115_RATE_LIMITED_MSG_RE.test(msg)
+  ) {
+    return 'rate_limited';
+  }
+
+  // 3. HLS not transcoded yet (file_status !== 1) -> NOT a dead link
+  if (
+    (input.fileStatus !== undefined &&
+      input.fileStatus !== null &&
+      String(input.fileStatus).trim() !== '' &&
+      Number(input.fileStatus) !== 1) ||
+    P115_NOT_TRANSCODED_MSG_RE.test(msg)
+  ) {
+    return 'not_transcoded';
+  }
+
+  // 4. Explicit not found / deleted / recycled / invalid pickcode / ProAPI state=true with missing or url=false
+  if (
+    input.invalidPickCode ||
+    input.proApiStateTrueEmptyOrFalseUrl ||
+    (Number.isFinite(errnoNum) && P115_NOT_FOUND_ERRNOS.has(errnoNum)) ||
+    P115_NOT_FOUND_MSG_RE.test(msg)
+  ) {
+    return 'not_found';
+  }
+
+  // 5. Timeout / DNS / 5xx / network jitter / size-limit fallback / unknown -> transient retry only
+  return 'transient';
+}
+
+/**
+ * Lightweight 115 cookie health probe (single root directory listing with limit=1)
+ * used before confirming orphan STRMs whose parent cid is unknown.
+ */
+export async function probe115CookieHealthReal(cookie: string): Promise<{
+  ok: boolean;
+  errorKind?: P115ResolveErrorKind;
+  error?: string;
+}> {
+  if (!String(cookie || '').trim()) {
+    return { ok: false, errorKind: 'auth_expired', error: '未配置 115 Cookie' };
+  }
+  const res = await list115FilesReal(cookie, '0', 1, 0);
+  if (res.ok) return { ok: true };
+  if (res.rateLimited) {
+    return {
+      ok: false,
+      errorKind: 'rate_limited',
+      error: res.error || '115 触发风控/限流保护',
+    };
+  }
+  const kind = classify115ResolveFailure({ message: res.error });
+  return {
+    ok: false,
+    errorKind: kind === 'not_found' ? 'transient' : kind,
+    error: res.error || '115 Cookie 健康探针失败',
+  };
+}
+
 /**
  * Primary true zero-bandwidth original-quality 115 302 direct-link resolver.
  * Uses `POST https://proapi.115.com/app/chrome/downurl` with M115 RSA+XOR cipher
@@ -987,6 +1149,7 @@ export async function resolve115ProDirectUrlReal(params: {
   pickCode: string;
   userAgent?: string;
   cacheMin?: number;
+  forceRefresh?: boolean;
 }): Promise<{
   ok: boolean;
   url?: string;
@@ -995,13 +1158,24 @@ export async function resolve115ProDirectUrlReal(params: {
   cached?: boolean;
   effectiveUa?: string;
   error?: string;
+  errorKind?: P115ResolveErrorKind;
 }> {
   const pc = params.pickCode.trim();
   if (!isValidPickCode(pc)) {
-    return { ok: false, error: '无效的文件 pickcode' };
+    const error = '无效的文件 pickcode';
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ invalidPickCode: true, message: error }),
+    };
   }
   if (!params.cookie.trim()) {
-    return { ok: false, error: '未登录 115 网盘，无法获取原画直链' };
+    const error = '未登录 115 网盘，无法获取原画直链';
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ emptyCookie: true, message: error }),
+    };
   }
 
   const effectiveUa = sanitizeClientUserAgent(params.userAgent);
@@ -1010,7 +1184,7 @@ export async function resolve115ProDirectUrlReal(params: {
   const cacheKey = `${pc}::${uaHash}::${cookieHash}`;
   const now = Date.now();
 
-  const hit = proDirectLinkCache.get(cacheKey);
+  const hit = !params.forceRefresh ? proDirectLinkCache.get(cacheKey) : undefined;
   if (hit && hit.expiresAt > now) {
     return {
       ok: true,
@@ -1043,15 +1217,27 @@ export async function resolve115ProDirectUrlReal(params: {
     const json = (await res.json().catch(() => null)) as {
       state?: boolean;
       msg?: string;
+      error?: string;
       errno?: number;
+      errNo?: number;
       data?: string;
     } | null;
 
     if (!json?.state || typeof json.data !== 'string' || !json.data) {
+      const rawMsg = json?.msg || json?.error || '';
+      const rawErrno = json?.errno ?? json?.errNo;
+      const error =
+        rawMsg || `115 ProAPI 直链接口返回失败 (HTTP ${res.status}, errno=${rawErrno ?? 'unknown'})`;
+      const errorKind = classify115ResolveFailure({
+        httpStatus: res.status,
+        errno: rawErrno,
+        message: rawMsg || error,
+      });
       return {
         ok: false,
         effectiveUa,
-        error: json?.msg || `115 ProAPI 直链接口返回失败 (HTTP ${res.status}, errno=${json?.errno ?? 'unknown'})`,
+        error,
+        errorKind,
       };
     }
 
@@ -1065,13 +1251,17 @@ export async function resolve115ProDirectUrlReal(params: {
       }
     >;
     try {
-      const plain = m115Decode(json.data, key16).toString('utf8');
+      const plain = m115ProApiDecoderOverride
+        ? m115ProApiDecoderOverride(json.data, key16)
+        : m115Decode(json.data, key16).toString('utf8');
       decodedObj = JSON.parse(plain);
     } catch (decErr) {
+      const error = `115 ProAPI 响应解密失败：${(decErr as Error).message}`;
       return {
         ok: false,
         effectiveUa,
-        error: `115 ProAPI 响应解密失败：${(decErr as Error).message}`,
+        error,
+        errorKind: classify115ResolveFailure({ httpStatus: res.status, message: error }),
       };
     }
 
@@ -1091,11 +1281,23 @@ export async function resolve115ProDirectUrlReal(params: {
       }
     }
 
-    if (!chosenUrl || !isSafeRedirectCdnUrl(chosenUrl)) {
+    if (!chosenUrl) {
       return {
         ok: false,
         effectiveUa,
-        error: '115 未返回有效原画直链（文件可能已被删除、移入回收站或触发临时风控）',
+        error: '115 ProAPI 返回成功但目标 pickCode 缺失或 url 为空/false（文件可能已被删除或移入回收站）',
+        errorKind: classify115ResolveFailure({
+          httpStatus: res.status,
+          proApiStateTrueEmptyOrFalseUrl: true,
+        }),
+      };
+    }
+    if (!isSafeRedirectCdnUrl(chosenUrl)) {
+      return {
+        ok: false,
+        effectiveUa,
+        error: '115 ProAPI 返回了不安全的直链地址',
+        errorKind: 'transient',
       };
     }
 
@@ -1136,7 +1338,13 @@ export async function resolve115ProDirectUrlReal(params: {
       effectiveUa,
     };
   } catch (err) {
-    return { ok: false, effectiveUa, error: (err as Error).message };
+    const error = (err as Error).message;
+    return {
+      ok: false,
+      effectiveUa,
+      error,
+      errorKind: classify115ResolveFailure({ message: error, networkError: true }),
+    };
   }
 }
 
@@ -1148,6 +1356,7 @@ export async function resolve115DirectUrlReal(params: {
   pickCode: string;
   userAgent?: string;
   cacheMin?: number;
+  forceRefresh?: boolean;
 }): Promise<{
   ok: boolean;
   url?: string;
@@ -1155,13 +1364,24 @@ export async function resolve115DirectUrlReal(params: {
   fileSize?: number;
   cached?: boolean;
   error?: string;
+  errorKind?: P115ResolveErrorKind;
 }> {
   const pc = params.pickCode.trim();
   if (!isValidPickCode(pc)) {
-    return { ok: false, error: '无效的文件 pickcode' };
+    const error = '无效的文件 pickcode';
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ invalidPickCode: true, message: error }),
+    };
   }
   if (!params.cookie.trim()) {
-    return { ok: false, error: '未登录 115 网盘，无法获取 302 直链' };
+    const error = '未登录 115 网盘，无法获取 302 直链';
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ emptyCookie: true, message: error }),
+    };
   }
 
   const ua = sanitizeClientUserAgent(params.userAgent);
@@ -1170,7 +1390,7 @@ export async function resolve115DirectUrlReal(params: {
   const cacheKey = `${pc}:${uaHash}:${cookieHash}`;
   const now = Date.now();
 
-  const hit = directLinkCache.get(cacheKey);
+  const hit = !params.forceRefresh ? directLinkCache.get(cacheKey) : undefined;
   if (hit && hit.expiresAt > now) {
     return {
       ok: true,
@@ -1198,14 +1418,25 @@ export async function resolve115DirectUrlReal(params: {
       file_url?: string;
       file_name?: string;
       file_size?: number | string;
+      errno?: number;
+      errNo?: number;
       msg?: string;
       error?: string;
     } | null;
 
     if (!json?.state || !json.file_url) {
+      const rawMsg = json?.msg || json?.error || '';
+      const rawErrno = json?.errno ?? json?.errNo;
+      const error = rawMsg || `115 直链接口返回失败 (HTTP ${res.status})`;
+      const errorKind = classify115ResolveFailure({
+        httpStatus: res.status,
+        errno: rawErrno,
+        message: rawMsg || error,
+      });
       return {
         ok: false,
-        error: json?.msg || json?.error || `115 直链接口返回失败 (HTTP ${res.status})`,
+        error,
+        errorKind,
       };
     }
 
@@ -1233,7 +1464,12 @@ export async function resolve115DirectUrlReal(params: {
       cached: false,
     };
   } catch (err) {
-    return { ok: false, error: (err as Error).message };
+    const error = (err as Error).message;
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ message: error, networkError: true }),
+    };
   }
 }
 
@@ -1260,13 +1496,24 @@ export async function resolve115VideoPlayReal(params: {
   cached?: boolean;
   notTranscoded?: boolean;
   error?: string;
+  errorKind?: P115ResolveErrorKind;
 }> {
   const pc = params.pickCode.trim();
   if (!isValidPickCode(pc)) {
-    return { ok: false, error: '无效的文件 pickcode' };
+    const error = '无效的文件 pickcode';
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ invalidPickCode: true, message: error }),
+    };
   }
   if (!params.cookie.trim()) {
-    return { ok: false, error: '未登录 115 网盘，无法解析播放地址' };
+    const error = '未登录 115 网盘，无法解析播放地址';
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ emptyCookie: true, message: error }),
+    };
   }
 
   const now = Date.now();
@@ -1309,14 +1556,25 @@ export async function resolve115VideoPlayReal(params: {
       width?: number | string;
       height?: number | string;
       definition_list?: Record<string, string>;
+      errno?: number;
+      errNo?: number;
       msg?: string;
       error?: string;
     } | null;
 
     if (!json?.state) {
+      const rawMsg = json?.msg || json?.error || '';
+      const rawErrno = json?.errno ?? json?.errNo;
+      const error = rawMsg || `115 播放接口返回失败 (HTTP ${res.status})`;
+      const errorKind = classify115ResolveFailure({
+        httpStatus: res.status,
+        errno: rawErrno,
+        message: rawMsg || error,
+      });
       return {
         ok: false,
-        error: json?.msg || json?.error || `115 播放接口返回失败 (HTTP ${res.status})`,
+        error,
+        errorKind,
       };
     }
 
@@ -1330,16 +1588,22 @@ export async function resolve115VideoPlayReal(params: {
     const videoUrl = String(json.video_url || '').trim();
     if (!videoUrl) {
       const statusNum = Number(json.file_status ?? 0);
+      const notTranscoded = statusNum !== 1;
+      const error = notTranscoded
+        ? '115 云端视频仍在转码或暂未生成在线播放流（请稍后重试）'
+        : '115 播放接口未返回 m3u8 地址';
       return {
         ok: false,
         durationSec,
         width,
         height,
-        notTranscoded: statusNum !== 1,
-        error:
-          statusNum !== 1
-            ? '115 云端视频仍在转码或暂未生成在线播放流（请稍后重试）'
-            : '115 播放接口未返回 m3u8 地址',
+        notTranscoded,
+        error,
+        errorKind: classify115ResolveFailure({
+          httpStatus: res.status,
+          fileStatus: statusNum,
+          message: error,
+        }),
       };
     }
 
@@ -1379,8 +1643,20 @@ export async function resolve115VideoPlayReal(params: {
       cached: false,
     };
   } catch (err) {
-    return { ok: false, error: (err as Error).message };
+    const error = (err as Error).message;
+    return {
+      ok: false,
+      error,
+      errorKind: classify115ResolveFailure({ message: error, networkError: true }),
+    };
   }
+}
+
+export interface PrunedDeadStrmItem {
+  relPath: string;
+  fileName: string;
+  pickCode?: string;
+  fid?: string;
 }
 
 /**
@@ -1412,10 +1688,13 @@ export async function sync115LibraryToStrmReal(params: {
   createdOrUpdated: number;
   skipped: number;
   prunedOrphans: number;
+  prunedOrphanItems?: PrunedDeadStrmItem[];
   syncedSubtitles: number;
   deletedCloudFiles: number;
   blockedForeignCount?: number;
   circuitBroken?: boolean;
+  authExpired?: boolean;
+  rateLimited?: boolean;
   msg: string;
 }> {
   if (!params.cookie.trim()) {
@@ -1453,8 +1732,10 @@ export async function sync115LibraryToStrmReal(params: {
   let syncedSubtitles = 0;
   let deletedCloudFiles = 0;
   let rateLimitErr = '';
+  let authExpiredErr = '';
   let safetyGuardMsg = '';
   let circuitBroken = false;
+  const prunedOrphanItems: PrunedDeadStrmItem[] = [];
 
   interface DiscoveredVideo {
     relPath: string;
@@ -1469,12 +1750,19 @@ export async function sync115LibraryToStrmReal(params: {
   const discoveredSubs: DiscoveredSubtitle[] = [];
 
   const walk = async (cid: string, relSegments: string[], depth: number): Promise<string | null> => {
-    if (rateLimitErr || depth > maxDepth) return null;
+    if (rateLimitErr || authExpiredErr || depth > maxDepth) return null;
     scannedDirs += 1;
 
     const listed = await list115AllFilesReal(params.cookie, cid, 3000);
     if (!listed.ok) {
-      if (listed.rateLimited) {
+      const errKind = listed.rateLimited
+        ? 'rate_limited'
+        : classify115ResolveFailure({ message: listed.error });
+      if (errKind === 'auth_expired') {
+        authExpiredErr = listed.error || '115 登录已过期，无法同步';
+        return authExpiredErr;
+      }
+      if (listed.rateLimited || errKind === 'rate_limited') {
         rateLimitErr = listed.error || '115 触发频率保护';
         return rateLimitErr;
       }
@@ -1502,8 +1790,9 @@ export async function sync115LibraryToStrmReal(params: {
     }
 
     for (const d of dirs) {
-      if (rateLimitErr) break;
+      if (rateLimitErr || authExpiredErr) break;
       const err = await walk(d.fid, [...relSegments, d.name], depth + 1);
+      if (authExpiredErr) return authExpiredErr;
       if (rateLimitErr) return rateLimitErr;
       if (err && depth === 0) return err;
     }
@@ -1511,6 +1800,22 @@ export async function sync115LibraryToStrmReal(params: {
   };
 
   const topErr = await walk(params.libraryRootCid || '0', [], 0);
+  if (authExpiredErr) {
+    return {
+      ok: false,
+      scannedDirs,
+      scannedVideos,
+      createdOrUpdated,
+      skipped,
+      prunedOrphans: 0,
+      prunedOrphanItems: [],
+      syncedSubtitles,
+      deletedCloudFiles,
+      circuitBroken: true,
+      authExpired: true,
+      msg: `115 登录已失效，已熔断中止全量同步（0 删除）：${authExpiredErr}`,
+    };
+  }
   if (rateLimitErr) {
     return {
       ok: false,
@@ -1518,10 +1823,13 @@ export async function sync115LibraryToStrmReal(params: {
       scannedVideos,
       createdOrUpdated,
       skipped,
-      prunedOrphans,
+      prunedOrphans: 0,
+      prunedOrphanItems: [],
       syncedSubtitles,
       deletedCloudFiles,
-      msg: `${rateLimitErr}（暂停前已扫描 ${scannedDirs} 个目录）`,
+      circuitBroken: true,
+      rateLimited: true,
+      msg: `${rateLimitErr}（暂停前已扫描 ${scannedDirs} 个目录，0 删除）`,
     };
   }
   if (topErr && scannedVideos === 0) {
@@ -1667,21 +1975,45 @@ export async function sync115LibraryToStrmReal(params: {
 
   // Step D: Prune orphan local .strm files whose cloud counterpart no longer exists
   if (pruneOrphans) {
+    const prevManifestLower = new Map<string, StrmManifestEntry>();
+    for (const [k, v] of Object.entries(prevManifest)) {
+      prevManifestLower.set(k.toLowerCase(), v);
+    }
     const localRels = listLocalStrmRelPaths(rootResolved, params.skipTopDirs || ['_temp']);
+    const prunedPickCodes: string[] = [];
     for (const rel of localRels) {
       if (!activeRelSet.has(rel)) {
         const full = path.resolve(rootResolved, rel);
         if (full.startsWith(rootResolved + path.sep)) {
+          const prevEntry = prevManifest[rel] || prevManifestLower.get(rel.toLowerCase());
+          let pickCode = prevEntry?.pickCode || undefined;
+          if (!pickCode) {
+            try {
+              pickCode = extractPickCodeFromStrmContent(fs.readFileSync(full, 'utf8')) || undefined;
+            } catch {
+              // non-fatal
+            }
+          }
           try {
             fs.unlinkSync(full);
             prunedOrphans += 1;
             removeCompanionSidecarsForStrm(rootResolved, full);
+            prunedOrphanItems.push({
+              relPath: rel,
+              fileName: path.posix.basename(rel),
+              pickCode,
+              fid: prevEntry?.fid || undefined,
+            });
+            if (pickCode) prunedPickCodes.push(pickCode);
           } catch (err) {
             // Dead-link .strm stays visible in Emby until a later prune succeeds.
             console.warn(`[CloudSub:strm] 清理孤立 STRM 失败 (${rel}):`, err);
           }
         }
       }
+    }
+    if (prunedPickCodes.length > 0) {
+      clear115DirectLinkCachesForPickCodes(prunedPickCodes);
     }
     if (prunedOrphans > 0) {
       pruneEmptyLocalDirs(rootResolved, rootResolved);
@@ -1704,6 +2036,7 @@ export async function sync115LibraryToStrmReal(params: {
     createdOrUpdated,
     skipped,
     prunedOrphans,
+    prunedOrphanItems,
     syncedSubtitles,
     deletedCloudFiles,
     blockedForeignCount,
@@ -2019,7 +2352,7 @@ export function listExistingLocalEpisodeRanks(
   return map;
 }
 
-function normalizeFolderMatchKey(raw: string): string {
+export function normalizeFolderMatchKey(raw: string): string {
   return String(raw || '')
     .replace(/\{tmdb-\d+\}/gi, '')
     .replace(/\[tmdb-\d+\]/gi, '')
@@ -3861,6 +4194,603 @@ export function cleanOutOfRangeStrmsReal(params: {
     msg,
   };
 }
+
+// ============================================================================
+// Round 5 Phase 4: Dead-Link (502) STRM Verification, Pruning & Batch Fuse
+// ============================================================================
+
+export const DEAD_STRM_PROBE_MAX_BATCH = 30;
+export const DEAD_STRM_PROBE_MIN_INTERVAL_MS = 800;
+export const DEAD_STRM_BATCH_FUSE_MIN = 20;
+export const DEAD_STRM_BATCH_FUSE_RATIO = 0.15;
+
+export type DeadStrmAbortReason = 'auth_expired' | 'rate_limited' | 'batch_circuit_breaker';
+
+export interface DeadStrmProbeFinding {
+  relPath: string;
+  fileName: string;
+  pickCode: string;
+  fid?: string;
+  errorKind: P115ResolveErrorKind;
+  confirmedBy: 'proapi_probe' | 'preconfirmed' | 'parent_dir_listing' | 'orphan_double_probe' | 'cloud_full';
+  action: 'delete' | 'deleted' | 'circuit_broken';
+  reason: string;
+}
+
+export interface PruneConfirmedDeadStrmsResult {
+  deletedStrmCount: number;
+  deletedSidecarCount: number;
+  removedManifestCount: number;
+  deletedCloudIndexCount: number;
+  deletedItems: PrunedDeadStrmItem[];
+  deletedRelPaths: string[];
+  deletedPickCodes: string[];
+  deletedFids: string[];
+}
+
+export interface VerifyDeadStrmsResult {
+  ok: boolean;
+  dry: boolean;
+  totalStrms: number;
+  scannedCandidates: number;
+  probedCount: number;
+  aliveCount: number;
+  transientSkippedCount: number;
+  notTranscodedCount: number;
+  confirmedDeadCount: number;
+  deletedStrmCount: number;
+  deletedSidecarCount: number;
+  removedManifestCount: number;
+  deletedCloudIndexCount: number;
+  circuitBroken: boolean;
+  abortedReason?: DeadStrmAbortReason;
+  fuseThreshold: number;
+  findings: DeadStrmProbeFinding[];
+  deletedItems: PrunedDeadStrmItem[];
+  deletedRelPaths: string[];
+  deletedPickCodes: string[];
+  deletedFids: string[];
+  msg: string;
+}
+
+/**
+ * Atomically removes confirmed dead-link `.strm` files, companion sidecars (`.nfo`/`-thumb.*`/subtitles),
+ * `.cloudsub_strm_manifest.json` entries, direct-link caches, empty directories, and `cloud115_files` DB rows.
+ * Idempotent: re-running with already-deleted files is a safe 0-delete no-op.
+ */
+export function pruneConfirmedDeadStrmFiles(params: {
+  strmRoot: string;
+  items: PrunedDeadStrmItem[];
+  onDeleteCloudIndex?: (info: { pickCodes: string[]; fids: string[] }) => number;
+  onWarn?: (msg: string) => void;
+}): PruneConfirmedDeadStrmsResult {
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  if (!fs.existsSync(rootResolved) || params.items.length === 0) {
+    return {
+      deletedStrmCount: 0,
+      deletedSidecarCount: 0,
+      removedManifestCount: 0,
+      deletedCloudIndexCount: 0,
+      deletedItems: [],
+      deletedRelPaths: [],
+      deletedPickCodes: [],
+      deletedFids: [],
+    };
+  }
+
+  const manifest = loadStrmManifest(rootResolved);
+  const manifestLowerMap = new Map<string, string>();
+  const manifestByPickCode = new Map<string, string[]>();
+  for (const [k, v] of Object.entries(manifest)) {
+    manifestLowerMap.set(k.toLowerCase(), k);
+    const pc = String(v?.pickCode || '').trim();
+    if (pc) {
+      const list = manifestByPickCode.get(pc) || [];
+      list.push(k);
+      manifestByPickCode.set(pc, list);
+    }
+  }
+
+  let deletedStrmCount = 0;
+  let deletedSidecarCount = 0;
+  let removedManifestCount = 0;
+  let manifestDirty = false;
+  const deletedItems: PrunedDeadStrmItem[] = [];
+  const deletedRelPaths: string[] = [];
+  const deletedPickCodes: string[] = [];
+  const deletedFids: string[] = [];
+  const seenRelSet = new Set<string>();
+
+  for (const rawItem of params.items) {
+    const cleanRel = String(rawItem.relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || seenRelSet.has(cleanRel.toLowerCase())) continue;
+    seenRelSet.add(cleanRel.toLowerCase());
+
+    const fullAbs = path.resolve(rootResolved, cleanRel);
+    if (!fullAbs.startsWith(rootResolved + path.sep)) continue;
+
+    const manifestKey = manifest[cleanRel] ? cleanRel : manifestLowerMap.get(cleanRel.toLowerCase());
+    const manEntry = manifestKey ? manifest[manifestKey] : undefined;
+
+    let pc = String(rawItem.pickCode || manEntry?.pickCode || '').trim();
+    const fid = String(rawItem.fid || manEntry?.fid || '').trim();
+    const fileExists = fs.existsSync(fullAbs) && fs.statSync(fullAbs).isFile();
+
+    if (!pc && fileExists) {
+      try {
+        pc = extractPickCodeFromStrmContent(fs.readFileSync(fullAbs, 'utf8')) || '';
+      } catch {
+        // non-fatal read error
+      }
+    }
+
+    let removedThis = false;
+    if (fileExists) {
+      try {
+        fs.unlinkSync(fullAbs);
+        deletedStrmCount += 1;
+        removedThis = true;
+        deletedSidecarCount += removeCompanionSidecarsForStrm(rootResolved, fullAbs);
+      } catch (err) {
+        const msg = `删除死链 STRM 失败 (${cleanRel}): ${(err as Error).message}`;
+        console.warn(`[CloudSub:strm] ${msg}`);
+        params.onWarn?.(msg);
+        continue;
+      }
+    }
+
+    if (manifestKey && manifest[manifestKey]) {
+      delete manifest[manifestKey];
+      manifestDirty = true;
+      removedManifestCount += 1;
+    } else if (pc) {
+      const pcKeys = manifestByPickCode.get(pc) || [];
+      for (const mk of pcKeys) {
+        if (manifest[mk] && mk.toLowerCase() === cleanRel.toLowerCase()) {
+          delete manifest[mk];
+          manifestDirty = true;
+          removedManifestCount += 1;
+        }
+      }
+    }
+
+    if (removedThis || manifestKey || pc || fid) {
+      if (removedThis) {
+        deletedItems.push({
+          relPath: cleanRel,
+          fileName: rawItem.fileName || path.posix.basename(cleanRel),
+          pickCode: pc || undefined,
+          fid: fid || undefined,
+        });
+        deletedRelPaths.push(cleanRel);
+      }
+      if (pc) deletedPickCodes.push(pc);
+      if (fid) deletedFids.push(fid);
+    }
+  }
+
+  if (manifestDirty) {
+    saveStrmManifest(rootResolved, manifest);
+  }
+  if (deletedPickCodes.length > 0) {
+    clear115DirectLinkCachesForPickCodes(deletedPickCodes);
+  }
+  if (deletedStrmCount > 0) {
+    pruneEmptyLocalDirs(rootResolved, rootResolved);
+  }
+
+  let deletedCloudIndexCount = 0;
+  if ((deletedPickCodes.length > 0 || deletedFids.length > 0) && params.onDeleteCloudIndex) {
+    deletedCloudIndexCount = params.onDeleteCloudIndex({
+      pickCodes: deletedPickCodes,
+      fids: deletedFids,
+    });
+  }
+
+  return {
+    deletedStrmCount,
+    deletedSidecarCount,
+    removedManifestCount,
+    deletedCloudIndexCount,
+    deletedItems,
+    deletedRelPaths,
+    deletedPickCodes,
+    deletedFids,
+  };
+}
+
+/**
+ * Targeted dead-link (502) STRM verifier & pruner for `POST /api/strm/hygiene` (`checkDeadLinks: true`).
+ * Safety guarantees:
+ * - Default `dry: true` (0 deletions)
+ * - Strictly caps targeted ProAPI probes to <= 30 per batch with >= 800ms interval
+ * - Immediate global abort (0 deletions) on `auth_expired` (ERROR) or `rate_limited` (WARN + backoff)
+ * - Batch circuit breaker: non-`cloud_full` confirmed deletions > max(20, total * 15%) -> 0 deletions + alert
+ */
+export async function verifyAndPruneDeadStrmsReal(params: {
+  cookie: string;
+  strmRoot: string;
+  dry?: boolean;
+  skipTopDirs?: string[];
+  onlyTmdbIds?: number[];
+  indexedPickCodes?: ReadonlySet<string>;
+  confirmedDeadPickCodes?: ReadonlySet<string>;
+  confirmedDeadRelPaths?: ReadonlySet<string>;
+  cloudFullConfirmed?: boolean;
+  maxProbes?: number;
+  probeIntervalMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+  onDeleteCloudIndex?: (info: { pickCodes: string[]; fids: string[] }) => number;
+  onWarn?: (msg: string) => void;
+  onError?: (msg: string) => void;
+}): Promise<VerifyDeadStrmsResult> {
+  const dry = params.dry !== false;
+  const rootResolved = getStrmRootResolved(params.strmRoot);
+  const skipTopDirs =
+    params.skipTopDirs && params.skipTopDirs.length > 0 ? params.skipTopDirs : ['_temp'];
+
+  if (!fs.existsSync(rootResolved)) {
+    return {
+      ok: true,
+      dry,
+      totalStrms: 0,
+      scannedCandidates: 0,
+      probedCount: 0,
+      aliveCount: 0,
+      transientSkippedCount: 0,
+      notTranscodedCount: 0,
+      confirmedDeadCount: 0,
+      deletedStrmCount: 0,
+      deletedSidecarCount: 0,
+      removedManifestCount: 0,
+      deletedCloudIndexCount: 0,
+      circuitBroken: false,
+      fuseThreshold: DEAD_STRM_BATCH_FUSE_MIN,
+      findings: [],
+      deletedItems: [],
+      deletedRelPaths: [],
+      deletedPickCodes: [],
+      deletedFids: [],
+      msg: `本地 STRM 目录不存在，跳过死链检测：${rootResolved}`,
+    };
+  }
+
+  const allLocalRels = listLocalStrmRelPaths(rootResolved, skipTopDirs);
+  const totalStrms = allLocalRels.length;
+  const fuseThreshold = Math.max(DEAD_STRM_BATCH_FUSE_MIN, Math.floor(totalStrms * DEAD_STRM_BATCH_FUSE_RATIO));
+  const fuseLimitExact = Math.max(DEAD_STRM_BATCH_FUSE_MIN, totalStrms * DEAD_STRM_BATCH_FUSE_RATIO);
+
+  if (totalStrms === 0) {
+    return {
+      ok: true,
+      dry,
+      totalStrms: 0,
+      scannedCandidates: 0,
+      probedCount: 0,
+      aliveCount: 0,
+      transientSkippedCount: 0,
+      notTranscodedCount: 0,
+      confirmedDeadCount: 0,
+      deletedStrmCount: 0,
+      deletedSidecarCount: 0,
+      removedManifestCount: 0,
+      deletedCloudIndexCount: 0,
+      circuitBroken: false,
+      fuseThreshold,
+      findings: [],
+      deletedItems: [],
+      deletedRelPaths: [],
+      deletedPickCodes: [],
+      deletedFids: [],
+      msg: '本地暂无 STRM 文件，无需死链检测',
+    };
+  }
+
+  const manifest = loadStrmManifest(rootResolved);
+  const manifestLowerMap = new Map<string, StrmManifestEntry>();
+  for (const [k, v] of Object.entries(manifest)) {
+    manifestLowerMap.set(k.toLowerCase(), v);
+  }
+
+  const onlyTmdbSet =
+    params.onlyTmdbIds && params.onlyTmdbIds.length > 0 ? new Set(params.onlyTmdbIds) : null;
+
+  interface CandidateStrm {
+    relPath: string;
+    fileName: string;
+    pickCode: string;
+    fid?: string;
+    syncedAt: number;
+    inDbIndex: boolean;
+    preConfirmed: boolean;
+  }
+
+  const candidates: CandidateStrm[] = [];
+  for (const relPath of allLocalRels) {
+    const parts = relPath.split('/').filter(Boolean);
+    if (onlyTmdbSet) {
+      let matchedTmdb = 0;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        const id = extractTmdbIdFromSegment(parts[i]);
+        if (id > 0) {
+          matchedTmdb = id;
+          break;
+        }
+      }
+      if (!matchedTmdb || !onlyTmdbSet.has(matchedTmdb)) continue;
+    }
+
+    const man = manifest[relPath] || manifestLowerMap.get(relPath.toLowerCase());
+    let pc = String(man?.pickCode || '').trim();
+    if (!pc) {
+      const fullAbs = path.resolve(rootResolved, relPath);
+      if (fullAbs.startsWith(rootResolved + path.sep)) {
+        try {
+          pc = extractPickCodeFromStrmContent(fs.readFileSync(fullAbs, 'utf8')) || '';
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+    if (!pc) continue;
+
+    const preConfirmed = Boolean(
+      params.confirmedDeadPickCodes?.has(pc) || params.confirmedDeadRelPaths?.has(relPath)
+    );
+    candidates.push({
+      relPath,
+      fileName: parts[parts.length - 1] || path.posix.basename(relPath),
+      pickCode: pc,
+      fid: man?.fid || undefined,
+      syncedAt: Number(man?.syncedAt || 0),
+      inDbIndex: params.indexedPickCodes ? params.indexedPickCodes.has(pc) : false,
+      preConfirmed,
+    });
+  }
+
+  const preConfirmedList = candidates.filter((c) => c.preConfirmed);
+  const toProbePool = candidates.filter((c) => !c.preConfirmed);
+  // Prioritize orphan STRMs (not present in cloud115_files index), then oldest syncedAt
+  toProbePool.sort((a, b) => {
+    if (a.inDbIndex !== b.inDbIndex) return a.inDbIndex ? 1 : -1;
+    if (a.syncedAt !== b.syncedAt) return a.syncedAt - b.syncedAt;
+    return a.relPath.localeCompare(b.relPath);
+  });
+
+  const effectiveMaxProbes = Math.max(
+    1,
+    Math.min(DEAD_STRM_PROBE_MAX_BATCH, Math.floor(params.maxProbes ?? DEAD_STRM_PROBE_MAX_BATCH))
+  );
+  const effectiveIntervalMs = Math.max(
+    DEAD_STRM_PROBE_MIN_INTERVAL_MS,
+    Math.floor(params.probeIntervalMs ?? DEAD_STRM_PROBE_MIN_INTERVAL_MS)
+  );
+  const probeBatch = toProbePool.slice(0, effectiveMaxProbes);
+  const sleepFn =
+    params.sleepFn || ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  const findings: DeadStrmProbeFinding[] = [];
+  for (const c of preConfirmedList) {
+    findings.push({
+      relPath: c.relPath,
+      fileName: c.fileName,
+      pickCode: c.pickCode,
+      fid: c.fid,
+      errorKind: 'not_found',
+      confirmedBy: params.cloudFullConfirmed ? 'cloud_full' : 'preconfirmed',
+      action: 'delete',
+      reason: params.cloudFullConfirmed ? '云端全量目录对账确认不存在' : '已实证确认 115 文件不存在',
+    });
+  }
+
+  let probedCount = 0;
+  let aliveCount = 0;
+  let transientSkippedCount = 0;
+  let notTranscodedCount = 0;
+  let abortedReason: DeadStrmAbortReason | undefined;
+  let abortMessage = '';
+
+  if (probeBatch.length > 0) {
+    if (!String(params.cookie || '').trim()) {
+      abortedReason = 'auth_expired';
+      abortMessage = '未配置 115 Cookie，死链检测触发全局认证熔断（0 删除）';
+      params.onError?.(abortMessage);
+    } else if (get115RateLimitState().backoffRemainingSec > 0) {
+      const rem = get115RateLimitState().backoffRemainingSec;
+      abortedReason = 'rate_limited';
+      abortMessage = `115 处于风控退避冷却中（剩余 ${rem}s），中止本批死链探针（0 删除）`;
+      params.onWarn?.(abortMessage);
+    } else {
+      for (let i = 0; i < probeBatch.length; i++) {
+        if (i > 0) {
+          await sleepFn(effectiveIntervalMs);
+        }
+        const cand = probeBatch[i];
+        const res = await runWith115Priority('normal', () =>
+          resolve115ProDirectUrlReal({
+            cookie: params.cookie,
+            pickCode: cand.pickCode,
+            forceRefresh: true,
+          })
+        );
+        probedCount += 1;
+
+        if (res.ok) {
+          aliveCount += 1;
+          continue;
+        }
+
+        const kind: P115ResolveErrorKind = res.errorKind || 'transient';
+        if (kind === 'auth_expired') {
+          abortedReason = 'auth_expired';
+          abortMessage = `死链检测遭遇 115 认证失效（${res.error || 'auth_expired'}），触发全局熔断中止（0 删除）`;
+          emit115Alert('cookie_expired', abortMessage);
+          params.onError?.(abortMessage);
+          break;
+        }
+        if (kind === 'rate_limited') {
+          abortedReason = 'rate_limited';
+          abortMessage = `死链检测遭遇 115 风控/限流（${res.error || 'rate_limited'}），立即中止本批并触发退避（0 删除）`;
+          notify115ExternalRateLimit(res.error || 'ProAPI 405/429');
+          params.onWarn?.(abortMessage);
+          break;
+        }
+        if (kind === 'not_transcoded') {
+          notTranscodedCount += 1;
+          continue;
+        }
+        if (kind === 'not_found') {
+          findings.push({
+            relPath: cand.relPath,
+            fileName: cand.fileName,
+            pickCode: cand.pickCode,
+            fid: cand.fid,
+            errorKind: 'not_found',
+            confirmedBy: 'proapi_probe',
+            action: 'delete',
+            reason: res.error || '115 ProAPI 确认目标文件不存在',
+          });
+          continue;
+        }
+        transientSkippedCount += 1;
+      }
+    }
+  }
+
+  // Safety redline: auth_expired or rate_limited ALWAYS aborts with 0 deletions!
+  if (abortedReason === 'auth_expired' || abortedReason === 'rate_limited') {
+    for (const f of findings) {
+      f.action = 'circuit_broken';
+    }
+    return {
+      ok: false,
+      dry,
+      totalStrms,
+      scannedCandidates: candidates.length,
+      probedCount,
+      aliveCount,
+      transientSkippedCount,
+      notTranscodedCount,
+      confirmedDeadCount: findings.length,
+      deletedStrmCount: 0,
+      deletedSidecarCount: 0,
+      removedManifestCount: 0,
+      deletedCloudIndexCount: 0,
+      circuitBroken: true,
+      abortedReason,
+      fuseThreshold,
+      findings,
+      deletedItems: [],
+      deletedRelPaths: [],
+      deletedPickCodes: [],
+      deletedFids: [],
+      msg: abortMessage,
+    };
+  }
+
+  // Batch circuit breaker: non-cloud_full confirmed deletions > max(20, total * 15%) -> 0 deletions + alert
+  const confirmedDeadCount = findings.length;
+  if (!params.cloudFullConfirmed && confirmedDeadCount > fuseLimitExact) {
+    abortedReason = 'batch_circuit_breaker';
+    abortMessage = `死链清理触发批量熔断（0 删除）：拟删 ${confirmedDeadCount}/${totalStrms} 个 STRM，超过非全量目录实证上限 max(20, total*15%)=${Math.floor(fuseLimitExact)}，请先核查 115 状态或执行云端目录全量对账`;
+    params.onWarn?.(abortMessage);
+    for (const f of findings) {
+      f.action = 'circuit_broken';
+    }
+    return {
+      ok: true,
+      dry,
+      totalStrms,
+      scannedCandidates: candidates.length,
+      probedCount,
+      aliveCount,
+      transientSkippedCount,
+      notTranscodedCount,
+      confirmedDeadCount,
+      deletedStrmCount: 0,
+      deletedSidecarCount: 0,
+      removedManifestCount: 0,
+      deletedCloudIndexCount: 0,
+      circuitBroken: true,
+      abortedReason,
+      fuseThreshold,
+      findings,
+      deletedItems: [],
+      deletedRelPaths: [],
+      deletedPickCodes: [],
+      deletedFids: [],
+      msg: abortMessage,
+    };
+  }
+
+  let deletedStrmCount = 0;
+  let deletedSidecarCount = 0;
+  let removedManifestCount = 0;
+  let deletedCloudIndexCount = 0;
+  let deletedItems: PrunedDeadStrmItem[] = [];
+  let deletedRelPaths: string[] = [];
+  let deletedPickCodes: string[] = [];
+  let deletedFids: string[] = [];
+
+  if (!dry && confirmedDeadCount > 0) {
+    const pruned = pruneConfirmedDeadStrmFiles({
+      strmRoot: rootResolved,
+      items: findings.map((f) => ({
+        relPath: f.relPath,
+        fileName: f.fileName,
+        pickCode: f.pickCode,
+        fid: f.fid,
+      })),
+      onDeleteCloudIndex: params.onDeleteCloudIndex,
+      onWarn: params.onWarn,
+    });
+    deletedStrmCount = pruned.deletedStrmCount;
+    deletedSidecarCount = pruned.deletedSidecarCount;
+    removedManifestCount = pruned.removedManifestCount;
+    deletedCloudIndexCount = pruned.deletedCloudIndexCount;
+    deletedItems = pruned.deletedItems;
+    deletedRelPaths = pruned.deletedRelPaths;
+    deletedPickCodes = pruned.deletedPickCodes;
+    deletedFids = pruned.deletedFids;
+    const deletedRelSet = new Set(deletedRelPaths.map((r) => r.toLowerCase()));
+    for (const f of findings) {
+      if (deletedRelSet.has(f.relPath.toLowerCase())) {
+        f.action = 'deleted';
+      }
+    }
+  }
+
+  const msg = dry
+    ? `502 死链 STRM 演练检测完成（0 删除）：探针 ${probedCount} 个（存活 ${aliveCount}，暂态跳过 ${transientSkippedCount}），确认死链 ${confirmedDeadCount} 个`
+    : deletedStrmCount > 0
+      ? `502 死链 STRM 清理完成：探针 ${probedCount} 个，删除死链 ${deletedStrmCount} 个 + 伴生文件 ${deletedSidecarCount} 个（摘除 manifest ${removedManifestCount} 条，清 cloud115_files ${deletedCloudIndexCount} 条）`
+      : `502 死链 STRM 巡检完成：探针 ${probedCount} 个（存活 ${aliveCount}），无需删除`;
+
+  return {
+    ok: true,
+    dry,
+    totalStrms,
+    scannedCandidates: candidates.length,
+    probedCount,
+    aliveCount,
+    transientSkippedCount,
+    notTranscodedCount,
+    confirmedDeadCount,
+    deletedStrmCount,
+    deletedSidecarCount,
+    removedManifestCount,
+    deletedCloudIndexCount,
+    circuitBroken: false,
+    fuseThreshold,
+    findings,
+    deletedItems,
+    deletedRelPaths,
+    deletedPickCodes,
+    deletedFids,
+    msg,
+  };
+}
+
 
 
 
