@@ -11255,8 +11255,8 @@ test('FX-21: Cross-IP S00 resolution (斗破苍穹/吞噬星空/海贼王), shar
   assert.equal(evOst.verdict, 'rejected');
 });
 
-// FX-22: S00 safety gates & Boss Decision 1 (missing subtitle, S00 not found, compilation, narrow gap, year conflict, multi-show ambiguity, cross-IP, cross-format)
-test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format specials without guessing S00E01 or movie fallback', async () => {
+// FX-22: S00 safety gates (missing subtitle, S00 not found, compilation, narrow gap, year conflict, multi-show ambiguity, cross-IP, cross-format) -> reject S00 auto-merge & allow movie fallback
+test('FX-22: S00 safety gates reject ambiguous/unlisted/cross-IP/cross-format specials from S00 and allow movie fallback', async () => {
   const pwSpecials: TmdbSpecialEpisodeItem[] = [
     { episode_number: 1, name: '火之灰烬（上）', air_date: '2024-09-14' },
     { episode_number: 2, name: '火之灰烬（中）', air_date: '2024-09-14' },
@@ -11320,7 +11320,7 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   assert.equal(rBare.confidence, 'ambiguous');
   assert.equal(rBare.reasonCode, 's00_missing_subtitle');
   assert.equal(rBare.matchedSub?.id, 12);
-  assert.equal(rBare.blockMovieFallback, true);
+  assert.equal(rBare.blockMovieFallback, false);
   assert.equal(rBare.episodeNumber, undefined);
 
   const evBare = evaluateMatchAndNaming({
@@ -11334,10 +11334,14 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
     fileNameOnly: '完美世界剧场版01.2160p.WEB-DL.H265.mp4',
     specialsCatalog: pwSpecials,
   });
-  assert.equal(evBare.verdict, 'pending_review');
-  assert.equal(evBare.episode, null, 'Must never silently guess S00E01 on untitled theatrical file');
+  assert.equal(evBare.verdict, 'rejected', 'Untitled theatrical file must be rejected on TV sub (original pre-Round5 behavior)');
+  assert.equal(
+    evBare.gates.some((g) => g.detail.includes('Season 00 候选待确认')),
+    false,
+    'Unresolved S00 must not force S00 pending_review override'
+  );
 
-  // 2) Boss Decision 1: S00 does NOT list this new theatrical movie -> unmatched + blockMovieFallback=true + pending_review (no movie fallback, no guessed S00E05!)
+  // 2) S00 does NOT list this new theatrical movie -> unmatched + blockMovieFallback=false -> auto-fallback to independent movie flow
   const rUnlisted = resolveTheatricalSpecialToTvSub({
     note: '完美世界剧场版 未知新篇章 2027.2160p.mp4',
     subs: allSubs,
@@ -11345,10 +11349,11 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   assert.equal(rUnlisted.confidence, 'unmatched');
   assert.equal(rUnlisted.reasonCode, 's00_not_found');
   assert.equal(rUnlisted.matchedSub?.id, 12);
-  assert.equal(rUnlisted.blockMovieFallback, true);
+  assert.equal(rUnlisted.blockMovieFallback, false);
   assert.equal(rUnlisted.episodeNumber, undefined);
+  assert.equal(rUnlisted.reason.includes('不自动回退独立电影'), false);
 
-  const evUnlisted = evaluateMatchAndNaming({
+  const evUnlistedOnTv = evaluateMatchAndNaming({
     subTitle: '完美世界',
     subYear: '2021',
     tmdbId: 124101,
@@ -11358,16 +11363,36 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
     note: '完美世界剧场版 未知新篇章 2027.2160p.mp4',
     specialsCatalog: pwSpecials,
   });
-  assert.equal(evUnlisted.verdict, 'pending_review');
-  assert.equal(evUnlisted.episode, null);
+  assert.equal(evUnlistedOnTv.verdict, 'rejected', 'Unlisted theatrical movie must be rejected on TV sub (not held as S00 pending_review)');
+  assert.equal(
+    evUnlistedOnTv.gates.some((g) => g.detail.includes('Season 00 候选待确认')),
+    false,
+    'Unlisted theatrical movie must not trigger S00 pending override'
+  );
 
-  // 3) Multi-part compilation / missing part index / out-of-range part index -> ambiguous
+  const evUnlistedOnMovie = evaluateMatchAndNaming({
+    subTitle: '完美世界剧场版 未知新篇章',
+    subYear: '2027',
+    tmdbId: 1599999,
+    mediaType: 'movie',
+    genres: ['动画'],
+    region: '华语',
+    note: '完美世界剧场版 未知新篇章 2027.2160p.mp4',
+    fileNameOnly: '完美世界剧场版 未知新篇章 2027.2160p.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(evUnlistedOnMovie.verdict, 'auto_transfer', 'Unlisted theatrical movie must resolve cleanly in movie fallback flow');
+  assert.equal(evUnlistedOnMovie.season_dir, null);
+  assert.ok(evUnlistedOnMovie.archive_path.includes('电影/动画电影/完美世界剧场版 未知新篇章 (2027) {tmdb-1599999}'));
+
+  // 3) Multi-part compilation / missing part index / out-of-range part index -> ambiguous, allow movie fallback
   const rComp = resolveTheatricalSpecialToTvSub({
     note: '完美世界剧场版 火之灰烬 完整合集.2160p.mp4',
     subs: allSubs,
   });
   assert.equal(rComp.confidence, 'ambiguous');
   assert.equal(rComp.reasonCode, 's00_compilation_ambiguous');
+  assert.equal(rComp.blockMovieFallback, false);
 
   const rNoPart = resolveTheatricalSpecialToTvSub({
     note: '完美世界剧场版 火之灰烬.2160p.mp4',
@@ -11375,6 +11400,7 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   });
   assert.equal(rNoPart.confidence, 'ambiguous');
   assert.equal(rNoPart.reasonCode, 's00_missing_part_index');
+  assert.equal(rNoPart.blockMovieFallback, false);
 
   const rBadPart = resolveTheatricalSpecialToTvSub({
     note: '完美世界剧场版 火之灰烬 05.2160p.mp4',
@@ -11382,6 +11408,7 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   });
   assert.equal(rBadPart.confidence, 'ambiguous');
   assert.equal(rBadPart.reasonCode, 's00_part_out_of_range');
+  assert.equal(rBadPart.blockMovieFallback, false);
 
   // 4) Narrow score gap (< 0.10) between two similar S00 groups -> ambiguous
   const closeGapSub: SpecialsTvSubCandidate = {
@@ -11404,6 +11431,7 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   });
   assert.equal(rGap.confidence, 'ambiguous');
   assert.equal(rGap.reasonCode, 's00_gap_too_small');
+  assert.equal(rGap.blockMovieFallback, false);
 
   // 5) Year conflict (|Δy| > 1) -> ambiguous
   const rYear = resolveTheatricalSpecialToTvSub({
@@ -11412,8 +11440,9 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   });
   assert.equal(rYear.confidence, 'ambiguous');
   assert.equal(rYear.reasonCode, 's00_year_conflict');
+  assert.equal(rYear.blockMovieFallback, false);
 
-  // 6) Multi-show bare subtitle ambiguity -> ambiguous with both candidateSubs
+  // 6) Multi-show bare subtitle ambiguity -> ambiguous with both candidateSubs, allow movie fallback
   const multiA: SpecialsTvSubCandidate = {
     id: 41,
     tmdb_id: 410001,
@@ -11437,6 +11466,7 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   assert.equal(rMultiShow.confidence, 'ambiguous');
   assert.equal(rMultiShow.reasonCode, 'multi_tv_sub_ambiguous');
   assert.equal(rMultiShow.candidateSubs?.length, 2);
+  assert.equal(rMultiShow.blockMovieFallback, false);
 
   // 7) Cross-IP collisions (权力的游戏前传：龙族 vs 龙族, 海贼王女 vs 海贼王) -> unmatched, NO blockMovieFallback
   const rGotDragon = resolveTheatricalSpecialToTvSub({
@@ -12036,7 +12066,7 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
 
   try {
     // 1) Staging (archive115StagingReal): high-confidence S00 -> Season 00 + 2160p/1080p dedup + STRM/manifest;
-    //    low-confidence unlisted theatrical special -> pendingSpecialReviews, NEVER calls TMDB movie lookup!
+    //    unlisted theatrical special -> NOT in S00 -> automatically falls back to TMDB movie lookup & archives to movie dir!
     const stgDrive = createMock115Drive();
     const stgCid = stgDrive.addDir('710001', '0', '中转暂存');
     const libCid = stgDrive.addDir('720001', '0', '媒体库');
@@ -12054,7 +12084,7 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     stgDrive.addFile('712201', fireDir2160, '火之灰烬01.2160p.WEB-DL.HEVC.AAC.chs.srt', 80_000);
     stgDrive.addFile('712301', stgCid, '完美世界剧场版 九劫焚天.2160p.WEB-DL.HEVC.mp4', 2_400_000_000, 'SHA_STG_JJ');
     stgDrive.nodes.get('712301')!.pc = 'fx26pc000000712301';
-    stgDrive.addFile('712401', stgCid, '完美世界剧场版 未知新篇章.2160p.mp4', 2_000_000_000, 'SHA_STG_UNK');
+    stgDrive.addFile('712401', stgCid, '完美世界剧场版 未知新篇章 2027.2160p.WEB-DL.HEVC.mp4', 2_000_000_000, 'SHA_STG_UNK');
     stgDrive.nodes.get('712401')!.pc = 'fx26pc000000712401';
 
     let tmdbLookupHits = 0;
@@ -12062,7 +12092,28 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
       const urlStr = String(input);
       if (urlStr.includes('api.themoviedb.org')) {
         tmdbLookupHits += 1;
-        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+        if (urlStr.includes('/search/')) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  id: 1599999,
+                  media_type: 'movie',
+                  title: '完美世界剧场版 未知新篇章',
+                  original_title: '完美世界剧场版 未知新篇章',
+                  release_date: '2027-01-15',
+                  genre_ids: [16],
+                  original_language: 'zh',
+                  popularity: 92,
+                  vote_average: 8.1,
+                  poster_path: '/unk_movie.jpg',
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ results: [], titles: [] }), { status: 200 });
       }
       return stgDrive.mockFetch(input, init);
     }) as typeof fetch;
@@ -12080,7 +12131,7 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
         subs: [mainPwSub, mainSwSub],
         categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
         tmdbBase: 'https://api.themoviedb.org/3',
-        tmdbApiKey: 'mock_key_should_not_be_called',
+        tmdbApiKey: 'mock_fx26_tmdb_key',
         minScore: 0.72,
         specialMergeToTvS00: true,
         specialsByTmdbId: new Map<number, TmdbSpecialEpisodeItem[]>([
@@ -12098,12 +12149,10 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     );
 
     assert.equal(stgRes.ok, true, stgRes.msg);
-    assert.equal(stgRes.archivedCount, 4, '3 winning 2160p 火之灰烬 + 1 九劫焚天 must archive into Season 00');
-    assert.equal(stgRes.unmatchedCount, 1, 'Unlisted 未知新篇章 must stay held in staging');
-    assert.equal(tmdbLookupHits, 0, 'Boss Decision 1: unlisted theatrical special must NEVER trigger TMDB movie fallback lookup');
-    assert.equal(stgRes.pendingSpecialReviews?.length, 1);
-    assert.equal(stgRes.pendingSpecialReviews![0].matchedSubId, 12);
-    assert.equal(stgRes.pendingSpecialReviews![0].reasonCode, 's00_not_found');
+    assert.equal(stgRes.archivedCount, 5, '3 winning 2160p 火之灰烬 + 1 九劫焚天 (S00) + 1 未知新篇章 (movie fallback) must archive');
+    assert.equal(stgRes.unmatchedCount, 0, 'Unlisted 未知新篇章 must fall back to TMDB movie and archive cleanly');
+    assert.ok(tmdbLookupHits >= 1, 'S00 miss must trigger TMDB movie fallback lookup');
+    assert.equal(stgRes.pendingSpecialReviews, undefined, 'S00 miss must NOT hold file in pendingSpecialReviews');
     // Verify 1080p dupes deleted, 2160p S00E01..E04 + subtitle archived in Season 00, and STRM written
     assert.equal(stgDrive.deletedFids.includes('712101'), true);
     assert.equal(stgDrive.deletedFids.includes('712102'), true);
@@ -12113,7 +12162,14 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     const stgS00Dir = path.join(strmDir, '动漫', '国产动画', '完美世界 (2021) {tmdb-124101}', 'Season 00');
     assert.equal(fs.existsSync(path.join(stgS00Dir, '完美世界 (2021) - S00E01.2160P.WEB-DL.HEVC.AAC.strm')), true);
     assert.equal(fs.existsSync(path.join(stgS00Dir, '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.strm')), true);
-    assert.equal(stgDrive.nodes.has('712401'), true, 'Unlisted 未知新篇章 file must remain intact in staging');
+    // Verify unlisted theatrical movie fell back to movie archive path & STRM
+    assert.equal(stgDrive.nodes.get('712401')?.name, '完美世界剧场版 未知新篇章 (2027).2160P.WEB-DL.HEVC.mp4');
+    const stgFallbackMovieDir = path.join(strmDir, '电影', '动画电影', '完美世界剧场版 未知新篇章 (2027) {tmdb-1599999}');
+    assert.equal(
+      fs.existsSync(path.join(stgFallbackMovieDir, '完美世界剧场版 未知新篇章 (2027).2160P.WEB-DL.HEVC.strm')),
+      true,
+      'Unlisted theatrical movie must write STRM in independent movie folder'
+    );
 
     // 2) Share package receive (receiveAndArchive115Real):
     //    High-confidence discover_companion (吞噬星空剧场版 血洛大陆) absorbed directly into Season 00;
@@ -12175,7 +12231,12 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     assert.ok(rxRes.discoveredSeries![0].rawFolderName.includes('神秘未收录'));
     assert.ok(
       rxRes.discoveredSeries![0].relationReason.includes('Season 0'),
-      `Expected S00 explanation in relationReason, got: ${rxRes.discoveredSeries![0].relationReason}`
+      `Expected S00 fallback explanation in relationReason, got: ${rxRes.discoveredSeries![0].relationReason}`
+    );
+    assert.equal(
+      rxRes.discoveredSeries![0].relationReason.includes('不自动回退独立电影'),
+      false,
+      'relationReason must not claim blocking movie fallback'
     );
 
     // 3) Subscription creation route (POST /api/subscriptions) + Companion handler + Settings + Scheduler Option B
@@ -12183,6 +12244,7 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     process.env.CLOUDSUB_CLEAN_START = 'true';
     st = new CloudSubStore();
     st.subs = [{ ...mainPwSub }, { ...mainSwSub }];
+    (st as any).nextSubId = 20;
     st.secrets.tmdb_api_key = '';
     st.db.upsertEpisodeScheduleRows(124101, 'tv', 0, [
       { episode_number: 1, air_date: '2024-09-14', title: '火之灰烬（上）' },
@@ -12238,6 +12300,20 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     assert.equal(subCreateMerged.payload.item.id, 12);
     assert.equal(st.subs.length, 2, 'No standalone movie subscription may be created when S00 matches');
 
+    // 3a2) Creating movie sub for unlisted 未知新篇章 (NOT in S00) automatically falls back to creating movie subscription!
+    const subCreateFallbackMovie = await invokePost('/api/subscriptions', {
+      tmdb_id: 1599999,
+      media_type: 'movie',
+      title: '完美世界剧场版 未知新篇章',
+      year: '2027',
+    });
+    assert.equal(subCreateFallbackMovie.status, 200);
+    assert.equal(subCreateFallbackMovie.payload.ok, true);
+    assert.equal(subCreateFallbackMovie.payload.merged_to_main_tv, undefined);
+    assert.equal(subCreateFallbackMovie.payload.item.media_type, 'movie');
+    assert.equal(subCreateFallbackMovie.payload.item.tmdb_id, 1599999);
+    assert.equal(st.subs.length, 3, 'Unlisted S00 theatrical movie must fall back to standalone movie subscription');
+
     // 3b) Creating genuinely independent movie 流浪地球2 still creates normally
     const subCreateNormal = await invokePost('/api/subscriptions', {
       tmdb_id: 842675,
@@ -12247,15 +12323,46 @@ test('FX-26: Phase 2 entry points (staging, share receive, companion handler, su
     });
     assert.equal(subCreateNormal.status, 200);
     assert.equal(subCreateNormal.payload.merged_to_main_tv, undefined);
-    assert.equal(st.subs.length, 3);
+    assert.equal(st.subs.length, 4);
 
-    // 3c) handleDiscoveredCompanionSeries on unlisted 神秘未收录 keeps media_type='tv' & never falls back to TMDB movie
+    // 3c) handleDiscoveredCompanionSeries on unlisted 神秘未收录 falls back to TMDB movie lookup & creates movie pending item
     st.pending = [];
+    st.secrets.tmdb_api_key = 'mock_fx26_companion_tmdb';
+    let companionTmdbSearchHits = 0;
+    globalThis.fetch = (async (input: any) => {
+      const urlStr = String(input);
+      if (urlStr.includes('api.themoviedb.org') && urlStr.includes('/search/')) {
+        companionTmdbSearchHits += 1;
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 1688888,
+                media_type: 'movie',
+                title: '吞噬星空剧场版 神秘未收录',
+                original_title: '吞噬星空剧场版 神秘未收录',
+                release_date: '2027-05-01',
+                genre_ids: [16],
+                original_language: 'zh',
+                poster_path: '/sw_unk.jpg',
+                popularity: 75,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }) as typeof fetch;
+
     const addedPending = await st.handleDiscoveredCompanionSeries(rxRes.discoveredSeries!);
     assert.equal(addedPending, 1);
-    assert.equal(st.pending[0].media_type, 'tv', 'Unlisted same-IP special must NOT become media_type=movie');
-    assert.equal(st.pending[0].sub_id, 15, 'Should attach candidate main TV sub_id');
-    assert.ok(st.pending[0].ai_verdict.includes('不自动回退独立电影'));
+    assert.ok(companionTmdbSearchHits >= 1, 'Unlisted companion must run TMDB movie fallback search');
+    assert.equal(st.pending[0].media_type, 'movie', 'Unlisted same-IP theatrical movie must fall back to media_type=movie');
+    assert.equal(st.pending[0].sub_id, null, 'Fallback movie pending item must not be forced onto main TV sub_id');
+    assert.equal(st.pending[0].tmdb_id, 1688888, 'Fallback movie pending item must receive TMDB movie ID');
+    assert.equal(st.pending[0].ai_verdict.includes('不自动回退独立电影'), false);
+    st.secrets.tmdb_api_key = '';
 
     // 3d) Settings switches & clamping + getSafeConfig exposure
     assert.equal(st.getSafeConfig().special_merge_to_tv_s00, true);

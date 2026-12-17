@@ -485,7 +485,7 @@ export async function archive115StagingReal(params: {
       customReplaceRules: params.customReplaceRules,
       minSim: 0.72,
     });
-    // Boss Decision 1: Episodic TV files must NEVER auto-fallback to an independent movie entry.
+    // Episodic TV files (SxxEyy / 第N集) must not mis-match an independent movie entry.
     const safeItem = looksEpisodic && resolved.item?.media_type === 'movie' ? null : resolved.item;
     tmdbCache.set(cacheKey, safeItem);
     return safeItem;
@@ -674,9 +674,9 @@ export async function archive115StagingReal(params: {
       if (bestEval.season_dir) targetSegments.push(bestEval.season_dir);
       finalName = bestEval.formatted_file;
     } else {
-      // Round 5 (Boss Decision 1): Before falling back to TMDB movie lookup, check if this candidate
-      // belongs to an existing TV subscription's TMDB Season 0 (Specials).
-      let s00BlockedMovieFallback = false;
+      // Round 5: Check if this candidate high-confidence matches an existing TV subscription's TMDB Season 0 (Specials)
+      // FIRST; if not found or not high confidence, fall through to normal TMDB lookup (independent movie fallback).
+      let s00SafetyBlocked = false;
       if (specialMergeEnabled) {
         const specialsCandidates = await loadSpecialsTvCandidates();
         if (specialsCandidates.length > 0) {
@@ -730,38 +730,16 @@ export async function archive115StagingReal(params: {
                   ext,
                 });
               } else {
-                s00BlockedMovieFallback = true;
+                s00SafetyBlocked = true;
                 blockedReason = `[主剧 #${tvSub.id} ${tvSub.official || tvSub.title} S00] ${s00Safety.reason || '安全闸口拦截'}`;
               }
             }
-          } else if (s00Res.blockMovieFallback) {
-            // Matched a subscribed TV franchise, but S00 could not uniquely identify the episode:
-            // NEVER fallback to independent movie and NEVER guess S00E0N; hold for pending_review.
-            s00BlockedMovieFallback = true;
-            const mainLabel = s00Res.matchedSub
-              ? `#${s00Res.matchedSub.id} ${s00Res.matchedSub.official || s00Res.matchedSub.title}`
-              : s00Res.candidateSubs?.map((c) => `#${c.subId} ${c.title}`).join(' / ') || '候选主剧';
-            blockedReason = `[S00待确认 · ${mainLabel}] ${s00Res.reason}`;
-            pendingSpecialReviews.push({
-              fid: entry.file.fid,
-              cid: entry.parentCid,
-              pickCode: entry.file.pickCode || undefined,
-              fileName: entry.file.name,
-              parentHint: entry.parentHint || '',
-              size: Number(entry.file.size || 0),
-              sha1: entry.file.sha1 || undefined,
-              matchedSubId: s00Res.matchedSub?.id,
-              matchedSubTitle: s00Res.matchedSub ? s00Res.matchedSub.official || s00Res.matchedSub.title : undefined,
-              matchedSubTmdbId: s00Res.matchedSub?.tmdb_id,
-              candidateSubs: s00Res.candidateSubs,
-              reasonCode: s00Res.reasonCode,
-              reason: s00Res.reason,
-            });
           }
+          // Not found / low confidence / ambiguous in S00 -> leave targetSegments empty so normal TMDB lookup runs below.
         }
       }
 
-      if (targetSegments.length === 0 && !s00BlockedMovieFallback) {
+      if (targetSegments.length === 0 && !s00SafetyBlocked) {
         const tmdbHit = await lookupTmdbByQuery(
           cleanParentHint || cleanFileName || entry.file.name,
           cleanFileName || entry.file.name

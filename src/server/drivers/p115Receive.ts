@@ -544,7 +544,7 @@ export async function receiveAndArchive115Real(params: {
       ];
 
       const enrichedRelationReason = lowConfidenceS00Reason
-        ? `${g.relationReason}；未能在主剧「${params.title}」TMDB Season 0 唯一匹配：${lowConfidenceS00Reason}`
+        ? `${g.relationReason}（主剧「${params.title}」TMDB Season 00 未高置信命中，回退独立作品流程）`
         : g.relationReason;
 
       discoveredSeries.push({

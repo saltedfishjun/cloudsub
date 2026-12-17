@@ -2280,19 +2280,9 @@ export function evaluateMatchAndNaming(params: {
       bestSim = Math.max(bestSim, s00Res.score);
       matchedBy = `TMDB Season 00 特辑「${s00Res.matchedGroup?.baseTitle || s00Res.episodeStr}」`;
       resolvedSpecialGateDetail = s00Res.reason;
-    } else if (s00Res.blockMovieFallback && (hasAnySpecialMarkerInNote || formatSuspicious)) {
-      // Boss Decision 1: Franchise matched main TV sub, but S00 could not uniquely locate the episode ->
-      // NEVER guess S00E01 or auto-fallback to independent movie; route to pending_review with candidate main TV sub info.
-      season = 0;
-      episode = null;
-      isSpecial = true;
-      mappedFromAbsolute = undefined;
-      yearMismatch = false;
-      yearAdaptationNote = '';
-      formatSuspicious = s00Res.reason;
-      bestSim = Math.max(bestSim, Math.max(0.62, minScore - 0.06));
-      matchedBy = `主剧「${subTitle}」Season 00 候选待确认`;
     }
+    // Non-high confidence / not found in S00: leave original parseSeasonAndEpisode and downgrade flow intact
+    // so downstream pipelines can automatically fall back to independent movie lookup/subscription.
   }
 
   // Candidate-level episode upper-bound sanity guard (applies to ALL TV/Anime subscriptions — both
@@ -6132,13 +6122,13 @@ export function formatSpecialEpisodeFileName(params: {
  * Pure Round 5 resolver that maps a theatrical movie / OVA / special candidate to an exact
  * Season 00 episode (`S00E0N`) of a uniquely matched subscribed TV show.
  *
- * Enforces all safety gates (Plan A.2 + Boss Decision 1):
+ * Enforces all safety gates (Plan A.2):
  * - Non-Video Guard runs first (OST/FLAC/Manga/AVIF strictly rejected)
  * - Cross-format conflict (anime sub vs live-action movie) strictly rejected
  * - Unique TV main show + unique S00 group + sim >= 0.82 + gap to 2nd >= 0.10 + year |Δ| <= 1
  * - Multi-part specials require valid partIndex (1..len); never blindly fall back to S00E01
- * - When franchise matches a TV sub but S00 has no unique hit, returns ambiguous/unmatched with
- *   `matchedSub` and `blockMovieFallback: true` (no auto-fallback to independent movie, no guessed ep)
+ * - When S00 does not have a high-confidence unique hit, returns ambiguous/unmatched with
+ *   `blockMovieFallback: false` so callers automatically fall back to independent movie flow
  */
 export function resolveTheatricalSpecialToTvSub(params: {
   note: string;
@@ -6244,8 +6234,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
         reason: `前缀「${parsed.franchisePrefix}」同时命中多部主剧（${scoredSubs
           .slice(0, 3)
           .map((x) => x.sub.official || x.sub.title)
-          .join(' / ')}），安全闸门拦截`,
-        blockMovieFallback: true,
+          .join(' / ')}），未能唯一匹配 Season 00，回退独立电影流程`,
+        blockMovieFallback: false,
       };
     }
     matchedSub = scoredSubs[0].sub;
@@ -6275,8 +6265,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
         score: spaceSplitHits[0].score,
         parsed,
         reasonCode: 'multi_tv_sub_ambiguous',
-        reason: `候选标题同时匹配多部主剧前缀，安全闸门拦截`,
-        blockMovieFallback: true,
+        reason: `候选标题同时匹配多部主剧前缀，未能唯一匹配 Season 00，回退独立电影流程`,
+        blockMovieFallback: false,
       };
     } else {
       // Bare subtitle reverse lookup across all eligible TV subs' Season 00 indexes
@@ -6348,8 +6338,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
           reason: `裸副标题「${effectiveSubtitle}」同时命中 ${bareHits.length} 部主剧的 Season 00（${bareHits
             .slice(0, 3)
             .map((x) => x.sub.official || x.sub.title)
-            .join(' / ')}），多解拦截`,
-          blockMovieFallback: true,
+            .join(' / ')}），未能唯一匹配 Season 00，回退独立电影流程`,
+          blockMovieFallback: false,
         };
       }
       matchedSub = bareHits[0].sub;
@@ -6384,8 +6374,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       score: 0,
       parsed,
       reasonCode: 'no_s00_catalog',
-      reason: `命中主剧《${subDisplayName}》，但该剧 TMDB Season 00 暂无特辑条目，不自动回退独立电影、不猜测集号，转入待确认`,
-      blockMovieFallback: true,
+      reason: `命中主剧《${subDisplayName}》，但该剧 TMDB Season 00 暂无特辑条目，回退独立电影流程`,
+      blockMovieFallback: false,
     };
   }
 
@@ -6399,8 +6389,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
         score: 0,
         parsed,
         reasonCode: 's00_not_found',
-        reason: `命中主剧《${subDisplayName}》，但 TMDB Season 00 中不存在 S00E${String(parsed.explicitS00Episode).padStart(2, '0')}，不猜测顺延编号，转入待确认`,
-        blockMovieFallback: true,
+        reason: `命中主剧《${subDisplayName}》，但 TMDB Season 00 中不存在 S00E${String(parsed.explicitS00Episode).padStart(2, '0')}，回退独立电影流程`,
+        blockMovieFallback: false,
       };
     }
     if (parsed.hintYear && exactEp.year && Math.abs(parseInt(parsed.hintYear, 10) - parseInt(exactEp.year, 10)) > 1) {
@@ -6410,8 +6400,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
         score: 0.7,
         parsed,
         reasonCode: 's00_year_conflict',
-        reason: `主剧《${subDisplayName}》S00E${String(exactEp.episodeNumber).padStart(2, '0')} 年份冲突（候选 ${parsed.hintYear} vs TMDB ${exactEp.year}），转入待确认`,
-        blockMovieFallback: true,
+        reason: `主剧《${subDisplayName}》S00E${String(exactEp.episodeNumber).padStart(2, '0')} 年份冲突（候选 ${parsed.hintYear} vs TMDB ${exactEp.year}），未归入 Season 00`,
+        blockMovieFallback: false,
       };
     }
     const grp = index.groups.find((g) => g.episodeNumbers.includes(exactEp.episodeNumber));
@@ -6440,8 +6430,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       score: 0.5,
       parsed,
       reasonCode: 's00_missing_subtitle',
-      reason: `命中主剧《${subDisplayName}》剧场版/特辑标识，但缺少副标题（无法唯一确定 Season 00 集号，绝不盲写 S00E01），转入待确认`,
-      blockMovieFallback: true,
+      reason: `命中主剧《${subDisplayName}》剧场版/特辑标识，但缺少副标题（无法唯一确定 Season 00 集号，不盲写 S00E01）`,
+      blockMovieFallback: false,
     };
   }
 
@@ -6468,8 +6458,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       reasonCode: best && best.score >= 0.5 ? 's00_score_too_low' : 's00_not_found',
       reason: `命中主剧《${subDisplayName}》，但副标题「${effectiveSubtitle}」在 TMDB Season 00 中未达到高置信匹配（最高 ${(
         (best?.score || 0) * 100
-      ).toFixed(0)}%），不自动回退独立电影、不猜测集号，转入待确认`,
-      blockMovieFallback: true,
+      ).toFixed(0)}%），回退独立电影流程`,
+      blockMovieFallback: false,
     };
   }
 
@@ -6482,8 +6472,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       scoreGap,
       parsed,
       reasonCode: 's00_gap_too_small',
-      reason: `主剧《${subDisplayName}》Season 00 存在相近特辑候选（「${best.group.baseTitle}」${(best.score * 100).toFixed(0)}% vs 「${second.group.baseTitle}」${(second.score * 100).toFixed(0)}%，分差 < 0.10），安全闸门拦截转入待确认`,
-      blockMovieFallback: true,
+      reason: `主剧《${subDisplayName}》Season 00 存在相近特辑候选（「${best.group.baseTitle}」${(best.score * 100).toFixed(0)}% vs 「${second.group.baseTitle}」${(second.score * 100).toFixed(0)}%，分差 < 0.10），未归入 Season 00`,
+      blockMovieFallback: false,
     };
   }
 
@@ -6500,8 +6490,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
         scoreGap,
         parsed,
         reasonCode: 's00_year_conflict',
-        reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」年份冲突（候选 ${parsed.hintYear} vs TMDB ${best.group.years.join('/')}，|Δy| > 1），转入待确认`,
-        blockMovieFallback: true,
+        reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」年份冲突（候选 ${parsed.hintYear} vs TMDB ${best.group.years.join('/')}，|Δy| > 1），未归入 Season 00`,
+        blockMovieFallback: false,
       };
     }
   }
@@ -6517,8 +6507,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
         scoreGap,
         parsed,
         reasonCode: 's00_part_out_of_range',
-        reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」在 TMDB Season 00 仅 1 集，但候选分段序号为 ${parsed.partIndex}，转入待确认`,
-        blockMovieFallback: true,
+        reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」在 TMDB Season 00 仅 1 集，但候选分段序号为 ${parsed.partIndex}，未归入 Season 00`,
+        blockMovieFallback: false,
       };
     }
     const epNum = best.group.episodeNumbers[0];
@@ -6556,8 +6546,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       scoreGap,
       parsed,
       reasonCode: 's00_compilation_ambiguous',
-      reason: `主剧《${subDisplayName}》多集特辑「${best.group.baseTitle}」（共 ${best.group.episodeNumbers.length} 集）命中单文件完整合集版，不自动盲写 S00E01，转入待确认`,
-      blockMovieFallback: true,
+      reason: `主剧《${subDisplayName}》多集特辑「${best.group.baseTitle}」（共 ${best.group.episodeNumbers.length} 集）命中单文件完整合集版，不盲写 S00E01，未归入 Season 00`,
+      blockMovieFallback: false,
     };
   }
 
@@ -6570,8 +6560,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       scoreGap,
       parsed,
       reasonCode: 's00_missing_part_index',
-      reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」在 TMDB Season 00 拆分为 ${best.group.episodeNumbers.length} 集，但候选缺少有效分段序号，不盲写 S00E01，转入待确认`,
-      blockMovieFallback: true,
+      reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」在 TMDB Season 00 拆分为 ${best.group.episodeNumbers.length} 集，但候选缺少有效分段序号，不盲写 S00E01，未归入 Season 00`,
+      blockMovieFallback: false,
     };
   }
 
@@ -6584,8 +6574,8 @@ export function resolveTheatricalSpecialToTvSub(params: {
       scoreGap,
       parsed,
       reasonCode: 's00_part_out_of_range',
-      reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」共 ${best.group.episodeNumbers.length} 集，候选分段序号 ${effectivePart} 越界，转入待确认`,
-      blockMovieFallback: true,
+      reason: `主剧《${subDisplayName}》特辑「${best.group.baseTitle}」共 ${best.group.episodeNumbers.length} 集，候选分段序号 ${effectivePart} 越界，未归入 Season 00`,
+      blockMovieFallback: false,
     };
   }
 

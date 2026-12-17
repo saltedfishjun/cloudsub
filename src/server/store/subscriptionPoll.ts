@@ -407,12 +407,10 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         let resolvedTmdbId: number | undefined = matchedExistingSub?.tmdb_id || undefined;
         let resolvedMediaType = matchedExistingSub?.media_type || cand.mediaTypeGuess;
         let tmdbMatched = Boolean(matchedExistingSub && matchedExistingSub.tmdb_id > 0);
-        let s00BlockedMovieFallback = false;
         let s00PendingNote = '';
-        let s00MatchedSubIdForPending: number | null = null;
 
-        // Round 5 (Boss Decision 1): Before searching TMDB for an independent movie entry,
-        // check whether this companion folder belongs to an existing TV subscription's Season 00.
+        // Round 5: First check whether this companion folder high-confidence matches an existing TV
+        // subscription's Season 00; otherwise fall through to normal TMDB movie search & pending flow.
         if (!matchedExistingSub && specialMergeToTvS00 && specialTvCandidates.length > 0) {
           const firstVideoName = cand.stagingFiles?.find((f) => !f.isSubtitle)?.name;
           const lockedSourceCand = sourceSub
@@ -427,7 +425,8 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           });
           if (
             s00Res.confidence !== 'high' &&
-            !s00Res.blockMovieFallback &&
+            !s00Res.matchedSub &&
+            !(s00Res.candidateSubs && s00Res.candidateSubs.length > 0) &&
             lockedSourceCand
           ) {
             s00Res = resolveTheatricalSpecialToTvSub({
@@ -480,7 +479,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
                   continue;
                 }
               }
-              // Otherwise bind pending directly to the main TV subscription (NEVER create a standalone movie sub)
+              // Otherwise bind pending directly to the main TV subscription
               matchedExistingSub = mainTvSub;
               matchedRouteCheck = { allow: true, isWashUpgrade: false };
               resolvedTitle = mainTvSub.official || mainTvSub.title;
@@ -489,28 +488,13 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
               resolvedTmdbId = mainTvSub.tmdb_id;
               resolvedMediaType = 'tv';
               tmdbMatched = true;
-              s00PendingNote = `高置信命中主剧《${resolvedTitle}》Season 00（S00E${s00Res.episodeStr}），确认后直接归入主剧 Season 00，不新建独立电影订阅`;
+              s00PendingNote = `高置信命中主剧《${resolvedTitle}》Season 00（S00E${s00Res.episodeStr}），确认后直接归入主剧 Season 00`;
             }
-          } else if (s00Res.blockMovieFallback) {
-            // Franchise belongs to a subscribed TV show, but TMDB Season 0 has no unique match:
-            // Boss Decision 1: Do NOT fallback to TMDB movie search; keep in pending_review with main TV info.
-            s00BlockedMovieFallback = true;
-            resolvedMediaType = 'tv';
-            resolvedTmdbId = s00Res.matchedSub?.tmdb_id || sourceSub?.tmdb_id;
-            resolvedPoster =
-              (s00Res.matchedSub ? this.subs.find((s) => s.id === s00Res.matchedSub!.id)?.poster : '') ||
-              sourceSub?.poster ||
-              '';
-            s00MatchedSubIdForPending = s00Res.matchedSub?.id ?? null;
-            const candMainDesc = s00Res.matchedSub
-              ? `#${s00Res.matchedSub.id}《${s00Res.matchedSub.official || s00Res.matchedSub.title}》`
-              : s00Res.candidateSubs?.map((c) => `#${c.subId}《${c.title}》`).join(' / ') ||
-                (sourceSub ? `#${sourceSub.id}《${sourceSub.official || sourceSub.title}》` : '候选主剧');
-            s00PendingNote = `【同IP特辑待确认】候选主剧 ${candMainDesc}：${s00Res.reason}（不自动回退独立电影、不猜顺延集号，待 TMDB Season 00 补录后再自动归入）`;
           }
+          // Non-high confidence / not found in S00 -> fall through to normal TMDB movie search below.
         }
 
-        if (!tmdbMatched && !s00BlockedMovieFallback && this.secrets.tmdb_api_key.trim()) {
+        if (!tmdbMatched && this.secrets.tmdb_api_key.trim()) {
           const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
           const seenTmdb = new Set<string>();
           let bestHit: RankingItem | null = null;
@@ -589,7 +573,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
         // Post-TMDB dedup check: merge staging_files when two variants (e.g. 黄金岛大冒险 & 黄金岛冒险) resolve to the same TMDB movie
         const normResolved = normalizeText(resolvedTitle);
-        if (!matchedExistingSub && !s00BlockedMovieFallback) {
+        if (!matchedExistingSub) {
           matchedExistingSub = findMatchingExistingSub(normResolved, resolvedTmdbId);
           if (matchedExistingSub) {
             matchedRouteCheck = canRouteExistingSubForSplit(matchedExistingSub, cand.stagingFiles);
@@ -618,7 +602,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         const isWashUpgrade = isBoundExisting && matchedRouteCheck.isWashUpgrade;
         const item: PendingItem = {
           id: ++this.nextPendingId,
-          sub_id: matchedExistingSub ? matchedExistingSub.id : s00MatchedSubIdForPending,
+          sub_id: matchedExistingSub ? matchedExistingSub.id : null,
           tmdb_id: resolvedTmdbId,
           media_type: resolvedMediaType,
           title: resolvedTitle,

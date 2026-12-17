@@ -2379,7 +2379,9 @@ export async function planAndExecuteSpecialsMergeToTvS00Real(params: {
             companionSubtitles: pairedSubs,
           });
         } else {
-          if (s00Res.blockMovieFallback || s00Res.matchedSub) anyRelatedBlock = true;
+          if (s00Res.matchedSub || (s00Res.candidateSubs && s00Res.candidateSubs.length > 0)) {
+            anyRelatedBlock = true;
+          }
           if (!firstNonHighReason) firstNonHighReason = s00Res.reason;
           if (!primaryTvSub && s00Res.matchedSub) {
             primaryTvSub = params.subs.find((s) => s.id === s00Res.matchedSub!.id);
@@ -2568,7 +2570,7 @@ export async function planAndExecuteSpecialsMergeToTvS00Real(params: {
             skippedFiles: [],
           });
         }
-      } else if (s00Res.blockMovieFallback) {
+      } else if (s00Res.matchedSub || (s00Res.candidateSubs && s00Res.candidateSubs.length > 0)) {
         skippedLowConfidenceCount += 1;
       }
     }
