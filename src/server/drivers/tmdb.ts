@@ -6,6 +6,7 @@ import type {
   TmdbEpisodeAirRef,
   TmdbEpisodeGroupSummary,
   TmdbSeasonInfo,
+  TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import { isOngoingTmdbStatus } from '../../lib/subscriptionAnomaly.ts';
 import {
@@ -283,27 +284,60 @@ export interface TmdbSeasonEpisodeScheduleItem {
 }
 
 const TMDB_SEASON_AIRED_TTL_MS = 6 * 60 * 60 * 1000;
+const TMDB_SPECIALS_CATALOG_TTL_MS = 12 * 60 * 60 * 1000;
 const tmdbSeasonAiredCache = new Map<string, { expiresAt: number; airedCount: number }>();
 const tmdbSeasonEpisodesCache = new Map<
   string,
   { expiresAt: number; episodes: TmdbSeasonEpisodeScheduleItem[] }
 >();
+const tmdbSpecialsCatalogCache = new Map<
+  number,
+  { expiresAt: number; episodes: TmdbSpecialEpisodeItem[] }
+>();
+
+export interface SpecialsScheduleCacheWriter {
+  upsertEpisodeScheduleRows: (
+    tmdbId: number,
+    mediaType: MediaType,
+    seasonNumber: number,
+    rows: Array<{
+      episode_number: number;
+      air_date: string;
+      title?: string;
+      still_path?: string;
+    }>,
+    updatedAt?: number
+  ) => void;
+}
+
+export function clearTmdbSpecialsCatalogCache(tmdbId?: number): void {
+  if (typeof tmdbId === 'number') {
+    tmdbSpecialsCatalogCache.delete(tmdbId);
+    tmdbSeasonEpisodesCache.delete(`${tmdbId}:0`);
+  } else {
+    tmdbSpecialsCatalogCache.clear();
+    for (const key of tmdbSeasonEpisodesCache.keys()) {
+      if (key.endsWith(':0')) tmdbSeasonEpisodesCache.delete(key);
+    }
+  }
+}
 
 export async function fetchTmdbSeasonEpisodes(params: {
   base: string;
   apiKey: string;
   tmdbId: number;
   seasonNumber: number;
+  forceRefresh?: boolean;
 }): Promise<{ ok: boolean; episodes: TmdbSeasonEpisodeScheduleItem[]; error?: string }> {
   const apiKey = String(params.apiKey || '').trim();
   const id = Number(params.tmdbId || 0);
-  const sn = Math.floor(Number(params.seasonNumber || 0));
-  if (!apiKey || !id || id >= 9000000 || sn < 1) {
+  const sn = Number.isFinite(Number(params.seasonNumber)) ? Math.floor(Number(params.seasonNumber)) : -1;
+  if (!apiKey || !id || id >= 9000000 || sn < 0) {
     return { ok: false, episodes: [], error: '无效的 TMDB 季数查询参数' };
   }
   const cacheKey = `${id}:${sn}`;
   const now = Date.now();
-  const cached = tmdbSeasonEpisodesCache.get(cacheKey);
+  const cached = !params.forceRefresh ? tmdbSeasonEpisodesCache.get(cacheKey) : undefined;
   if (cached && cached.expiresAt > now) {
     return { ok: true, episodes: cached.episodes };
   }
@@ -341,7 +375,8 @@ export async function fetchTmdbSeasonEpisodes(params: {
         still_path: stillPath,
       });
     }
-    tmdbSeasonEpisodesCache.set(cacheKey, { expiresAt: now + TMDB_SEASON_AIRED_TTL_MS, episodes });
+    const ttlMs = sn === 0 ? TMDB_SPECIALS_CATALOG_TTL_MS : TMDB_SEASON_AIRED_TTL_MS;
+    tmdbSeasonEpisodesCache.set(cacheKey, { expiresAt: now + ttlMs, episodes });
     if (tmdbSeasonEpisodesCache.size > 500) {
       const oldest = tmdbSeasonEpisodesCache.keys().next().value;
       if (oldest) tmdbSeasonEpisodesCache.delete(oldest);
@@ -350,6 +385,78 @@ export async function fetchTmdbSeasonEpisodes(params: {
   } catch (err) {
     return { ok: false, episodes: [], error: (err as Error).message };
   }
+}
+
+/**
+ * Fetches TMDB Season 0 (Specials) catalog for a TV show with 12h memory TTL cache
+ * and optional persistence into `episode_schedule_cache` (`season_number = 0`).
+ */
+export async function fetchTmdbSpecialsCatalogReal(params: {
+  base: string;
+  apiKey: string;
+  tmdbId: number;
+  forceRefresh?: boolean;
+  db?: SpecialsScheduleCacheWriter;
+}): Promise<{
+  ok: boolean;
+  episodes: TmdbSpecialEpisodeItem[];
+  fromCache?: boolean;
+  error?: string;
+}> {
+  const apiKey = String(params.apiKey || '').trim();
+  const id = Math.floor(Number(params.tmdbId || 0));
+  if (!apiKey || !id || id <= 0 || id >= 9000000) {
+    return { ok: false, episodes: [], error: '无效的 TMDB 特辑查询参数' };
+  }
+  const now = Date.now();
+  const cached = !params.forceRefresh ? tmdbSpecialsCatalogCache.get(id) : undefined;
+  if (cached && cached.expiresAt > now) {
+    return { ok: true, episodes: cached.episodes, fromCache: true };
+  }
+  const res = await fetchTmdbSeasonEpisodes({
+    base: params.base,
+    apiKey,
+    tmdbId: id,
+    seasonNumber: 0,
+    forceRefresh: params.forceRefresh,
+  });
+  if (!res.ok) {
+    if (res.error === 'TMDB HTTP 404') {
+      const empty: TmdbSpecialEpisodeItem[] = [];
+      tmdbSpecialsCatalogCache.set(id, { expiresAt: now + TMDB_SPECIALS_CATALOG_TTL_MS, episodes: empty });
+      return { ok: true, episodes: empty, fromCache: false };
+    }
+    return { ok: false, episodes: [], error: res.error };
+  }
+  const episodes: TmdbSpecialEpisodeItem[] = res.episodes.map((ep) => ({
+    season_number: 0,
+    episode_number: ep.episode_number,
+    name: ep.name,
+    air_date: ep.air_date,
+    still_path: ep.still_path,
+  }));
+  tmdbSpecialsCatalogCache.set(id, {
+    expiresAt: now + TMDB_SPECIALS_CATALOG_TTL_MS,
+    episodes,
+  });
+  if (tmdbSpecialsCatalogCache.size > 500) {
+    const oldest = tmdbSpecialsCatalogCache.keys().next().value;
+    if (oldest !== undefined) tmdbSpecialsCatalogCache.delete(oldest);
+  }
+  if (params.db && episodes.length > 0) {
+    params.db.upsertEpisodeScheduleRows(
+      id,
+      'tv',
+      0,
+      episodes.map((ep) => ({
+        episode_number: ep.episode_number,
+        air_date: ep.air_date || '',
+        title: ep.name,
+        still_path: ep.still_path || '',
+      }))
+    );
+  }
+  return { ok: true, episodes, fromCache: false };
 }
 
 export async function fetchTmdbMovieDigitalReleaseDate(params: {
@@ -453,7 +560,7 @@ export async function fetchTmdbSeasonAiredCount(params: {
   return { ok: true, airedCount: counted.airedCount };
 }
 
-function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, todayYmd?: string): RankingItem {
+export function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, todayYmd?: string): RankingItem {
   const mediaType: MediaType =
     raw.media_type === 'movie' || raw.media_type === 'tv' ? raw.media_type : fallbackType;
   const title =
@@ -486,14 +593,20 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, toda
   const lastEpisodeToAir = parseEpisodeAirRef(raw.last_episode_to_air);
   const nextEpisodeToAir = parseEpisodeAirRef(raw.next_episode_to_air);
 
-  const rawSeasonMap: TmdbSeasonInfo[] | undefined = Array.isArray(raw.seasons)
-    ? (raw.seasons as Array<Record<string, unknown>>)
-        .map((s) => ({
-          season_number: Number(s.season_number ?? 0),
-          episode_count: Number(s.episode_count ?? 0),
-          name: typeof s.name === 'string' ? s.name : undefined,
-          air_date: typeof s.air_date === 'string' ? s.air_date : undefined,
-        }))
+  const rawAllSeasons: TmdbSeasonInfo[] | undefined = Array.isArray(raw.seasons)
+    ? (raw.seasons as Array<Record<string, unknown>>).map((s) => ({
+        season_number: Number(s.season_number ?? 0),
+        episode_count: Number(s.episode_count ?? 0),
+        name: typeof s.name === 'string' ? s.name : undefined,
+        air_date: typeof s.air_date === 'string' ? s.air_date : undefined,
+      }))
+    : undefined;
+
+  const specialSeasonEntry = rawAllSeasons?.find((s) => s.season_number === 0 && s.episode_count > 0);
+  const specialSeasonCount = specialSeasonEntry ? specialSeasonEntry.episode_count : undefined;
+
+  const rawSeasonMap: TmdbSeasonInfo[] | undefined = rawAllSeasons
+    ? rawAllSeasons
         .filter((s) => s.season_number >= 1 && s.episode_count > 0)
         .sort((a, b) => a.season_number - b.season_number)
     : undefined;
@@ -535,6 +648,7 @@ function mapTmdbItem(raw: Record<string, unknown>, fallbackType: MediaType, toda
           : undefined,
     aired_episodes: airedEpisodes,
     season_map: seasonMap && seasonMap.length > 0 ? seasonMap : undefined,
+    special_season_count: specialSeasonCount,
     tmdb_status: tmdbStatus,
     release_date: YMD_DATE_RE.test(dateStr.trim()) ? dateStr.trim() : undefined,
     last_episode_to_air: lastEpisodeToAir,

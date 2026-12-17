@@ -187,7 +187,7 @@ function requestViaHttpProxyOnce(
   proxy: URL,
   init: TmdbFetchInit
 ): Promise<TmdbFetchResponse> {
-  const timeoutMs = Math.max(1000, Math.min(30000, init.timeoutMs ?? 12000));
+  const timeoutMs = Math.max(1000, Math.min(300000, init.timeoutMs ?? 12000));
   const method = (init.method || 'GET').toUpperCase();
   const proxyAuth = buildProxyAuthHeader(proxy);
   const proxyIsHttps = proxy.protocol === 'https:';
@@ -362,7 +362,7 @@ export async function tmdbFetch(
   init: TmdbFetchInit = {},
   proxyOverride?: string
 ): Promise<TmdbFetchResponse> {
-  const timeoutMs = Math.max(1000, Math.min(30000, init.timeoutMs ?? 12000));
+  const timeoutMs = Math.max(1000, Math.min(300000, init.timeoutMs ?? 12000));
   const effectiveProxy = (proxyOverride !== undefined ? proxyOverride : runtimeConfig.proxyUrl).trim();
 
   if (!effectiveProxy) {

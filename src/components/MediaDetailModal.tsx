@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  Copy,
+  Download,
   ExternalLink,
+  Magnet,
   Pause,
   Play,
   RefreshCw,
@@ -13,19 +17,33 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest, isSafeHttpHref } from '../lib/api';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   formatQualityCeilingLabel,
   QUALITY_CEILING_OPTIONS,
 } from '../lib/qualityProfile';
+import {
+  countDetailResources,
+  filterDetailResources,
+  isMagnetCandidate,
+  resolveCandidateSource,
+} from '../lib/reviewSource';
 import { evaluateSubscriptionOverflow } from '../lib/subscriptionAnomaly';
 import type {
+  DetailResourceSearchResponse,
+  DetailResourceSourceMeta,
   EmbyServerMode,
   LibraryRectifyTargetShow,
   MediaCategory,
   MediaRegion,
   MediaType,
+  MikanBangumiSearchItem,
+  MikanSubgroupMode,
+  MikanSubgroupOption,
   PanSouItem,
   RankingItem,
+  ResourceChannelFilter,
+  ReviewSourceFilter,
   Subscription,
   SubscriptionQualityCeiling,
   TmdbEpisodeGroupSummary,
@@ -49,6 +67,7 @@ interface MediaDetailModalProps {
   autoRectifyNonce?: number;
   serverMode?: EmbyServerMode;
   showStrmScrape?: boolean;
+  mikanEnabled?: boolean;
   onClose: () => void;
   onPlayMedia?: (target: WebPlayTarget) => void;
   onRefresh: () => Promise<void>;
@@ -62,6 +81,7 @@ export function MediaDetailModal({
   autoRectifyNonce = 0,
   serverMode = 'proxy',
   showStrmScrape = false,
+  mikanEnabled = false,
   onClose,
   onPlayMedia,
   onRefresh,
@@ -69,10 +89,19 @@ export function MediaDetailModal({
 }: MediaDetailModalProps) {
   const [detail, setDetail] = useState<RankingItem | null>(null);
   const [playCtx, setPlayCtx] = useState<WebPlaybackContextPayload | null>(null);
-  const [candidates, setCandidates] = useState<PanSouItem[]>([]);
+  const [pansouCandidates, setPansouCandidates] = useState<PanSouItem[]>([]);
+  const [mikanCandidates, setMikanCandidates] = useState<PanSouItem[]>([]);
   const [searchedKeywords, setSearchedKeywords] = useState<string[]>([]);
-  const [loadingPs, setLoadingPs] = useState(false);
+  const [pansouMeta, setPansouMeta] = useState<DetailResourceSourceMeta | null>(null);
+  const [mikanMeta, setMikanMeta] = useState<DetailResourceSourceMeta | null>(null);
+  const [loadingPansou, setLoadingPansou] = useState(false);
+  const [loadingMikan, setLoadingMikan] = useState(false);
   const [showAllPs, setShowAllPs] = useState(false);
+  const [sourceView, setSourceView] = useState<ReviewSourceFilter>('all');
+  const [pansouChannelFilter, setPansouChannelFilter] = useState<ResourceChannelFilter>('all');
+  const [forceMikan, setForceMikan] = useState(false);
+  const [pansouRefreshNonce, setPansouRefreshNonce] = useState(0);
+  const [mikanRefreshNonce, setMikanRefreshNonce] = useState(0);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [activePanel, setActivePanel] = useState<'resources' | 'rules' | 'rectify'>(initialPanel);
   const [rectifyScanNonce, setRectifyScanNonce] = useState<number>(autoRectifyNonce);
@@ -90,6 +119,15 @@ export function MediaDetailModal({
   const [episodeGroupInput, setEpisodeGroupInput] = useState('');
   const [availableEpGroups, setAvailableEpGroups] = useState<TmdbEpisodeGroupSummary[]>([]);
   const [loadingEpGroups, setLoadingEpGroups] = useState(false);
+  const [mikanBangumiInput, setMikanBangumiInput] = useState('');
+  const [mikanBangumiTitle, setMikanBangumiTitle] = useState('');
+  const [mikanSubgroupIds, setMikanSubgroupIds] = useState<string[]>([]);
+  const [mikanSubgroupNames, setMikanSubgroupNames] = useState<string[]>([]);
+  const [mikanSubgroupMode, setMikanSubgroupMode] = useState<MikanSubgroupMode>('prefer');
+  const [mikanBangumiResults, setMikanBangumiResults] = useState<MikanBangumiSearchItem[]>([]);
+  const [mikanSubgroupOptions, setMikanSubgroupOptions] = useState<MikanSubgroupOption[]>([]);
+  const [loadingMikanSearch, setLoadingMikanSearch] = useState(false);
+  const [loadingMikanSubgroups, setLoadingMikanSubgroups] = useState(false);
 
   useEffect(() => {
     if (!media) return;
@@ -113,6 +151,15 @@ export function MediaDetailModal({
     if (!media) return;
     setActivePanel(initialPanel || 'resources');
     setRectifyScanNonce(autoRectifyNonce || 0);
+    setSourceView('all');
+    setPansouChannelFilter('all');
+    setForceMikan(false);
+    setPansouRefreshNonce(0);
+    setMikanRefreshNonce(0);
+    setPansouCandidates([]);
+    setMikanCandidates([]);
+    setPansouMeta(null);
+    setMikanMeta(null);
   }, [media, initialPanel, autoRectifyNonce]);
 
   const rectifyTarget = useMemo<LibraryRectifyTargetShow | null>(() => {
@@ -130,39 +177,118 @@ export function MediaDetailModal({
   const effectivePanSouKw =
     detail?.title || subscription?.official || subscription?.title || media?.title || '';
 
+  // Independent PanSou fetch (115 / Aliyun shares + PanSou magnets) — never blocked by Mikan latency
   useEffect(() => {
     if (!media || !effectivePanSouKw) return;
     let cancelled = false;
-    setLoadingPs(true);
+    setLoadingPansou(true);
     const qs = new URLSearchParams({
       kw: effectivePanSouKw,
       all: showAllPs ? '1' : '0',
       tmdb_id: String(media.tmdb_id || 0),
       media_type: media.media_type,
+      include_pansou: '1',
+      include_magnet: '1',
+      include_mikan: '0',
     });
     if (subscription?.alias?.trim()) {
       qs.set('alias', subscription.alias.trim());
     }
-    apiRequest<{ items: PanSouItem[]; searched_keywords?: string[] }>(`/api/pansou?${qs.toString()}`)
+    if (pansouRefreshNonce > 0) {
+      qs.set('refresh', '1');
+    }
+    apiRequest<DetailResourceSearchResponse>(`/api/pansou?${qs.toString()}`)
       .then((res) => {
         if (!cancelled) {
-          setCandidates(res.items || []);
+          setPansouCandidates(res.items || []);
           setSearchedKeywords(Array.isArray(res.searched_keywords) ? res.searched_keywords : []);
+          setPansouMeta(res.sources?.pansou || null);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
-          setCandidates([]);
+          setPansouCandidates([]);
           setSearchedKeywords([]);
+          setPansouMeta({
+            enabled: true,
+            queried: true,
+            ok: false,
+            count: 0,
+            error: (err as Error)?.message || 'PanSou 检索请求失败',
+          });
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingPs(false);
+        if (!cancelled) setLoadingPansou(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [media, effectivePanSouKw, showAllPs, subscription?.alias]);
+  }, [media, effectivePanSouKw, showAllPs, subscription?.alias, pansouRefreshNonce]);
+
+  // Independent Mikan fetch (auto for anime when mikan_enable=true; manual trigger via forceMikan)
+  useEffect(() => {
+    if (!media || !effectivePanSouKw) return;
+    let cancelled = false;
+    setLoadingMikan(true);
+    const qs = new URLSearchParams({
+      kw: effectivePanSouKw,
+      all: showAllPs ? '1' : '0',
+      tmdb_id: String(media.tmdb_id || 0),
+      media_type: media.media_type,
+      include_pansou: '0',
+      include_magnet: '0',
+      include_mikan: forceMikan ? '1' : 'auto',
+    });
+    if (subscription?.alias?.trim()) {
+      qs.set('alias', subscription.alias.trim());
+    }
+    if (mikanRefreshNonce > 0) {
+      qs.set('refresh', '1');
+    }
+    apiRequest<DetailResourceSearchResponse>(`/api/pansou?${qs.toString()}`)
+      .then((res) => {
+        if (!cancelled) {
+          setMikanCandidates(res.items || []);
+          setMikanMeta(res.sources?.mikan || null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setMikanCandidates([]);
+          setMikanMeta({
+            enabled: mikanEnabled,
+            queried: true,
+            ok: false,
+            count: 0,
+            error: (err as Error)?.message || 'Mikan 检索请求失败',
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMikan(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [media, effectivePanSouKw, showAllPs, subscription?.alias, forceMikan, mikanRefreshNonce, mikanEnabled]);
+
+  const pansouCounts = useMemo(
+    () => countDetailResources(pansouCandidates, 'all').byChannel,
+    [pansouCandidates]
+  );
+
+  const filteredPansouItems = useMemo(
+    () => filterDetailResources(pansouCandidates, 'all', pansouChannelFilter),
+    [pansouCandidates, pansouChannelFilter]
+  );
+
+  const sharePrefetchCandidates = useMemo(
+    () => pansouCandidates.filter((c) => c.valid !== 'dead' && !isMagnetCandidate(c)).slice(0, 30),
+    [pansouCandidates]
+  );
+
+  const totalResourceCount = pansouCandidates.length + mikanCandidates.length;
 
   useEffect(() => {
     if (subscription) {
@@ -176,6 +302,23 @@ export function MediaDetailModal({
       setQualityCeiling(subscription.quality_ceiling || 'inherit');
       setEpisodeGroupInput(subscription.tmdb_episode_group_id || '');
       setAvailableEpGroups([]);
+      setMikanBangumiInput(subscription.mikan_bangumi_id || '');
+      setMikanBangumiTitle(subscription.mikan_bangumi_title || '');
+      setMikanSubgroupIds(
+        String(subscription.mikan_subgroup_ids || '')
+          .split(/[,，\s]+/)
+          .map((s) => s.trim())
+          .filter((s) => /^\d{1,8}$/.test(s))
+      );
+      setMikanSubgroupNames(
+        String(subscription.mikan_subgroup_names || '')
+          .split(/[,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      setMikanSubgroupMode(subscription.mikan_subgroup_mode === 'only' ? 'only' : 'prefer');
+      setMikanBangumiResults([]);
+      setMikanSubgroupOptions([]);
     }
   }, [subscription]);
 
@@ -293,6 +436,91 @@ export function MediaDetailModal({
     }
   };
 
+  const extractMikanBangumiIdClient = (raw: string): string => {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^\d{1,8}$/.test(s)) return s;
+    const m1 = s.match(/\/Home\/Bangumi\/(\d{1,8})(?:[/?#]|$)/i);
+    if (m1) return m1[1];
+    const m2 = s.match(/[?&]bangumiId=(\d{1,8})(?:[&#]|$)/i);
+    if (m2) return m2[1];
+    return '';
+  };
+
+  const handleSearchMikanBangumi = async () => {
+    const kw = (effectivePanSouKw || title || '').trim();
+    if (!kw) return;
+    setLoadingMikanSearch(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; items: MikanBangumiSearchItem[]; msg?: string }>(
+        `/api/mikan/bangumi/search?kw=${encodeURIComponent(kw)}`,
+        { timeoutMs: 135_000 }
+      );
+      const list = Array.isArray(res.items) ? res.items : [];
+      setMikanBangumiResults(list);
+      if (list.length === 0) {
+        onToast('Mikan 未检索到对应番组，可手动粘贴 Mikan 番组链接或数字 ID');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setLoadingMikanSearch(false);
+    }
+  };
+
+  const handleFetchMikanSubgroups = async (explicitId?: string) => {
+    const cleanId = extractMikanBangumiIdClient(explicitId ?? mikanBangumiInput);
+    if (!cleanId) {
+      onToast('请先输入有效的 Mikan 番组数字 ID 或粘贴番组链接', 'error');
+      return;
+    }
+    setLoadingMikanSubgroups(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        bangumiId: string;
+        title: string;
+        subgroups: MikanSubgroupOption[];
+        msg?: string;
+      }>(`/api/mikan/bangumi/${encodeURIComponent(cleanId)}/subgroups`, { timeoutMs: 135_000 });
+      setMikanBangumiInput(res.bangumiId || cleanId);
+      if (res.title) setMikanBangumiTitle(res.title);
+      const list = Array.isArray(res.subgroups) ? res.subgroups : [];
+      setMikanSubgroupOptions(list);
+      if (list.length === 0) {
+        onToast('未从该番组页面解析到字幕组列表');
+      }
+    } catch (err) {
+      onToast((err as Error).message, 'error');
+    } finally {
+      setLoadingMikanSubgroups(false);
+    }
+  };
+
+  const handleToggleMikanSubgroup = (sg: MikanSubgroupOption) => {
+    const idx = mikanSubgroupIds.indexOf(sg.id);
+    if (idx >= 0) {
+      const nextIds = mikanSubgroupIds.filter((id) => id !== sg.id);
+      const nextNames = mikanSubgroupNames.filter((n) => n !== sg.name);
+      setMikanSubgroupIds(nextIds);
+      setMikanSubgroupNames(nextNames);
+    } else {
+      const nextIds = [...mikanSubgroupIds, sg.id];
+      const nextNames = mikanSubgroupNames.includes(sg.name)
+        ? mikanSubgroupNames
+        : [...mikanSubgroupNames, sg.name];
+      setMikanSubgroupIds(nextIds);
+      setMikanSubgroupNames(nextNames);
+    }
+  };
+
+  const isAnimeForMikan =
+    media.media_type === 'tv' &&
+    (categoryOverride === '动漫' ||
+      subscription?.category_override === '动漫' ||
+      isBangumiSynthetic ||
+      (subscription?.genres || detail?.genres || []).some((g) => /动画|动漫|番剧|animation|anime/i.test(g)));
+
   const handleSaveRules = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!subscription) return;
@@ -311,6 +539,13 @@ export function MediaDetailModal({
       };
       if (media.media_type === 'tv' && !isSyntheticId) {
         payload.tmdb_episode_group_id = episodeGroupInput.trim();
+      }
+      if (isAnimeForMikan && mikanEnabled) {
+        payload.mikan_bangumi_id = mikanBangumiInput.trim();
+        payload.mikan_bangumi_title = mikanBangumiTitle.trim();
+        payload.mikan_subgroup_ids = mikanSubgroupIds.join(',');
+        payload.mikan_subgroup_names = mikanSubgroupNames.join(',');
+        payload.mikan_subgroup_mode = mikanSubgroupMode;
       }
       const res = await apiRequest<{ ok: boolean; msg?: string }>('/api/subscriptions/update', {
         method: 'POST',
@@ -353,7 +588,18 @@ export function MediaDetailModal({
     }
   };
 
+  const handleCopyMagnet = async (url: string) => {
+    const res = await copyTextToClipboard(url);
+    if (res.ok) {
+      onToast('已复制磁力链接');
+    } else {
+      onToast('复制失败，请手动选中复制', 'error');
+    }
+  };
+
   const handleTransfer = async (item: PanSouItem) => {
+    const isMagnet = isMagnetCandidate(item);
+    const itemSource = resolveCandidateSource(item);
     setBusyAction(item.id);
     try {
       const res = await apiRequest<{ msg: string }>('/api/transfer', {
@@ -367,9 +613,10 @@ export function MediaDetailModal({
           genres:
             detail?.genres && detail.genres.length > 0 ? detail.genres : subscription?.genres || undefined,
           region: detail?.region || subscription?.region,
-          cloud: item.cloud,
+          cloud: isMagnet ? '115' : item.cloud,
+          source: itemSource,
           url: item.url,
-          pw: item.pw,
+          pw: isMagnet ? '' : item.pw,
           note: item.note,
           score: item.score,
         }),
@@ -534,8 +781,8 @@ export function MediaDetailModal({
                         poster,
                         autoTrial: !playCtx?.found,
                         prefetchedCandidates:
-                          !playCtx?.found && candidates.length > 0
-                            ? candidates.filter((c) => c.valid !== 'dead').slice(0, 30)
+                          !playCtx?.found && sharePrefetchCandidates.length > 0
+                            ? sharePrefetchCandidates
                             : undefined,
                       })
                     }
@@ -645,7 +892,12 @@ export function MediaDetailModal({
                 }`}
               >
                 <Search className="h-3.5 w-3.5" />
-                PanSou 网盘资源
+                网盘与磁力资源
+                {totalResourceCount > 0 && (
+                  <span className="font-mono text-[11px] tabular-nums opacity-75">
+                    ({totalResourceCount})
+                  </span>
+                )}
               </button>
               {subscription && (
                 <button
@@ -691,84 +943,459 @@ export function MediaDetailModal({
                   />
                   显示已过滤噪声项
                 </label>
+                <button
+                  type="button"
+                  disabled={loadingPansou && loadingMikan}
+                  onClick={() => {
+                    setPansouRefreshNonce((n) => n + 1);
+                    setMikanRefreshNonce((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingPansou || loadingMikan ? 'animate-spin' : ''}`} />
+                  刷新
+                </button>
               </div>
             )}
           </div>
 
           {activePanel === 'resources' ? (
-            <div className="mt-4 divide-y divide-slate-200 dark:divide-slate-800">
-              {loadingPs ? (
-                <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                  正在检索 115 与阿里云盘候选并核验链接有效性…
-                </div>
-              ) : candidates.length === 0 ? (
-                <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                  暂无匹配的网盘资源，可勾选「显示已过滤噪声项」查看全部结果。
-                </div>
-              ) : (
-                candidates.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex flex-col justify-between gap-3 py-3.5 sm:flex-row sm:items-center"
+            <div className="mt-4 space-y-4">
+              {/* Source sub-view switcher: separated PanSou and Mikan views */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs dark:bg-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setSourceView('all')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap ${
+                      sourceView === 'all'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
                   >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
-                        {item.note}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                        <span>{item.cloud === '115' ? '115 网盘' : '阿里云盘'}</span>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className={
-                            item.valid === 'ok'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : item.valid === 'dead'
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-amber-600 dark:text-amber-400'
-                          }
-                        >
-                          {item.valid === 'ok' ? '链接有效' : item.valid === 'dead' ? '链接失效' : '未验活'}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">匹配 {(item.score * 100).toFixed(0)}%</span>
-                        {item.size_gb ? (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">{item.size_gb} GB</span>
-                          </>
-                        ) : null}
-                        {item.pw ? (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono">提取码 {item.pw}</span>
-                          </>
-                        ) : null}
-                      </div>
+                    全部来源 ({totalResourceCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSourceView('pansou')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap ${
+                      sourceView === 'pansou'
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    PanSou ({pansouCandidates.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSourceView('mikan')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors whitespace-nowrap ${
+                      sourceView === 'mikan'
+                        ? 'bg-violet-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    Mikan 蜜柑 ({mikanCandidates.length})
+                  </button>
+                </div>
+
+                {Boolean(mikanMeta?.enabled ?? mikanEnabled) &&
+                  !forceMikan &&
+                  mikanMeta &&
+                  !mikanMeta.queried && (
+                    <button
+                      type="button"
+                      onClick={() => setForceMikan(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-medium text-violet-700 transition-colors hover:bg-violet-100 whitespace-nowrap dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300 dark:hover:bg-violet-500/20"
+                    >
+                      <Magnet className="h-3.5 w-3.5" />
+                      手动检索 Mikan
+                    </button>
+                  )}
+              </div>
+
+              {/* Section 1: PanSou (115 / Aliyun / Magnet categorized) */}
+              {(sourceView === 'all' || sourceView === 'pansou') && (
+                <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 bg-slate-50/70 px-4 py-2.5 dark:border-slate-800 dark:bg-slate-800/40">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300">
+                        PanSou
+                      </span>
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                        网盘与磁力资源
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                        共 {pansouCounts.all} 条
+                      </span>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {isSafeHttpHref(item.url) && (
-                        <a
-                          href={item.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    {/* PanSou internal category tabs: 115 / Aliyun / Magnet */}
+                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                      {(
+                        [
+                          { key: 'all', label: '全部', count: pansouCounts.all },
+                          { key: '115', label: '115 网盘', count: pansouCounts['115'] },
+                          { key: 'aliyun', label: '阿里云盘', count: pansouCounts.aliyun },
+                          { key: 'magnet', label: '磁力链', count: pansouCounts.magnet },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.key}
+                          type="button"
+                          onClick={() => setPansouChannelFilter(tab.key)}
+                          className={`rounded-md px-2 py-1 font-medium transition-colors whitespace-nowrap ${
+                            pansouChannelFilter === tab.key
+                              ? tab.key === 'magnet'
+                                ? 'bg-violet-600 text-white'
+                                : 'bg-slate-900 text-white dark:bg-sky-600'
+                              : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                          }`}
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          原链
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        disabled={item.valid === 'dead' || busyAction === item.id}
-                        onClick={() => handleTransfer(item)}
-                        className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
-                      >
-                        {busyAction === item.id ? '转存中…' : item.cloud === 'aliyun' ? '秒传至 115' : '转存到 115'}
-                      </button>
+                          {tab.label} ({tab.count})
+                        </button>
+                      ))}
                     </div>
                   </div>
-                ))
+
+                  {pansouMeta?.error && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/80 px-4 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        PanSou 检索异常：{pansouMeta.error}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPansouRefreshNonce((n) => n + 1)}
+                        className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-slate-900 dark:text-amber-200"
+                      >
+                        重试 PanSou
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="divide-y divide-slate-200 px-4 dark:divide-slate-800">
+                    {loadingPansou ? (
+                      <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                        正在检索 PanSou（115 网盘、阿里云盘与磁力链）并核验分享链接有效性…
+                      </div>
+                    ) : pansouCandidates.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                        {pansouMeta && !pansouMeta.enabled
+                          ? '未配置 PanSou 地址，可在「系统设置 → 搜源」配置。'
+                          : 'PanSou 暂无匹配资源，可勾选「显示已过滤噪声项」查看全部结果。'}
+                      </div>
+                    ) : filteredPansouItems.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                        <div>
+                          PanSou 当前分类（
+                          {pansouChannelFilter === '115'
+                            ? '115 网盘'
+                            : pansouChannelFilter === 'aliyun'
+                              ? '阿里云盘'
+                              : '磁力链'}
+                          ）暂无结果。
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPansouChannelFilter('all')}
+                          className="mt-2.5 inline-flex items-center rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          查看全部 PanSou 类型 ({pansouCounts.all})
+                        </button>
+                      </div>
+                    ) : (
+                      filteredPansouItems.map((item) => {
+                        const isMagnet = isMagnetCandidate(item);
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex flex-col justify-between gap-3 py-3.5 sm:flex-row sm:items-center"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div
+                                className="truncate text-sm font-medium text-slate-900 dark:text-slate-100"
+                                title={item.note}
+                              >
+                                {item.note}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                                <span
+                                  className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isMagnet
+                                      ? 'border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300'
+                                      : item.cloud === '115'
+                                        ? 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300'
+                                        : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {isMagnet
+                                    ? '磁力 · 115 云下载'
+                                    : item.cloud === '115'
+                                      ? '115 网盘'
+                                      : '阿里云盘'}
+                                </span>
+                                {isMagnet ? (
+                                  <span className="text-violet-600 dark:text-violet-300">磁力就绪</span>
+                                ) : (
+                                  <span
+                                    className={
+                                      item.valid === 'ok'
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : item.valid === 'dead'
+                                          ? 'text-rose-600 dark:text-rose-400'
+                                          : 'text-amber-600 dark:text-amber-400'
+                                    }
+                                  >
+                                    {item.valid === 'ok'
+                                      ? '链接有效'
+                                      : item.valid === 'dead'
+                                        ? '链接失效'
+                                        : '未验活'}
+                                  </span>
+                                )}
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  匹配 {(item.score * 100).toFixed(0)}%
+                                </span>
+                                {item.size_gb ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">{item.size_gb} GB</span>
+                                  </>
+                                ) : null}
+                                {item.datetime ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">{item.datetime}</span>
+                                  </>
+                                ) : null}
+                                {!isMagnet && item.pw ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono">提取码 {item.pw}</span>
+                                  </>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isMagnet ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyMagnet(item.url)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                  >
+                                    <Copy className="h-3.5 w-3.5" />
+                                    复制磁力
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyAction === item.id}
+                                    onClick={() => void handleTransfer(item)}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                    {busyAction === item.id ? '提交中…' : '提交云下载'}
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  {isSafeHttpHref(item.url) && (
+                                    <a
+                                      href={item.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5" />
+                                      原链
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={item.valid === 'dead' || busyAction === item.id}
+                                    onClick={() => void handleTransfer(item)}
+                                    className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap dark:bg-sky-600 dark:hover:bg-sky-500"
+                                  >
+                                    {busyAction === item.id
+                                      ? '转存中…'
+                                      : item.cloud === 'aliyun'
+                                        ? '秒传至 115'
+                                        : '转存到 115'}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Section 2: Mikan (Anime Magnet -> 115 Cloud Download) */}
+              {(sourceView === 'all' || sourceView === 'mikan') && (
+                <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200 bg-violet-50/40 px-4 py-2.5 dark:border-slate-800 dark:bg-violet-950/20">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300">
+                        Mikan 蜜柑
+                      </span>
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                        磁力资源 · 115 云下载
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                        共 {mikanCandidates.length} 条
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {Boolean(mikanMeta?.enabled ?? mikanEnabled) &&
+                        !forceMikan &&
+                        mikanMeta &&
+                        !mikanMeta.queried && (
+                          <button
+                            type="button"
+                            onClick={() => setForceMikan(true)}
+                            className="inline-flex items-center gap-1 rounded-md bg-violet-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-violet-500 whitespace-nowrap"
+                          >
+                            <Magnet className="h-3 w-3" />
+                            手动检索 Mikan
+                          </button>
+                        )}
+                      {Boolean(mikanMeta?.enabled ?? mikanEnabled) && mikanMeta?.queried && (
+                        <button
+                          type="button"
+                          disabled={loadingMikan}
+                          onClick={() => setMikanRefreshNonce((n) => n + 1)}
+                          className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-white px-2.5 py-1 text-[11px] font-medium text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50 dark:border-violet-500/30 dark:bg-slate-900 dark:text-violet-300"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loadingMikan ? 'animate-spin' : ''}`} />
+                          刷新 Mikan
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {mikanMeta?.error && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/80 px-4 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        Mikan 检索异常：{mikanMeta.error}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMikanRefreshNonce((n) => n + 1)}
+                        className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-slate-900 dark:text-amber-200"
+                      >
+                        重试 Mikan
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="divide-y divide-slate-200 px-4 dark:divide-slate-800">
+                    {loadingMikan ? (
+                      <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                        正在检索 Mikan 蜜柑磁力源…
+                      </div>
+                    ) : !(mikanMeta?.enabled ?? mikanEnabled) ? (
+                      <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                        未开启 Mikan 搜源，请前往「系统设置 → 搜源」启用 Mikan 后即可直接检索动漫磁力。
+                      </div>
+                    ) : mikanMeta && !mikanMeta.queried ? (
+                      <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                        <div>
+                          {mikanMeta.skipped_reason || '非动漫条目默认跳过 Mikan 自动检索，如需搜索可点击手动检索。'}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setForceMikan(true)}
+                          className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-medium text-violet-700 hover:bg-violet-100 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300"
+                        >
+                          <Magnet className="h-3.5 w-3.5" />
+                          手动检索 Mikan
+                        </button>
+                      </div>
+                    ) : mikanCandidates.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                        Mikan 暂无匹配磁力资源{!showAllPs ? '，可勾选「显示已过滤噪声项」查看全部结果' : ''}。
+                      </div>
+                    ) : (
+                      mikanCandidates.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex flex-col justify-between gap-3 py-3.5 sm:flex-row sm:items-center"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div
+                              className="truncate text-sm font-medium text-slate-900 dark:text-slate-100"
+                              title={item.note}
+                            >
+                              {item.note}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                              <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                                磁力 · 115 云下载
+                              </span>
+                              <span className="text-violet-600 dark:text-violet-300">磁力就绪</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                匹配 {(item.score * 100).toFixed(0)}%
+                              </span>
+                              {item.size_gb ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono tabular-nums">{item.size_gb} GB</span>
+                                </>
+                              ) : null}
+                              {item.datetime ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono tabular-nums">{item.datetime}</span>
+                                </>
+                              ) : null}
+                              {Array.isArray(item.tags) &&
+                                item.tags
+                                  .filter((t) => t !== 'Mikan')
+                                  .slice(0, 4)
+                                  .map((t) => (
+                                    <span
+                                      key={t}
+                                      className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                                    >
+                                      {t}
+                                    </span>
+                                  ))}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyMagnet(item.url)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                              复制磁力
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction === item.id}
+                              onClick={() => void handleTransfer(item)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              {busyAction === item.id ? '提交中…' : '提交云下载'}
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           ) : activePanel === 'rectify' && rectifyTarget ? (
@@ -1029,6 +1656,167 @@ export function MediaDetailModal({
                         )}
                       </div>
                     )}
+                  </div>
+                )}
+
+                {isAnimeForMikan && mikanEnabled && (
+                  <div className="space-y-2.5 rounded-lg border border-violet-200/80 bg-violet-50/40 p-3 sm:col-span-2 dark:border-violet-500/30 dark:bg-violet-950/20">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                          Mikan 番组与字幕组分组（精准全季 RSS）
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          绑定 Mikan 番组 ID 与偏好字幕组后，轮询与资源页将直连单组全季 RSS，不受关键词搜索条数截断与同名异番干扰。
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={loadingMikanSearch}
+                          onClick={() => void handleSearchMikanBangumi()}
+                          className="inline-flex items-center gap-1 rounded-md border border-violet-200 bg-white px-2.5 py-1 text-xs font-medium text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50 dark:border-violet-500/40 dark:bg-slate-900 dark:text-violet-300 dark:hover:bg-violet-950/40"
+                        >
+                          <Search className={`h-3 w-3 ${loadingMikanSearch ? 'animate-pulse' : ''}`} />
+                          {loadingMikanSearch ? '检索中…' : '检索 Mikan 番组'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loadingMikanSubgroups || !mikanBangumiInput.trim()}
+                          onClick={() => void handleFetchMikanSubgroups()}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loadingMikanSubgroups ? 'animate-spin' : ''}`} />
+                          {loadingMikanSubgroups ? '拉取中…' : '拉取字幕组'}
+                        </button>
+                        {(mikanBangumiInput.trim() ||
+                          mikanSubgroupIds.length > 0 ||
+                          mikanSubgroupNames.length > 0 ||
+                          subscription?.mikan_bangumi_id) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMikanBangumiInput('');
+                              setMikanBangumiTitle('');
+                              setMikanSubgroupIds([]);
+                              setMikanSubgroupNames([]);
+                              setMikanSubgroupOptions([]);
+                            }}
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            清除绑定
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <input
+                      value={mikanBangumiInput}
+                      onChange={(e) => setMikanBangumiInput(e.target.value)}
+                      placeholder="粘贴 Mikan 番组链接或数字 ID，如 4059 或 https://mikanani.me/Home/Bangumi/4059"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-violet-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+
+                    {mikanBangumiResults.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          点击选定番组并自动拉取字幕组：
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {mikanBangumiResults.map((b) => {
+                            const selected = extractMikanBangumiIdClient(mikanBangumiInput) === b.bangumiId;
+                            return (
+                              <button
+                                key={b.bangumiId}
+                                type="button"
+                                onClick={() => {
+                                  setMikanBangumiInput(b.bangumiId);
+                                  setMikanBangumiTitle(b.title);
+                                  setMikanSubgroupIds([]);
+                                  setMikanSubgroupNames([]);
+                                  void handleFetchMikanSubgroups(b.bangumiId);
+                                }}
+                                className={`rounded-md border px-2.5 py-1 text-left text-xs transition-colors ${
+                                  selected
+                                    ? 'border-violet-500 bg-violet-100 text-violet-900 dark:border-violet-400 dark:bg-violet-500/25 dark:text-violet-100'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:border-violet-300 hover:bg-violet-50/60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <span className="font-medium">{b.title}</span>
+                                <span className="ml-1.5 font-mono text-[11px] opacity-70">#{b.bangumiId}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {mikanSubgroupOptions.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          可选字幕组（支持多选，按点击顺序优先）：
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {mikanSubgroupOptions.map((sg) => {
+                            const selected = mikanSubgroupIds.includes(sg.id);
+                            return (
+                              <button
+                                key={sg.id}
+                                type="button"
+                                onClick={() => handleToggleMikanSubgroup(sg)}
+                                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                                  selected
+                                    ? 'border-violet-500 bg-violet-100 font-medium text-violet-900 dark:border-violet-400 dark:bg-violet-500/25 dark:text-violet-100'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:border-violet-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                }`}
+                              >
+                                {selected && <Check className="h-3 w-3" />}
+                                <span>{sg.name}</span>
+                                {sg.updatedAt && (
+                                  <span className="font-mono text-[10px] opacity-65">{sg.updatedAt}</span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          字幕组策略：
+                        </span>
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-xs text-slate-700 dark:text-slate-200">
+                          <input
+                            type="radio"
+                            name={`mikan-sg-mode-${subscription?.id ?? media.tmdb_id}`}
+                            checked={mikanSubgroupMode === 'prefer'}
+                            onChange={() => setMikanSubgroupMode('prefer')}
+                            className="text-violet-600 focus:ring-violet-500"
+                          />
+                          偏好优先（推荐，缺集自动兜底）
+                        </label>
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-xs text-slate-700 dark:text-slate-200">
+                          <input
+                            type="radio"
+                            name={`mikan-sg-mode-${subscription?.id ?? media.tmdb_id}`}
+                            checked={mikanSubgroupMode === 'only'}
+                            onChange={() => setMikanSubgroupMode('only')}
+                            className="text-violet-600 focus:ring-violet-500"
+                          />
+                          仅限所选字幕组
+                        </label>
+                      </div>
+                      {(mikanSubgroupNames.length > 0 || mikanBangumiTitle || subscription?.mikan_bangumi_id) && (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                          {mikanBangumiInput.trim()
+                            ? `番组 #${extractMikanBangumiIdClient(mikanBangumiInput) || mikanBangumiInput.trim()}${mikanBangumiTitle ? `「${mikanBangumiTitle}」` : ''}`
+                            : '未绑定番组'}
+                          {mikanSubgroupNames.length > 0 && ` · 已选：${mikanSubgroupNames.join('、')}`}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

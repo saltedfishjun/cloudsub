@@ -16,7 +16,7 @@ export interface ApiRequestOptions extends RequestInit {
 }
 
 const LONG_TASK_API_RE =
-  /^\/api\/(?:strm\/sync|lib\/sync|run|transfer|rectify\/|emby\/standalone\/(?:scan-115|enrich)|emby\/cover\/|audit\/|pending\/|library\/manage\/|sub\/[^/]+\/rectify)/i;
+  /^\/api\/(?:strm\/sync|lib\/sync|run|transfer|rectify\/|emby\/standalone\/(?:scan-115|enrich)|emby\/cover\/|audit\/|pending\/|library\/manage\/|sub\/[^/]+\/rectify|mikan\/bangumi\/)/i;
 
 export function resolveDefaultApiTimeoutMs(url: string): number {
   return LONG_TASK_API_RE.test(String(url || '')) ? 120_000 : 30_000;
@@ -190,6 +190,7 @@ export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
     [form.strm_base_url, 'STRM 播放地址前缀'],
     [form.tmdb_base, 'TMDB 接口地址'],
     [form.pansou_url, 'PanSou 搜索地址'],
+    [form.mikan_base_url, 'Mikan 蜜柑地址'],
     [form.llm_base, 'AI 接口地址'],
     [form.public_url, '外部访问地址'],
   ];
@@ -211,6 +212,41 @@ export function validateSettingsForm(form: Partial<SafeConfig>): string | null {
     const poll = Number(form.poll_interval_min);
     if (!Number.isFinite(poll) || poll < 1 || poll > 10080) {
       return '巡检间隔需在 1–10080 分钟之间';
+    }
+  }
+
+  if (form.mikan_max_results !== undefined) {
+    const maxR = Number(form.mikan_max_results);
+    if (!Number.isFinite(maxR) || maxR < 10 || maxR > 200) {
+      return 'Mikan 每次搜索最大候选数需在 10–200 之间';
+    }
+  }
+
+  if (form.mikan_html_timeout_sec !== undefined) {
+    const htmlSec = Number(form.mikan_html_timeout_sec);
+    if (!Number.isFinite(htmlSec) || htmlSec < 15 || htmlSec > 300) {
+      return 'Mikan 番组页面超时需在 15–300 秒之间';
+    }
+  }
+
+  if (form.poll_max_shares_per_run !== undefined) {
+    const v = Number(form.poll_max_shares_per_run);
+    if (!Number.isFinite(v) || v < 1 || v > 10) {
+      return '单轮网盘分享转存上限需在 1–10 之间';
+    }
+  }
+
+  if (form.poll_max_offline_per_run !== undefined) {
+    const v = Number(form.poll_max_offline_per_run);
+    if (!Number.isFinite(v) || v < 1 || v > 30) {
+      return '单轮磁力云下载上限需在 1–30 之间';
+    }
+  }
+
+  if (form.poll_max_pending_per_run !== undefined) {
+    const v = Number(form.poll_max_pending_per_run);
+    if (!Number.isFinite(v) || v < 1 || v > 10) {
+      return '单轮待确认入队上限需在 1–10 之间';
     }
   }
 

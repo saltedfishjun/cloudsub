@@ -1,22 +1,36 @@
-import type {
-  MediaType,
-  PendingStagedFileRef,
-  RankingItem,
-  Subscription,
+import {
+  ROUND6_CONFIG_DEFAULTS,
+  type MediaType,
+  type OfflineTaskStatus,
+  type PendingStagedFileRef,
+  type RankingItem,
+  type Subscription,
+  type TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import {
   checkPerFileIngestSafety,
   classifyMediaCategory,
   cleanTitleForDiscovery,
+  compareSubscriptionMatchCandidates,
+  computeQualityRank,
   detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
+  extractExplicitSingleSeasonFromText,
+  extractReleaseTags,
+  formatSpecialEpisodeFileName,
   isAdPollutedFileName,
   normalizeText,
+  resolveTheatricalSpecialToTvSub,
   stripAdPromoSegments,
+  type ResolveSpecialReasonCode,
+  type SpecialsTvSubCandidate,
 } from '../matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from '../strm.ts';
 import {
   CS_RX_FOLDER_RE,
+  isAdJunkDir,
+  isAdJunkFile,
+  isAdJunkVideoFile,
   isScrapedJunkDir,
   isScrapedJunkFile,
   SCRAPED_JUNK_DIR_RE,
@@ -41,7 +55,71 @@ import {
   mutate115FolderCache,
   type P115FileEntry,
 } from './p115Files.ts';
-import { smartResolveTmdbCandidate } from './tmdb.ts';
+import {
+  fetchTmdbSpecialsCatalogReal,
+  smartResolveTmdbCandidate,
+  type SpecialsScheduleCacheWriter,
+} from './tmdb.ts';
+
+export interface StagingOfflineTaskHint {
+  taskId: number;
+  subId: number;
+  subTitle: string;
+  note: string;
+  p115FileId: string;
+  p115Name?: string;
+  status: OfflineTaskStatus;
+}
+
+export interface StagingPresenceSummary {
+  topLevelComplete: boolean;
+  initialTopLevelFids: string[];
+  stillPresentFids: string[];
+  emptiedOrGoneFids: string[];
+}
+
+export interface StagingPendingSpecialReview {
+  fid: string;
+  cid: string;
+  pickCode?: string;
+  fileName: string;
+  parentHint: string;
+  size: number;
+  sha1?: string;
+  matchedSubId?: number;
+  matchedSubTitle?: string;
+  matchedSubTmdbId?: number;
+  candidateSubs?: Array<{ subId: number; tmdbId: number; title: string; score: number }>;
+  reasonCode: ResolveSpecialReasonCode;
+  reason: string;
+}
+
+/**
+ * Combines parentHint + fileName for matcher evaluation without duplicating the filename
+ * when 115 offline/share creates a wrapper directory identical to the video filename (with or without extension).
+ */
+function buildStagingEvalNote(
+  cleanParentHint: string,
+  cleanFileName: string,
+  rawFileName: string,
+  ext: string
+): string {
+  const filePart = cleanFileName || rawFileName || ext;
+  const parent = String(cleanParentHint || '').trim();
+  if (!parent) return filePart;
+  const fileStem = filePart.replace(VIDEO_EXT_RE, '').trim();
+  const parentNoExt = parent.replace(VIDEO_EXT_RE, '').trim();
+  const normParent = normalizeText(parentNoExt);
+  const normFileStem = normalizeText(fileStem);
+  if (normParent && normFileStem && normParent === normFileStem) {
+    return filePart;
+  }
+  if (fileStem.length >= 8 && parentNoExt.endsWith(fileStem)) {
+    const trimmedPrefix = parentNoExt.slice(0, parentNoExt.length - fileStem.length).trim();
+    return trimmedPrefix ? `${trimmedPrefix} ${filePart}`.trim() : filePart;
+  }
+  return `${parent} ${filePart}`.trim();
+}
 
 /**
  * Real Staging Area Batch Archive (存量一键归档):
@@ -63,6 +141,24 @@ export async function archive115StagingReal(params: {
   upgradeDeleteOld?: boolean;
   protectedFolderNames?: string[];
   skipRecentRxMinutes?: number;
+  /** Enable Round 5 theatrical special -> main TV Season 00 routing before TMDB movie fallback (default true). */
+  specialMergeToTvS00?: boolean;
+  /** Optional pre-loaded TMDB Season 0 catalogs keyed by TV show tmdb_id (enables offline/cached S00 resolution). */
+  specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+  /** Optional DB writer for persisting lazily fetched Season 0 catalogs into episode_schedule_cache. */
+  db?: SpecialsScheduleCacheWriter;
+  /** Round 6: Configurable max videos scanned per pass (default 800, replaces hardcoded 160). */
+  maxVideos?: number;
+  /** Round 6: Optional top-level fid pagination cursor for continuing after a truncated run. */
+  scanCursor?: string;
+  /** Round 6: Offline task ownership hints mapping p115_file_id -> sub_id. */
+  offlineTaskHints?: StagingOfflineTaskHint[];
+  /** Round 6: Prioritize offline_tasks dirs and ownership attribution (default true). */
+  offlineOwnerFirst?: boolean;
+  /** Round 6: Clean <1MB ad placeholder videos in staging (default true). */
+  cleanSmallAdVideos?: boolean;
+  /** Round 6: Extra aliases (e.g. rankings.original_title) keyed by sub_id for English matching. */
+  extraAliasesBySubId?: Map<number, string> | Record<number, string>;
   dry: boolean;
   strmConfig?: {
     enable: boolean;
@@ -81,6 +177,11 @@ export async function archive115StagingReal(params: {
   junkCleaned: number;
   renamedFiles: Array<{ oldName: string; newName: string }>;
   archivedTitles: string[];
+  matchedSubIds?: number[];
+  pendingSpecialReviews?: StagingPendingSpecialReview[];
+  scanTruncated?: boolean;
+  nextScanCursor?: string;
+  stagingPresence?: StagingPresenceSummary;
   preview: Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }>;
   msg: string;
 }> {
@@ -112,10 +213,47 @@ export async function archive115StagingReal(params: {
   };
   const skipRecentMs = Math.max(0, params.skipRecentRxMinutes || 0) * 60_000;
 
+  const maxVideos = Math.max(
+    1,
+    Math.floor(Number(params.maxVideos ?? ROUND6_CONFIG_DEFAULTS.staging_scan_max_videos))
+  );
+  const maxListItems = Math.min(3000, Math.max(600, maxVideos * 2));
+  const offlineOwnerFirst = params.offlineOwnerFirst !== false;
+  const cleanSmallAdVideos = params.cleanSmallAdVideos !== false;
+
+  const offlineHintByFileId = new Map<string, StagingOfflineTaskHint>();
+  if (Array.isArray(params.offlineTaskHints)) {
+    for (const h of params.offlineTaskHints) {
+      const fid = String(h?.p115FileId || '').trim();
+      if (!fid || !h.subId) continue;
+      const prev = offlineHintByFileId.get(fid);
+      if (!prev || (prev.status !== 'completed' && h.status === 'completed')) {
+        offlineHintByFileId.set(fid, h);
+      }
+    }
+  }
+
+  const getMergedSubAlias = (sub: Subscription): string => {
+    const parts: string[] = [];
+    if (sub.alias) parts.push(sub.alias);
+    const subOrig = (sub as Subscription & { original_title?: string }).original_title;
+    if (subOrig) parts.push(subOrig);
+    if (params.extraAliasesBySubId instanceof Map) {
+      const ex = params.extraAliasesBySubId.get(sub.id);
+      if (ex) parts.push(ex);
+    } else if (params.extraAliasesBySubId && typeof params.extraAliasesBySubId === 'object') {
+      const ex = params.extraAliasesBySubId[sub.id];
+      if (ex) parts.push(ex);
+    }
+    if (sub.mikan_bangumi_title) parts.push(sub.mikan_bangumi_title);
+    return parts.filter(Boolean).join(', ');
+  };
+
   interface StagedEntry {
     file: P115FileEntry;
     parentCid: string;
     parentHint: string;
+    taskHint?: StagingOfflineTaskHint;
   }
   interface FolderMeta {
     fid: string;
@@ -131,7 +269,14 @@ export async function archive115StagingReal(params: {
   const subtitles: StagedEntry[] = [];
   const foldersToClean: string[] = [];
   const folderMeta = new Map<string, FolderMeta>();
-  const rootJunkFiles: Array<{ fid: string; name: string; stem: string }> = [];
+  const incompleteDirFids = new Set<string>();
+  const rootJunkFiles: Array<{ fid: string; name: string; stem: string; isExplicitAdJunk: boolean }> = [];
+  const explicitAdJunkFids = new Set<string>();
+  let initialTopLevelItems: P115FileEntry[] = [];
+  let topLevelListedOk = false;
+  let topLevelComplete = false;
+  let scanTruncated = false;
+  let nextScanCursor = '';
   let rateLimitErr = '';
   const rootStagingCid = String(params.stagingCid || '').trim();
   const libRootCid = String(params.libraryRootCid || '').trim();
@@ -152,37 +297,102 @@ export async function archive115StagingReal(params: {
     };
   }
 
-  const scan = async (cid: string, hint: string, depth: number) => {
-    if (rateLimitErr || depth > 4 || videos.length >= 160) return;
-    const listed = await list115AllFilesReal(params.cookie, cid, 400);
+  const scan = async (
+    cid: string,
+    hint: string,
+    depth: number,
+    inheritedTaskHint?: StagingOfflineTaskHint
+  ): Promise<boolean> => {
+    if (rateLimitErr || depth > 4) return false;
+    if (videos.length >= maxVideos) {
+      if (depth > 0) incompleteDirFids.add(cid);
+      scanTruncated = true;
+      return true;
+    }
+    const listed = await list115AllFilesReal(params.cookie, cid, maxListItems);
     if (listed.rateLimited) {
       rateLimitErr = listed.error || '115 触发频率保护';
-      return;
+      if (depth > 0) incompleteDirFids.add(cid);
+      return true;
     }
-    if (!listed.ok) return;
+    if (!listed.ok) {
+      if (depth > 0) incompleteDirFids.add(cid);
+      return false;
+    }
 
+    let itemsToVisit = listed.items;
+    if (depth === 0) {
+      topLevelListedOk = true;
+      initialTopLevelItems = listed.items;
+      topLevelComplete = listed.items.length < maxListItems;
+      if (offlineOwnerFirst && offlineHintByFileId.size > 0) {
+        const completedBucket: P115FileEntry[] = [];
+        const archivedBucket: P115FileEntry[] = [];
+        const otherBucket: P115FileEntry[] = [];
+        for (const it of listed.items) {
+          const hintMatch = offlineHintByFileId.get(it.fid);
+          if (hintMatch?.status === 'completed') completedBucket.push(it);
+          else if (hintMatch?.status === 'archived') archivedBucket.push(it);
+          else otherBucket.push(it);
+        }
+        itemsToVisit = [...completedBucket, ...archivedBucket, ...otherBucket];
+      }
+      const cursor = String(params.scanCursor || '').trim();
+      if (cursor) {
+        const idx = itemsToVisit.findIndex((it) => it.fid === cursor);
+        if (idx > 0) {
+          itemsToVisit = [...itemsToVisit.slice(idx), ...itemsToVisit.slice(0, idx)];
+        }
+      }
+    }
+
+    let wasTruncatedHere = false;
     const currentMeta = folderMeta.get(cid);
-    for (const item of listed.items) {
-      if (rateLimitErr || videos.length >= 160) break;
+    for (let i = 0; i < itemsToVisit.length; i += 1) {
+      const item = itemsToVisit[i];
+      if (rateLimitErr || videos.length >= maxVideos) {
+        wasTruncatedHere = true;
+        if (videos.length >= maxVideos) {
+          scanTruncated = true;
+          if (depth === 0) {
+            if (!nextScanCursor) nextScanCursor = item.fid;
+            for (let j = i; j < itemsToVisit.length; j += 1) {
+              if (itemsToVisit[j].isDir) incompleteDirFids.add(itemsToVisit[j].fid);
+            }
+          }
+        }
+        if (depth > 0) incompleteDirFids.add(cid);
+        break;
+      }
+      const itemTaskHint = offlineHintByFileId.get(item.fid) || inheritedTaskHint;
       if (item.isDir) {
         if (depth === 0) {
           const rxMatch = item.name.match(CS_RX_FOLDER_RE);
           if (rxMatch && skipRecentMs > 0) {
             const rxTs = Number(rxMatch[1]);
             if (Number.isFinite(rxTs) && Date.now() - rxTs < skipRecentMs) {
+              incompleteDirFids.add(item.fid);
               continue;
             }
           }
           if (isProtectedTopFolder(item.name)) {
+            incompleteDirFids.add(item.fid);
             continue;
           }
         }
         if (isScrapedJunkDir(item.name)) {
+          const isExplicitAd = isAdJunkDir(item.name);
+          if (isExplicitAd) explicitAdJunkFids.add(item.fid);
           if (currentMeta) {
             currentMeta.junkFids.push(item.fid);
           } else {
             // Standalone junk dir directly under staging root
-            rootJunkFiles.push({ fid: item.fid, name: item.name, stem: item.name.toLowerCase() });
+            rootJunkFiles.push({
+              fid: item.fid,
+              name: item.name,
+              stem: item.name.toLowerCase(),
+              isExplicitAdJunk: isExplicitAd,
+            });
           }
           continue;
         }
@@ -204,14 +414,18 @@ export async function archive115StagingReal(params: {
           CS_RX_FOLDER_RE.test(item.name) || isAdOnlyDir
             ? hint
             : [hint, item.name].filter(Boolean).join(' ');
-        await scan(item.fid, nextHint, depth + 1);
+        const childTruncated = await scan(item.fid, nextHint, depth + 1, itemTaskHint);
+        if (childTruncated) {
+          wasTruncatedHere = true;
+          incompleteDirFids.add(item.fid);
+          if (depth > 0) incompleteDirFids.add(cid);
+          if (depth === 0 && !nextScanCursor) {
+            nextScanCursor = itemsToVisit[i + 1]?.fid || item.fid;
+          }
+        }
         foldersToClean.push(item.fid);
-      } else if (VIDEO_EXT_RE.test(item.name)) {
-        videos.push({ file: item, parentCid: cid, parentHint: hint });
-        if (currentMeta) currentMeta.videoFids.push(item.fid);
-      } else if (SUBTITLE_EXT_RE.test(item.name)) {
-        subtitles.push({ file: item, parentCid: cid, parentHint: hint });
-      } else if (isScrapedJunkFile(item.name)) {
+      } else if (isAdJunkVideoFile(item.name, cleanSmallAdVideos ? item.size : undefined)) {
+        explicitAdJunkFids.add(item.fid);
         if (currentMeta) {
           currentMeta.junkFids.push(item.fid);
         } else {
@@ -219,12 +433,32 @@ export async function archive115StagingReal(params: {
             fid: item.fid,
             name: item.name,
             stem: item.name.replace(/\.[^.]+$/, '').toLowerCase(),
+            isExplicitAdJunk: true,
+          });
+        }
+      } else if (VIDEO_EXT_RE.test(item.name)) {
+        videos.push({ file: item, parentCid: cid, parentHint: hint, taskHint: itemTaskHint });
+        if (currentMeta) currentMeta.videoFids.push(item.fid);
+      } else if (SUBTITLE_EXT_RE.test(item.name)) {
+        subtitles.push({ file: item, parentCid: cid, parentHint: hint, taskHint: itemTaskHint });
+      } else if (isScrapedJunkFile(item.name)) {
+        const isExplicitAd = isAdJunkFile(item.name);
+        if (isExplicitAd) explicitAdJunkFids.add(item.fid);
+        if (currentMeta) {
+          currentMeta.junkFids.push(item.fid);
+        } else {
+          rootJunkFiles.push({
+            fid: item.fid,
+            name: item.name,
+            stem: item.name.replace(/\.[^.]+$/, '').toLowerCase(),
+            isExplicitAdJunk: isExplicitAd,
           });
         }
       } else {
         if (currentMeta) currentMeta.otherNonJunkFiles += 1;
       }
     }
+    return wasTruncatedHere;
   };
 
   await scan(rootStagingCid, '', 0);
@@ -245,18 +479,24 @@ export async function archive115StagingReal(params: {
     };
   }
 
+  interface CleanResult {
+    cleaned: number;
+    deletedJunkFids: Set<string>;
+    deletedDirFids: Set<string>;
+    buildPresence: (movedVideoFids: Set<string>) => StagingPresenceSummary | undefined;
+  }
+
   const cleanStagingJunkAndEmptyDirs = async (
     movedVideoFids: Set<string>,
     movedRootStems: Set<string>
-  ): Promise<number> => {
-    if (params.dry || rateLimitErr) return 0;
-
+  ): Promise<CleanResult> => {
     interface Rollup {
       movedVideos: number;
       unmovedVideos: number;
       otherNonJunk: number;
       junkFids: string[];
       hasProtected: boolean;
+      hasIncomplete: boolean;
     }
     const rollupCache = new Map<string, Rollup>();
     const computeRollup = (fid: string): Rollup => {
@@ -264,7 +504,14 @@ export async function archive115StagingReal(params: {
       if (cached) return cached;
       const meta = folderMeta.get(fid);
       if (!meta) {
-        return { movedVideos: 0, unmovedVideos: 0, otherNonJunk: 0, junkFids: [], hasProtected: false };
+        return {
+          movedVideos: 0,
+          unmovedVideos: 0,
+          otherNonJunk: 0,
+          junkFids: [],
+          hasProtected: false,
+          hasIncomplete: incompleteDirFids.has(fid),
+        };
       }
       let movedVideos = 0;
       let unmovedVideos = 0;
@@ -274,6 +521,7 @@ export async function archive115StagingReal(params: {
       }
       let otherNonJunk = meta.otherNonJunkFiles;
       let hasProtected = meta.hasProtectedChild;
+      let hasIncomplete = incompleteDirFids.has(fid);
       const junkFids = [...meta.junkFids];
 
       for (const childFid of meta.childDirFids) {
@@ -282,61 +530,152 @@ export async function archive115StagingReal(params: {
         unmovedVideos += cr.unmovedVideos;
         otherNonJunk += cr.otherNonJunk;
         if (cr.hasProtected) hasProtected = true;
+        if (cr.hasIncomplete) hasIncomplete = true;
         junkFids.push(...cr.junkFids);
       }
-      const res: Rollup = { movedVideos, unmovedVideos, otherNonJunk, junkFids, hasProtected };
+      const res: Rollup = {
+        movedVideos,
+        unmovedVideos,
+        otherNonJunk,
+        junkFids,
+        hasProtected,
+        hasIncomplete,
+      };
       rollupCache.set(fid, res);
       return res;
     };
 
-    const junkFidsToDelete = new Set<string>();
-    for (const dirFid of foldersToClean) {
-      const r = computeRollup(dirFid);
-      if (
-        r.unmovedVideos === 0 &&
-        r.otherNonJunk === 0 &&
-        !r.hasProtected &&
-        r.junkFids.length > 0
-      ) {
-        for (const jf of r.junkFids) junkFidsToDelete.add(jf);
-      }
-    }
+    const deletedJunkFids = new Set<string>();
+    const deletedDirFids = new Set<string>();
+    let cleaned = 0;
 
-    // Root-level junk files matching moved root videos (or exact scraped artwork when root videos were moved)
-    if (movedRootStems.size > 0) {
+    if (!params.dry && !rateLimitErr) {
+      const junkFidsToDelete = new Set<string>();
+      for (const dirFid of foldersToClean) {
+        const r = computeRollup(dirFid);
+        if (
+          !r.hasIncomplete &&
+          r.unmovedVideos === 0 &&
+          r.otherNonJunk === 0 &&
+          !r.hasProtected &&
+          r.junkFids.length > 0
+        ) {
+          for (const jf of r.junkFids) junkFidsToDelete.add(jf);
+        }
+      }
+
+      // Explicit ad/spam files & ad videos (e.g. 嫂子直播-uuf36.com.mp4, 636KB 【更多…】.mkv, 蜂窝加速器.html, 台湾UU聊天室)
+      // are ALWAYS safe to clean even if an unmoved normal video remains in the same folder or at staging root.
+      for (const adFid of explicitAdJunkFids) {
+        junkFidsToDelete.add(adFid);
+      }
+
+      // Root-level junk files matching moved root videos (or exact scraped artwork when root videos were moved, or explicit ad junk)
       for (const rj of rootJunkFiles) {
-        const matchesMovedStem = [...movedRootStems].some(
-          (st) => st && (rj.stem === st || rj.stem.startsWith(`${st}-`) || rj.stem.startsWith(`${st}.`))
-        );
-        if (matchesMovedStem || SCRAPED_JUNK_EXACT_RE.test(rj.stem) || SCRAPED_JUNK_DIR_RE.test(rj.name)) {
+        if (rj.isExplicitAdJunk) {
           junkFidsToDelete.add(rj.fid);
+          continue;
+        }
+        if (movedRootStems.size > 0) {
+          const matchesMovedStem = [...movedRootStems].some(
+            (st) => st && (rj.stem === st || rj.stem.startsWith(`${st}-`) || rj.stem.startsWith(`${st}.`))
+          );
+          if (matchesMovedStem || SCRAPED_JUNK_EXACT_RE.test(rj.stem) || SCRAPED_JUNK_DIR_RE.test(rj.name)) {
+            junkFidsToDelete.add(rj.fid);
+          }
+        }
+      }
+
+      if (junkFidsToDelete.size > 0) {
+        const fids = [...junkFidsToDelete];
+        const del = await delete115Real(params.cookie, fids);
+        if (del.ok) {
+          cleaned = fids.length;
+          for (const jf of fids) deletedJunkFids.add(jf);
+        }
+      }
+
+      // Clean emptied staging folders bottom-up (skipping incomplete/truncated dirs)
+      const emptyFids: string[] = [];
+      const emptyFidSet = new Set<string>();
+      for (const dirFid of foldersToClean) {
+        if (rateLimitErr) break;
+        const r = computeRollup(dirFid);
+        if (r.hasIncomplete) continue;
+        const chk = await list115FilesReal(params.cookie, dirFid, 5);
+        if (chk.rateLimited) break;
+        if (chk.ok && chk.items.every((it) => emptyFidSet.has(it.fid))) {
+          emptyFidSet.add(dirFid);
+          emptyFids.push(dirFid);
+        }
+      }
+      if (emptyFids.length > 0) {
+        const delDirs = await delete115Real(params.cookie, emptyFids);
+        if (delDirs.ok) {
+          for (const df of emptyFids) deletedDirFids.add(df);
         }
       }
     }
 
-    let cleaned = 0;
-    if (junkFidsToDelete.size > 0) {
-      const fids = [...junkFidsToDelete];
-      const del = await delete115Real(params.cookie, fids);
-      if (del.ok) cleaned = fids.length;
-    }
+    const buildPresence = (movedSet: Set<string>): StagingPresenceSummary | undefined => {
+      if (!topLevelListedOk) return undefined;
+      const stillPresent = new Set<string>();
+      const emptiedOrGone = new Set<string>();
+      const classifyDir = (fid: string) => {
+        if (deletedDirFids.has(fid) || deletedJunkFids.has(fid)) {
+          emptiedOrGone.add(fid);
+          return;
+        }
+        if (incompleteDirFids.has(fid)) {
+          stillPresent.add(fid);
+          return;
+        }
+        if (folderMeta.has(fid)) {
+          const r = computeRollup(fid);
+          if (r.hasIncomplete || r.unmovedVideos > 0) stillPresent.add(fid);
+          else emptiedOrGone.add(fid);
+          return;
+        }
+        stillPresent.add(fid);
+      };
 
-    // Clean emptied staging folders bottom-up
-    const emptyFids: string[] = [];
-    for (const dirFid of foldersToClean) {
-      if (rateLimitErr) break;
-      const chk = await list115FilesReal(params.cookie, dirFid, 5);
-      if (chk.rateLimited) break;
-      if (chk.ok && chk.items.length === 0) emptyFids.push(dirFid);
-    }
-    if (emptyFids.length > 0) {
-      await delete115Real(params.cookie, emptyFids);
-    }
-    return cleaned;
+      for (const item of initialTopLevelItems) {
+        if (item.isDir) {
+          classifyDir(item.fid);
+        } else if (movedSet.has(item.fid) || deletedJunkFids.has(item.fid)) {
+          emptiedOrGone.add(item.fid);
+        } else if (VIDEO_EXT_RE.test(item.name)) {
+          stillPresent.add(item.fid);
+        } else {
+          emptiedOrGone.add(item.fid);
+        }
+      }
+      for (const fid of folderMeta.keys()) {
+        if (!stillPresent.has(fid) && !emptiedOrGone.has(fid)) {
+          classifyDir(fid);
+        }
+      }
+      for (const v of videos) {
+        if (movedSet.has(v.file.fid) || deletedJunkFids.has(v.file.fid)) {
+          emptiedOrGone.add(v.file.fid);
+        } else {
+          stillPresent.add(v.file.fid);
+        }
+      }
+      return {
+        topLevelComplete: topLevelComplete && !rateLimitErr,
+        initialTopLevelFids: initialTopLevelItems.map((it) => it.fid),
+        stillPresentFids: [...stillPresent],
+        emptiedOrGoneFids: [...emptiedOrGone],
+      };
+    };
+
+    return { cleaned, deletedJunkFids, deletedDirFids, buildPresence };
   };
 
   if (videos.length === 0) {
-    const junkCleaned = await cleanStagingJunkAndEmptyDirs(new Set(), new Set());
+    const cleanRes = await cleanStagingJunkAndEmptyDirs(new Set(), new Set());
+    const junkCleaned = cleanRes.cleaned;
     return {
       ok: true,
       dry: params.dry,
@@ -348,6 +687,9 @@ export async function archive115StagingReal(params: {
       junkCleaned,
       renamedFiles: [],
       archivedTitles: [],
+      scanTruncated: scanTruncated || undefined,
+      nextScanCursor: scanTruncated && nextScanCursor ? nextScanCursor : undefined,
+      stagingPresence: params.dry ? undefined : cleanRes.buildPresence(new Set()),
       preview: [],
       msg:
         junkCleaned > 0
@@ -382,8 +724,60 @@ export async function archive115StagingReal(params: {
       customReplaceRules: params.customReplaceRules,
       minSim: 0.72,
     });
-    tmdbCache.set(cacheKey, resolved.item);
-    return resolved.item;
+    // Episodic TV files (SxxEyy / 第N集) must not mis-match an independent movie entry.
+    const safeItem = looksEpisodic && resolved.item?.media_type === 'movie' ? null : resolved.item;
+    tmdbCache.set(cacheKey, safeItem);
+    return safeItem;
+  };
+
+  const specialMergeEnabled = params.specialMergeToTvS00 !== false;
+  let cachedSpecialsTvCandidates: SpecialsTvSubCandidate[] | null = null;
+  const loadSpecialsTvCandidates = async (): Promise<SpecialsTvSubCandidate[]> => {
+    if (cachedSpecialsTvCandidates) return cachedSpecialsTvCandidates;
+    const tvSubs = params.subs.filter((s) => s.media_type === 'tv' && s.status !== 'paused');
+    const out: SpecialsTvSubCandidate[] = [];
+    for (const s of tvSubs) {
+      let specials: TmdbSpecialEpisodeItem[] | undefined;
+      if (params.specialsByTmdbId instanceof Map) {
+        specials = params.specialsByTmdbId.get(s.tmdb_id);
+      } else if (params.specialsByTmdbId && typeof params.specialsByTmdbId === 'object') {
+        specials = params.specialsByTmdbId[s.tmdb_id];
+      }
+      if (
+        specials === undefined &&
+        params.tmdbApiKey?.trim() &&
+        s.tmdb_id > 0 &&
+        s.tmdb_id < 9000000 &&
+        s.special_season_count !== 0
+      ) {
+        const fetched = await fetchTmdbSpecialsCatalogReal({
+          base: params.tmdbBase || 'https://api.themoviedb.org/3',
+          apiKey: params.tmdbApiKey,
+          tmdbId: s.tmdb_id,
+          db: params.db,
+        });
+        if (fetched.ok) {
+          specials = fetched.episodes;
+        }
+      }
+      out.push({
+        id: s.id,
+        tmdb_id: s.tmdb_id,
+        media_type: 'tv',
+        title: s.title,
+        official: s.official || s.title,
+        alias: s.alias,
+        year: s.year,
+        status: s.status,
+        genres: s.genres,
+        region: s.region,
+        category_override: s.category_override,
+        overview: s.overview,
+        specials: specials || [],
+      });
+    }
+    cachedSpecialsTvCandidates = out;
+    return out;
   };
 
   interface PlannedGroup {
@@ -394,7 +788,7 @@ export async function archive115StagingReal(params: {
     items: Array<{ file: P115FileEntry; finalName: string; isVideo: boolean }>;
   }
   const groupMap = new Map<string, PlannedGroup>();
-  const preview: Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }> = [];
+  const previewCandidates: Array<{ fid: string; fileName: string; targetPath: string; finalName: string; matchedBy: string }> = [];
   const videoRefs: Array<{
     parentCid: string;
     origStem: string;
@@ -405,6 +799,38 @@ export async function archive115StagingReal(params: {
 
   let matchedCount = 0;
   let unmatchedCount = 0;
+  const safetyBlockedReasons: string[] = [];
+  const pendingSpecialReviews: StagingPendingSpecialReview[] = [];
+  const matchedSubIdsSet = new Set<number>();
+
+  const NUMBERED_SIBLING_RE =
+    /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![\d全共至到\-~–—])\d{1,4}(?:\.5)?\s*[集话話](?![\d\-~–—至到])|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9])|[\[\【]\s*(?:\d{1,3}_)?\d{1,4}(?:\.5)?(?:v\d)?\s*[\]\】]|(?:^|[\s._])[-–—]\s*\d{1,4}(?:\.5)?(?=$|[\s._\[\(（【]))/i;
+
+  const buildOwnerEvalNote = (
+    baseNote: string,
+    ownerSub: Subscription,
+    taskHint: StagingOfflineTaskHint
+  ): string => {
+    const ownerTitle = (ownerSub.official || ownerSub.title || taskHint.subTitle || '').trim();
+    const parts: string[] = [];
+    if (ownerTitle) {
+      const normBase = normalizeText(baseNote);
+      const normOwner = normalizeText(ownerTitle);
+      if (normOwner && !normBase.includes(normOwner)) {
+        parts.push(ownerTitle);
+      }
+    }
+    // Only inject an explicit single-season marker from task.note when baseNote has none;
+    // NEVER inject episode numbers from task.note (would corrupt multi-file episode parsing).
+    if (extractExplicitSingleSeasonFromText(baseNote) === null && taskHint.note) {
+      const taskSeason = extractExplicitSingleSeasonFromText(taskHint.note);
+      if (taskSeason !== null && taskSeason >= 1) {
+        parts.push(`S${String(taskSeason).padStart(2, '0')}`);
+      }
+    }
+    parts.push(baseNote);
+    return parts.filter(Boolean).join(' ').trim();
+  };
 
   for (const entry of videos) {
     const ext = entry.file.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
@@ -414,68 +840,147 @@ export async function archive115StagingReal(params: {
       entry.parentHint && isAdPollutedFileName(entry.parentHint)
         ? stripAdPromoSegments(entry.parentHint)
         : entry.parentHint;
-    const evalNote = cleanParentHint
-      ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
-      : cleanFileName || entry.file.name;
+    const evalNote = buildStagingEvalNote(cleanParentHint, cleanFileName, entry.file.name, ext);
 
     let bestSub: Subscription | null = null;
     let bestEval: ReturnType<typeof evaluateMatchAndNaming> | null = null;
+    let ownerMatchedBy = '';
+    let ownerHandled = false;
+    let blockedReason = '';
 
-    for (const sub of params.subs) {
-      const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
-      const ev = evaluateMatchAndNaming({
-        subTitle: sub.official || sub.title,
-        alias: sub.alias,
-        subYear: sub.year,
-        yearStrict: sub.year_strict,
-        tmdbId: sub.tmdb_id,
-        mediaType: sub.media_type,
-        genres: sub.genres,
-        region: sub.region,
-        categoryOverride: sub.category_override,
-        overview: sub.overview,
-        includeWords: sub.include_words,
-        excludeWords: subExclude,
-        noiseWords: params.noiseWords,
-        minScore: params.minScore,
-        categoryDirs: params.categoryDirs,
-        note: evalNote,
-        fileNameOnly: cleanFileName || entry.file.name,
-        seasonMap: sub.season_map,
-        totalEps: sub.total_eps,
-        airedEps: sub.aired_eps,
-        tmdbStatus: sub.tmdb_status,
-        hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
-        ext: ext.replace(/^\./, ''),
-        customReplaceRules: params.customReplaceRules,
-      });
-      const hasNumberedSibling =
-        sub.media_type === 'tv' &&
-        videos.some(
-          (v) =>
-            v.parentCid === entry.parentCid &&
-            v.file.fid !== entry.file.fid &&
-            /(?:S\d{1,2}\s*E\d{1,6}|第\s*\d{1,6}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,6}(?![A-Za-z0-9]))/i.test(
-              v.file.name
-            )
-        );
-      const safety = checkPerFileIngestSafety({
-        fileName: cleanFileName || entry.file.name,
-        mediaType: sub.media_type,
-        season: ev.season,
-        episode: ev.episode,
-        isSpecial: ev.is_special,
-        seasonMap: sub.season_map,
-        totalEps: sub.total_eps,
-        airedEps: sub.aired_eps,
-        tmdbStatus: sub.tmdb_status,
-        hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
-        excludeWords: subExclude,
-        hasNumberedSiblingInBatch: hasNumberedSibling,
-      });
-      if (safety.ok && ev.verdict === 'auto_transfer' && (!bestEval || ev.score > bestEval.score)) {
-        bestSub = sub;
-        bestEval = ev;
+    const hasNumberedSiblingForTv = videos.some(
+      (v) =>
+        v.parentCid === entry.parentCid &&
+        v.file.fid !== entry.file.fid &&
+        NUMBERED_SIBLING_RE.test(v.file.name)
+    );
+
+    if (offlineOwnerFirst && entry.taskHint) {
+      const ownerSub = params.subs.find((s) => s.id === entry.taskHint!.subId);
+      if (ownerSub) {
+        ownerHandled = true;
+        const subExclude = [ownerSub.exclude_words, params.excludeWords].filter(Boolean).join(',');
+        const ownerEvalNote = buildOwnerEvalNote(evalNote, ownerSub, entry.taskHint);
+        const ownerSpecials =
+          specialMergeEnabled && ownerSub.media_type === 'tv'
+            ? params.specialsByTmdbId instanceof Map
+              ? params.specialsByTmdbId.get(ownerSub.tmdb_id)
+              : params.specialsByTmdbId?.[ownerSub.tmdb_id]
+            : undefined;
+        const ev = evaluateMatchAndNaming({
+          subTitle: ownerSub.official || ownerSub.title,
+          alias: getMergedSubAlias(ownerSub),
+          subYear: ownerSub.year,
+          yearStrict: ownerSub.year_strict,
+          tmdbId: ownerSub.tmdb_id,
+          mediaType: ownerSub.media_type,
+          genres: ownerSub.genres,
+          region: ownerSub.region,
+          categoryOverride: ownerSub.category_override,
+          overview: ownerSub.overview,
+          includeWords: ownerSub.include_words,
+          excludeWords: subExclude,
+          noiseWords: params.noiseWords,
+          minScore: params.minScore,
+          categoryDirs: params.categoryDirs,
+          note: ownerEvalNote,
+          fileNameOnly: cleanFileName || entry.file.name,
+          seasonMap: ownerSub.season_map,
+          totalEps: ownerSub.total_eps,
+          airedEps: ownerSub.aired_eps,
+          tmdbStatus: ownerSub.tmdb_status,
+          hasEpisodeGroup: Boolean((ownerSub.tmdb_episode_group_id || '').trim()),
+          ext: ext.replace(/^\./, ''),
+          customReplaceRules: params.customReplaceRules,
+          specialsCatalog: ownerSpecials,
+          trustedOwnerMatch: true,
+          trustedOwnerLabel: `离线任务 #${entry.taskHint.taskId} 归属`,
+        });
+        const safety = checkPerFileIngestSafety({
+          fileName: cleanFileName || entry.file.name,
+          mediaType: ownerSub.media_type,
+          season: ev.season,
+          episode: ev.episode,
+          isSpecial: ev.is_special,
+          seasonMap: ownerSub.season_map,
+          totalEps: ownerSub.total_eps,
+          airedEps: ownerSub.aired_eps,
+          tmdbStatus: ownerSub.tmdb_status,
+          hasEpisodeGroup: Boolean((ownerSub.tmdb_episode_group_id || '').trim()),
+          excludeWords: subExclude,
+          hasNumberedSiblingInBatch: ownerSub.media_type === 'tv' && hasNumberedSiblingForTv,
+        });
+        if (safety.ok && ev.verdict === 'auto_transfer') {
+          bestSub = ownerSub;
+          bestEval = ev;
+          ownerMatchedBy = `离线任务 #${entry.taskHint.taskId} → 订阅 #${ownerSub.id}`;
+        } else {
+          const failedGate = ev.gates.find((g) => !g.passed);
+          blockedReason = `[离线任务 #${entry.taskHint.taskId} → #${ownerSub.id} ${ownerSub.official || ownerSub.title}] ${
+            !safety.ok ? safety.reason || '安全闸口拦截' : failedGate?.detail || '未通过归属校验'
+          }`;
+        }
+      }
+    }
+
+    if (!ownerHandled) {
+      for (const sub of params.subs) {
+        const subExclude = [sub.exclude_words, params.excludeWords].filter(Boolean).join(',');
+        const ev = evaluateMatchAndNaming({
+          subTitle: sub.official || sub.title,
+          alias: getMergedSubAlias(sub),
+          subYear: sub.year,
+          yearStrict: sub.year_strict,
+          tmdbId: sub.tmdb_id,
+          mediaType: sub.media_type,
+          genres: sub.genres,
+          region: sub.region,
+          categoryOverride: sub.category_override,
+          overview: sub.overview,
+          includeWords: sub.include_words,
+          excludeWords: subExclude,
+          noiseWords: params.noiseWords,
+          minScore: params.minScore,
+          categoryDirs: params.categoryDirs,
+          note: evalNote,
+          fileNameOnly: cleanFileName || entry.file.name,
+          seasonMap: sub.season_map,
+          totalEps: sub.total_eps,
+          airedEps: sub.aired_eps,
+          tmdbStatus: sub.tmdb_status,
+          hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
+          ext: ext.replace(/^\./, ''),
+          customReplaceRules: params.customReplaceRules,
+        });
+        const safety = checkPerFileIngestSafety({
+          fileName: cleanFileName || entry.file.name,
+          mediaType: sub.media_type,
+          season: ev.season,
+          episode: ev.episode,
+          isSpecial: ev.is_special,
+          seasonMap: sub.season_map,
+          totalEps: sub.total_eps,
+          airedEps: sub.aired_eps,
+          tmdbStatus: sub.tmdb_status,
+          hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
+          excludeWords: subExclude,
+          hasNumberedSiblingInBatch: sub.media_type === 'tv' && hasNumberedSiblingForTv,
+        });
+        if (
+          safety.ok &&
+          ev.verdict === 'auto_transfer' &&
+          (!bestSub ||
+            !bestEval ||
+            compareSubscriptionMatchCandidates(
+              { sub, ev, fileName: cleanFileName || entry.file.name },
+              { sub: bestSub, ev: bestEval, fileName: cleanFileName || entry.file.name }
+            ) > 0)
+        ) {
+          bestSub = sub;
+          bestEval = ev;
+        } else if (!safety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {
+          blockedReason = `[#${sub.id} ${sub.official || sub.title}] ${safety.reason || '安全闸口拦截'}`;
+        }
       }
     }
 
@@ -486,7 +991,8 @@ export async function archive115StagingReal(params: {
     let finalName = entry.file.name;
 
     if (bestSub && bestEval) {
-      matchedBy = `订阅 #${bestSub.id}`;
+      matchedSubIdsSet.add(bestSub.id);
+      matchedBy = ownerMatchedBy || `订阅 #${bestSub.id}`;
       targetMediaType = bestSub.media_type;
       const cls = classifyMediaCategory({
         mediaType: bestSub.media_type,
@@ -504,69 +1010,144 @@ export async function archive115StagingReal(params: {
       targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
       if (bestEval.season_dir) targetSegments.push(bestEval.season_dir);
       finalName = bestEval.formatted_file;
-    } else {
-      const tmdbHit = await lookupTmdbByQuery(
-        cleanParentHint || cleanFileName || entry.file.name,
-        cleanFileName || entry.file.name
-      );
-      if (tmdbHit) {
-        const ev = evaluateMatchAndNaming({
-          subTitle: tmdbHit.title,
-          alias: tmdbHit.original_title || '',
-          subYear: tmdbHit.year,
-          tmdbId: tmdbHit.tmdb_id,
-          mediaType: tmdbHit.media_type,
-          genres: tmdbHit.genres,
-          region: tmdbHit.region,
-          overview: tmdbHit.overview,
-          excludeWords: params.excludeWords,
-          noiseWords: params.noiseWords,
-          minScore: params.minScore,
-          categoryDirs: params.categoryDirs,
-          note: evalNote,
-          fileNameOnly: cleanFileName || entry.file.name,
-          seasonMap: tmdbHit.season_map,
-          totalEps: tmdbHit.episodes,
-          airedEps: tmdbHit.aired_episodes,
-          tmdbStatus: tmdbHit.tmdb_status,
-          ext: ext.replace(/^\./, ''),
-          customReplaceRules: params.customReplaceRules,
-        });
-        const tmdbSafety = checkPerFileIngestSafety({
-          fileName: cleanFileName || entry.file.name,
-          mediaType: tmdbHit.media_type,
-          season: ev.season,
-          episode: ev.episode,
-          isSpecial: ev.is_special,
-          seasonMap: tmdbHit.season_map,
-          totalEps: tmdbHit.episodes,
-          airedEps: tmdbHit.aired_episodes,
-          tmdbStatus: tmdbHit.tmdb_status,
-          excludeWords: params.excludeWords,
-        });
-        if (tmdbSafety.ok && ev.verdict === 'auto_transfer') {
-          matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
-          displayTitle = tmdbHit.title;
-          targetMediaType = tmdbHit.media_type;
-          const cls = classifyMediaCategory({
+    } else if (!ownerHandled) {
+      // Round 5: Check if this candidate high-confidence matches an existing TV subscription's TMDB Season 0 (Specials)
+      // FIRST; if not found or not high confidence, fall through to normal TMDB lookup (independent movie fallback).
+      let s00SafetyBlocked = false;
+      if (specialMergeEnabled) {
+        const specialsCandidates = await loadSpecialsTvCandidates();
+        if (specialsCandidates.length > 0) {
+          const s00Res = resolveTheatricalSpecialToTvSub({
+            note: evalNote,
+            fileNameOnly: cleanFileName || entry.file.name,
+            parentHint: cleanParentHint || undefined,
+            subs: specialsCandidates,
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+            const tvSub = params.subs.find((s) => s.id === s00Res.matchedSub!.id);
+            if (tvSub) {
+              const subExclude = [tvSub.exclude_words, params.excludeWords].filter(Boolean).join(',');
+              const s00Safety = checkPerFileIngestSafety({
+                fileName: cleanFileName || entry.file.name,
+                mediaType: 'tv',
+                season: 0,
+                episode: s00Res.episodeStr,
+                isSpecial: true,
+                seasonMap: tvSub.season_map,
+                totalEps: tvSub.total_eps,
+                airedEps: tvSub.aired_eps,
+                tmdbStatus: tvSub.tmdb_status,
+                hasEpisodeGroup: Boolean((tvSub.tmdb_episode_group_id || '').trim()),
+                excludeWords: subExclude,
+              });
+              if (s00Safety.ok) {
+                matchedSubIdsSet.add(tvSub.id);
+                matchedBy = `主剧 #${tvSub.id} Season 00 (S00E${s00Res.episodeStr})`;
+                targetMediaType = 'tv';
+                const cls = classifyMediaCategory({
+                  mediaType: 'tv',
+                  genres: tvSub.genres,
+                  region: tvSub.region,
+                  categoryDirs: params.categoryDirs,
+                  categoryOverride: tvSub.category_override,
+                  title: tvSub.official || tvSub.title,
+                  alias: tvSub.alias,
+                  overview: tvSub.overview,
+                });
+                const title = tvSub.official || tvSub.title;
+                displayTitle = title;
+                const showDir = `${title}${tvSub.year ? ` (${tvSub.year})` : ''}${tvSub.tmdb_id ? ` {tmdb-${tvSub.tmdb_id}}` : ''}`;
+                targetSegments = [cls.categoryFolder, cls.subCategory, showDir, 'Season 00'];
+                finalName = formatSpecialEpisodeFileName({
+                  subTitle: title,
+                  subYear: tvSub.year,
+                  episodeStr: s00Res.episodeStr,
+                  sourceName: cleanFileName || entry.file.name,
+                  ext,
+                });
+              } else {
+                s00SafetyBlocked = true;
+                blockedReason = `[主剧 #${tvSub.id} ${tvSub.official || tvSub.title} S00] ${s00Safety.reason || '安全闸口拦截'}`;
+              }
+            }
+          }
+          // Not found / low confidence / ambiguous in S00 -> leave targetSegments empty so normal TMDB lookup runs below.
+        }
+      }
+
+      if (targetSegments.length === 0 && !s00SafetyBlocked) {
+        const tmdbHit = await lookupTmdbByQuery(
+          cleanParentHint || cleanFileName || entry.file.name,
+          cleanFileName || entry.file.name
+        );
+        if (tmdbHit) {
+          const ev = evaluateMatchAndNaming({
+            subTitle: tmdbHit.title,
+            alias: tmdbHit.original_title || '',
+            subYear: tmdbHit.year,
+            tmdbId: tmdbHit.tmdb_id,
             mediaType: tmdbHit.media_type,
             genres: tmdbHit.genres,
             region: tmdbHit.region,
-            categoryDirs: params.categoryDirs,
-            title: tmdbHit.title,
-            alias: tmdbHit.original_title,
             overview: tmdbHit.overview,
+            excludeWords: params.excludeWords,
+            noiseWords: params.noiseWords,
+            minScore: params.minScore,
+            categoryDirs: params.categoryDirs,
+            note: evalNote,
+            fileNameOnly: cleanFileName || entry.file.name,
+            seasonMap: tmdbHit.season_map,
+            totalEps: tmdbHit.episodes,
+            airedEps: tmdbHit.aired_episodes,
+            tmdbStatus: tmdbHit.tmdb_status,
+            ext: ext.replace(/^\./, ''),
+            customReplaceRules: params.customReplaceRules,
           });
-          const showDir = `${tmdbHit.title}${tmdbHit.year ? ` (${tmdbHit.year})` : ''} {tmdb-${tmdbHit.tmdb_id}}`;
-          targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
-          if (ev.season_dir) targetSegments.push(ev.season_dir);
-          finalName = ev.formatted_file;
+          const tmdbSafety = checkPerFileIngestSafety({
+            fileName: cleanFileName || entry.file.name,
+            mediaType: tmdbHit.media_type,
+            season: ev.season,
+            episode: ev.episode,
+            isSpecial: ev.is_special,
+            seasonMap: tmdbHit.season_map,
+            totalEps: tmdbHit.episodes,
+            airedEps: tmdbHit.aired_episodes,
+            tmdbStatus: tmdbHit.tmdb_status,
+            excludeWords: params.excludeWords,
+          });
+          if (tmdbSafety.ok && ev.verdict === 'auto_transfer') {
+            matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
+            displayTitle = tmdbHit.title;
+            targetMediaType = tmdbHit.media_type;
+            const cls = classifyMediaCategory({
+              mediaType: tmdbHit.media_type,
+              genres: tmdbHit.genres,
+              region: tmdbHit.region,
+              categoryDirs: params.categoryDirs,
+              title: tmdbHit.title,
+              alias: tmdbHit.original_title,
+              overview: tmdbHit.overview,
+            });
+            const showDir = `${tmdbHit.title}${tmdbHit.year ? ` (${tmdbHit.year})` : ''} {tmdb-${tmdbHit.tmdb_id}}`;
+            targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
+            if (ev.season_dir) targetSegments.push(ev.season_dir);
+            finalName = ev.formatted_file;
+          } else if (!tmdbSafety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {
+            blockedReason = `[TMDB #${tmdbHit.tmdb_id} ${tmdbHit.title}] ${tmdbSafety.reason || '安全闸口拦截'}`;
+          }
         }
       }
     }
 
     if (targetSegments.length === 0) {
       unmatchedCount += 1;
+      if (blockedReason) {
+        console.warn(`[CloudSub:staging] 暂存文件留置（安全拦截）：${blockedReason}`);
+        if (safetyBlockedReasons.length < 10) {
+          safetyBlockedReasons.push(blockedReason);
+        }
+      }
       continue;
     }
 
@@ -584,14 +1165,13 @@ export async function archive115StagingReal(params: {
       groupMap.set(key, grp);
     }
     grp.items.push({ file: entry.file, finalName, isVideo: true });
-    if (preview.length < 30) {
-      preview.push({
-        fileName: entry.file.name,
-        targetPath: targetSegments.join('/'),
-        finalName,
-        matchedBy,
-      });
-    }
+    previewCandidates.push({
+      fid: entry.file.fid,
+      fileName: entry.file.name,
+      targetPath: targetSegments.join('/'),
+      finalName,
+      matchedBy,
+    });
     videoRefs.push({
       parentCid: entry.parentCid,
       origStem: entry.file.name.replace(VIDEO_EXT_RE, '').toLowerCase(),
@@ -615,7 +1195,91 @@ export async function archive115StagingReal(params: {
     grp.items.push({ file: sub.file, finalName: `${matched.finalStem}${suffix}`, isVideo: false });
   }
 
+  // Cross-folder & same-folder same-episode quality dedup across the entire staging batch:
+  // When both 2160p and 1080p copies of the same episode sit in staging simultaneously (e.g.
+  // "完美世界剧场版.2160p" + "完美世界剧场版"), always keep the highest-quality copy and skip/clean
+  // lower-quality duplicates regardless of scan order or upgradeDeleteOld setting.
+  const epCandidatesByTarget = new Map<
+    string,
+    Array<{
+      groupKey: string;
+      grp: PlannedGroup;
+      item: PlannedGroup['items'][number];
+      rank: number;
+      size: number;
+      order: number;
+    }>
+  >();
+  let candOrder = 0;
+  for (const [groupKey, grp] of groupMap.entries()) {
+    const targetPath = grp.targetSegments.join('/');
+    for (const item of grp.items) {
+      if (!item.isVideo) continue;
+      const epKey = extractEpisodeKeyFromFile(item.finalName, grp.mediaType);
+      if (!epKey) continue;
+      const bucketKey = `${targetPath}::${epKey}`;
+      const list = epCandidatesByTarget.get(bucketKey) || [];
+      list.push({
+        groupKey,
+        grp,
+        item,
+        rank: computeQualityRank(extractReleaseTags(`${item.finalName} ${item.file.name}`)),
+        size: item.file.size || 0,
+        order: candOrder++,
+      });
+      epCandidatesByTarget.set(bucketKey, list);
+    }
+  }
+
+  const stagingDupDroppedFids = new Set<string>();
+  const stagingDupSkipItems: Array<{ file: P115FileEntry; parentCid: string; isVideo: boolean }> = [];
+  for (const bucket of epCandidatesByTarget.values()) {
+    if (bucket.length < 2) continue;
+    bucket.sort((a, b) => b.rank - a.rank || b.size - a.size || a.order - b.order);
+    for (const loser of bucket.slice(1)) {
+      stagingDupDroppedFids.add(loser.item.file.fid);
+      stagingDupSkipItems.push({
+        file: loser.item.file,
+        parentCid: loser.grp.parentCid,
+        isVideo: true,
+      });
+    }
+  }
+
+  if (stagingDupDroppedFids.size > 0) {
+    for (const [groupKey, grp] of groupMap.entries()) {
+      const keptVideoStems = new Set<string>();
+      const droppedVideoStems = new Set<string>();
+      for (const it of grp.items) {
+        if (!it.isVideo) continue;
+        const stem = it.finalName.replace(/\.[A-Za-z0-9]{2,5}$/, '').toLowerCase();
+        if (stagingDupDroppedFids.has(it.file.fid)) droppedVideoStems.add(stem);
+        else keptVideoStems.add(stem);
+      }
+      grp.items = grp.items.filter((it) => {
+        if (it.isVideo) return !stagingDupDroppedFids.has(it.file.fid);
+        const { stem: subStemRaw } = extractSubtitleLangAndExt(it.finalName);
+        const subStem = subStemRaw.toLowerCase();
+        if (droppedVideoStems.has(subStem) && !keptVideoStems.has(subStem)) {
+          stagingDupSkipItems.push({ file: it.file, parentCid: grp.parentCid, isVideo: false });
+          return false;
+        }
+        return true;
+      });
+      if (grp.items.length === 0) {
+        groupMap.delete(groupKey);
+      }
+    }
+  }
+
+  const preview = previewCandidates
+    .filter((p) => !stagingDupDroppedFids.has(p.fid))
+    .slice(0, 30)
+    .map(({ fileName, targetPath, finalName, matchedBy }) => ({ fileName, targetPath, finalName, matchedBy }));
+
   if (params.dry) {
+    const dupNote =
+      stagingDupDroppedFids.size > 0 ? `，同批次低画质去重跳过 ${stagingDupDroppedFids.size} 个` : '';
     return {
       ok: true,
       dry: true,
@@ -627,8 +1291,16 @@ export async function archive115StagingReal(params: {
       junkCleaned: 0,
       renamedFiles: [],
       archivedTitles: [],
+      matchedSubIds: [...matchedSubIdsSet],
+      pendingSpecialReviews: pendingSpecialReviews.length > 0 ? pendingSpecialReviews : undefined,
+      scanTruncated: scanTruncated || undefined,
+      nextScanCursor: scanTruncated && nextScanCursor ? nextScanCursor : undefined,
       preview,
-      msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位）`,
+      msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位${dupNote}${
+        scanTruncated ? `，已达单轮扫描上限 ${maxVideos} 将分页续扫` : ''
+      }${
+        pendingSpecialReviews.length > 0 ? `，S00 待确认留置 ${pendingSpecialReviews.length} 个` : ''
+      }）`,
     };
   }
 
@@ -641,7 +1313,28 @@ export async function archive115StagingReal(params: {
   const renamedFiles: Array<{ oldName: string; newName: string }> = [];
   const archivedTitlesSet = new Set<string>();
 
+  if (stagingDupSkipItems.length > 0) {
+    const delBatchDup = await delete115Real(
+      params.cookie,
+      stagingDupSkipItems.map((x) => x.file.fid)
+    );
+    if (delBatchDup.rateLimited) {
+      rateLimitErr = delBatchDup.error || '115 触发频率保护';
+    } else if (delBatchDup.ok) {
+      for (const sk of stagingDupSkipItems) {
+        if (sk.isVideo) {
+          skippedDupCount += 1;
+          movedVideoFids.add(sk.file.fid);
+          if (sk.parentCid === rootStagingCid) {
+            movedRootStems.add(sk.file.name.replace(VIDEO_EXT_RE, '').toLowerCase());
+          }
+        }
+      }
+    }
+  }
+
   for (const grp of groupMap.values()) {
+    if (rateLimitErr) break;
     const ensured = await ensure115PathReal(params.cookie, params.libraryRootCid, grp.targetSegments);
     if (!ensured.ok || !ensured.cid) continue;
 
@@ -771,8 +1464,10 @@ export async function archive115StagingReal(params: {
     }
   }
 
-  // Immediately clean scraped junk files (.nfo / .jpg / extrafanart) and emptied staging folders bottom-up
-  const junkCleaned = await cleanStagingJunkAndEmptyDirs(movedVideoFids, movedRootStems);
+  // Immediately clean scraped junk files (.nfo / .jpg / extrafanart / <1MB ad videos) and emptied staging folders bottom-up
+  const cleanRes = await cleanStagingJunkAndEmptyDirs(movedVideoFids, movedRootStems);
+  const junkCleaned = cleanRes.cleaned;
+  const stagingPresence = cleanRes.buildPresence(movedVideoFids);
 
   const extras: string[] = [];
   if (skippedDupCount > 0) extras.push(`跳过库内重复并清理 ${skippedDupCount} 个`);
@@ -780,6 +1475,10 @@ export async function archive115StagingReal(params: {
   if (strmGenerated > 0) extras.push(`生成 ${strmGenerated} 个 STRM`);
   if (upgradedCleaned > 0) extras.push(`清理重复/旧版 ${upgradedCleaned} 个`);
   if (unmatchedCount > 0) extras.push(`未识别保留 ${unmatchedCount} 个`);
+  if (scanTruncated) extras.push(`已达单轮上限 ${maxVideos} 将下轮续扫`);
+  if (safetyBlockedReasons.length > 0) {
+    extras.push(`安全闸口拦截留置 ${safetyBlockedReasons.length} 个（如：${safetyBlockedReasons[0]}）`);
+  }
   if (rateLimitErr) extras.push(`中途触发限流保护：${rateLimitErr}`);
   const extraStr = extras.length > 0 ? `（${extras.join('，')}）` : '';
 
@@ -794,6 +1493,11 @@ export async function archive115StagingReal(params: {
     junkCleaned,
     renamedFiles,
     archivedTitles: [...archivedTitlesSet],
+    matchedSubIds: [...matchedSubIdsSet],
+    pendingSpecialReviews: pendingSpecialReviews.length > 0 ? pendingSpecialReviews : undefined,
+    scanTruncated: scanTruncated || undefined,
+    nextScanCursor: scanTruncated && nextScanCursor ? nextScanCursor : undefined,
+    stagingPresence,
     preview,
     msg: `存量归档完成：扫描 ${videos.length} 个视频，成功归档 ${archivedCount} 个${extraStr}`,
   };
@@ -828,6 +1532,7 @@ export async function archivePendingStagedItem115Real(params: {
   stagingFolderCids?: string[];
   stagingRxCid?: string;
   rawFolderHint?: string;
+  specialsCatalog?: TmdbSpecialEpisodeItem[];
 }): Promise<{
   ok: boolean;
   archivedCount: number;
@@ -998,6 +1703,8 @@ export async function archivePendingStagedItem115Real(params: {
           if (isScrapedJunkDir(item.name)) continue;
           const nextHint = [hint, item.name].filter(Boolean).join(' ');
           await collectMatchedDir(item.fid, nextHint, depth + 1);
+        } else if (isAdJunkVideoFile(item.name, item.size)) {
+          continue;
         } else if (VIDEO_EXT_RE.test(item.name)) {
           videos.push({ file: item, parentCid: dirFid, parentHint: hint });
         } else if (SUBTITLE_EXT_RE.test(item.name)) {
@@ -1125,9 +1832,7 @@ export async function archivePendingStagedItem115Real(params: {
       entry.parentHint && isAdPollutedFileName(entry.parentHint)
         ? stripAdPromoSegments(entry.parentHint)
         : entry.parentHint;
-    const evalNote = cleanParentHint
-      ? `${cleanParentHint} ${cleanFileName || ext}`.trim()
-      : cleanFileName || entry.file.name;
+    const evalNote = buildStagingEvalNote(cleanParentHint, cleanFileName, entry.file.name, ext);
 
     const ev = evaluateMatchAndNaming({
       subTitle: displayTitle,
@@ -1151,6 +1856,7 @@ export async function archivePendingStagedItem115Real(params: {
       hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
       ext: ext.replace(/^\./, ''),
       customReplaceRules: params.customReplaceRules,
+      specialsCatalog: params.specialsCatalog,
     });
     return {
       entry,

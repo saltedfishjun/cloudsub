@@ -182,4 +182,43 @@ export function registerCloudRoutes(app: Express, deps: BaseRouteDeps): void {
     store.persist();
     res.json({ ok: check.ok, msg: check.msg });
   });
+
+  // 115 Cloud Download (Offline / Magnet) task tracking endpoints
+  app.get('/api/offline/tasks', (_req, res) => {
+    const items = store.offlineTasks.slice();
+    const summary = {
+      total: items.length,
+      active: items.filter((t) => t.status === 'submitted' || t.status === 'downloading').length,
+      completed: items.filter((t) => t.status === 'completed').length,
+      archived: items.filter((t) => t.status === 'archived').length,
+      failed: items.filter((t) => t.status === 'failed').length,
+      dead_magnet_count: store.getDeadMagnetHashSet().size,
+    };
+    res.json({ ok: true, items, summary });
+  });
+
+  app.post('/api/offline/sync', async (req, res) => {
+    const triggerArchive = req.body?.triggerArchive !== false;
+    const result = await runWith115Priority('high', () =>
+      store.pollOfflineTasksReal({ triggerArchive })
+    );
+    res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/offline/delete', (req, res) => {
+    const id = Number(req.body?.id || 0) || undefined;
+    const clearFinished = Boolean(req.body?.clearFinished);
+    const result = store.deleteOfflineTask({ id, clearFinished });
+    res.json(result);
+  });
+
+  app.post('/api/offline/retry', async (req, res) => {
+    const id = Number(req.body?.id || 0);
+    if (!id) {
+      res.status(400).json({ ok: false, msg: '缺少云下载任务 ID' });
+      return;
+    }
+    const result = await runWith115Priority('high', () => store.retryOfflineTaskReal(id));
+    res.status(result.ok ? 200 : 502).json(result);
+  });
 }

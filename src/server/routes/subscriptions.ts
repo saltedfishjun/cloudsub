@@ -1,11 +1,20 @@
 import type { Express } from 'express';
 import {
+  fetchMikanBangumiSubgroupsReal,
+  MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
+  MIKAN_MAX_HTML_TIMEOUT_SEC,
+  MIKAN_MIN_HTML_TIMEOUT_SEC,
+  parseMikanBangumiIdInput,
+  searchMikanBangumiReal,
+} from '../drivers.ts';
+import {
   isSyntheticExternalId,
   resolveExternalToTmdb,
   wrapPosterForWebProxy,
 } from '../externalRankings.ts';
 import { isValidSubscriptionQualityCeiling } from '../../lib/qualityProfile.ts';
-import type { MediaCategory, MediaRegion } from '../../types/cloudsub.ts';
+import type { MediaCategory, MediaRegion, MikanSubgroupMode } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
 
 export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): void {
@@ -45,7 +54,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       }
     }
 
-    const sub = store.addSubscription({
+    const created = await store.resolveOrCreateSubscriptionWithSpecialMerge({
       tmdb_id,
       media_type,
       title,
@@ -56,8 +65,21 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       genres: Array.isArray(req.body?.genres) && req.body.genres.length > 0 ? req.body.genres : undefined,
       region: req.body?.region as MediaRegion | undefined,
     });
-    await store.enrichSubscriptionMetadata(sub);
-    res.json({ ok: true, item: sub });
+    if (created.mergedToMainTv) {
+      const epStr = created.specialResolution?.episodeStr
+        ? `S00E${created.specialResolution.episodeStr}`
+        : 'Season 00';
+      res.json({
+        ok: true,
+        item: created.sub,
+        merged_to_main_tv: true,
+        special_episode: epStr,
+        msg: `「${title}」高置信归属已有主剧《${created.sub.official || created.sub.title}》${epStr}，已直接绑定主剧（未新建独立订阅）`,
+      });
+      return;
+    }
+    await store.enrichSubscriptionMetadata(created.sub);
+    res.json({ ok: true, item: created.sub });
   });
 
   app.get('/api/tmdb/episode_groups', async (req, res) => {
@@ -72,6 +94,78 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       return;
     }
     res.json({ ok: true, groups: result.groups });
+  });
+
+  app.get('/api/mikan/bangumi/search', async (req, res) => {
+    const kw = String(req.query.kw || '').trim();
+    if (!kw) {
+      res.status(400).json({ ok: false, items: [], msg: '请提供 Mikan 番组检索关键词' });
+      return;
+    }
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const mikanBase = (store.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+    const htmlTimeoutMs =
+      Math.max(
+        MIKAN_MIN_HTML_TIMEOUT_SEC,
+        Math.min(
+          MIKAN_MAX_HTML_TIMEOUT_SEC,
+          Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
+        )
+      ) * 1000;
+    const result = await searchMikanBangumiReal({
+      baseUrl: mikanBase,
+      kw,
+      proxyUrl: store.cfg.mikan_proxy,
+      forceRefresh,
+      timeoutMs: htmlTimeoutMs,
+    });
+    if (!result.ok) {
+      res.status(502).json({ ok: false, items: [], msg: result.error || '检索 Mikan 番组失败' });
+      return;
+    }
+    res.json({ ok: true, items: result.items, via: result.via });
+  });
+
+  app.get('/api/mikan/bangumi/:bangumiId/subgroups', async (req, res) => {
+    const rawId = String(req.params.bangumiId || '').trim();
+    if (!/^\d{1,8}$/.test(rawId)) {
+      res.status(400).json({ ok: false, bangumiId: '', title: '', subgroups: [], msg: 'Mikan 番组 ID 无效（必须为 1–8 位纯数字）' });
+      return;
+    }
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const mikanBase = (store.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+    const htmlTimeoutMs =
+      Math.max(
+        MIKAN_MIN_HTML_TIMEOUT_SEC,
+        Math.min(
+          MIKAN_MAX_HTML_TIMEOUT_SEC,
+          Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
+        )
+      ) * 1000;
+    const result = await fetchMikanBangumiSubgroupsReal({
+      baseUrl: mikanBase,
+      bangumiId: rawId,
+      proxyUrl: store.cfg.mikan_proxy,
+      forceRefresh,
+      timeoutMs: htmlTimeoutMs,
+    });
+    if (!result.ok) {
+      res.status(502).json({
+        ok: false,
+        bangumiId: rawId,
+        title: '',
+        subgroups: [],
+        msg: result.error || '拉取 Mikan 番组字幕组列表失败',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      bangumiId: result.bangumiId,
+      title: result.title,
+      subgroups: result.subgroups,
+      fromCache: Boolean(result.fromCache),
+    });
   });
 
   app.post('/api/subscriptions/update', async (req, res) => {
@@ -221,6 +315,55 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
         matchingRulesChanged = true;
         epGroupMsg = bindRes.msg;
       }
+    }
+    if (typeof req.body.mikan_bangumi_id === 'string') {
+      const rawMikanId = req.body.mikan_bangumi_id.trim();
+      if (!rawMikanId) {
+        if (sub.mikan_bangumi_id) matchingRulesChanged = true;
+        sub.mikan_bangumi_id = undefined;
+        sub.mikan_bangumi_title = undefined;
+        sub.mikan_subgroup_ids = undefined;
+      } else {
+        const parsedId = parseMikanBangumiIdInput(rawMikanId);
+        if (!parsedId) {
+          res.status(400).json({
+            ok: false,
+            msg: 'Mikan 番组 ID 格式无效，请填写纯数字 ID 或粘贴 Mikan 番组链接（如 https://mikanani.me/Home/Bangumi/4059）',
+            item: sub,
+          });
+          return;
+        }
+        if (parsedId !== (sub.mikan_bangumi_id || '')) matchingRulesChanged = true;
+        sub.mikan_bangumi_id = parsedId;
+      }
+    }
+    if (typeof req.body.mikan_bangumi_title === 'string') {
+      const nextTitle = req.body.mikan_bangumi_title.trim().slice(0, 120);
+      sub.mikan_bangumi_title = sub.mikan_bangumi_id ? nextTitle || undefined : undefined;
+    }
+    if (typeof req.body.mikan_subgroup_ids === 'string') {
+      const cleanIds = Array.from(
+        new Set(
+          req.body.mikan_subgroup_ids
+            .split(/[,，\s]+/)
+            .map((s: string) => s.trim())
+            .filter((s: string) => /^\d{1,8}$/.test(s))
+        )
+      )
+        .slice(0, 8)
+        .join(',');
+      if (cleanIds !== (sub.mikan_subgroup_ids || '')) matchingRulesChanged = true;
+      sub.mikan_subgroup_ids = cleanIds || undefined;
+    }
+    if (typeof req.body.mikan_subgroup_names === 'string') {
+      const cleanNames = req.body.mikan_subgroup_names.trim().slice(0, 240);
+      if (cleanNames !== (sub.mikan_subgroup_names || '')) matchingRulesChanged = true;
+      sub.mikan_subgroup_names = cleanNames || undefined;
+    }
+    if (req.body.mikan_subgroup_mode === 'prefer' || req.body.mikan_subgroup_mode === 'only') {
+      const nextMode: MikanSubgroupMode = req.body.mikan_subgroup_mode;
+      if (nextMode !== (sub.mikan_subgroup_mode || 'prefer')) matchingRulesChanged = true;
+      sub.mikan_subgroup_mode = nextMode;
     }
     if (graduationChanged && sub.status === 'done') {
       const gradRes = store.evaluateAndApplySubscriptionGraduation(sub, { preserveManual: false });

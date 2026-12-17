@@ -9,6 +9,7 @@ import type {
   QualityCeiling,
   Subscription,
   TmdbSeasonInfo,
+  TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import {
   analyzeShareVideoOwnership,
@@ -17,12 +18,16 @@ import {
   computeTitleSimilarityFast,
   detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
+  formatSpecialEpisodeFileName,
   isAdPollutedFileName,
+  resolveTheatricalSpecialToTvSub,
   stripAdPromoSegments,
+  type SpecialsTvSubCandidate,
 } from '../matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from '../strm.ts';
 import { sleep, UA_115 } from './common.ts';
 import {
+  isAdJunkVideoFile,
   isScrapedJunkDir,
   isScrapedJunkFile,
   SUBTITLE_EXT_RE,
@@ -98,6 +103,12 @@ export async function receiveAndArchive115Real(params: {
   rejectAboveCeilingRemux?: boolean;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
+  /** Enable Round 5 theatrical special -> main TV Season 00 absorption before discover_companion (default true). */
+  specialMergeToTvS00?: boolean;
+  /** Optional TMDB Season 0 catalog for target TV show. */
+  specialsCatalog?: TmdbSpecialEpisodeItem[];
+  /** Optional map of TMDB Season 0 catalogs keyed by TV show tmdb_id (target & allSubs). */
+  specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
   strmConfig?: {
     enable: boolean;
     dir: string;
@@ -285,6 +296,8 @@ export async function receiveAndArchive115Real(params: {
             await collectMedia(inner.items, item.fid, nextRel, [...ancestorCids, item.fid], depth + 1);
           }
           foldersToClean.push(item.fid);
+        } else if (isAdJunkVideoFile(item.name)) {
+          junkEntries.push({ fid: item.fid, relFolders });
         } else if (VIDEO_EXT_RE.test(item.name)) {
           videosToProcess.push({
             file: item,
@@ -385,17 +398,118 @@ export async function receiveAndArchive115Real(params: {
       allowUpgradeDoneSubs: params.allowUpgradeDoneSubs ?? true,
     });
 
-    const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => {
+    const lookupSpecialsForTmdb = (
+      targetTmdbId: number,
+      isPrimaryTarget: boolean
+    ): TmdbSpecialEpisodeItem[] | undefined => {
+      if (isPrimaryTarget && params.specialsCatalog !== undefined) {
+        return params.specialsCatalog;
+      }
+      if (params.specialsByTmdbId instanceof Map) {
+        return params.specialsByTmdbId.get(targetTmdbId);
+      }
+      if (params.specialsByTmdbId && typeof params.specialsByTmdbId === 'object') {
+        return params.specialsByTmdbId[targetTmdbId];
+      }
+      return undefined;
+    };
+
+    const targetSpecialsCatalog =
+      params.mediaType === 'tv' ? lookupSpecialsForTmdb(params.tmdbId, true) : undefined;
+    const specialMergeEnabled = params.specialMergeToTvS00 !== false;
+    const absorbedSpecialRoutes = new Map<
+      string,
+      { episodeStr: string; matchedGroupTitle: string; reason: string }
+    >();
+    const absorbedVideoFids = new Set<string>();
+
+    const lockedTargetTvSub: SpecialsTvSubCandidate | null =
+      specialMergeEnabled && params.mediaType === 'tv' && targetSpecialsCatalog !== undefined
+        ? {
+            id: params.sourceSubId || 0,
+            tmdb_id: params.tmdbId,
+            media_type: 'tv',
+            title: params.title,
+            official: params.title,
+            alias: params.alias,
+            year: params.year,
+            genres: params.genres,
+            region: params.region,
+            category_override: params.categoryOverride,
+            overview: params.overview,
+            specials: targetSpecialsCatalog,
+          }
+        : null;
+
+    const discoveredSeries: DiscoveredSeriesCandidate[] = [];
+    for (const g of ownership.discoveredGroups) {
       const groupVideos = videosToProcess.filter((v) => {
         const d = ownership.decisions.get(v.file.fid);
         return d?.action === 'discover_companion' && d.rawFolderName === g.rawFolderName;
       });
-      const groupParentCids = new Set<string>(groupVideos.map((v) => v.parentCid));
-      const groupSubtitles = subtitlesToProcess.filter((s) => groupParentCids.has(s.parentCid));
+
+      const remainingGroupVideos: typeof groupVideos = [];
+      let lowConfidenceS00Reason = '';
+
+      if (lockedTargetTvSub) {
+        for (const v of groupVideos) {
+          const cleanFn = isAdPollutedFileName(v.file.name)
+            ? stripAdPromoSegments(v.file.name) || v.file.name
+            : v.file.name;
+          const cleanHint = v.parentHint && isAdPollutedFileName(v.parentHint)
+            ? stripAdPromoSegments(v.parentHint)
+            : v.parentHint || g.rawFolderName;
+          const s00Res = resolveTheatricalSpecialToTvSub({
+            note: `${g.rawFolderName} ${cleanFn}`.trim(),
+            fileNameOnly: cleanFn,
+            parentHint: cleanHint || g.rawFolderName,
+            subs: [lockedTargetTvSub],
+            lockedSub: lockedTargetTvSub,
+            trustLockedSubFranchise: true,
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (s00Res.confidence === 'high' && s00Res.episodeStr) {
+            absorbedSpecialRoutes.set(v.file.fid, {
+              episodeStr: s00Res.episodeStr,
+              matchedGroupTitle: s00Res.matchedGroup?.baseTitle || '',
+              reason: s00Res.reason,
+            });
+            absorbedVideoFids.add(v.file.fid);
+          } else {
+            remainingGroupVideos.push(v);
+            if (!lowConfidenceS00Reason && s00Res.reason) {
+              lowConfidenceS00Reason = s00Res.reason;
+            }
+          }
+        }
+      } else {
+        remainingGroupVideos.push(...groupVideos);
+      }
+
+      if (remainingGroupVideos.length === 0) {
+        continue;
+      }
+
+      const remainingParentCids = new Set<string>(remainingGroupVideos.map((v) => v.parentCid));
+      const absorbedStemsByParent = new Map<string, Set<string>>();
+      for (const v of groupVideos) {
+        if (!absorbedVideoFids.has(v.file.fid)) continue;
+        const set = absorbedStemsByParent.get(v.parentCid) || new Set<string>();
+        set.add(v.file.name.replace(VIDEO_EXT_RE, '').toLowerCase());
+        absorbedStemsByParent.set(v.parentCid, set);
+      }
+      const groupSubtitles = subtitlesToProcess.filter((s) => {
+        if (!remainingParentCids.has(s.parentCid)) return false;
+        const absStems = absorbedStemsByParent.get(s.parentCid);
+        if (!absStems || absStems.size === 0) return true;
+        const { stem } = extractSubtitleLangAndExt(s.file.name);
+        const low = stem.toLowerCase();
+        return ![...absStems].some((as) => low === as || low.startsWith(`${as}.`));
+      });
 
       // Collect ancestor folder CIDs deepest-first for safe targeted bottom-up cleanup after confirmation
       const folderDepthMap = new Map<string, number>();
-      for (const v of groupVideos) {
+      for (const v of remainingGroupVideos) {
         v.ancestorCids.forEach((cid, idx) => {
           const prevDepth = folderDepthMap.get(cid) ?? -1;
           if (idx > prevDepth) folderDepthMap.set(cid, idx);
@@ -407,7 +521,7 @@ export async function receiveAndArchive115Real(params: {
         .filter((cid) => cid && cid !== '0' && cid !== params.stagingCid);
 
       const stagingFiles: PendingStagedFileRef[] = [
-        ...groupVideos.map((v) => ({
+        ...remainingGroupVideos.map((v) => ({
           fid: v.file.fid,
           cid: v.parentCid,
           pickCode: v.file.pickCode || undefined,
@@ -429,13 +543,17 @@ export async function receiveAndArchive115Real(params: {
         })),
       ];
 
-      return {
+      const enrichedRelationReason = lowConfidenceS00Reason
+        ? `${g.relationReason}（主剧「${params.title}」TMDB Season 00 未高置信命中，回退独立作品流程）`
+        : g.relationReason;
+
+      discoveredSeries.push({
         rawFolderName: g.rawFolderName,
         cleanedTitle: g.cleanedTitle,
         year: g.year,
         mediaTypeGuess: g.mediaTypeGuess,
-        fileCount: g.fileCount,
-        relationReason: g.relationReason,
+        fileCount: remainingGroupVideos.length,
+        relationReason: enrichedRelationReason,
         sourceSubId: params.sourceSubId || 0,
         sourceSubTitle: params.title,
         cloud: '115',
@@ -445,8 +563,8 @@ export async function receiveAndArchive115Real(params: {
         stagingRxCid: rxCid || undefined,
         stagingFolderCids: stagingFolderCids.length > 0 ? stagingFolderCids : undefined,
         stagingFiles: stagingFiles.length > 0 ? stagingFiles : undefined,
-      };
-    });
+      });
+    }
 
     // 5 & 6. Group kept/routed videos (+ companion subtitles) by target season path, then batch rename + move
     const catRootName = cls.categoryFolder;
@@ -514,7 +632,8 @@ export async function receiveAndArchive115Real(params: {
 
     for (const { file: f, parentHint, parentCid } of videosToProcess) {
       const decision = ownership.decisions.get(f.fid) || { action: 'keep_target' as const };
-      if (decision.action === 'discover_companion') {
+      const absorbedSpecial = absorbedSpecialRoutes.get(f.fid);
+      if (decision.action === 'discover_companion' && !absorbedSpecial) {
         // Keep companion/theatrical folder intact in staging until user confirms subscription
         continue;
       }
@@ -590,6 +709,11 @@ export async function receiveAndArchive115Real(params: {
         : (params.hasEpisodeGroup ?? Boolean((effSourceSub?.tmdb_episode_group_id || '').trim()));
       const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
 
+      const effSpecialsCatalog =
+        specialMergeEnabled && effMediaType === 'tv'
+          ? lookupSpecialsForTmdb(effTmdbId, !routedSub)
+          : undefined;
+
       const evaluated = evaluateMatchAndNaming({
         subTitle: effTitle,
         subYear: effYear,
@@ -612,7 +736,22 @@ export async function receiveAndArchive115Real(params: {
         hasEpisodeGroup: effHasEpisodeGroup,
         customReplaceRules: params.customReplaceRules,
         ext: ext.replace(/^\./, ''),
+        specialsCatalog: effSpecialsCatalog,
       });
+
+      if (absorbedSpecial) {
+        evaluated.season = 0;
+        evaluated.episode = absorbedSpecial.episodeStr;
+        evaluated.is_special = true;
+        evaluated.season_dir = 'Season 00';
+        evaluated.formatted_file = formatSpecialEpisodeFileName({
+          subTitle: effTitle,
+          subYear: effYear,
+          episodeStr: absorbedSpecial.episodeStr,
+          sourceName: cleanFileName || f.name,
+          ext,
+        });
+      }
 
       const effSubKey = routedSub ? routedSub.id : params.sourceSubId || effTmdbId || 0;
       preparedVideos.push({

@@ -30,6 +30,55 @@ export function isValidCloudShareUrl(url: string): boolean {
   }
 }
 
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function decodeBase32ToHex(b32: string): string {
+  const clean = b32.toUpperCase().replace(/=+$/, '');
+  if (clean.length !== 32) return '';
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (let i = 0; i < clean.length; i += 1) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx < 0) return '';
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  if (bytes.length !== 20) return '';
+  return bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Extracts and normalizes the 40-char lowercase hex BTIH info_hash from a magnet URI.
+ * Supports both 40-char hex and 32-char RFC4648 Base32 btih encodings.
+ */
+export function extractMagnetInfoHash(url: string): string {
+  const raw = String(url || '').trim();
+  if (!/^magnet:\?/i.test(raw)) return '';
+  const m = raw.match(/(?:[?&]|^)xt=urn:btih:([a-zA-Z0-9]{32,40})(?:&|$)/i);
+  if (!m) return '';
+  const token = m[1];
+  if (/^[0-9a-fA-F]{40}$/.test(token)) {
+    return token.toLowerCase();
+  }
+  if (/^[A-Za-z2-7]{32}$/.test(token)) {
+    return decodeBase32ToHex(token);
+  }
+  return '';
+}
+
+export function isValidMagnetUrl(url: string): boolean {
+  return extractMagnetInfoHash(url).length === 40;
+}
+
+export function isValidTransferSourceUrl(url: string): boolean {
+  return isValidCloudShareUrl(url) || isValidMagnetUrl(url);
+}
+
 function parseAliShareMetaFromUrl(url: string): { shareId: string; folderId: string; pwd: string } | null {
   try {
     const parsed = new URL(String(url || '').trim());

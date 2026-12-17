@@ -140,4 +140,36 @@ export function registerRectifyRoutes(app: Express, deps: BaseRouteDeps): void {
     });
     res.status(result.ok ? 200 : 400).json(result);
   });
+
+  // Round 5 Phase 2: Stock independent movie/theatrical sub -> main TV Season 00 merge (dry defaults to true)
+  app.post('/api/library/specials-merge', async (req, res) => {
+    const body = (req.body || {}) as {
+      dry?: unknown;
+      maxShows?: unknown;
+      maxFiles?: unknown;
+      sourceSubIds?: unknown;
+      triggerEmbyRefresh?: unknown;
+    };
+    const dry = body.dry !== false;
+    const maxShows =
+      body.maxShows !== undefined && Number.isFinite(Number(body.maxShows))
+        ? Math.max(1, Math.min(200, Math.floor(Number(body.maxShows))))
+        : undefined;
+    const maxFiles =
+      body.maxFiles !== undefined && Number.isFinite(Number(body.maxFiles))
+        ? Math.max(1, Math.min(500, Math.floor(Number(body.maxFiles))))
+        : undefined;
+    const sourceSubIds = Array.isArray(body.sourceSubIds)
+      ? body.sourceSubIds.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0)
+      : undefined;
+    const result = await store.runSpecialsMergeToTvS00Real({
+      dry,
+      isAuto: false,
+      maxShows,
+      maxFiles,
+      sourceSubIds: sourceSubIds && sourceSubIds.length > 0 ? sourceSubIds : undefined,
+      triggerEmbyRefresh: body.triggerEmbyRefresh !== false,
+    });
+    res.status(result.ok ? 200 : result.circuitBroken ? 409 : 400).json(result);
+  });
 }

@@ -21,6 +21,9 @@ export function registerStateRoutes(app: Express, deps: BaseRouteDeps): RankingH
   app.get('/api/state', (req, res) => {
     const slim = String(req.query.slim || '') === '1' || String(req.query.slim || '').toLowerCase() === 'true';
     const transferredCount = store.found.filter((f) => f.transferred).length;
+    const offlineActiveCount = store.offlineTasks.filter(
+      (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
+    ).length;
     const stablePayload = {
       cfg: store.getSafeConfig(),
       subs: store.subs,
@@ -30,6 +33,7 @@ export function registerStateRoutes(app: Express, deps: BaseRouteDeps): RankingH
       suspect_count: store.suspects.length,
       library_count: store.getLibraryFileTotal(),
       transferred_count: transferredCount,
+      offline_active_count: offlineActiveCount,
       push_fail: store.pushFail,
     };
     sendJsonWithEtag(

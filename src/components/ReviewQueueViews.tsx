@@ -22,14 +22,70 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest, formatRelative, isSafeHttpHref } from '../lib/api';
-import type { PendingItem, SuspectCandidateSample, SuspectItem } from '../types/cloudsub';
+import { copyTextToClipboard } from '../lib/clipboard';
+import {
+  countPendingItemsBySource,
+  countSuspectItemsBySource,
+  filterPendingItemsBySource,
+  filterSuspectItemsBySource,
+  isMagnetLikeUrl,
+  resolvePendingItemSource,
+  resolveSuspectItemSources,
+  resolveSuspectSampleSource,
+  type ReviewSourceCounts,
+} from '../lib/reviewSource';
+import type {
+  PendingItem,
+  ReviewSourceFilter,
+  SuspectCandidateSample,
+  SuspectItem,
+} from '../types/cloudsub';
 import { PosterArtwork } from './PosterArtwork';
 
 interface PendingViewProps {
   items: PendingItem[];
   history?: PendingItem[];
+  sourceFilter?: ReviewSourceFilter;
+  onSourceFilterChange?: (next: ReviewSourceFilter) => void;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+interface SourceFilterBarProps {
+  value: ReviewSourceFilter;
+  counts: ReviewSourceCounts;
+  onChange: (next: ReviewSourceFilter) => void;
+  className?: string;
+}
+
+function SourceFilterBar({ value, counts, onChange, className = '' }: SourceFilterBarProps) {
+  const options: Array<{ key: ReviewSourceFilter; label: string; count: number; activeCls: string }> = [
+    { key: 'all', label: '全部', count: counts.all, activeCls: 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-50' },
+    { key: 'pansou', label: 'PanSou', count: counts.pansou, activeCls: 'bg-sky-600 text-white shadow-xs' },
+    { key: 'mikan', label: 'Mikan', count: counts.mikan, activeCls: 'bg-violet-600 text-white shadow-xs' },
+  ];
+  return (
+    <div className={`flex flex-wrap items-center gap-2 ${className}`}>
+      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">来源</span>
+      <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+        {options.map((opt) => (
+          <button
+            key={opt.key}
+            type="button"
+            onClick={() => onChange(opt.key)}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              value === opt.key
+                ? opt.activeCls
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+            }`}
+          >
+            {opt.label}
+            <span className="font-mono tabular-nums text-[10px] opacity-80">{opt.count}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 function formatBytesShort(bytes: number): string {
@@ -41,7 +97,20 @@ function formatBytesShort(bytes: number): string {
   return `${n} B`;
 }
 
-export function PendingView({ items, history = [], onRefresh, onToast }: PendingViewProps) {
+export function PendingView({
+  items,
+  history = [],
+  sourceFilter,
+  onSourceFilterChange,
+  onRefresh,
+  onToast,
+}: PendingViewProps) {
+  const [localSourceFilter, setLocalSourceFilter] = useState<ReviewSourceFilter>('all');
+  const activeSourceFilter = sourceFilter ?? localSourceFilter;
+  const setActiveSourceFilter = (next: ReviewSourceFilter) => {
+    if (sourceFilter === undefined) setLocalSourceFilter(next);
+    onSourceFilterChange?.(next);
+  };
   const [localItems, setLocalItems] = useState<PendingItem[]>(items);
   const [localHistory, setLocalHistory] = useState<PendingItem[]>(history);
   const [activeTab, setActiveTab] = useState<'wait' | 'history'>('wait');
@@ -79,8 +148,21 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
     [localItems, dismissedIds]
   );
 
+  const waitSourceCounts = useMemo(() => countPendingItemsBySource(visibleItems), [visibleItems]);
+  const historySourceCounts = useMemo(() => countPendingItemsBySource(localHistory), [localHistory]);
+
+  const filteredWaitItems = useMemo(
+    () => filterPendingItemsBySource(visibleItems, activeSourceFilter),
+    [visibleItems, activeSourceFilter]
+  );
+
+  const sourceFilteredHistory = useMemo(
+    () => filterPendingItemsBySource(localHistory, activeSourceFilter),
+    [localHistory, activeSourceFilter]
+  );
+
   const filteredHistory = useMemo(() => {
-    return localHistory.filter((it) => {
+    return sourceFilteredHistory.filter((it) => {
       if (historyFilter === 'all') return true;
       if (historyFilter === 'ai_reject') return it.reviewed_by === 'ai' && (it.ai_decision === 'reject' || it.state === 'ignored');
       if (historyFilter === 'ai_approve') return it.reviewed_by === 'ai' && it.ai_decision === 'approve';
@@ -89,25 +171,25 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
       if (historyFilter === 'dead') return it.reviewed_by === 'dead_link' || it.link_status === 'dead';
       return true;
     });
-  }, [localHistory, historyFilter]);
+  }, [sourceFilteredHistory, historyFilter]);
 
   const stats = useMemo(() => {
     let alive = 0;
     let dead = 0;
     let unknown = 0;
-    for (const it of visibleItems) {
+    for (const it of filteredWaitItems) {
       if (it.link_status === 'ok') alive += 1;
       else if (it.link_status === 'dead') dead += 1;
       else unknown += 1;
     }
-    return { total: visibleItems.length, alive, dead, unknown };
-  }, [visibleItems]);
+    return { total: filteredWaitItems.length, alive, dead, unknown };
+  }, [filteredWaitItems]);
 
   const copyText = async (text: string, label = '分享链接') => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const res = await copyTextToClipboard(text);
+    if (res.ok) {
       onToast(`已复制${label}`);
-    } catch {
+    } else {
       onToast('复制失败，请手动选中复制', 'error');
     }
   };
@@ -348,14 +430,15 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
   };
 
   const aiRejectedCount = useMemo(
-    () => localHistory.filter((it) => it.reviewed_by === 'ai' && (it.ai_decision === 'reject' || it.state === 'ignored')).length,
-    [localHistory]
+    () => sourceFilteredHistory.filter((it) => it.reviewed_by === 'ai' && (it.ai_decision === 'reject' || it.state === 'ignored')).length,
+    [sourceFilteredHistory]
   );
 
   return (
     <div className="space-y-4">
       {/* Top Mode Tabs + Liveness Verification Toolbar */}
-      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <div className="inline-flex rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
             <button
@@ -368,7 +451,7 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
               }`}
             >
               待处理
-              <span className="font-mono tabular-nums text-[11px] opacity-80">{stats.total}</span>
+              <span className="font-mono tabular-nums text-[11px] opacity-80">{visibleItems.length}</span>
             </button>
             <button
               type="button"
@@ -414,9 +497,19 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
 
         {activeTab === 'wait' ? (
           <div className="flex flex-wrap items-center gap-2">
+            {activeSourceFilter === 'mikan' ? (
+              <span className="text-[11px] text-violet-600 dark:text-violet-300">
+                Mikan 磁力链接无需网盘验活，确认后直接提交 115 云下载
+              </span>
+            ) : (
+              <>
             <button
               type="button"
-              disabled={checkingAll || pruningDead || visibleItems.length === 0}
+              disabled={
+                checkingAll ||
+                pruningDead ||
+                filteredWaitItems.filter((x) => !x.from_staging && !isMagnetLikeUrl(x.url)).length === 0
+              }
               onClick={() => void handleCheckAll(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
             >
@@ -438,6 +531,8 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                 <Trash2 className="h-3.5 w-3.5" />
                 一键清理死链 ({stats.dead})
               </button>
+            )}
+              </>
             )}
           </div>
         ) : (
@@ -467,15 +562,40 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
             ))}
           </div>
         )}
+        </div>
+        <SourceFilterBar
+          value={activeSourceFilter}
+          counts={activeTab === 'wait' ? waitSourceCounts : historySourceCounts}
+          onChange={setActiveSourceFilter}
+        />
       </div>
 
       {activeTab === 'history' ? (
-        filteredHistory.length === 0 ? (
+        localHistory.length === 0 ? (
           <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
-            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无匹配的处理与 AI 核验记录</p>
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无处理与 AI 核验记录</p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               AI 自动拦截、自动放行、合集拆包、人工忽略与死链剔除的明细均会持久化保留于此，随时可核查与恢复。
             </p>
+          </div>
+        ) : filteredHistory.length === 0 ? (
+          <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+              当前筛选条件下暂无匹配的处理与 AI 核验记录
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              共有 {localHistory.length} 条历史记录，可重置来源与核验类型筛选查看全部。
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSourceFilter('all');
+                setHistoryFilter('all');
+              }}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              重置筛选
+            </button>
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -506,6 +626,9 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                         ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300'
                         : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
 
+                const histSource = resolvePendingItemSource(item);
+                const histIsMagnet = isMagnetLikeUrl(item.url);
+
                 return (
                   <div key={item.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
                     <div className="min-w-0 flex-1 space-y-1.5">
@@ -513,12 +636,30 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                         <span className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${badgeCls}`}>
                           {badgeLabel}
                         </span>
+                        {histSource === 'mikan' ? (
+                          <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                            Mikan · 115 云下载
+                          </span>
+                        ) : histIsMagnet ? (
+                          <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                            PanSou · 磁力离线
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                            PanSou
+                          </span>
+                        )}
                         <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {item.title}
                         </span>
                         <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                          {item.year || '—'} · {item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 评分{' '}
-                          {(item.score * 100).toFixed(0)}%
+                          {item.year || '—'} ·{' '}
+                          {histIsMagnet
+                            ? '磁力离线'
+                            : item.cloud === '115'
+                              ? '115 网盘'
+                              : '阿里云盘'}{' '}
+                          · 评分 {(item.score * 100).toFixed(0)}%
                         </span>
                         <span className="font-mono text-[11px] tabular-nums text-slate-400">
                           #{item.id} · {formatRelative(item.reviewed_at || item.created_at)}
@@ -533,7 +674,12 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                           <span className="break-all font-mono">{item.url}</span>
                           <button
                             type="button"
-                            onClick={() => void copyText(item.pw ? `${item.url} 提取码: ${item.pw}` : item.url)}
+                            onClick={() =>
+                              void copyText(
+                                item.pw ? `${item.url} 提取码: ${item.pw}` : item.url,
+                                isMagnetLikeUrl(item.url) ? '磁力链接' : '分享链接'
+                              )
+                            }
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-600 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-500/10"
                           >
                             <Copy className="h-3 w-3" />
@@ -593,17 +739,35 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
             入队前已自动执行网盘分享验活并拦截死链；可切换到「处理与 AI 核验记录」查看历史拦截与放行明细。
           </p>
         </div>
+      ) : filteredWaitItems.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+            当前来源（{activeSourceFilter === 'mikan' ? 'Mikan' : 'PanSou'}）暂无待确认候选
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            队列中仍有 {visibleItems.length} 条来自其他来源的候选。
+          </p>
+          <button
+            type="button"
+            onClick={() => setActiveSourceFilter('all')}
+            className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            查看全部来源
+          </button>
+        </div>
       ) : (
       /* Pending Items List */
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="divide-y divide-slate-200 dark:divide-slate-800">
-          {visibleItems.map((item) => {
+          {filteredWaitItems.map((item) => {
             const proc = processingMap[item.id];
             const isDead = item.link_status === 'dead';
             const isAlive = item.link_status === 'ok';
             const isCheckingThis = checkingId === item.id;
             const isInspectingThis = inspectingId === item.id;
             const isSplittingThis = splittingId === item.id;
+            const itemSource = resolvePendingItemSource(item);
+            const isMagnetItem = isMagnetLikeUrl(item.url);
             const detectedWorks = Array.isArray(item.detected_works) ? item.detected_works : [];
 
             return (
@@ -628,8 +792,21 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                       <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                         {item.title}
                       </h3>
+                      {itemSource === 'mikan' ? (
+                        <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300">
+                          Mikan · 115 云下载
+                        </span>
+                      ) : isMagnetItem ? (
+                        <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                          PanSou · 磁力离线
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                          PanSou
+                        </span>
+                      )}
                       <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                        {item.year || '—'} · {item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 匹配度{' '}
+                        {item.year || '—'} · {isMagnetItem ? '磁力离线' : item.cloud === '115' ? '115 网盘' : '阿里云盘'} · 匹配度{' '}
                         {(item.score * 100).toFixed(0)}%
                       </span>
                       {isAlive ? (
@@ -666,7 +843,12 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                       <span className="break-all font-mono">{item.url}</span>
                       <button
                         type="button"
-                        onClick={() => void copyText(item.pw ? `${item.url} 提取码: ${item.pw}` : item.url)}
+                        onClick={() =>
+                              void copyText(
+                                item.pw ? `${item.url} 提取码: ${item.pw}` : item.url,
+                                isMagnetLikeUrl(item.url) ? '磁力链接' : '分享链接'
+                              )
+                            }
                         className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-sky-600 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-500/10"
                       >
                         <Copy className="h-3 w-3" />
@@ -822,7 +1004,9 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                           ? '正在处理…'
                           : item.from_staging
                             ? '新增订阅并归档暂存'
-                            : '新增订阅并转存'}
+                            : isMagnetItem
+                              ? '新增订阅并云下载'
+                              : '新增订阅并转存'}
                       </button>
                     ) : (
                       <button
@@ -836,7 +1020,13 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                         ) : (
                           <Check className="h-3.5 w-3.5" />
                         )}
-                        {proc?.action === 'go' ? '正在转存…' : '确认转存'}
+                        {proc?.action === 'go'
+                          ? isMagnetItem
+                            ? '正在提交云下载…'
+                            : '正在转存…'
+                          : isMagnetItem
+                            ? '确认并提交云下载'
+                            : '确认转存'}
                       </button>
                     )}
 
@@ -852,7 +1042,7 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
                       </button>
                     )}
 
-                    {!item.from_staging && !isDead && (
+                    {!item.from_staging && !isDead && !isMagnetItem && (
                       <>
                         <button
                           type="button"
@@ -925,6 +1115,8 @@ export function PendingView({ items, history = [], onRefresh, onToast }: Pending
 
 interface SuspectViewProps {
   items: SuspectItem[];
+  sourceFilter?: ReviewSourceFilter;
+  onSourceFilterChange?: (next: ReviewSourceFilter) => void;
   onRefresh: () => Promise<void>;
   onOpenSubById: (subId: number) => void;
   onToast: (msg: string, tone?: 'info' | 'error') => void;
@@ -932,10 +1124,18 @@ interface SuspectViewProps {
 
 export function SuspectView({
   items,
+  sourceFilter,
+  onSourceFilterChange,
   onRefresh,
   onOpenSubById,
   onToast,
 }: SuspectViewProps) {
+  const [localSourceFilter, setLocalSourceFilter] = useState<ReviewSourceFilter>('all');
+  const activeSourceFilter = sourceFilter ?? localSourceFilter;
+  const setActiveSourceFilter = (next: ReviewSourceFilter) => {
+    if (sourceFilter === undefined) setLocalSourceFilter(next);
+    onSourceFilterChange?.(next);
+  };
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(new Set());
   const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set());
   const [pollingSubId, setPollingSubId] = useState<number | null>(null);
@@ -958,6 +1158,12 @@ export function SuspectView({
     [items, dismissedIds]
   );
 
+  const sourceCounts = useMemo(() => countSuspectItemsBySource(visibleItems), [visibleItems]);
+  const filteredItems = useMemo(
+    () => filterSuspectItemsBySource(visibleItems, activeSourceFilter),
+    [visibleItems, activeSourceFilter]
+  );
+
   const toggleExpand = (id: number) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
@@ -968,11 +1174,11 @@ export function SuspectView({
   };
 
   const copyLink = async (url: string, pw?: string) => {
-    try {
-      await navigator.clipboard.writeText(pw ? `${url} 提取码: ${pw}` : url);
-      onToast('已复制原分享链接');
-    } catch {
-      onToast('复制失败，请手动复制', 'error');
+    const res = await copyTextToClipboard(pw ? `${url} 提取码: ${pw}` : url);
+    if (res.ok) {
+      onToast(isMagnetLikeUrl(url) ? '已复制磁力链接' : '已复制原分享链接');
+    } else {
+      onToast('复制失败，请手动选中复制', 'error');
     }
   };
 
@@ -1015,8 +1221,13 @@ export function SuspectView({
 
   const handleForceTransferSample = async (item: SuspectItem, sample: SuspectCandidateSample) => {
     const key = `${item.id}:${sample.url}`;
+    const isMag = isMagnetLikeUrl(sample.url);
     setForcingKey(key);
-    onToast(`正在高优先级强制转存该条候选至《${item.title}》…`);
+    onToast(
+      isMag
+        ? `正在提交该条磁力至 115 云下载（《${item.title}》）…`
+        : `正在高优先级强制转存该条候选至《${item.title}》…`
+    );
     try {
       const res = await apiRequest<{ ok: boolean; msg: string }>('/api/transfer', {
         method: 'POST',
@@ -1025,14 +1236,15 @@ export function SuspectView({
           title: item.title,
           year: item.year,
           media_type: item.media_type,
-          cloud: sample.cloud,
+          cloud: isMag ? '115' : sample.cloud,
+          source: resolveSuspectSampleSource(sample),
           url: sample.url,
-          pw: sample.pw,
+          pw: isMag ? '' : sample.pw,
           note: sample.note,
           score: sample.score,
         }),
       });
-      onToast(res.msg || '强制转存完成');
+      onToast(res.msg || (isMag ? '已提交 115 云下载' : '强制转存完成'));
       await onRefresh();
     } catch (err) {
       onToast((err as Error).message, 'error');
@@ -1041,26 +1253,56 @@ export function SuspectView({
     }
   };
 
-  if (visibleItems.length === 0) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
-        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无疑似误判记录</p>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          当某订阅连续 ≥2 轮被跳过或命中候选却未达到匹配阈值时，跳过错漏巡检会汇总原链接与拦截依据供人工核验。
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-4">
-      {visibleItems.map((item) => {
+      <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+        <SourceFilterBar
+          value={activeSourceFilter}
+          counts={sourceCounts}
+          onChange={setActiveSourceFilter}
+          className="text-xs"
+        />
+      </div>
+      {visibleItems.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">暂无疑似误判记录</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            当某订阅连续 ≥2 轮被跳过或命中候选却未达到匹配阈值时，跳过错漏巡检会汇总原链接与拦截依据供人工核验。
+          </p>
+        </div>
+      ) : filteredItems.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white py-16 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+            当前来源（{activeSourceFilter === 'mikan' ? 'Mikan' : 'PanSou'}）暂无疑似误判记录
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            队列中仍有 {visibleItems.length} 条来自其他来源的记录。
+          </p>
+          <button
+            type="button"
+            onClick={() => setActiveSourceFilter('all')}
+            className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            查看全部来源
+          </button>
+        </div>
+      ) : filteredItems.map((item) => {
         const samples = item.samples || [];
+        const itemSources = resolveSuspectItemSources(item);
+        const visibleSamples =
+          activeSourceFilter === 'all'
+            ? samples
+            : samples.filter((sm) => resolveSuspectSampleSource(sm) === activeSourceFilter);
         const isExpanded = expandedIds.has(item.id);
-        const primaryUrl = item.last_url || samples[0]?.url || '';
-        const primaryPw = item.last_pw || samples[0]?.pw || '';
-        const primaryCloud = item.last_cloud || samples[0]?.cloud;
-        const primaryScore = item.last_score ?? samples[0]?.score;
+        const preferredSample =
+          activeSourceFilter !== 'all' && visibleSamples.length > 0 ? visibleSamples[0] : undefined;
+        const primaryUrl = preferredSample?.url || item.last_url || samples[0]?.url || '';
+        const primaryPw = preferredSample ? preferredSample.pw || '' : item.last_pw || samples[0]?.pw || '';
+        const primaryCloud = preferredSample?.cloud || item.last_cloud || samples[0]?.cloud;
+        const primaryScore = preferredSample?.score ?? item.last_score ?? samples[0]?.score;
+        const primaryNote = preferredSample?.note || item.last_note;
+        const primaryGateDetail = preferredSample?.failed_detail || preferredSample?.failed_gate || item.last_gate_detail;
+        const primaryIsMagnet = isMagnetLikeUrl(primaryUrl);
 
         return (
           <div
@@ -1083,13 +1325,29 @@ export function SuspectView({
                     <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                       {item.title}
                     </h3>
+                    {itemSources.map((src) => (
+                      <span
+                        key={src}
+                        className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${
+                          src === 'mikan'
+                            ? 'border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300'
+                            : 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300'
+                        }`}
+                      >
+                        {src === 'mikan' ? 'Mikan' : 'PanSou'}
+                      </span>
+                    ))}
                     <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
                       <AlertTriangle className="h-3 w-3" />
                       {item.kind === 'skip' ? '连续规则跳过' : '连续未达阈值'} · {item.rounds} 轮
                     </span>
-                    {primaryCloud && (
+                    {(primaryCloud || primaryIsMagnet) && (
                       <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {primaryCloud === '115' ? '115 网盘' : '阿里云盘'}
+                        {primaryIsMagnet
+                          ? '115 云下载 · 磁力离线'
+                          : primaryCloud === '115'
+                            ? '115 网盘'
+                            : '阿里云盘'}
                         {typeof primaryScore === 'number'
                           ? ` · 得分 ${(primaryScore * 100).toFixed(0)}%`
                           : ''}
@@ -1113,12 +1371,12 @@ export function SuspectView({
                     最近被拦截候选（完整标题与原分享链接）
                   </div>
                   <div className="break-all font-mono text-xs text-slate-800 dark:text-slate-200">
-                    {item.last_note}
+                    {primaryNote}
                     {primaryPw ? `  (提取码: ${primaryPw})` : ''}
                   </div>
-                  {item.last_gate_detail && (
+                  {primaryGateDetail && (
                     <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                      闸口拦截详情：{item.last_gate_detail}
+                      闸口拦截详情：{primaryGateDetail}
                     </div>
                   )}
                   {primaryUrl ? (
@@ -1196,7 +1454,9 @@ export function SuspectView({
                     )}
                     {isExpanded
                       ? '收起拦截详情'
-                      : `查看核验详情 (${samples.length} 条原链接)`}
+                      : activeSourceFilter !== 'all'
+                        ? `查看核验详情 (${visibleSamples.length}/${samples.length} 条原链接)`
+                        : `查看核验详情 (${samples.length} 条原链接)`}
                   </button>
 
                   <button
@@ -1240,15 +1500,24 @@ export function SuspectView({
                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                     被拦截 / 未命中候选取样（可直接查看原分享页、逐项核对闸口或人工强制转存）
                   </div>
+                  {activeSourceFilter !== 'all' && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      按来源筛选展示 {visibleSamples.length} / {samples.length} 条样本
+                    </span>
+                  )}
                 </div>
 
-                {samples.length === 0 ? (
+                {visibleSamples.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-slate-300 bg-white px-4 py-5 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
-                    暂无历史候选取样；点击上方「立即重扫」后会记录本轮所有被拦截候选的原链接与各闸口打分明细。
+                    {samples.length > 0 && activeSourceFilter !== 'all'
+                      ? '当前来源筛选下无对应样本，可切回「全部」来源查看完整记录。'
+                      : '暂无历史候选取样；点击上方「立即重扫」后会记录本轮所有被拦截候选的原链接与各闸口打分明细。'}
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {samples.map((sample, idx) => {
+                    {visibleSamples.map((sample, idx) => {
+                      const sampleSource = resolveSuspectSampleSource(sample);
+                      const sampleIsMagnet = isMagnetLikeUrl(sample.url);
                       const forceKey = `${item.id}:${sample.url}`;
                       const isForcing = forcingKey === forceKey;
                       return (
@@ -1260,7 +1529,16 @@ export function SuspectView({
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                                  {sample.cloud === '115' ? '115' : '阿里'}
+                                  {sampleIsMagnet ? '磁力' : sample.cloud === '115' ? '115' : '阿里'}
+                                </span>
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                    sampleSource === 'mikan'
+                                      ? 'border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-300'
+                                      : 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300'
+                                  }`}
+                                >
+                                  {sampleSource === 'mikan' ? 'Mikan' : 'PanSou'}
                                 </span>
                                 <span className="font-mono text-[11px] text-slate-500">
                                   得分 {(sample.score * 100).toFixed(0)}%
@@ -1335,7 +1613,7 @@ export function SuspectView({
                                   原链接
                                 </a>
                               )}
-                              {isSafeHttpHref(sample.url) && (
+                              {(isSafeHttpHref(sample.url) || sampleIsMagnet) && (
                                 <button
                                   type="button"
                                   disabled={isForcing}
@@ -1347,7 +1625,13 @@ export function SuspectView({
                                   ) : (
                                     <Download className="h-3 w-3" />
                                   )}
-                                  {isForcing ? '转存中…' : '确认无误 · 强制转存'}
+                                  {isForcing
+                                    ? sampleIsMagnet
+                                      ? '提交中…'
+                                      : '转存中…'
+                                    : sampleIsMagnet
+                                      ? '确认无误 · 提交云下载'
+                                      : '确认无误 · 强制转存'}
                                 </button>
                               )}
                             </div>
@@ -1371,6 +1655,7 @@ interface ReviewCenterViewProps {
   pendingHistory?: PendingItem[];
   suspectItems: SuspectItem[];
   initialSubTab?: 'pending' | 'suspect';
+  initialSourceFilter?: ReviewSourceFilter;
   subTabNonce?: number;
   onRefresh: () => Promise<void>;
   onOpenSubById: (subId: number) => void;
@@ -1382,12 +1667,14 @@ export function ReviewCenterView({
   pendingHistory = [],
   suspectItems,
   initialSubTab = 'pending',
+  initialSourceFilter = 'all',
   subTabNonce = 0,
   onRefresh,
   onOpenSubById,
   onToast,
 }: ReviewCenterViewProps) {
   const [subTab, setSubTab] = useState<'pending' | 'suspect'>(initialSubTab);
+  const [sourceFilter, setSourceFilter] = useState<ReviewSourceFilter>(initialSourceFilter);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -1435,12 +1722,16 @@ export function ReviewCenterView({
         <PendingView
           items={pendingItems}
           history={pendingHistory}
+          sourceFilter={sourceFilter}
+          onSourceFilterChange={setSourceFilter}
           onRefresh={onRefresh}
           onToast={onToast}
         />
       ) : (
         <SuspectView
           items={suspectItems}
+          sourceFilter={sourceFilter}
+          onSourceFilterChange={setSourceFilter}
           onRefresh={onRefresh}
           onOpenSubById={onOpenSubById}
           onToast={onToast}

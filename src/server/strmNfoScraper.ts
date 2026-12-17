@@ -468,6 +468,16 @@ interface RawTmdbSeasonDetail {
 
 const seasonDetailCache = new Map<string, { expiresAt: number; data: RawTmdbSeasonDetail }>();
 
+export function clearNfoSeasonDetailCache(tmdbId?: number): void {
+  if (typeof tmdbId === 'number') {
+    for (const k of seasonDetailCache.keys()) {
+      if (k.startsWith(`${tmdbId}:`)) seasonDetailCache.delete(k);
+    }
+  } else {
+    seasonDetailCache.clear();
+  }
+}
+
 async function fetchTmdbSeasonDetailCached(params: {
   base: string;
   apiKey: string;
@@ -670,6 +680,47 @@ export async function fetchTmdbTvShowForNfo(params: {
           if (!ep.aired && hit.air_date) ep.aired = String(hit.air_date).trim();
           if (!ep.rating && hit.vote_average) ep.rating = Number(hit.vote_average) || 0;
           if (!ep.runtime && hit.runtime) ep.runtime = Number(hit.runtime) || 0;
+        }
+      }
+
+      // Round 5: When a show is bound to an Episode Group that omits Specials (Season 0),
+      // but local STRM directory has Season 00 files, fall back to `/tv/{id}/season/0` and merge.
+      if (params.neededSeasons.includes(0) && !show.seasons.has(0)) {
+        const s0Detail = await fetchTmdbSeasonDetailCached({
+          base: params.base,
+          apiKey,
+          tmdbId: params.tmdbId,
+          seasonNumber: 0,
+        });
+        const baseS0 = baseSeasons.get(0);
+        if (s0Detail) {
+          show.seasons.set(0, {
+            seasonNumber: 0,
+            name: String(s0Detail.name || baseS0?.name || 'Specials').trim(),
+            overview: String(s0Detail.overview || baseS0?.overview || '').trim(),
+            aired: String(s0Detail.air_date || baseS0?.aired || '').trim(),
+            posterPath: String(s0Detail.poster_path || baseS0?.posterPath || '').trim(),
+          });
+          for (const rawEp of s0Detail.episodes || []) {
+            const epNum = Number(rawEp.episode_number || 0);
+            if (!epNum) continue;
+            const key = formatEpisodeMapKey(0, epNum);
+            if (!show.episodes.has(key)) {
+              show.episodes.set(key, {
+                tmdbEpisodeId: typeof rawEp.id === 'number' ? rawEp.id : undefined,
+                seasonNumber: 0,
+                episodeNumber: epNum,
+                title: String(rawEp.name || '').trim(),
+                overview: String(rawEp.overview || '').trim(),
+                aired: String(rawEp.air_date || '').trim(),
+                rating: Number(rawEp.vote_average || 0) || 0,
+                runtime: Number(rawEp.runtime || 0) || 0,
+                stillPath: String(rawEp.still_path || '').trim(),
+              });
+            }
+          }
+        } else if (baseS0) {
+          show.seasons.set(0, baseS0);
         }
       }
     } else {

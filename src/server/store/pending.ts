@@ -14,6 +14,8 @@ import {
   callLlmReal,
   inspect115ShareReal,
   isValidCloudShareUrl,
+  isValidMagnetUrl,
+  isValidTransferSourceUrl,
   runWith115Priority,
   searchTmdb,
   smartResolveTmdbCandidate,
@@ -36,6 +38,14 @@ import {
 import { wrapPosterForWebProxy } from '../externalRankings.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec } from './helpers.ts';
+import {
+  filterPendingItemsBySource,
+  filterSuspectItemsBySource,
+  isMagnetLikeUrl,
+  resolvePendingItemSource,
+  resolveSuspectSampleSource,
+} from '../../lib/reviewSource.ts';
+import type { ReviewSourceFilter } from '../../types/cloudsub.ts';
 
 export interface PendingStoreMethods {
   /** @internal */
@@ -47,8 +57,8 @@ export interface PendingStoreMethods {
     lastNote: string,
     samples?: SuspectCandidateSample[]
   ): void;
-  getPendingWaitItems(): PendingItem[];
-  getPendingHistoryItems(limit?: number): PendingItem[];
+  getPendingWaitItems(opts?: { source?: ReviewSourceFilter }): PendingItem[];
+  getPendingHistoryItems(limit?: number, opts?: { source?: ReviewSourceFilter }): PendingItem[];
   inspectShareContentsReal(params: {
     cloud: '115' | 'aliyun';
     url: string;
@@ -99,7 +109,7 @@ export interface PendingStoreMethods {
     msg: string;
   }>;
   pruneDeadPendingReal(): { ok: boolean; pruned: number; items: PendingItem[]; history: PendingItem[]; msg: string };
-  getEnrichedSuspects(): SuspectItem[];
+  getEnrichedSuspects(opts?: { source?: ReviewSourceFilter }): SuspectItem[];
   runSkipWatchReal(): { ok: boolean; count: number; msg: string };
   runAiPendingReview(): Promise<{
     ok: boolean;
@@ -134,6 +144,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         existing.reason = reason;
         existing.last_note = lastNote;
         if (topSample) {
+          existing.last_source = resolveSuspectSampleSource(topSample);
           existing.last_url = topSample.url;
           existing.last_pw = topSample.pw;
           existing.last_cloud = topSample.cloud;
@@ -158,6 +169,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         rounds,
         reason,
         last_note: lastNote,
+        last_source: topSample ? resolveSuspectSampleSource(topSample) : undefined,
         last_url: topSample?.url,
         last_pw: topSample?.pw,
         last_cloud: topSample?.cloud,
@@ -172,31 +184,46 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
      * Returns waiting pending items with automatic dead-link hint detection on legacy bad URLs
      * (e.g., non-share URLs like themoviedb.org or items whose reason already says 链接已失效).
      */
-    getPendingWaitItems(): PendingItem[] {
-      return this.pending
+    getPendingWaitItems(opts?: { source?: ReviewSourceFilter }): PendingItem[] {
+      const mapped = this.pending
         .filter((p) => p.state === 'wait')
         .map((p) => {
+          let normalized: PendingItem = p;
           if (!p.link_status) {
             if (p.from_staging) {
-              return { ...p, link_status: 'ok' as const, link_check_msg: '已保留在 115 暂存目录' };
-            }
-            if (!isValidCloudShareUrl(p.url) || /链接已失效|分享已取消|已过期/.test(p.reason || '')) {
-              return {
+              normalized = { ...p, link_status: 'ok' as const, link_check_msg: '已保留在 115 暂存目录' };
+            } else if (isValidMagnetUrl(p.url)) {
+              const magSrc = resolvePendingItemSource(p);
+              normalized = {
+                ...p,
+                link_status: 'ok' as const,
+                link_check_msg:
+                  magSrc === 'mikan'
+                    ? 'Mikan 磁力链接（确认后走 115 云下载）'
+                    : 'PanSou 磁力链接（确认后走 115 云下载）',
+              };
+            } else if (!isValidTransferSourceUrl(p.url) || /链接已失效|分享已取消|已过期/.test(p.reason || '')) {
+              normalized = {
                 ...p,
                 link_status: 'dead' as const,
-                link_check_msg: !isValidCloudShareUrl(p.url)
-                  ? '非有效 115/阿里云盘分享链接'
+                link_check_msg: !isValidTransferSourceUrl(p.url)
+                  ? '非有效 115/阿里云盘分享或磁力链接'
                   : '原记录标记链接已失效',
               };
             }
           }
-          return p;
+          // Pure read: return a copy with explicit source for legacy rows
+          return { ...normalized, source: resolvePendingItemSource(normalized) };
         });
+      return filterPendingItemsBySource(mapped, opts?.source || 'all');
     }
 
-    getPendingHistoryItems(limit = 150): PendingItem[] {
-      return this.pending
+    getPendingHistoryItems(limit = 150, opts?: { source?: ReviewSourceFilter }): PendingItem[] {
+      const normalized = this.pending
         .filter((p) => p.state !== 'wait')
+        .map((p) => ({ ...p, source: resolvePendingItemSource(p) }));
+      const filtered = filterPendingItemsBySource(normalized, opts?.source || 'all');
+      return filtered
         .sort((a, b) => (b.reviewed_at || b.created_at || 0) - (a.reviewed_at || a.created_at || 0))
         .slice(0, Math.max(10, Math.min(300, limit)));
     }
@@ -602,6 +629,17 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
           msg: '该条目已位于 115 暂存目录',
         };
       }
+      if (isValidMagnetUrl(item.url)) {
+        return {
+          ok: false,
+          item,
+          splitCount: 0,
+          detectedWorks: [],
+          items: this.getPendingWaitItems(),
+          history: this.getPendingHistoryItems(),
+          msg: '磁力链接无法在线预览包内目录；确认后将直接提交 115 云下载并在完成后自动识别归档',
+        };
+      }
       if (!isValidCloudShareUrl(item.url)) {
         return {
           ok: false,
@@ -799,6 +837,19 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             continue;
           }
 
+          if (isValidMagnetUrl(item.url)) {
+            const magSrc = resolvePendingItemSource(item);
+            item.link_status = 'ok';
+            item.link_check_msg =
+              magSrc === 'mikan'
+                ? 'Mikan 磁力链接（确认后走 115 云下载）'
+                : 'PanSou 磁力链接（确认后走 115 云下载）';
+            item.link_checked_at = now;
+            checked += 1;
+            alive += 1;
+            continue;
+          }
+
           const chk = await verifyShareLinkAliveReal({
             url: item.url,
             pw: item.pw,
@@ -819,7 +870,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         const autoPruneDead = opts?.autoPruneDead !== false;
         if (autoPruneDead) {
           for (const item of targets) {
-            const isBadUrl = !item.from_staging && !isValidCloudShareUrl(item.url);
+            const isBadUrl = !item.from_staging && !isValidTransferSourceUrl(item.url);
             if (item.state === 'wait' && (item.link_status === 'dead' || isBadUrl)) {
               item.state = 'ignored';
               item.reviewed_by = 'dead_link';
@@ -853,7 +904,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
       let pruned = 0;
       for (const p of this.pending) {
         if (p.state !== 'wait') continue;
-        const isBadUrl = !p.from_staging && !isValidCloudShareUrl(p.url);
+        const isBadUrl = !p.from_staging && !isValidTransferSourceUrl(p.url);
         const isDead =
           p.link_status === 'dead' || isBadUrl || /链接已失效|分享已取消|已过期/.test(p.reason || '');
         if (isDead) {
@@ -875,8 +926,8 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
      * Returns enriched SuspectItems with current subscription rule snapshots and
      * fallback candidate samples recovered from recent FoundRecords for pre-existing suspects.
      */
-    getEnrichedSuspects(): SuspectItem[] {
-      return this.suspects.map((sp) => {
+    getEnrichedSuspects(opts?: { source?: ReviewSourceFilter }): SuspectItem[] {
+      const enriched = this.suspects.map((sp) => {
         const sub = this.subs.find((s) => s.id === sp.sub_id);
         const sub_rules = sub
           ? {
@@ -890,7 +941,10 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             }
           : undefined;
 
-        let samples = sp.samples && sp.samples.length > 0 ? sp.samples : [];
+        let samples: SuspectCandidateSample[] =
+          sp.samples && sp.samples.length > 0
+            ? sp.samples.map((sm) => ({ ...sm, source: resolveSuspectSampleSource(sm) }))
+            : [];
         if (samples.length === 0) {
           const relatedFound = this.found
             .filter((f) => f.sub_id === sp.sub_id && !f.transferred)
@@ -902,6 +956,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
           for (const f of relatedFound) {
             combined.push({
               cloud: f.cloud,
+              source: isMagnetLikeUrl(f.url) ? 'mikan' : 'pansou',
               url: f.url,
               pw: f.pw,
               note: f.note,
@@ -914,6 +969,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
             if (!combined.some((x) => x.url === p.url)) {
               combined.push({
                 cloud: p.cloud,
+                source: resolvePendingItemSource(p),
                 url: p.url,
                 pw: p.pw,
                 note: p.note,
@@ -930,6 +986,15 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         const first = samples[0];
         return {
           ...sp,
+          last_source:
+            sp.last_source ||
+            (sp.last_url
+              ? isMagnetLikeUrl(sp.last_url)
+                ? 'mikan'
+                : 'pansou'
+              : first
+                ? resolveSuspectSampleSource(first)
+                : undefined),
           last_url: sp.last_url || first?.url,
           last_pw: sp.last_pw || first?.pw,
           last_cloud: sp.last_cloud || first?.cloud,
@@ -939,6 +1004,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
           sub_rules,
         };
       });
+      return filterSuspectItemsBySource(enriched, opts?.source || 'all');
     }
 
     runSkipWatchReal(): { ok: boolean; count: number; msg: string } {
@@ -1222,6 +1288,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
               genres: sub?.genres,
               region: sub?.region,
               cloud: item.cloud,
+              source: resolvePendingItemSource(item),
               url: item.url,
               pw: item.pw,
               note: item.note,

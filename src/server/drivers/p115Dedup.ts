@@ -47,7 +47,10 @@ export function extractSubtitleLangAndExt(subFileName: string): { stem: string; 
 }
 
 export function extractEpisodeKeyFromFile(name: string, mediaType: MediaType): string | null {
-  if (mediaType === 'movie') return 'movie';
+  // Movies have no episode numbers; returning a shared constant key ('movie') would falsely treat
+  // any two distinct video files in the same movie directory as the "same episode" and delete them.
+  // Movie deduplication must rely strictly on exact SHA-1 and normalized filename stem/size.
+  if (mediaType === 'movie') return null;
   const stripped = stripFileDuplicateSuffix(name).canonicalStem;
   const se = stripped.match(/(?:^|[^a-z0-9])s0*(\d{1,2})\s*[._ -]*e(?:p)?0*(\d{1,4})(?!\d)/i);
   if (se) return `S${Number(se[1])}E${Number(se[2])}`;
@@ -338,7 +341,9 @@ export function classifyIncomingAgainstExisting115Folder<
     if (!prevStem || size > prevStem.size) {
       seenStemMaxSize.set(stem, { size, sha1 });
     }
-    const epKey = extractEpisodeKeyFromFile(name, mediaType);
+    // For movies, skip episode-key bucketing (rely strictly on SHA-1 and normalized filename stem/size)
+    // so two distinct videos in a movie folder are never falsely treated as the same episode.
+    const epKey = mediaType === 'movie' ? null : extractEpisodeKeyFromFile(name, mediaType);
     if (epKey) {
       const rank = computeQualityRank(extractReleaseTags(name));
       const profile = parseQualityProfile(name);
@@ -359,15 +364,24 @@ export function classifyIncomingAgainstExisting115Folder<
   const keptVideoStems = new Set<string>();
   let skippedVideoCount = 0;
 
-  // Evaluate videos first so companion subtitles inherit the same keep/skip decision
-  for (const item of incomingItems) {
-    if (!item.isVideo) continue;
+  // Evaluate videos highest-quality first so that when a single batch contains both
+  // 2160p and 1080p copies of the same episode (in any order), the higher-quality file
+  // is kept and the lower-quality copy is skipped as duplicate.
+  const incomingVideos = incomingItems
+    .filter((item) => item.isVideo)
+    .map((item, idx) => ({
+      item,
+      idx,
+      rank: computeQualityRank(extractReleaseTags(`${item.finalName} ${item.file.name}`)),
+      size: item.file.size || 0,
+    }))
+    .sort((a, b) => b.rank - a.rank || b.size - a.size || a.idx - b.idx);
+
+  for (const { item, rank, size } of incomingVideos) {
     const sha1 = (item.file.sha1 || '').trim().toUpperCase();
     const stem = stripFileDuplicateSuffix(item.finalName).canonicalStem;
-    const epKey = extractEpisodeKeyFromFile(item.finalName, mediaType);
-    const rank = computeQualityRank(extractReleaseTags(item.finalName));
+    const epKey = mediaType === 'movie' ? null : extractEpisodeKeyFromFile(item.finalName, mediaType);
     const incomingProfile = parseQualityProfile(`${item.finalName} ${item.file.name}`);
-    const size = item.file.size || 0;
 
     let shouldSkip = false;
     // 0. Hard protection switch: reject REMUX/BDMV for TV/Anime when above effective ceiling

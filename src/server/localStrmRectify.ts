@@ -1593,3 +1593,130 @@ export async function applyLocalStrmRectifyReal(params: {
         : `本地 STRM 矫正完成：成功 ${succeeded} 项，失败 ${failed} 项`,
   };
 }
+
+const MIGRATED_MOVIE_SIDECAR_FILE_RE =
+  /^(?:movie\.nfo|tvshow\.nfo|season\.nfo|poster\.(?:jpg|jpeg|png|webp)|fanart\.(?:jpg|jpeg|png|webp)|backdrop\.(?:jpg|jpeg|png|webp)|clearlogo\.(?:png|jpg|webp)|landscape\.(?:jpg|jpeg|png|webp)|banner\.(?:jpg|jpeg|png|webp)|thumb\.(?:jpg|jpeg|png|webp)|folder\.(?:jpg|jpeg|png|webp)|season-?[a-z0-9_-]*\.(?:jpg|jpeg|png|webp)|.+\.(?:nfo|bif)|.+-thumb\.(?:jpg|jpeg|png|webp))$/i;
+
+/**
+ * Round 5 Step ⑤ helper: removes old movie/theatrical .strm files, sidecar NFO/artwork
+ * (movie.nfo / poster.jpg / fanart.jpg / etc.), manifest entries, and emptied parent folders
+ * after the source files have been migrated into the main TV show's Season 00.
+ */
+export function cleanMigratedMovieStrmFolder(params: {
+  strmRoot: string;
+  sourceRelSegments: string[];
+  movedOrSkippedFids?: string[];
+}): {
+  removedStrm: number;
+  removedSidecars: number;
+  removedDirs: number;
+  manifestUpdated: boolean;
+} {
+  const result = {
+    removedStrm: 0,
+    removedSidecars: 0,
+    removedDirs: 0,
+    manifestUpdated: false,
+  };
+  if (!params.strmRoot?.trim() || params.sourceRelSegments.length === 0) {
+    return result;
+  }
+  const rootResolved = path.resolve(params.strmRoot);
+  if (!fs.existsSync(rootResolved)) return result;
+
+  const safeSegments = params.sourceRelSegments.map((s) => sanitizeFsSegment(s)).filter(Boolean);
+  if (safeSegments.length === 0) return result;
+  const relDirPrefix = safeSegments.join('/');
+  const sourceAbs = resolveContainedPath(rootResolved, relDirPrefix);
+  if (!sourceAbs) return result;
+
+  const manifest = loadStrmManifest(rootResolved);
+  let manifestDirty = false;
+  const fidSet = new Set((params.movedOrSkippedFids || []).filter(Boolean));
+
+  const walkAndClean = (dirAbs: string, depth: number): void => {
+    if (depth > 4 || !fs.existsSync(dirAbs)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dirAbs, ent.name);
+      if (ent.isDirectory()) {
+        walkAndClean(full, depth + 1);
+        try {
+          if (fs.existsSync(full) && fs.readdirSync(full).length === 0) {
+            fs.rmdirSync(full);
+            result.removedDirs += 1;
+          }
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (INTERNAL_STRM_META_FILES.has(ent.name)) continue;
+
+      const lower = ent.name.toLowerCase();
+      if (lower.endsWith('.strm')) {
+        try {
+          fs.unlinkSync(full);
+          result.removedStrm += 1;
+        } catch {
+          // ignore
+        }
+        result.removedSidecars += removeCompanionSidecarsForStrm(rootResolved, full);
+        const relPath = path.relative(rootResolved, full).split(path.sep).join('/');
+        if (manifest[relPath]) {
+          delete manifest[relPath];
+          manifestDirty = true;
+        }
+      } else if (
+        MIGRATED_MOVIE_SIDECAR_FILE_RE.test(ent.name) ||
+        SUBTITLE_EXT_RE.test(ent.name) ||
+        isScrapedJunkFile(ent.name)
+      ) {
+        try {
+          fs.unlinkSync(full);
+          result.removedSidecars += 1;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  if (fs.existsSync(sourceAbs)) {
+    walkAndClean(sourceAbs, 0);
+    try {
+      if (fs.existsSync(sourceAbs) && fs.readdirSync(sourceAbs).length === 0) {
+        fs.rmdirSync(sourceAbs);
+        result.removedDirs += 1;
+      }
+    } catch {
+      // ignore
+    }
+    pruneEmptyLocalAncestors(path.dirname(sourceAbs), rootResolved);
+  }
+
+  // Also scrub any stale manifest entries under the old movie folder (or matching migrated FIDs under old dir)
+  const normPrefix = `${relDirPrefix.toLowerCase()}/`;
+  for (const [relKey, entry] of Object.entries(manifest)) {
+    const lowRel = relKey.toLowerCase();
+    if (lowRel.startsWith(normPrefix)) {
+      delete manifest[relKey];
+      manifestDirty = true;
+    } else if (fidSet.size > 0 && entry?.fid && fidSet.has(entry.fid) && lowRel.includes(safeSegments[safeSegments.length - 1].toLowerCase())) {
+      delete manifest[relKey];
+      manifestDirty = true;
+    }
+  }
+
+  if (manifestDirty) {
+    saveStrmManifest(rootResolved, manifest);
+    result.manifestUpdated = true;
+  }
+  return result;
+}

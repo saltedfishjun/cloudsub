@@ -17,6 +17,7 @@ const JOB_MAX_DURATION_SEC: Record<string, number> = {
   strm_sync: 45 * 60,
   emby_sync: 20 * 60,
   staging_auto: 20 * 60,
+  offline_sync: 10 * 60,
   ai: 20 * 60,
   cover_auto: 20 * 60,
   clean_empty: 10 * 60,
@@ -25,6 +26,7 @@ const JOB_MAX_DURATION_SEC: Record<string, number> = {
   checkin_115: 10 * 60,
   daily: 10 * 60,
   schedule_warm: 10 * 60,
+  specials_merge: 20 * 60,
 };
 
 interface ActiveRunMeta {
@@ -253,10 +255,11 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
 
   // 2. Periodic Active Subscription Polling (B1 Tiered Smart Cadence) + Done-Action Long-Cycle Upgrade Polling (B2 Ceiling/Graduation)
   const pollInterval = Math.max(5, store.cfg.poll_interval_min || 30) * 60;
+  const hasSearchSource = Boolean(store.cfg.pansou_url.trim() || store.cfg.mikan_enable);
   scheduleIfDue(
     'watchdog',
     '总巡检',
-    Boolean(store.cfg.pansou_url.trim()) && now - getEffectiveLastRun('watchdog') >= pollInterval,
+    hasSearchSource && now - getEffectiveLastRun('watchdog') >= pollInterval,
     async () => {
       const activeSubs = store.subs.filter((s) => s.status === 'active');
       const smartEnabled = store.cfg.smart_polling_enable !== false;
@@ -387,6 +390,29 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     }
   );
 
+  // 2c-bis. Periodic 115 Offline Cloud Download Status Poller (every 1 min when active; 0 API calls when idle)
+  const hasActiveOfflineTasks = store.offlineTasks.some(
+    (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
+  );
+  scheduleIfDue(
+    'offline_sync',
+    '115 云下载状态巡检',
+    Boolean(store.secrets.cookie115.trim()) &&
+      hasActiveOfflineTasks &&
+      !hasActive115Receive() &&
+      now - getEffectiveLastRun('offline_sync') >= 60,
+    async () => {
+      const offRes = await store.pollOfflineTasksReal({ triggerArchive: true });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'offline_sync');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = offRes.ok ? 'ok' : 'warn';
+        job.last_summary = offRes.msg;
+      }
+    }
+  );
+
   // 2d. Periodic Calendar Episode Schedule Cache Warmup (staggered vs watchdog, rate-limited)
   const scheduleWarmIntervalSec = 45 * 60;
   const scheduleWarmMaxSubs = 10;
@@ -495,7 +521,7 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     }
   );
 
-  // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (0 115 API calls once indexed; skipped in pure_standalone mode)
+  // 7. Periodic STRM DB-First Reconciliation & Gap-Fill (upgrades to cloud_full every job_strm_cloud_reconcile_hours)
   const strmInterval = Math.max(1, store.cfg.job_strm_sync_hours || 6) * 3600;
   scheduleIfDue(
     'strm_sync',
@@ -504,12 +530,19 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
       Boolean(store.cfg.strm_enable && store.secrets.cookie115.trim()) &&
       now - getEffectiveLastRun('strm_sync') >= strmInterval,
     async () => {
-      const strmRes = await store.syncStrmLibraryReal({ mode: 'auto' });
+      const strmRes = await store.syncStrmLibraryReal({
+        mode: 'auto',
+        cleanOutOfRange: store.cfg.strm_auto_clean_out_of_range !== false,
+        nowSecOverride: opts?.nowSecOverride,
+      });
       const doneAt = nowSecNow();
       const job = store.jobs.find((j) => j.key === 'strm_sync');
       if (job) {
         job.last_run_at = doneAt;
-        job.last_status = strmRes.ok && !strmRes.circuitBroken ? 'ok' : 'warn';
+        job.last_status =
+          strmRes.ok && !strmRes.circuitBroken && !(strmRes.outOfRangeResult?.circuitBrokenShows)
+            ? 'ok'
+            : 'warn';
         job.last_summary = strmRes.msg;
       }
     }
@@ -544,6 +577,35 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     ) && now - getEffectiveLastRun('cover_auto') >= coverInterval,
     async () => {
       await store.runAutoCoverUpdateReal();
+    }
+  );
+
+  // 10. Periodic Automatic Stock Movie/Theatrical -> Main TV Season 00 Merge (Boss Decision 2 Option B)
+  // Controlled by `special_merge_to_tv_s00`, yields to active 115 receive, enforces batch cap & circuit breaker.
+  const specialsMergeInterval = 6 * 3600;
+  scheduleIfDue(
+    'specials_merge',
+    '剧场版自动归入主剧S00',
+    Boolean(
+      store.cfg.special_merge_to_tv_s00 &&
+        store.secrets.cookie115.trim() &&
+        !hasActive115Receive()
+    ) && now - getEffectiveLastRun('specials_merge') >= specialsMergeInterval,
+    async () => {
+      const mergeRes = await store.runSpecialsMergeToTvS00Real({
+        dry: false,
+        isAuto: true,
+        maxShows: 10,
+        maxFiles: 50,
+        circuitBreakShows: 20,
+      });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'specials_merge');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = mergeRes.ok && !mergeRes.circuitBroken ? 'ok' : 'warn';
+        job.last_summary = mergeRes.msg;
+      }
     }
   );
 

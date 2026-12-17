@@ -1,31 +1,52 @@
 import crypto from 'node:crypto';
 import type {
+  DetailResourceSearchResponse,
+  DetailResourceSourceMeta,
   MediaCategory,
   MediaRegion,
+  MediaType,
   PanSouItem,
   QualityCeiling,
   TmdbEpisodeGroupSummary,
+  TmdbSpecialEpisodeItem,
   SubSource,
   Subscription,
 } from '../../types/cloudsub.ts';
 import {
+  extractMagnetInfoHash,
   extractTmdbEpisodeGroupId,
+  fetchMikanBangumiRssReal,
   fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
   fetchTmdbEpisodeGroupDetail,
   fetchTmdbEpisodeGroups,
   fetchTmdbMovieDigitalReleaseDate,
   fetchTmdbSeasonEpisodes,
+  fetchTmdbSpecialsCatalogReal,
+  isValidMagnetUrl,
+  MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_RESULTS_CAP,
+  parseMikanBangumiIdInput,
+  searchMikanReal,
   searchPanSouReal,
 } from '../drivers.ts';
 import {
   buildPanSouSearchKeywords,
   classifyMediaCategory,
+  extractFansubGroupFromTitle,
   extractSafeTmdbAliases,
   inferSmartRegion,
+  matchPreferredSubgroup,
   mergeAliasStrings,
+  normalizeText,
+  parseWordsReplaceText,
+  resolveTheatricalSpecialToTvSub,
   splitAliasList,
+  type ResolveTheatricalSpecialResult,
+  type SpecialsTvSubCandidate,
 } from '../matcher.ts';
+import { isMagnetCandidate, resolveCandidateSource } from '../../lib/reviewSource.ts';
 import { isSyntheticExternalId, resolveExternalToTmdb } from '../externalRankings.ts';
 import { isOngoingTmdbStatus } from '../../lib/subscriptionAnomaly.ts';
 import {
@@ -178,6 +199,8 @@ export interface SubscriptionStoreMethods {
     checkLinks?: boolean;
     maxKeywords?: number;
     tmdbAltTitles?: string[];
+    includeMagnet?: boolean;
+    magnetLimit?: number;
   }): Promise<{
     ok: boolean;
     items: PanSouItem[];
@@ -186,6 +209,17 @@ export interface SubscriptionStoreMethods {
     hitKeywords: string[];
     tmdbAltTitles: string[];
   }>;
+  searchDetailResourcesReal(params: {
+    kw: string;
+    tmdbId?: number;
+    mediaType?: MediaType;
+    alias?: string;
+    includePansou?: boolean;
+    includeMagnet?: boolean;
+    includeMikan?: 'auto' | '1' | '0';
+    forceRefresh?: boolean;
+    showAll?: boolean;
+  }): Promise<DetailResourceSearchResponse>;
   isOngoingSeries(sub: Subscription): boolean;
   clearSubscriptionSuspect(subId: number, resetRounds?: boolean): void;
   getRealLocalArchivedCounts(
@@ -197,6 +231,40 @@ export interface SubscriptionStoreMethods {
     localFound: boolean;
   };
   reconcileAllSubscriptionsRealCounts(opts?: { silent?: boolean }): { corrected: number; reopened: number };
+  getSpecialsCatalogForTvSub(
+    sub: Subscription,
+    opts?: { allowFetch?: boolean; forceRefresh?: boolean }
+  ): Promise<TmdbSpecialEpisodeItem[]>;
+  buildSpecialsTvSubCandidates(
+    subs?: Subscription[],
+    opts?: {
+      allowFetch?: boolean;
+      onlySubId?: number;
+      excludeSubIds?: Set<number>;
+      specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+    }
+  ): Promise<SpecialsTvSubCandidate[]>;
+  resolveOrCreateSubscriptionWithSpecialMerge(input: {
+    tmdb_id: number;
+    media_type: 'movie' | 'tv';
+    title: string;
+    year: string;
+    poster?: string;
+    overview?: string;
+    alias?: string;
+    genres?: string[];
+    region?: MediaRegion;
+    category_override?: MediaCategory | '';
+    sub_source?: SubSource;
+    fileNameOnly?: string;
+    parentHint?: string;
+    allowFetch?: boolean;
+    specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+  }): Promise<{
+    sub: Subscription;
+    mergedToMainTv: boolean;
+    specialResolution?: ResolveTheatricalSpecialResult;
+  }>;
   applyCompletionPolicy(sub: Subscription): { removed: boolean; reopened?: boolean };
   getLastTmdbRefreshSec(subId: number): number;
   refreshSubscriptionPollingTier(sub: Subscription, nowSecOverride?: number): PollingTierDecision;
@@ -266,6 +334,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_1`,
           cloud: '115',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://115cdn.com/s/sw${hash.slice(0, 9)}`,
           pw: hash.slice(0, 4),
           note: `${base} S01E01 2160p 4K WEB-DL HEVC 10bit DolbyVision DDP5.1 国语中字`,
@@ -279,6 +349,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_2`,
           cloud: 'aliyun',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://www.alipan.com/s/${hash.slice(4, 15)}`,
           pw: hash.slice(5, 9),
           note: `${base} 4K BluRay REMUX HDR10+ TrueHD Atmos 简繁特效字幕`,
@@ -292,6 +364,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_3`,
           cloud: '115',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://115cdn.com/s/sw${hash.slice(8, 17)}`,
           pw: '',
           note: `${base} 1080p HEVC 简繁内封 官种`,
@@ -305,6 +379,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         {
           id: `ps_${hash.slice(0, 8)}_4`,
           cloud: 'aliyun',
+          source: 'pansou',
+          link_type: 'share',
           url: `https://www.alipan.com/s/${hash.slice(10, 21)}`,
           pw: 'dead',
           note: `${base} 1080p TC 抢先版 解说合集`,
@@ -628,8 +704,22 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             sub.tmdb_status = nextStatus;
           }
           // Refresh current season episode_schedule_cache for active TV series (6h TTL)
+          if (sub.media_type === 'tv' && typeof detail.item.special_season_count === 'number') {
+            sub.special_season_count = detail.item.special_season_count;
+          }
           if (sub.media_type === 'tv' && sub.status === 'active' && !hasBoundEpisodeGroup) {
             await this.refreshSubscriptionScheduleCacheReal(sub, { force: Boolean(opts?.forceRefreshStatus) });
+          }
+          // Lazily warm TMDB Season 0 (Specials) catalog into episode_schedule_cache (12h TTL) when show has specials
+          if (
+            sub.media_type === 'tv' &&
+            (sub.special_season_count || 0) > 0 &&
+            this.cfg.special_merge_to_tv_s00 !== false
+          ) {
+            await this.getSpecialsCatalogForTvSub(sub, {
+              allowFetch: true,
+              forceRefresh: Boolean(opts?.forceRefreshStatus),
+            });
           }
           if (
             sub.total_eps !== prevTotalEps ||
@@ -835,6 +925,8 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
       checkLinks?: boolean;
       maxKeywords?: number;
       tmdbAltTitles?: string[];
+      includeMagnet?: boolean;
+      magnetLimit?: number;
     }): Promise<{
       ok: boolean;
       items: PanSouItem[];
@@ -882,12 +974,14 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             pansouUrl: this.cfg.pansou_url,
             kw,
             checkLinks: params.checkLinks,
+            includeMagnet: params.includeMagnet,
+            magnetLimit: params.magnetLimit,
           });
           return { kw, res };
         })
       );
 
-      const byUrl = new Map<string, PanSouItem>();
+      const byKey = new Map<string, PanSouItem>();
       const hitKeywords: string[] = [];
       let anyOk = false;
       let firstError = '';
@@ -900,22 +994,436 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         anyOk = true;
         if (res.items.length > 0) hitKeywords.push(kw);
         for (const item of res.items) {
-          const existing = byUrl.get(item.url);
+          const magHash = isValidMagnetUrl(item.url) ? extractMagnetInfoHash(item.url) : '';
+          const dedupKey = magHash ? `mag:${magHash}` : item.url;
+          const existing = byKey.get(dedupKey);
           if (!existing) {
-            byUrl.set(item.url, item);
+            byKey.set(dedupKey, item);
           } else if (existing.valid !== 'ok' && item.valid === 'ok') {
-            byUrl.set(item.url, item);
+            byKey.set(dedupKey, item);
           }
         }
       }
 
       return {
         ok: anyOk,
-        items: Array.from(byUrl.values()),
+        items: Array.from(byKey.values()),
         error: anyOk ? undefined : firstError || 'PanSou 搜索失败',
         keywords,
         hitKeywords,
         tmdbAltTitles,
+      };
+    }
+
+    /**
+     * Multi-source resource search for MediaDetailModal & `/api/pansou`:
+     * queries PanSou (115 / Aliyun shares + optional magnet) and Mikan (anime magnets)
+     * in parallel with isolated timeouts, cross-source BTIH dedup, noise filtering, and share-cache isolation.
+     */
+    async searchDetailResourcesReal(params: {
+      kw: string;
+      tmdbId?: number;
+      mediaType?: MediaType;
+      alias?: string;
+      includePansou?: boolean;
+      includeMagnet?: boolean;
+      includeMikan?: 'auto' | '1' | '0';
+      forceRefresh?: boolean;
+      showAll?: boolean;
+    }): Promise<DetailResourceSearchResponse> {
+      const kw = String(params.kw || '').trim();
+      const tmdbId = Number(params.tmdbId || 0);
+      const reqMediaType: MediaType = params.mediaType === 'movie' ? 'movie' : 'tv';
+      const reqAlias = String(params.alias || '').trim();
+      const includePansou = params.includePansou !== false;
+      const includeMagnet = params.includeMagnet !== false;
+      const includeMikan: 'auto' | '1' | '0' =
+        params.includeMikan === '1' || params.includeMikan === '0' ? params.includeMikan : 'auto';
+      const forceRefresh = Boolean(params.forceRefresh);
+      const showAll = Boolean(params.showAll);
+
+      const kwLower = kw.toLowerCase();
+      const matchedSub = this.subs.find(
+        (s) =>
+          (tmdbId > 0 && s.tmdb_id === tmdbId && s.media_type === reqMediaType) ||
+          (kwLower && (s.official || s.title).trim().toLowerCase() === kwLower)
+      );
+      const matchedRank = this.rankings.find(
+        (r) =>
+          (tmdbId > 0 && r.tmdb_id === tmdbId && r.media_type === reqMediaType) ||
+          (kwLower && r.title.trim().toLowerCase() === kwLower)
+      );
+      const matchedLib = this.library.find(
+        (l) =>
+          (tmdbId > 0 && l.tmdb_id === tmdbId && l.media_type === reqMediaType) ||
+          (kwLower && l.title.trim().toLowerCase() === kwLower)
+      );
+
+      const effectiveTmdbId = tmdbId > 0 ? tmdbId : matchedSub?.tmdb_id || matchedRank?.tmdb_id || matchedLib?.tmdb_id || 0;
+      const effectiveMediaType: MediaType =
+        tmdbId > 0 ? reqMediaType : matchedSub?.media_type || matchedRank?.media_type || matchedLib?.media_type || reqMediaType;
+      const effectiveAlias = [reqAlias, matchedSub?.alias || '', matchedRank?.original_title || '']
+        .filter(Boolean)
+        .join(', ');
+      const isBangumiSynthetic = effectiveTmdbId >= 800_000_000 && effectiveTmdbId < 900_000_000;
+
+      const cls = classifyMediaCategory({
+        mediaType: effectiveMediaType,
+        genres: matchedSub?.genres || matchedRank?.genres,
+        region: matchedSub?.region || matchedRank?.region,
+        categoryOverride: matchedSub?.category_override,
+        title: kw || matchedSub?.official || matchedSub?.title || matchedRank?.title || '',
+        alias: effectiveAlias,
+        overview: matchedSub?.overview || matchedRank?.overview,
+      });
+      const category: MediaCategory = isBangumiSynthetic
+        ? '动漫'
+        : matchedSub?.category_override || matchedLib?.category || cls.category;
+
+      const hasPansou = Boolean(this.cfg.pansou_url.trim());
+      const mikanBase = (this.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL).trim();
+      const hasMikan = Boolean(this.cfg.mikan_enable && mikanBase);
+
+      const applyNoiseFilter = (list: PanSouItem[]): PanSouItem[] => {
+        if (showAll) return list;
+        const noise = `${this.cfg.exclude_words},${this.cfg.noise_words}`
+          .split(/[,，]/)
+          .map((w) => w.trim().toLowerCase())
+          .filter(Boolean);
+        if (noise.length === 0) return list;
+        return list.filter((x) => !noise.some((w) => x.note.toLowerCase().includes(w)));
+      };
+
+      // Demo fallback ONLY when neither PanSou nor Mikan is configured
+      if (!hasPansou && !hasMikan) {
+        const demoItems = includePansou ? applyNoiseFilter(this.getPanSouCandidates(kw)) : [];
+        return {
+          items: demoItems,
+          source: includePansou ? 'demo' : 'mikan',
+          searched_keywords: kw ? [kw] : [],
+          sources: {
+            pansou: {
+              enabled: false,
+              queried: false,
+              ok: true,
+              count: demoItems.length,
+              share_count: demoItems.length,
+              magnet_count: 0,
+              skipped_reason: includePansou ? '未配置 PanSou 地址（展示示例数据）' : '本次未请求 PanSou',
+            },
+            mikan: {
+              enabled: false,
+              queried: false,
+              ok: true,
+              count: 0,
+              magnet_count: 0,
+              skipped_reason: '未开启 Mikan 源',
+            },
+          },
+          category,
+        };
+      }
+
+      const shouldQueryPansou = includePansou && hasPansou && Boolean(kw);
+      let shouldQueryMikan = false;
+      let mikanSkippedReason: string | undefined;
+      if (!kw) {
+        mikanSkippedReason = '搜索关键词为空';
+      } else if (includeMikan === '0') {
+        mikanSkippedReason = '已关闭 Mikan 检索';
+      } else if (!hasMikan) {
+        mikanSkippedReason = '未开启 Mikan 源';
+      } else if (includeMikan === '1') {
+        shouldQueryMikan = true;
+      } else if (category === '动漫') {
+        shouldQueryMikan = true;
+      } else {
+        mikanSkippedReason = '非动漫条目（可点击手动检索 Mikan）';
+      }
+
+      const pansouMeta: DetailResourceSourceMeta = {
+        enabled: hasPansou,
+        queried: shouldQueryPansou,
+        ok: true,
+        count: 0,
+        share_count: 0,
+        magnet_count: 0,
+        skipped_reason: shouldQueryPansou
+          ? undefined
+          : !includePansou
+            ? '本次未请求 PanSou'
+            : !hasPansou
+              ? '未配置 PanSou 地址'
+              : '搜索关键词为空',
+      };
+
+      const mikanMeta: DetailResourceSourceMeta = {
+        enabled: hasMikan,
+        queried: shouldQueryMikan,
+        ok: true,
+        count: 0,
+        magnet_count: 0,
+        skipped_reason: mikanSkippedReason,
+      };
+
+      const runPansou = async (): Promise<{ items: PanSouItem[]; keywords: string[] }> => {
+        if (!shouldQueryPansou) return { items: [], keywords: [] };
+        const cacheKey = `${kw}|${effectiveTmdbId}|${effectiveAlias}|mag=${includeMagnet ? 1 : 0}`;
+        const cached = !forceRefresh ? this.getPanSouSearchCache(cacheKey, 5 * 60 * 1000) : null;
+        if (cached && cached.checkedLinks) {
+          pansouMeta.keywords = [kw];
+          return { items: cached.items, keywords: [kw] };
+        }
+        const live = await this.searchPanSouMultiKeywords({
+          primaryTitle: kw,
+          alias: effectiveAlias,
+          tmdbId: effectiveTmdbId,
+          mediaType: effectiveMediaType,
+          region: matchedSub?.region || matchedRank?.region,
+          checkLinks: true,
+          maxKeywords: 3,
+          includeMagnet,
+          magnetLimit: 30,
+        });
+        if (!live.ok) {
+          pansouMeta.ok = false;
+          pansouMeta.error = live.error || 'PanSou 搜索失败';
+          return { items: [], keywords: live.keywords };
+        }
+        pansouMeta.keywords = live.keywords;
+        this.setPanSouSearchCache(cacheKey, live.items, true, 120);
+        // Write share-only subset to bare `kw` key so instant.ts / web-trial never gets polluted by magnets
+        const shareOnly = live.items.filter((it) => !isMagnetCandidate(it));
+        if (shareOnly.length > 0) {
+          this.setPanSouSearchCache(kw, shareOnly, true, 60);
+        }
+        return { items: live.items, keywords: live.keywords };
+      };
+
+      const runMikan = async (): Promise<{ items: PanSouItem[]; keywords: string[] }> => {
+        if (!shouldQueryMikan) return { items: [], keywords: [] };
+        const mikanLimit = Math.max(
+          10,
+          Math.min(MIKAN_MAX_RESULTS_CAP, Number(this.cfg.mikan_max_results || MIKAN_DEFAULT_MAX_RESULTS))
+        );
+        const usedKws: string[] = [];
+        const out: PanSouItem[] = [];
+        const seenHashes = new Set<string>();
+        const seenUrls = new Set<string>();
+        let anyOk = false;
+        let lastErr = '';
+
+        const appendMikan = (items: PanSouItem[]) => {
+          for (const item of items) {
+            const hash = extractMagnetInfoHash(item.url);
+            if (seenUrls.has(item.url) || (hash && seenHashes.has(hash))) continue;
+            seenUrls.add(item.url);
+            if (hash) seenHashes.add(hash);
+            out.push({ ...item, source: 'mikan', link_type: 'magnet' });
+          }
+        };
+
+        const boundBangumiId = matchedSub?.mikan_bangumi_id
+          ? parseMikanBangumiIdInput(matchedSub.mikan_bangumi_id)
+          : '';
+        const selectedSgIds = String(matchedSub?.mikan_subgroup_ids || '')
+          .split(/[,，\s]+/)
+          .map((s) => s.trim())
+          .filter((s) => /^\d{1,8}$/.test(s))
+          .slice(0, 5);
+        const selectedSgNames = splitAliasList(matchedSub?.mikan_subgroup_names || '');
+        const sgMode = matchedSub?.mikan_subgroup_mode === 'only' ? 'only' : 'prefer';
+
+        const runKeywordFallback = async () => {
+          const cjkAlias = splitAliasList(effectiveAlias).find(
+            (a) =>
+              normalizeText(a) !== normalizeText(kw) &&
+              /[\u4e00-\u9fff\u3040-\u30ff]/.test(a) &&
+              a.length >= 2
+          );
+          for (let idx = 0; idx < 2; idx += 1) {
+            const curKw = idx === 0 ? kw : cjkAlias;
+            if (!curKw) break;
+            if (idx === 1 && out.length >= 5) break;
+            usedKws.push(curKw);
+            const mkRes = await searchMikanReal({
+              baseUrl: mikanBase,
+              kw: curKw,
+              limit: mikanLimit,
+              proxyUrl: this.cfg.mikan_proxy,
+              forceRefresh,
+              timeoutMs: 8000,
+              maxAttempts: 1,
+            });
+            if (!mkRes.ok) {
+              lastErr = mkRes.error || 'Mikan 搜索失败';
+              continue;
+            }
+            anyOk = true;
+            const filteredItems =
+              sgMode === 'only' && selectedSgNames.length > 0
+                ? mkRes.items.filter((it) => {
+                    const g = it.subgroup || extractFansubGroupFromTitle(it.note);
+                    return matchPreferredSubgroup(g, it.note, selectedSgNames).matched;
+                  })
+                : mkRes.items;
+            appendMikan(filteredItems);
+          }
+        };
+
+        if (boundBangumiId) {
+          if (selectedSgIds.length > 0) {
+            for (let i = 0; i < selectedSgIds.length; i += 1) {
+              const sgId = selectedSgIds[i];
+              const sgName = selectedSgNames[i] || undefined;
+              usedKws.push(`番组 #${boundBangumiId}${sgName ? ` (${sgName})` : ` (组#${sgId})`}`);
+              const rssRes = await fetchMikanBangumiRssReal({
+                baseUrl: mikanBase,
+                bangumiId: boundBangumiId,
+                subgroupId: sgId,
+                subgroupName: sgName,
+                limit: mikanLimit,
+                proxyUrl: this.cfg.mikan_proxy,
+                forceRefresh,
+                timeoutMs: 8000,
+                maxAttempts: 1,
+              });
+              if (!rssRes.ok) {
+                lastErr = rssRes.error || 'Mikan 番组字幕组 RSS 失败';
+                continue;
+              }
+              anyOk = true;
+              appendMikan(rssRes.items);
+            }
+            if (sgMode === 'prefer') {
+              const allRes = await fetchMikanBangumiRssReal({
+                baseUrl: mikanBase,
+                bangumiId: boundBangumiId,
+                limit: mikanLimit,
+                proxyUrl: this.cfg.mikan_proxy,
+                forceRefresh,
+                timeoutMs: 8000,
+                maxAttempts: 1,
+              });
+              if (allRes.ok) {
+                anyOk = true;
+                appendMikan(allRes.items);
+              }
+            }
+          } else {
+            usedKws.push(`番组 #${boundBangumiId}`);
+            const allRes = await fetchMikanBangumiRssReal({
+              baseUrl: mikanBase,
+              bangumiId: boundBangumiId,
+              limit: mikanLimit,
+              proxyUrl: this.cfg.mikan_proxy,
+              forceRefresh,
+              timeoutMs: 8000,
+              maxAttempts: 1,
+            });
+            if (allRes.ok) {
+              anyOk = true;
+              const filteredItems =
+                sgMode === 'only' && selectedSgNames.length > 0
+                  ? allRes.items.filter((it) => {
+                      const g = it.subgroup || extractFansubGroupFromTitle(it.note);
+                      return matchPreferredSubgroup(g, it.note, selectedSgNames).matched;
+                    })
+                  : allRes.items;
+              appendMikan(filteredItems);
+            } else {
+              lastErr = allRes.error || 'Mikan 番组 RSS 失败';
+            }
+          }
+          if (!anyOk && sgMode === 'prefer') {
+            await runKeywordFallback();
+          }
+        } else {
+          await runKeywordFallback();
+        }
+
+        mikanMeta.keywords = usedKws;
+        if (!anyOk && lastErr) {
+          mikanMeta.ok = false;
+          mikanMeta.error = lastErr;
+        }
+        return { items: out, keywords: usedKws };
+      };
+
+      const [psResult, mkResult] = await Promise.all([runPansou(), runMikan()]);
+
+      // Cross-source merge & BTIH dedup: keep Mikan entry when PanSou magnet shares exact 40-char BTIH
+      const mikanHashes = new Set<string>();
+      for (const mk of mkResult.items) {
+        const h = extractMagnetInfoHash(mk.url);
+        if (h) mikanHashes.add(h);
+      }
+
+      const dedupedPansou: PanSouItem[] = [];
+      for (const ps of psResult.items) {
+        if (isMagnetCandidate(ps)) {
+          const h = extractMagnetInfoHash(ps.url);
+          if (h && mikanHashes.has(h)) continue;
+        }
+        dedupedPansou.push(ps);
+      }
+
+      const bucketOrder = (it: PanSouItem): number => {
+        const isMag = isMagnetCandidate(it);
+        if (!isMag) {
+          if (it.valid === 'dead') return 5;
+          if (it.valid === 'ok') return it.cloud === '115' ? 0 : 1;
+          return it.cloud === '115' ? 2 : 3;
+        }
+        return resolveCandidateSource(it) === 'mikan' ? 4 : 4.5;
+      };
+
+      const mergedRaw = [...dedupedPansou, ...mkResult.items];
+      mergedRaw.sort((a, b) => bucketOrder(a) - bucketOrder(b));
+
+      const filtered = applyNoiseFilter(mergedRaw);
+
+      let psShareCount = 0;
+      let psMagCount = 0;
+      let mkMagCount = 0;
+      for (const it of filtered) {
+        if (resolveCandidateSource(it) === 'mikan') {
+          mkMagCount += 1;
+        } else if (isMagnetCandidate(it)) {
+          psMagCount += 1;
+        } else {
+          psShareCount += 1;
+        }
+      }
+
+      pansouMeta.share_count = psShareCount;
+      pansouMeta.magnet_count = psMagCount;
+      pansouMeta.count = psShareCount + psMagCount;
+      mikanMeta.magnet_count = mkMagCount;
+      mikanMeta.count = mkMagCount;
+
+      const searchedKeywords: string[] = [];
+      for (const k of [...psResult.keywords, ...mkResult.keywords]) {
+        if (k && !searchedKeywords.includes(k)) searchedKeywords.push(k);
+      }
+      if (searchedKeywords.length === 0 && kw) searchedKeywords.push(kw);
+
+      const responseSource: DetailResourceSearchResponse['source'] =
+        shouldQueryPansou && shouldQueryMikan
+          ? 'mixed'
+          : shouldQueryMikan
+            ? 'mikan'
+            : 'pansou';
+
+      return {
+        items: filtered,
+        source: responseSource,
+        searched_keywords: searchedKeywords,
+        sources: {
+          pansou: pansouMeta,
+          mikan: mikanMeta,
+        },
+        category,
       };
     }
 
@@ -1802,6 +2310,184 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         );
       }
       return { checked, graduated, reopened };
+    }
+
+    async getSpecialsCatalogForTvSub(
+      sub: Subscription,
+      opts?: { allowFetch?: boolean; forceRefresh?: boolean }
+    ): Promise<TmdbSpecialEpisodeItem[]> {
+      if (!sub || sub.media_type !== 'tv') return [];
+      const tmdbId = Math.floor(Number(sub.tmdb_id || 0));
+      if (!tmdbId || tmdbId <= 0 || tmdbId >= 9000000 || isSyntheticExternalId(tmdbId)) return [];
+
+      const ttlSec = 12 * 3600;
+      const now = nowSec();
+      const cachedRows = this.db.listEpisodeScheduleRows({
+        tmdbId,
+        mediaType: 'tv',
+        seasonNumber: 0,
+      });
+      const cachedItems: TmdbSpecialEpisodeItem[] = cachedRows
+        .filter((r) => r.episode_number >= 1)
+        .map((r) => ({
+          season_number: 0,
+          episode_number: r.episode_number,
+          name: r.title || '',
+          air_date: r.air_date || '',
+          still_path: r.still_path || '',
+        }));
+      const lastUpdated = this.db.getEpisodeScheduleUpdatedAt(tmdbId, 'tv', 0);
+      const isFresh = lastUpdated > 0 && now - lastUpdated < ttlSec;
+
+      if (!opts?.forceRefresh && isFresh && cachedItems.length > 0) {
+        return cachedItems;
+      }
+
+      if (opts?.allowFetch !== false && this.secrets.tmdb_api_key.trim()) {
+        // Avoid redundant TMDB requests for TV shows explicitly known to have 0 specials unless forceRefresh
+        if (opts?.forceRefresh || sub.special_season_count === undefined || sub.special_season_count > 0) {
+          const res = await fetchTmdbSpecialsCatalogReal({
+            base: this.cfg.tmdb_base,
+            apiKey: this.secrets.tmdb_api_key,
+            tmdbId,
+            forceRefresh: opts?.forceRefresh,
+            db: this.db,
+          });
+          if (res.ok) {
+            if (typeof sub.special_season_count !== 'number' || res.episodes.length > 0) {
+              sub.special_season_count = res.episodes.length;
+            }
+            return res.episodes;
+          }
+        }
+      }
+
+      return cachedItems;
+    }
+
+    async buildSpecialsTvSubCandidates(
+      subs?: Subscription[],
+      opts?: {
+        allowFetch?: boolean;
+        onlySubId?: number;
+        excludeSubIds?: Set<number>;
+        specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+      }
+    ): Promise<SpecialsTvSubCandidate[]> {
+      const sourceSubs = subs || this.subs;
+      const out: SpecialsTvSubCandidate[] = [];
+      const readOverride = (tmdbId: number): TmdbSpecialEpisodeItem[] | undefined => {
+        if (!opts?.specialsByTmdbId) return undefined;
+        if (opts.specialsByTmdbId instanceof Map) {
+          return opts.specialsByTmdbId.get(tmdbId);
+        }
+        return opts.specialsByTmdbId[tmdbId];
+      };
+
+      for (const s of sourceSubs) {
+        if (s.media_type !== 'tv' || s.status === 'paused') continue;
+        if (opts?.onlySubId && s.id !== opts.onlySubId) continue;
+        if (opts?.excludeSubIds?.has(s.id)) continue;
+        const override = readOverride(s.tmdb_id);
+        const specials =
+          override !== undefined
+            ? override
+            : await this.getSpecialsCatalogForTvSub(s, { allowFetch: opts?.allowFetch !== false });
+        out.push({
+          id: s.id,
+          tmdb_id: s.tmdb_id,
+          media_type: 'tv',
+          title: s.title,
+          official: s.official || s.title,
+          alias: s.alias,
+          year: s.year,
+          status: s.status,
+          genres: s.genres,
+          region: s.region,
+          category_override: s.category_override,
+          overview: s.overview,
+          specials,
+        });
+      }
+      return out;
+    }
+
+    async resolveOrCreateSubscriptionWithSpecialMerge(input: {
+      tmdb_id: number;
+      media_type: 'movie' | 'tv';
+      title: string;
+      year: string;
+      poster?: string;
+      overview?: string;
+      alias?: string;
+      genres?: string[];
+      region?: MediaRegion;
+      category_override?: MediaCategory | '';
+      sub_source?: SubSource;
+      fileNameOnly?: string;
+      parentHint?: string;
+      allowFetch?: boolean;
+      specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+    }): Promise<{
+      sub: Subscription;
+      mergedToMainTv: boolean;
+      specialResolution?: ResolveTheatricalSpecialResult;
+    }> {
+      const shouldCheckS00 =
+        this.cfg.special_merge_to_tv_s00 !== false &&
+        (input.media_type === 'movie' ||
+          /(?:剧场版|大电影|电影版|动画电影|特别篇|番外篇?|SP\d*|OVA\d*|OAD\d*|THE\s*MOVIE)/i.test(input.title));
+
+      if (shouldCheckS00) {
+        const excludeIds = new Set<number>();
+        for (const existing of this.subs) {
+          if (existing.tmdb_id === input.tmdb_id && existing.media_type === input.media_type) {
+            excludeIds.add(existing.id);
+          }
+        }
+        const tvCandidates = await this.buildSpecialsTvSubCandidates(undefined, {
+          allowFetch: input.allowFetch !== false,
+          excludeSubIds: excludeIds,
+          specialsByTmdbId: input.specialsByTmdbId,
+        });
+        if (tvCandidates.length > 0) {
+          const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+          const noteText = [input.title, input.alias, input.year].filter(Boolean).join(' ');
+          const s00Res = resolveTheatricalSpecialToTvSub({
+            note: noteText,
+            fileNameOnly: input.fileNameOnly,
+            parentHint: input.parentHint,
+            subs: tvCandidates,
+            customReplaceRules: customRules,
+          });
+          if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+            const mainTvSub = this.subs.find((s) => s.id === s00Res.matchedSub!.id);
+            if (mainTvSub) {
+              this.addLog(
+                'INFO',
+                '剧场版归并主剧',
+                `「${input.title}」高置信命中已订阅主剧《${mainTvSub.official || mainTvSub.title}》Season 00（S00E${s00Res.episodeStr}），已跳过独立订阅创建并直接绑定主剧 #${mainTvSub.id}`
+              );
+              return { sub: mainTvSub, mergedToMainTv: true, specialResolution: s00Res };
+            }
+          }
+        }
+      }
+
+      const sub = this.addSubscription({
+        tmdb_id: input.tmdb_id,
+        media_type: input.media_type,
+        title: input.title,
+        year: input.year,
+        poster: input.poster,
+        overview: input.overview,
+        alias: input.alias,
+        genres: input.genres,
+        region: input.region,
+        category_override: input.category_override,
+        sub_source: input.sub_source,
+      });
+      return { sub, mergedToMainTv: false };
     }
   }
   mountPrototypeMethods(Target, SubscriptionStoreMixin);

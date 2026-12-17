@@ -9,6 +9,7 @@ import type {
   CloudMediaTitle,
   CloudScanExtraRoot,
   CloudScanReport,
+  DeadMagnetRecord,
   EmbyCoverPosterSort,
   EmbyServerMode,
   FoundRecord,
@@ -20,6 +21,7 @@ import type {
   LlmSearchProvider,
   LogEntry,
   LogLevel,
+  OfflineDownloadTask,
   PanSouItem,
   PendingItem,
   PosterDeliveryMode,
@@ -35,11 +37,20 @@ import type {
   VirtualViewKey,
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
+import { ROUND5_CONFIG_DEFAULTS, ROUND6_CONFIG_DEFAULTS } from '../types/cloudsub.ts';
 import type { DiscoveredLocalStrmShow } from './strmNfoScraper.ts';
 import { CloudSubDatabase } from './db.ts';
 import type { FunctionalAuditManager } from './functionalAudit.ts';
 import type { StandaloneSessionRecord } from './embyStandalone.ts';
 import {
+  extractMagnetInfoHash,
+  isValidMagnetUrl,
+  MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_HTML_TIMEOUT_SEC,
+  MIKAN_MAX_RESULTS_CAP,
+  MIKAN_MIN_HTML_TIMEOUT_SEC,
   registerCloud115IndexBackend,
   set115AlertHook,
   setAliAlertHook,
@@ -90,6 +101,12 @@ interface InternalSecrets {
 export interface InternalConfig {
   poll_interval_min: number;
   smart_polling_enable: boolean;
+  poll_max_shares_per_run: number;
+  poll_max_offline_per_run: number;
+  poll_max_pending_per_run: number;
+  poll_dedup_episode_per_run: boolean;
+  offline_dead_timeout_sec: number;
+  dead_magnet_ttl_days: number;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
@@ -150,6 +167,12 @@ export interface InternalConfig {
   tmdb_proxy: string;
   tmdb_image_base: string;
   pansou_url: string;
+  mikan_enable: boolean;
+  mikan_base_url: string;
+  mikan_max_results: number;
+  mikan_html_timeout_sec: number;
+  mikan_proxy: string;
+  mikan_preferred_subgroups: string;
   exclude_words: string;
   noise_words: string;
   llm_base: string;
@@ -192,6 +215,15 @@ export interface InternalConfig {
   checkin_115_last_date: string;
   checkin_115_last_msg: string;
   ali_auth_circuit_open: boolean;
+  special_merge_to_tv_s00: boolean;
+  strm_auto_clean_out_of_range: boolean;
+  strm_dead_check_enable: boolean;
+  job_strm_cloud_reconcile_hours: number;
+  staging_scan_max_videos: number;
+  staging_offline_owner_first: boolean;
+  staging_clean_small_ad_videos: boolean;
+  staging_reconcile_verify_presence: boolean;
+  offline_selective_download: boolean;
 }
 
 const POSTER_XIANXIA = '/src/assets/images/poster_xianxia_chronicle_1795964345344.jpg';
@@ -223,6 +255,8 @@ export class CloudSubStore {
   jobs: JobStatusItem[];
   archiveLedger: ArchiveLedgerEntry[];
   instantTasks: InstantIngestTask[] = [];
+  offlineTasks: OfflineDownloadTask[] = [];
+  stagingScanCursor = '';
   wordsReplaceText: string;
   pushFail: string;
   auditFindings: AuditFinding[];
@@ -235,6 +269,7 @@ export class CloudSubStore {
   protected nextIngestId = 40;
   protected nextPendingId = 20;
   protected nextInstantId = 1;
+  protected nextOfflineTaskId = 1;
 
   // Virtual 115 & Aliyun directory trees (no ttd staging/repeat dirs)
   dirs115Map: Record<string, CloudDirItem[]> = {
@@ -382,6 +417,12 @@ export class CloudSubStore {
     this.cfg = {
       poll_interval_min: 30,
       smart_polling_enable: true,
+      poll_max_shares_per_run: 2,
+      poll_max_offline_per_run: 12,
+      poll_max_pending_per_run: 2,
+      poll_dedup_episode_per_run: true,
+      offline_dead_timeout_sec: 60,
+      dead_magnet_ttl_days: 30,
       min_score: 0.72,
       auto_transfer: true,
       done_action: 'keep',
@@ -447,6 +488,12 @@ export class CloudSubStore {
       tmdb_proxy: process.env.TMDB_PROXY || '',
       tmdb_image_base: process.env.TMDB_IMAGE_BASE || 'https://image.tmdb.org',
       pansou_url: process.env.PANSOU_URL || '',
+      mikan_enable: String(process.env.MIKAN_ENABLE || '').toLowerCase() === 'true',
+      mikan_base_url: (process.env.MIKAN_BASE_URL || MIKAN_DEFAULT_BASE_URL).trim().replace(/\/+$/, ''),
+      mikan_max_results: MIKAN_DEFAULT_MAX_RESULTS,
+      mikan_html_timeout_sec: MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
+      mikan_proxy: (process.env.MIKAN_PROXY || '').trim(),
+      mikan_preferred_subgroups: '',
       exclude_words: '抢先版,解说,花絮,预告,合集广告',
       noise_words: '预告,花絮,解说,枪版,TC,TS,CAM,宣传片',
       llm_base: process.env.LLM_BASE || 'https://api.deepseek.com/v1',
@@ -494,6 +541,9 @@ export class CloudSubStore {
       checkin_115_last_date: '',
       checkin_115_last_msg: '',
       ali_auth_circuit_open: false,
+      ...ROUND5_CONFIG_DEFAULTS,
+      ...ROUND6_CONFIG_DEFAULTS,
+      offline_selective_download: false,
     };
 
     this.wordsReplaceText = [
@@ -1321,6 +1371,15 @@ export class CloudSubStore {
         last_summary: '定时扫描 115 中转暂存目录，自动识别归档影视文件',
       },
       {
+        key: 'offline_sync',
+        name: '115 云下载状态巡检',
+        interval_label: '每 1 分钟',
+        enabled: false,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '跟踪 Mikan / 磁力 115 离线下载进度，超时死链自动移除并换源重试，完成后自动归档',
+      },
+      {
         key: 'strm_sync',
         name: 'STRM 定时核对补缺',
         interval_label: '每 6 小时',
@@ -1328,6 +1387,15 @@ export class CloudSubStore {
         last_run_at: 0,
         last_status: 'idle',
         last_summary: '直读本地 115 数据库索引核对并补齐缺失 STRM（首次无索引时自动云端全量建库一次）',
+      },
+      {
+        key: 'specials_merge',
+        name: '剧场版自动归入主剧S00',
+        interval_label: '每 6 小时',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '定期扫描存量独立电影/剧场版订阅与目录，高置信自动并入主剧 Season 00',
       },
       {
         key: 'cloud_scan',
@@ -1566,6 +1634,37 @@ export class CloudSubStore {
           strm_nfo_lockdata: rawSnapCfg.strm_nfo_lockdata !== false,
           strm_nfo_overwrite: Boolean(rawSnapCfg.strm_nfo_overwrite),
           smart_polling_enable: rawSnapCfg.smart_polling_enable !== false,
+          poll_max_shares_per_run:
+            typeof rawSnapCfg.poll_max_shares_per_run === 'number' &&
+            Number.isFinite(rawSnapCfg.poll_max_shares_per_run) &&
+            rawSnapCfg.poll_max_shares_per_run >= 1
+              ? Math.max(1, Math.min(10, Math.floor(rawSnapCfg.poll_max_shares_per_run)))
+              : 2,
+          poll_max_offline_per_run:
+            typeof rawSnapCfg.poll_max_offline_per_run === 'number' &&
+            Number.isFinite(rawSnapCfg.poll_max_offline_per_run) &&
+            rawSnapCfg.poll_max_offline_per_run >= 1
+              ? Math.max(1, Math.min(30, Math.floor(rawSnapCfg.poll_max_offline_per_run)))
+              : 12,
+          poll_max_pending_per_run:
+            typeof rawSnapCfg.poll_max_pending_per_run === 'number' &&
+            Number.isFinite(rawSnapCfg.poll_max_pending_per_run) &&
+            rawSnapCfg.poll_max_pending_per_run >= 1
+              ? Math.max(1, Math.min(10, Math.floor(rawSnapCfg.poll_max_pending_per_run)))
+              : 2,
+          poll_dedup_episode_per_run: rawSnapCfg.poll_dedup_episode_per_run !== false,
+          offline_dead_timeout_sec:
+            typeof rawSnapCfg.offline_dead_timeout_sec === 'number' &&
+            Number.isFinite(rawSnapCfg.offline_dead_timeout_sec) &&
+            rawSnapCfg.offline_dead_timeout_sec >= 15
+              ? Math.max(15, Math.min(86400, Math.floor(rawSnapCfg.offline_dead_timeout_sec)))
+              : 60,
+          dead_magnet_ttl_days:
+            typeof rawSnapCfg.dead_magnet_ttl_days === 'number' &&
+            Number.isFinite(rawSnapCfg.dead_magnet_ttl_days) &&
+            rawSnapCfg.dead_magnet_ttl_days >= 1
+              ? Math.max(1, Math.min(365, Math.floor(rawSnapCfg.dead_magnet_ttl_days)))
+              : 30,
           quality_ceiling_defaults: normalizeQualityCeilingDefaults(rawSnapCfg.quality_ceiling_defaults),
           upgrade_reject_above_ceiling_remux: Boolean(rawSnapCfg.upgrade_reject_above_ceiling_remux),
           done_upgrade_max_days:
@@ -1574,6 +1673,71 @@ export class CloudSubStore {
             rawSnapCfg.done_upgrade_max_days >= 0
               ? Math.min(3650, Math.floor(rawSnapCfg.done_upgrade_max_days))
               : 180,
+          mikan_enable: Boolean(rawSnapCfg.mikan_enable),
+          mikan_base_url:
+            typeof rawSnapCfg.mikan_base_url === 'string' && rawSnapCfg.mikan_base_url.trim()
+              ? rawSnapCfg.mikan_base_url.trim().replace(/\/+$/, '')
+              : MIKAN_DEFAULT_BASE_URL,
+          mikan_max_results:
+            typeof rawSnapCfg.mikan_max_results === 'number' &&
+            Number.isFinite(rawSnapCfg.mikan_max_results) &&
+            rawSnapCfg.mikan_max_results >= 1
+              ? Math.max(10, Math.min(MIKAN_MAX_RESULTS_CAP, Math.floor(rawSnapCfg.mikan_max_results)))
+              : MIKAN_DEFAULT_MAX_RESULTS,
+          mikan_html_timeout_sec:
+            typeof rawSnapCfg.mikan_html_timeout_sec === 'number' &&
+            Number.isFinite(rawSnapCfg.mikan_html_timeout_sec) &&
+            rawSnapCfg.mikan_html_timeout_sec >= 1
+              ? Math.max(
+                  MIKAN_MIN_HTML_TIMEOUT_SEC,
+                  Math.min(MIKAN_MAX_HTML_TIMEOUT_SEC, Math.floor(rawSnapCfg.mikan_html_timeout_sec))
+                )
+              : MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
+          mikan_proxy: typeof rawSnapCfg.mikan_proxy === 'string' ? rawSnapCfg.mikan_proxy.trim() : '',
+          mikan_preferred_subgroups:
+            typeof rawSnapCfg.mikan_preferred_subgroups === 'string'
+              ? rawSnapCfg.mikan_preferred_subgroups.trim()
+              : '',
+          special_merge_to_tv_s00:
+            typeof rawSnapCfg.special_merge_to_tv_s00 === 'boolean'
+              ? rawSnapCfg.special_merge_to_tv_s00
+              : ROUND5_CONFIG_DEFAULTS.special_merge_to_tv_s00,
+          strm_auto_clean_out_of_range:
+            typeof rawSnapCfg.strm_auto_clean_out_of_range === 'boolean'
+              ? rawSnapCfg.strm_auto_clean_out_of_range
+              : ROUND5_CONFIG_DEFAULTS.strm_auto_clean_out_of_range,
+          strm_dead_check_enable:
+            typeof rawSnapCfg.strm_dead_check_enable === 'boolean'
+              ? rawSnapCfg.strm_dead_check_enable
+              : ROUND5_CONFIG_DEFAULTS.strm_dead_check_enable,
+          job_strm_cloud_reconcile_hours:
+            typeof rawSnapCfg.job_strm_cloud_reconcile_hours === 'number' &&
+            Number.isFinite(rawSnapCfg.job_strm_cloud_reconcile_hours) &&
+            rawSnapCfg.job_strm_cloud_reconcile_hours >= 1
+              ? Math.max(1, Math.min(168, Math.floor(rawSnapCfg.job_strm_cloud_reconcile_hours)))
+              : ROUND5_CONFIG_DEFAULTS.job_strm_cloud_reconcile_hours,
+          staging_scan_max_videos:
+            typeof rawSnapCfg.staging_scan_max_videos === 'number' &&
+            Number.isFinite(rawSnapCfg.staging_scan_max_videos) &&
+            rawSnapCfg.staging_scan_max_videos >= 1
+              ? Math.max(100, Math.min(5000, Math.floor(rawSnapCfg.staging_scan_max_videos)))
+              : ROUND6_CONFIG_DEFAULTS.staging_scan_max_videos,
+          staging_offline_owner_first:
+            typeof rawSnapCfg.staging_offline_owner_first === 'boolean'
+              ? rawSnapCfg.staging_offline_owner_first
+              : ROUND6_CONFIG_DEFAULTS.staging_offline_owner_first,
+          staging_clean_small_ad_videos:
+            typeof rawSnapCfg.staging_clean_small_ad_videos === 'boolean'
+              ? rawSnapCfg.staging_clean_small_ad_videos
+              : ROUND6_CONFIG_DEFAULTS.staging_clean_small_ad_videos,
+          staging_reconcile_verify_presence:
+            typeof rawSnapCfg.staging_reconcile_verify_presence === 'boolean'
+              ? rawSnapCfg.staging_reconcile_verify_presence
+              : ROUND6_CONFIG_DEFAULTS.staging_reconcile_verify_presence,
+          offline_selective_download:
+            typeof rawSnapCfg.offline_selective_download === 'boolean'
+              ? rawSnapCfg.offline_selective_download
+              : false,
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(
@@ -1628,6 +1792,31 @@ export class CloudSubStore {
           ? { ...task, status: 'failed', stage_msg: '服务重启中断了进行中的即时入库任务，可重新触发' }
           : task
       );
+      this.offlineTasks = Array.isArray(snap.offlineTasks) ? snap.offlineTasks : [];
+      // In-memory backfill for legacy found magnet records missing explicit source using offlineTasks by BTIH
+      if (this.found.length > 0 && this.offlineTasks.length > 0) {
+        const offlineSourceByHash = new Map<string, 'mikan' | 'pansou' | 'manual'>();
+        for (const task of this.offlineTasks) {
+          const h = (task.info_hash || extractMagnetInfoHash(task.magnet || '')).toLowerCase();
+          if (!h || offlineSourceByHash.has(h)) continue;
+          const mapped =
+            task.source === 'mikan'
+              ? 'mikan'
+              : task.source === 'pansou'
+                ? 'pansou'
+                : 'manual';
+          offlineSourceByHash.set(h, mapped);
+        }
+        for (const rec of this.found) {
+          if (!rec.source && isValidMagnetUrl(rec.url)) {
+            const h = extractMagnetInfoHash(rec.url).toLowerCase();
+            const inferred = h ? offlineSourceByHash.get(h) : undefined;
+            if (inferred) {
+              rec.source = inferred;
+            }
+          }
+        }
+      }
       this.logs = snap.logs || [];
       // Auto-heal any legacy stale '华语' region on unmistakably Western/JP-KR titles (e.g. 蜘蛛侠：崭新之日)
       let healedRegions = 0;
@@ -1771,6 +1960,7 @@ export class CloudSubStore {
     this.nextIngestId = maxId(this.ingested, 40);
     this.nextPendingId = maxId(this.pending, 20);
     this.nextInstantId = maxId(this.instantTasks, 0);
+    this.nextOfflineTaskId = maxId(this.offlineTasks, 0);
   }
 
   /**
@@ -1827,6 +2017,7 @@ export class CloudSubStore {
         ingested: this.ingested,
         archiveLedger: this.archiveLedger,
         instantTasks: this.instantTasks,
+        offlineTasks: this.offlineTasks,
         logs: this.logs,
         jobs: this.jobs.map(({ running: _running, running_since: _runningSince, ...persisted }) => persisted),
       });
@@ -1851,6 +2042,7 @@ export class CloudSubStore {
     this.ingested = [];
     this.archiveLedger = [];
     this.instantTasks = [];
+    this.offlineTasks = [];
     this.logs = [];
     for (const job of this.jobs) {
       job.last_run_at = 0;
@@ -1905,6 +2097,7 @@ export class CloudSubStore {
     return {
       ...this.cfg,
       tmdb_proxy: maskProxyUrlForDisplay(this.cfg.tmdb_proxy || ''),
+      mikan_proxy: maskProxyUrlForDisplay(this.cfg.mikan_proxy || ''),
       instant_virtual_libs: normalizeVirtualViewKeys(this.cfg.instant_virtual_libs),
       category_dirs: { ...this.cfg.category_dirs },
       quality_ceiling_defaults: normalizeQualityCeilingDefaults(this.cfg.quality_ceiling_defaults),
@@ -1962,6 +2155,65 @@ export class CloudSubStore {
     this.secrets.ext_tokens = [];
     this.addLog('INFO', '对外API令牌', '已清空全部对外 API Token，外部 /api/ext/* 接口已禁用');
     this.persist();
+  }
+
+  recordDeadMagnetHash(params: {
+    infoHash: string;
+    reason: string;
+    subId?: number;
+    note?: string;
+    ttlDays?: number;
+    nowEpochSec?: number;
+  }): DeadMagnetRecord | null {
+    const hash = String(params.infoHash || '').trim().toLowerCase();
+    if (!hash) return null;
+    const now = params.nowEpochSec ?? nowSec();
+    const ttlDays = Math.max(
+      1,
+      Math.min(365, Math.round(Number(params.ttlDays ?? this.cfg.dead_magnet_ttl_days ?? 30) || 30))
+    );
+    const rec: DeadMagnetRecord = {
+      info_hash: hash,
+      reason: String(params.reason || '磁力云下载超时或失败').trim().slice(0, 300),
+      sub_id: Math.floor(Number(params.subId || 0)),
+      note: String(params.note || '').trim().slice(0, 500),
+      created_at: now,
+      expires_at: now + ttlDays * 86400,
+    };
+    this.db.upsertDeadMagnetHash(rec);
+    // Also mark any matching waiting pending item as dead_link so it cannot be accidentally re-confirmed
+    for (const p of this.pending) {
+      if (p.state !== 'wait') continue;
+      if (isValidMagnetUrl(p.url) && extractMagnetInfoHash(p.url).toLowerCase() === hash) {
+        p.state = 'ignored';
+        p.reviewed_by = 'dead_link';
+        p.reviewed_at = now;
+        p.link_status = 'dead';
+        p.link_check_msg = `磁力死链已拉黑：${rec.reason}`;
+        p.link_checked_at = now;
+      }
+    }
+    return rec;
+  }
+
+  removeDeadMagnetHash(infoHash: string): boolean {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    return this.db.removeDeadMagnetHash(hash);
+  }
+
+  isDeadMagnetHash(infoHash: string, nowEpochSec = nowSec()): boolean {
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    return Boolean(this.db.getDeadMagnetHash(hash, nowEpochSec));
+  }
+
+  getDeadMagnetHashSet(nowEpochSec = nowSec()): Set<string> {
+    return this.db.getActiveDeadMagnetHashes(nowEpochSec);
+  }
+
+  listDeadMagnetHashes(limit = 200): DeadMagnetRecord[] {
+    return this.db.listDeadMagnetHashes({ nowEpochSec: nowSec(), limit });
   }
 
 }

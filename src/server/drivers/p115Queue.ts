@@ -98,6 +98,10 @@ export function reset115RateLimitState(): void {
   p115RiskHits = 0;
 }
 
+export function notify115ExternalRateLimit(reason: string): void {
+  trigger115RiskBackoff(reason);
+}
+
 function trigger115RiskBackoff(reason: string): { ok: false; rateLimited: true; error: string } {
   p115RiskHits = Math.min(4, p115RiskHits + 1);
   const cooldownSec = p115RiskHits === 1 ? 60 : p115RiskHits === 2 ? 180 : 600;

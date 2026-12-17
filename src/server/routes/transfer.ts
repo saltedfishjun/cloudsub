@@ -1,5 +1,5 @@
 import type { Express } from 'express';
-import { fetchTmdbDetail, runWith115Priority } from '../drivers.ts';
+import { fetchTmdbDetail, isValidMagnetUrl, runWith115Priority } from '../drivers.ts';
 import { isSafeExternalUrlAsync } from '../store.ts';
 import type { MediaRegion } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
@@ -39,13 +39,18 @@ export function registerTransferRoutes(app: Express, deps: BaseRouteDeps): void 
 
   app.post('/api/transfer', async (req, res) => {
     const url = String(req.body?.url || '').trim();
-    const urlCheck = await isSafeExternalUrlAsync(url);
-    if (!url || !urlCheck.ok) {
-      res.status(400).json({ ok: false, msg: urlCheck.reason || '分享链接无效' });
-      return;
+    const isMagnet = isValidMagnetUrl(url);
+    if (!isMagnet) {
+      const urlCheck = await isSafeExternalUrlAsync(url);
+      if (!url || !urlCheck.ok) {
+        res.status(400).json({ ok: false, msg: urlCheck.reason || '分享链接无效' });
+        return;
+      }
     }
     const cloud: '115' | 'aliyun' =
-      req.body?.cloud === 'aliyun' || /alipan\.com|aliyundrive\.com/i.test(url) ? 'aliyun' : '115';
+      !isMagnet && (req.body?.cloud === 'aliyun' || /alipan\.com|aliyundrive\.com/i.test(url))
+        ? 'aliyun'
+        : '115';
     const pw = String(req.body?.pw || '').trim();
     const rawNote = String(req.body?.note || '').trim();
     const subId = Number(req.body?.sub_id || 0);
@@ -78,9 +83,10 @@ export function registerTransferRoutes(app: Express, deps: BaseRouteDeps): void 
     // Full-pipeline safeguard: when not bound to a subscription and lacking a real TMDB-identified title
     // (or when explicitly handling a multi-work bundle), ALWAYS inspect the share contents & resolve TMDB first.
     const needsAutoInspect =
-      (!sub && (!resolvedTmdbId || !resolvedTitle)) ||
-      bundleMode === 'split_pending' ||
-      bundleMode === 'archive_all';
+      !isMagnet &&
+      ((!sub && (!resolvedTmdbId || !resolvedTitle)) ||
+        bundleMode === 'split_pending' ||
+        bundleMode === 'archive_all');
 
     if (needsAutoInspect) {
       const inspected = await store.inspectManualShareReal({
@@ -292,6 +298,12 @@ export function registerTransferRoutes(app: Express, deps: BaseRouteDeps): void 
       }
     }
 
+    const explicitSource =
+      req.body?.source === 'mikan'
+        ? 'mikan'
+        : req.body?.source === 'pansou'
+          ? 'pansou'
+          : undefined;
     const result = await runWith115Priority('high', () =>
       store.executeTransferReal({
         subId: sub?.id || 0,
@@ -302,10 +314,12 @@ export function registerTransferRoutes(app: Express, deps: BaseRouteDeps): void 
         genres: resolvedGenres,
         region: resolvedRegion,
         cloud,
+        source: explicitSource,
         url,
         pw,
         note: rawNote || `${resolvedTitle}${resolvedYear ? ` (${resolvedYear})` : ''} 手动喂链`,
         score: Number(req.body?.score || 0.96),
+        allowDeadRetry: true,
       })
     );
     if (!result.ok) {

@@ -142,7 +142,7 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
         switch (job.key) {
           case 'watchdog': {
             job.interval_label = `每 ${pollMin} 分钟`;
-            job.enabled = Boolean(this.cfg.pansou_url.trim());
+            job.enabled = Boolean(this.cfg.pansou_url.trim() || this.cfg.mikan_enable);
             job.next_run_at = nextInterval(job.last_run_at, pollMin * 60, job.enabled, isRunning);
             break;
           }
@@ -173,12 +173,28 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
             job.next_run_at = nextInterval(job.last_run_at, 600, job.enabled, isRunning);
             break;
           }
+          case 'offline_sync': {
+            const hasActiveOffline = this.offlineTasks.some(
+              (t) => t.status === 'submitted' || t.status === 'downloading' || t.status === 'completed'
+            );
+            job.interval_label = '每 1 分钟';
+            job.enabled = Boolean(this.secrets.cookie115.trim() && (this.cfg.mikan_enable || hasActiveOffline));
+            job.next_run_at = nextInterval(job.last_run_at, 60, job.enabled, isRunning);
+            break;
+          }
           case 'strm_sync': {
             job.name = 'STRM 定时核对补缺';
             job.interval_label = `每 ${strmHours} 小时`;
             job.enabled =
               !isPureStandalone && Boolean(this.cfg.strm_enable && this.secrets.cookie115.trim());
             job.next_run_at = nextInterval(job.last_run_at, strmHours * 3600, job.enabled, isRunning);
+            break;
+          }
+          case 'specials_merge': {
+            job.name = '剧场版自动归入主剧S00';
+            job.interval_label = '每 6 小时';
+            job.enabled = Boolean(this.cfg.special_merge_to_tv_s00 && this.secrets.cookie115.trim());
+            job.next_run_at = nextInterval(job.last_run_at, 6 * 3600, job.enabled, isRunning);
             break;
           }
           case 'cloud_scan': {

@@ -4,14 +4,18 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   ArchiveLedgerEntry,
+  DeadMagnetRecord,
   EpisodeScheduleCacheRow,
   FoundRecord,
+  FoundRecordSource,
   IngestedItem,
   InstantIngestTask,
   JobStatusItem,
   LibraryItem,
   LogEntry,
   MediaType,
+  MikanSubgroupMode,
+  OfflineDownloadTask,
   PendingItem,
   Subscription,
   SubscriptionQualityCeiling,
@@ -30,6 +34,7 @@ export interface PersistedSnapshot {
   ingested: IngestedItem[];
   archiveLedger: ArchiveLedgerEntry[];
   instantTasks?: InstantIngestTask[];
+  offlineTasks?: OfflineDownloadTask[];
   logs: LogEntry[];
   jobs: JobStatusItem[];
 }
@@ -114,6 +119,11 @@ export class CloudSubDatabase {
         season_map_json TEXT NOT NULL DEFAULT '[]',
         tmdb_episode_group_id TEXT NOT NULL DEFAULT '',
         tmdb_episode_group_name TEXT NOT NULL DEFAULT '',
+        mikan_bangumi_id TEXT NOT NULL DEFAULT '',
+        mikan_bangumi_title TEXT NOT NULL DEFAULT '',
+        mikan_subgroup_ids TEXT NOT NULL DEFAULT '',
+        mikan_subgroup_names TEXT NOT NULL DEFAULT '',
+        mikan_subgroup_mode TEXT NOT NULL DEFAULT 'prefer',
         tmdb_status TEXT NOT NULL DEFAULT '',
         next_air_date TEXT NOT NULL DEFAULT '',
         next_air_ep TEXT NOT NULL DEFAULT '',
@@ -138,12 +148,14 @@ export class CloudSubDatabase {
         sub_id INTEGER NOT NULL DEFAULT 0,
         sub_title TEXT NOT NULL DEFAULT '',
         cloud TEXT NOT NULL DEFAULT '115',
+        source TEXT NOT NULL DEFAULT '',
         url TEXT NOT NULL,
         pw TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '',
         score REAL NOT NULL DEFAULT 0,
         matched INTEGER NOT NULL DEFAULT 0,
         transferred INTEGER NOT NULL DEFAULT 0,
+        reseek INTEGER NOT NULL DEFAULT 0,
         msg TEXT NOT NULL DEFAULT '',
         archive_path TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL DEFAULT 0,
@@ -176,6 +188,28 @@ export class CloudSubDatabase {
         payload_json TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS offline_tasks (
+        id INTEGER PRIMARY KEY,
+        info_hash TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'submitted',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_offline_tasks_hash ON offline_tasks(info_hash);
+      CREATE INDEX IF NOT EXISTS idx_offline_tasks_status ON offline_tasks(status);
+
+      CREATE TABLE IF NOT EXISTS dead_magnet_hashes (
+        info_hash TEXT PRIMARY KEY,
+        reason TEXT NOT NULL DEFAULT '',
+        sub_id INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dead_magnet_expires ON dead_magnet_hashes(expires_at);
+
       CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY,
         ts INTEGER NOT NULL,
@@ -203,6 +237,7 @@ export class CloudSubDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_cloud115_files_cid ON cloud115_files(cid);
       CREATE INDEX IF NOT EXISTS idx_cloud115_files_sha1 ON cloud115_files(sha1);
+      CREATE INDEX IF NOT EXISTS idx_cloud115_files_pick_code ON cloud115_files(pick_code);
 
       CREATE TABLE IF NOT EXISTS audit_watermarks (
         entity_key TEXT PRIMARY KEY,
@@ -271,6 +306,11 @@ export class CloudSubDatabase {
       ['season_map_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['tmdb_episode_group_id', "TEXT NOT NULL DEFAULT ''"],
       ['tmdb_episode_group_name', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_bangumi_id', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_bangumi_title', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_subgroup_ids', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_subgroup_names', "TEXT NOT NULL DEFAULT ''"],
+      ['mikan_subgroup_mode', "TEXT NOT NULL DEFAULT 'prefer'"],
       ['tmdb_status', "TEXT NOT NULL DEFAULT ''"],
       ['next_air_date', "TEXT NOT NULL DEFAULT ''"],
       ['next_air_ep', "TEXT NOT NULL DEFAULT ''"],
@@ -306,6 +346,8 @@ export class CloudSubDatabase {
     );
     const foundMigrations: Array<[string, string]> = [
       ['sub_title', "TEXT NOT NULL DEFAULT ''"],
+      ['source', "TEXT NOT NULL DEFAULT ''"],
+      ['reseek', 'INTEGER NOT NULL DEFAULT 0'],
       ['archive_path', "TEXT NOT NULL DEFAULT ''"],
       ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
@@ -454,6 +496,16 @@ export class CloudSubDatabase {
         season_map: seasonMap,
         tmdb_episode_group_id: String(r.tmdb_episode_group_id || '').trim() || undefined,
         tmdb_episode_group_name: String(r.tmdb_episode_group_name || '').trim() || undefined,
+        mikan_bangumi_id: String(r.mikan_bangumi_id || '').trim() || undefined,
+        mikan_bangumi_title: String(r.mikan_bangumi_title || '').trim() || undefined,
+        mikan_subgroup_ids: String(r.mikan_subgroup_ids || '').trim() || undefined,
+        mikan_subgroup_names: String(r.mikan_subgroup_names || '').trim() || undefined,
+        mikan_subgroup_mode:
+          r.mikan_subgroup_mode === 'only'
+            ? ('only' as MikanSubgroupMode)
+            : r.mikan_subgroup_mode === 'prefer'
+              ? ('prefer' as MikanSubgroupMode)
+              : undefined,
         tmdb_status: String(r.tmdb_status || '').trim() || undefined,
         next_air_date: String(r.next_air_date || '').trim() || undefined,
         next_air_ep: String(r.next_air_ep || '').trim() || undefined,
@@ -484,22 +536,29 @@ export class CloudSubDatabase {
     const foundRows = this.db.prepare('SELECT * FROM found ORDER BY updated_at DESC, id DESC LIMIT 500').all() as Array<
       Record<string, unknown>
     >;
-    const found: FoundRecord[] = foundRows.map((r) => ({
-      id: Number(r.id || 0),
-      sub_id: Number(r.sub_id || 0),
-      sub_title: String(r.sub_title || ''),
-      cloud: r.cloud === 'aliyun' ? 'aliyun' : '115',
-      url: String(r.url || ''),
-      pw: String(r.pw || ''),
-      note: String(r.note || ''),
-      score: Number(r.score || 0),
-      matched: Boolean(r.matched),
-      transferred: Boolean(r.transferred),
-      msg: String(r.msg || ''),
-      archive_path: String(r.archive_path || '') || undefined,
-      created_at: Number(r.created_at || 0),
-      updated_at: Number(r.updated_at || r.created_at || 0),
-    }));
+    const found: FoundRecord[] = foundRows.map((r) => {
+      const rawSrc = String(r.source || '').trim();
+      const source: FoundRecordSource | undefined =
+        rawSrc === 'mikan' || rawSrc === 'pansou' || rawSrc === 'manual' ? rawSrc : undefined;
+      return {
+        id: Number(r.id || 0),
+        sub_id: Number(r.sub_id || 0),
+        sub_title: String(r.sub_title || ''),
+        cloud: r.cloud === 'aliyun' ? 'aliyun' : '115',
+        source,
+        url: String(r.url || ''),
+        pw: String(r.pw || ''),
+        note: String(r.note || ''),
+        score: Number(r.score || 0),
+        matched: Boolean(r.matched),
+        transferred: Boolean(r.transferred),
+        reseek: r.reseek ? true : undefined,
+        msg: String(r.msg || ''),
+        archive_path: String(r.archive_path || '') || undefined,
+        created_at: Number(r.created_at || 0),
+        updated_at: Number(r.updated_at || r.created_at || 0),
+      };
+    });
 
     const parseJsonRows = <T>(table: string, orderBy: string): T[] => {
       const rows = this.db.prepare(`SELECT payload_json FROM ${table} ORDER BY ${orderBy}`).all() as Array<{
@@ -523,6 +582,7 @@ export class CloudSubDatabase {
     const library = parseJsonRows<LibraryItem>('library', 'rowid ASC');
     const ingested = parseJsonRows<IngestedItem>('ingested', 'id DESC');
     const archiveLedger = parseJsonRows<ArchiveLedgerEntry>('archive_ledger', 'id DESC');
+    const offlineTasks = parseJsonRows<OfflineDownloadTask>('offline_tasks', 'updated_at DESC, id DESC');
 
     const logRows = this.db.prepare('SELECT id, ts, level, stage, msg FROM logs ORDER BY id DESC LIMIT 500').all() as Array<
       Record<string, unknown>
@@ -548,6 +608,7 @@ export class CloudSubDatabase {
       ingested,
       archiveLedger,
       instantTasks,
+      offlineTasks,
       logs,
     };
   }
@@ -617,10 +678,11 @@ export class CloudSubDatabase {
           genres_json, region, category_override, status, state, state_detail, alias,
           include_words, exclude_words, year_strict, total_eps, aired_eps, have_eps,
           missing_eps, special_eps, extra_json, season_map_json, tmdb_episode_group_id, tmdb_episode_group_name,
+          mikan_bangumi_id, mikan_bangumi_title, mikan_subgroup_ids, mikan_subgroup_names, mikan_subgroup_mode,
           tmdb_status, next_air_date, next_air_ep, last_air_date, air_cadence_days, next_poll_due_at,
           quality_ceiling, upgrade_graduated, upgrade_graduated_reason, completed_at,
           skip_rounds, miss_rounds, py, pyi, sub_source, created_at, last_poll_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of snapshot.subs) {
         const safeTitle = (s.title || s.official || '').trim() || `TMDB #${s.tmdb_id}`;
@@ -657,6 +719,11 @@ export class CloudSubDatabase {
           JSON.stringify(Array.isArray(s.season_map) ? s.season_map : []),
           s.tmdb_episode_group_id || '',
           s.tmdb_episode_group_name || '',
+          s.mikan_bangumi_id || '',
+          s.mikan_bangumi_title || '',
+          s.mikan_subgroup_ids || '',
+          s.mikan_subgroup_names || '',
+          s.mikan_subgroup_mode === 'only' ? 'only' : 'prefer',
           s.tmdb_status || '',
           s.next_air_date || '',
           s.next_air_ep || '',
@@ -684,9 +751,9 @@ export class CloudSubDatabase {
       this.db.exec('DELETE FROM found');
       const insFound = this.db.prepare(`
         INSERT INTO found (
-          id, sub_id, sub_title, cloud, url, pw, note, score,
-          matched, transferred, msg, archive_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, sub_id, sub_title, cloud, source, url, pw, note, score,
+          matched, transferred, reseek, msg, archive_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const f of foundSlice) {
         insFound.run(
@@ -694,12 +761,14 @@ export class CloudSubDatabase {
           f.sub_id,
           f.sub_title || '',
           f.cloud,
+          f.source || '',
           f.url,
           f.pw || '',
           f.note || '',
           f.score,
           f.matched ? 1 : 0,
           f.transferred ? 1 : 0,
+          f.reseek ? 1 : 0,
           f.msg || '',
           f.archive_path || '',
           f.created_at,
@@ -739,6 +808,24 @@ export class CloudSubDatabase {
     considerJsonTable('library', snapshot.library, true);
     considerJsonTable('ingested', snapshot.ingested.slice(0, 500));
     considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 500));
+
+    const offlineSlice = (snapshot.offlineTasks || []).slice(0, 300);
+    const offlineEncoded = offlineSlice.map((row) => ({
+      id: row.id,
+      infoHash: String(row.info_hash || '').toLowerCase(),
+      status: String(row.status || 'submitted'),
+      updatedAt: Number(row.updated_at || row.created_at || 0),
+      json: JSON.stringify(row),
+    }));
+    consider('table:offline_tasks', offlineEncoded.map((e) => e.json).join('\n'), () => {
+      this.db.exec('DELETE FROM offline_tasks');
+      const insOff = this.db.prepare(
+        'INSERT INTO offline_tasks (id, info_hash, status, updated_at, payload_json) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const e of offlineEncoded) {
+        insOff.run(e.id, e.infoHash, e.status, e.updatedAt, e.json);
+      }
+    });
 
     const logsSlice = snapshot.logs.slice(0, 500);
     const logsJson = JSON.stringify(logsSlice);
@@ -993,6 +1080,109 @@ export class CloudSubDatabase {
       // Non-fatal for the caller, but the index will keep listing files already deleted on 115.
       console.warn(`[CloudSub:db] 从 115 索引删除文件失败 (${clean.length} 个 fid):`, err);
     }
+  }
+
+  /**
+   * Looks up indexed `cloud115_files` rows (with parent `cid` and folder `rel_path`) by `pick_code`.
+   * Uses `idx_cloud115_files_pick_code` for O(1) indexed lookup during passive 502 verification.
+   */
+  findCloud115FilesByPickCodes(pickCodes: string[]): Array<{
+    fid: string;
+    cid: string;
+    pickCode: string;
+    name: string;
+    size: number;
+    relPath: string;
+  }> {
+    const cleanPcs = [...new Set(pickCodes.map((p) => String(p || '').trim()).filter(Boolean))];
+    if (cleanPcs.length === 0) return [];
+    const results: Array<{
+      fid: string;
+      cid: string;
+      pickCode: string;
+      name: string;
+      size: number;
+      relPath: string;
+    }> = [];
+    try {
+      const stmt = this.db.prepare(`
+        SELECT f.fid, f.cid, f.pick_code, f.name, f.size, COALESCE(d.rel_path, '') AS rel_path
+        FROM cloud115_files f
+        LEFT JOIN cloud115_folders d ON f.cid = d.cid
+        WHERE f.pick_code = ?
+      `);
+      for (const pc of cleanPcs) {
+        const rows = stmt.all(pc) as Array<{
+          fid: string;
+          cid: string;
+          pick_code: string;
+          name: string;
+          size: number;
+          rel_path: string;
+        }>;
+        for (const r of rows) {
+          results.push({
+            fid: String(r.fid || ''),
+            cid: String(r.cid || ''),
+            pickCode: String(r.pick_code || ''),
+            name: String(r.name || ''),
+            size: Number(r.size || 0),
+            relPath: String(r.rel_path || ''),
+          });
+        }
+      }
+    } catch {
+      return [];
+    }
+    return results;
+  }
+
+  /**
+   * Deletes specific file rows from `cloud115_files` by `pick_code` (never deletes `cloud115_folders`).
+   * Used by STRM hygiene / dead-link cleanup so stale DB rows do not regenerate deleted `.strm` files.
+   */
+  deleteCloud115FilesByPickCodes(pickCodes: string[]): number {
+    return this.deleteCloud115FilesByPickCodesOrFids({ pickCodes });
+  }
+
+  /**
+   * Deletes specific file rows from `cloud115_files` by `pick_code` and/or `fid`
+   * without touching `cloud115_folders`. Returns total deleted row count.
+   */
+  deleteCloud115FilesByPickCodesOrFids(params: { pickCodes?: string[]; fids?: string[] }): number {
+    const cleanPcs = [...new Set((params.pickCodes || []).map((p) => String(p || '').trim()).filter(Boolean))];
+    const cleanFids = [...new Set((params.fids || []).map((f) => String(f || '').trim()).filter(Boolean))];
+    if (cleanPcs.length === 0 && cleanFids.length === 0) return 0;
+    let deleted = 0;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (cleanPcs.length > 0) {
+          const delByPc = this.db.prepare('DELETE FROM cloud115_files WHERE pick_code = ?');
+          for (const pc of cleanPcs) {
+            const r = delByPc.run(pc);
+            deleted += Number(r.changes || 0);
+          }
+        }
+        if (cleanFids.length > 0) {
+          const delByFid = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
+          for (const fid of cleanFids) {
+            const r = delByFid.run(fid);
+            deleted += Number(r.changes || 0);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch (err) {
+      console.warn(
+        `[CloudSub:db] 按 pick_code/fid 删除 115 索引行失败 (pc=${cleanPcs.length}, fid=${cleanFids.length}):`,
+        err
+      );
+    }
+    return deleted;
   }
 
   renameCloud115Files(entries: Array<{ fid: string; newName: string }>): void {
@@ -1756,6 +1946,7 @@ export class CloudSubDatabase {
   listEpisodeScheduleRows(params?: {
     tmdbId?: number;
     mediaType?: MediaType;
+    seasonNumber?: number;
     fromYmd?: string;
     toYmd?: string;
   }): EpisodeScheduleCacheRow[] {
@@ -1769,6 +1960,10 @@ export class CloudSubDatabase {
     if (params?.mediaType) {
       clauses.push('media_type = ?');
       values.push(params.mediaType);
+    }
+    if (typeof params?.seasonNumber === 'number' && Number.isFinite(params.seasonNumber)) {
+      clauses.push('season_number = ?');
+      values.push(Math.floor(params.seasonNumber));
     }
     if (params?.fromYmd) {
       clauses.push('air_date >= ?');
@@ -1807,8 +2002,140 @@ export class CloudSubDatabase {
     if (this.closed || !olderThanYmd) return 0;
     try {
       const res = this.db
-        .prepare("DELETE FROM episode_schedule_cache WHERE air_date != '' AND air_date < ?")
+        .prepare(
+          "DELETE FROM episode_schedule_cache WHERE air_date != '' AND air_date < ? AND NOT (media_type = 'tv' AND season_number = 0)"
+        )
         .run(olderThanYmd);
+      return Number(res.changes || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  upsertDeadMagnetHash(rec: DeadMagnetRecord): void {
+    if (this.closed) return;
+    const hash = String(rec.info_hash || '').trim().toLowerCase();
+    if (!hash) return;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO dead_magnet_hashes (info_hash, reason, sub_id, note, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(info_hash) DO UPDATE SET
+             reason = excluded.reason,
+             sub_id = excluded.sub_id,
+             note = excluded.note,
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at`
+        )
+        .run(
+          hash,
+          String(rec.reason || '').slice(0, 300),
+          Math.floor(Number(rec.sub_id || 0)),
+          String(rec.note || '').slice(0, 500),
+          Math.floor(Number(rec.created_at || 0)),
+          Math.floor(Number(rec.expires_at || 0))
+        );
+    } catch (err) {
+      console.warn(`[CloudSub:db] 写入 dead_magnet_hashes 失败 (${hash.slice(0, 12)}):`, err);
+    }
+  }
+
+  removeDeadMagnetHash(infoHash: string): boolean {
+    if (this.closed) return false;
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return false;
+    try {
+      const res = this.db.prepare('DELETE FROM dead_magnet_hashes WHERE info_hash = ?').run(hash);
+      return Number(res.changes || 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  getDeadMagnetHash(infoHash: string, nowEpochSec = Math.floor(Date.now() / 1000)): DeadMagnetRecord | null {
+    if (this.closed) return null;
+    const hash = String(infoHash || '').trim().toLowerCase();
+    if (!hash) return null;
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT info_hash, reason, sub_id, note, created_at, expires_at
+           FROM dead_magnet_hashes
+           WHERE info_hash = ? AND (expires_at = 0 OR expires_at > ?)`
+        )
+        .get(hash, nowEpochSec) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        info_hash: String(row.info_hash || ''),
+        reason: String(row.reason || ''),
+        sub_id: Number(row.sub_id || 0),
+        note: String(row.note || ''),
+        created_at: Number(row.created_at || 0),
+        expires_at: Number(row.expires_at || 0),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getActiveDeadMagnetHashes(nowEpochSec = Math.floor(Date.now() / 1000)): Set<string> {
+    const out = new Set<string>();
+    if (this.closed) return out;
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT info_hash FROM dead_magnet_hashes WHERE expires_at = 0 OR expires_at > ?`
+        )
+        .all(nowEpochSec) as Array<{ info_hash: string }>;
+      for (const r of rows) {
+        const h = String(r.info_hash || '').trim().toLowerCase();
+        if (h) out.add(h);
+      }
+    } catch (err) {
+      console.warn('[CloudSub:db] 读取 dead_magnet_hashes 失败:', err);
+    }
+    return out;
+  }
+
+  listDeadMagnetHashes(opts?: {
+    includeExpired?: boolean;
+    nowEpochSec?: number;
+    limit?: number;
+  }): DeadMagnetRecord[] {
+    if (this.closed) return [];
+    const now = opts?.nowEpochSec ?? Math.floor(Date.now() / 1000);
+    const limit = Math.max(1, Math.min(2000, Math.floor(opts?.limit ?? 500)));
+    try {
+      const sql = opts?.includeExpired
+        ? `SELECT info_hash, reason, sub_id, note, created_at, expires_at
+           FROM dead_magnet_hashes ORDER BY created_at DESC LIMIT ?`
+        : `SELECT info_hash, reason, sub_id, note, created_at, expires_at
+           FROM dead_magnet_hashes WHERE expires_at = 0 OR expires_at > ? ORDER BY created_at DESC LIMIT ?`;
+      const rows = (
+        opts?.includeExpired
+          ? this.db.prepare(sql).all(limit)
+          : this.db.prepare(sql).all(now, limit)
+      ) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        info_hash: String(r.info_hash || ''),
+        reason: String(r.reason || ''),
+        sub_id: Number(r.sub_id || 0),
+        note: String(r.note || ''),
+        created_at: Number(r.created_at || 0),
+        expires_at: Number(r.expires_at || 0),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  pruneExpiredDeadMagnetHashes(nowEpochSec = Math.floor(Date.now() / 1000)): number {
+    if (this.closed) return 0;
+    try {
+      const res = this.db
+        .prepare('DELETE FROM dead_magnet_hashes WHERE expires_at > 0 AND expires_at <= ?')
+        .run(nowEpochSec);
       return Number(res.changes || 0);
     } catch {
       return 0;

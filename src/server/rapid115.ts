@@ -10,6 +10,7 @@ import type {
   QualityCeiling,
   Subscription,
   TmdbSeasonInfo,
+  TmdbSpecialEpisodeItem,
 } from '../types/cloudsub.ts';
 import {
   meetsQualityCeiling,
@@ -37,9 +38,12 @@ import {
   computeTitleSimilarityFast,
   detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
+  formatSpecialEpisodeFileName,
   isAdPollutedFileName,
   normalizeText,
+  resolveTheatricalSpecialToTvSub,
   stripAdPromoSegments,
+  type SpecialsTvSubCandidate,
 } from './matcher.ts';
 import {
   computeSimpleQualityRank,
@@ -2050,6 +2054,12 @@ export async function aliShareRapidTransferTo115Real(params: {
   rejectAboveCeilingRemux?: boolean;
   hasCrossFormatCounterpart?: boolean;
   counterpartYear?: string;
+  /** Enable Round 5 theatrical special -> main TV Season 00 absorption before discover_companion (default true). */
+  specialMergeToTvS00?: boolean;
+  /** Optional TMDB Season 0 catalog for target TV show. */
+  specialsCatalog?: TmdbSpecialEpisodeItem[];
+  /** Optional map of TMDB Season 0 catalogs keyed by TV show tmdb_id (target & allSubs). */
+  specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
   strmConfig?: {
     enable: boolean;
     dir: string;
@@ -2295,12 +2305,96 @@ export async function aliShareRapidTransferTo115Real(params: {
         allowUpgradeDoneSubs: params.allowUpgradeDoneSubs ?? true,
       });
 
-  const discoveredSeries: DiscoveredSeriesCandidate[] = ownership.discoveredGroups.map((g) => {
+  const lookupSpecialsForTmdb = (
+    targetTmdbId: number,
+    isPrimaryTarget: boolean
+  ): TmdbSpecialEpisodeItem[] | undefined => {
+    if (isPrimaryTarget && params.specialsCatalog !== undefined) {
+      return params.specialsCatalog;
+    }
+    if (params.specialsByTmdbId instanceof Map) {
+      return params.specialsByTmdbId.get(targetTmdbId);
+    }
+    if (params.specialsByTmdbId && typeof params.specialsByTmdbId === 'object') {
+      return params.specialsByTmdbId[targetTmdbId];
+    }
+    return undefined;
+  };
+
+  const targetSpecialsCatalog =
+    params.mediaType === 'tv' ? lookupSpecialsForTmdb(params.tmdbId, true) : undefined;
+  const specialMergeEnabled = params.specialMergeToTvS00 !== false;
+  const absorbedSpecialRoutes = new Map<
+    string,
+    { episodeStr: string; matchedGroupTitle: string; reason: string }
+  >();
+
+  const lockedTargetTvSub: SpecialsTvSubCandidate | null =
+    specialMergeEnabled && params.mediaType === 'tv' && targetSpecialsCatalog !== undefined
+      ? {
+          id: params.sourceSubId || 0,
+          tmdb_id: params.tmdbId,
+          media_type: 'tv',
+          title: params.title,
+          official: params.title,
+          alias: params.alias,
+          year: params.year,
+          genres: params.genres,
+          region: params.region,
+          category_override: params.categoryOverride,
+          overview: params.overview,
+          specials: targetSpecialsCatalog,
+        }
+      : null;
+
+  const discoveredSeries: DiscoveredSeriesCandidate[] = [];
+  for (const g of ownership.discoveredGroups) {
     const groupVideos = shareFiles.filter((f) => {
       const d = ownership.decisions.get(f.fileId);
       return d?.action === 'discover_companion' && d.rawFolderName === g.rawFolderName;
     });
-    const stagingFiles: PendingStagedFileRef[] = groupVideos.map((f) => ({
+
+    const remainingGroupVideos: typeof groupVideos = [];
+    let lowConfidenceS00Reason = '';
+
+    if (lockedTargetTvSub) {
+      for (const f of groupVideos) {
+        const cleanFn = isAdPollutedFileName(f.name) ? stripAdPromoSegments(f.name) || f.name : f.name;
+        const cleanHint =
+          f.parentHint && isAdPollutedFileName(f.parentHint)
+            ? stripAdPromoSegments(f.parentHint)
+            : f.parentHint || g.rawFolderName;
+        const s00Res = resolveTheatricalSpecialToTvSub({
+          note: `${g.rawFolderName} ${cleanFn}`.trim(),
+          fileNameOnly: cleanFn,
+          parentHint: cleanHint || g.rawFolderName,
+          subs: [lockedTargetTvSub],
+          lockedSub: lockedTargetTvSub,
+          trustLockedSubFranchise: true,
+          customReplaceRules: params.customReplaceRules,
+        });
+        if (s00Res.confidence === 'high' && s00Res.episodeStr) {
+          absorbedSpecialRoutes.set(f.fileId, {
+            episodeStr: s00Res.episodeStr,
+            matchedGroupTitle: s00Res.matchedGroup?.baseTitle || '',
+            reason: s00Res.reason,
+          });
+        } else {
+          remainingGroupVideos.push(f);
+          if (!lowConfidenceS00Reason && s00Res.reason) {
+            lowConfidenceS00Reason = s00Res.reason;
+          }
+        }
+      }
+    } else {
+      remainingGroupVideos.push(...groupVideos);
+    }
+
+    if (remainingGroupVideos.length === 0) {
+      continue;
+    }
+
+    const stagingFiles: PendingStagedFileRef[] = remainingGroupVideos.map((f) => ({
       fid: f.fileId,
       cid: f.parentFileId || parsedShare.parentFileId || 'root',
       name: f.name,
@@ -2311,13 +2405,17 @@ export async function aliShareRapidTransferTo115Real(params: {
       isSubtitle: false,
     }));
 
-    return {
+    const enrichedRelationReason = lowConfidenceS00Reason
+      ? `${g.relationReason}（主剧「${params.title}」TMDB Season 00 未高置信命中，回退独立作品流程）`
+      : g.relationReason;
+
+    discoveredSeries.push({
       rawFolderName: g.rawFolderName,
       cleanedTitle: g.cleanedTitle,
       year: g.year,
       mediaTypeGuess: g.mediaTypeGuess,
-      fileCount: g.fileCount,
-      relationReason: g.relationReason,
+      fileCount: remainingGroupVideos.length,
+      relationReason: enrichedRelationReason,
       sourceSubId: params.sourceSubId || 0,
       sourceSubTitle: params.title,
       cloud: 'aliyun',
@@ -2325,8 +2423,8 @@ export async function aliShareRapidTransferTo115Real(params: {
       sharePw: params.sharePw?.trim() || parsedShare.pwd,
       fromStaging: false,
       stagingFiles: stagingFiles.length > 0 ? stagingFiles : undefined,
-    };
-  });
+    });
+  }
 
   const catRootName = cls.categoryFolder;
   const showDirName = `${params.title}${params.year ? ` (${params.year})` : ''}${params.tmdbId ? ` {tmdb-${params.tmdbId}}` : ''}`;
@@ -2398,7 +2496,10 @@ export async function aliShareRapidTransferTo115Real(params: {
   >();
   for (const srcFile of orderedFiles) {
     const decision = ownership.decisions.get(srcFile.fileId) || { action: 'keep_target' as const };
-    if (decision.action === 'exclude_unrelated' || decision.action === 'discover_companion') continue;
+    const absorbedSpecial = absorbedSpecialRoutes.get(srcFile.fileId);
+    if (decision.action === 'exclude_unrelated' || (decision.action === 'discover_companion' && !absorbedSpecial)) {
+      continue;
+    }
     const routedSub =
       decision.action === 'route_other_sub'
         ? (params.allSubs || []).find((s) => s.id === decision.matchedSubId)
@@ -2461,6 +2562,11 @@ export async function aliShareRapidTransferTo115Real(params: {
       : (params.hasEpisodeGroup ?? Boolean((effSourceSub?.tmdb_episode_group_id || '').trim()));
     const effExcludeWords = [routedSub?.exclude_words, params.excludeWords].filter(Boolean).join(',');
 
+    const effSpecialsCatalog =
+      specialMergeEnabled && effMediaType === 'tv'
+        ? lookupSpecialsForTmdb(effTmdbId, !routedSub)
+        : undefined;
+
     const evaluated = evaluateMatchAndNaming({
       subTitle: effTitle,
       subYear: effYear,
@@ -2483,7 +2589,21 @@ export async function aliShareRapidTransferTo115Real(params: {
       hasEpisodeGroup: effHasEpisodeGroup,
       customReplaceRules: params.customReplaceRules,
       ext: ext.replace(/^\./, ''),
+      specialsCatalog: effSpecialsCatalog,
     });
+    if (absorbedSpecial) {
+      evaluated.season = 0;
+      evaluated.episode = absorbedSpecial.episodeStr;
+      evaluated.is_special = true;
+      evaluated.season_dir = 'Season 00';
+      evaluated.formatted_file = formatSpecialEpisodeFileName({
+        subTitle: effTitle,
+        subYear: effYear,
+        episodeStr: absorbedSpecial.episodeStr,
+        sourceName: cleanFileName || srcFile.name,
+        ext,
+      });
+    }
     const effSubKey = routedSub ? routedSub.id : params.sourceSubId || effTmdbId || 0;
     preEvaluatedFiles.set(srcFile.fileId, {
       decision,
@@ -2540,7 +2660,7 @@ export async function aliShareRapidTransferTo115Real(params: {
         }
         continue;
       }
-      if (decision.action === 'discover_companion') {
+      if (decision.action === 'discover_companion' && !absorbedSpecialRoutes.has(srcFile.fileId)) {
         continue;
       }
 

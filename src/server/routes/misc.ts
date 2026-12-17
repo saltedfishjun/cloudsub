@@ -116,6 +116,10 @@ export function registerMiscRoutes(app: Express, deps: BaseRouteDeps): void {
         const stgRes = await store.archiveStaging115(false, { auto: false });
         job.last_status = stgRes.ok ? 'ok' : 'warn';
         job.last_summary = stgRes.msg;
+      } else if (key === 'offline_sync') {
+        const offRes = await store.pollOfflineTasksReal({ triggerArchive: true });
+        job.last_status = offRes.ok ? 'ok' : 'warn';
+        job.last_summary = offRes.msg;
       } else if (key === 'checkin_115') {
         const ck = await store.checkin115Now();
         job.last_status = ck.ok ? 'ok' : 'warn';

@@ -47,7 +47,7 @@ export interface InstantStoreMethods {
     source: 'emby_search' | 'api' | 'ui';
     autoSubscribe?: boolean;
   }): { ok: boolean; deduplicated?: boolean; task?: InstantIngestTask; msg: string };
-  setPanSouSearchCache(kw: string, items: PanSouItem[], checkedLinks?: boolean): void;
+  setPanSouSearchCache(kw: string, items: PanSouItem[], checkedLinks?: boolean, maxItems?: number): void;
   getPanSouSearchCache(
     kw: string,
     maxAgeMs?: number): { items: PanSouItem[]; checkedLinks: boolean; cachedAt: number } | null;
@@ -186,10 +186,11 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
         .replace(/\s+/g, ' ');
     }
 
-    setPanSouSearchCache(kw: string, items: PanSouItem[], checkedLinks = false): void {
+    setPanSouSearchCache(kw: string, items: PanSouItem[], checkedLinks = false, maxItems = 60): void {
       const key = this.normalizePanSouCacheKey(kw);
       if (!key) return;
-      const cloned = items.slice(0, 60).map((it) => ({ ...it }));
+      const cap = Math.max(1, Math.min(200, Math.floor(maxItems || 60)));
+      const cloned = items.slice(0, cap).map((it) => ({ ...it }));
       this.pansouSearchCache.set(key, {
         items: cloned,
         checkedLinks,

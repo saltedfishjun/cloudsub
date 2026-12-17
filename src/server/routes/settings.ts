@@ -1,5 +1,14 @@
 import type { Express } from 'express';
-import { validateServiceUrl } from '../drivers.ts';
+import {
+  MIKAN_DEFAULT_BASE_URL,
+  MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
+  MIKAN_DEFAULT_MAX_RESULTS,
+  MIKAN_MAX_HTML_TIMEOUT_SEC,
+  MIKAN_MAX_RESULTS_CAP,
+  MIKAN_MIN_HTML_TIMEOUT_SEC,
+  searchMikanReal,
+  validateServiceUrl,
+} from '../drivers.ts';
 import { hashStandalonePassword } from '../embyStandalone.ts';
 import { normalizeVirtualViewKeys } from '../embyVirtual.ts';
 import { normalizeQualityCeilingDefaults } from '../../lib/qualityProfile.ts';
@@ -24,6 +33,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'emby_url',
       'tmdb_base',
       'pansou_url',
+      'mikan_base_url',
       'llm_base',
       'llm_search_url',
       'wecom_proxy',
@@ -59,6 +69,17 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
         }
       }
     }
+    if (typeof body.mikan_proxy === 'string') {
+      const rawProxy = body.mikan_proxy.trim();
+      const maskedCurrent = maskProxyUrlForDisplay(store.cfg.mikan_proxy || '');
+      if (rawProxy !== '' && rawProxy !== maskedCurrent) {
+        const chk = validateTmdbProxyUrl(rawProxy);
+        if (!chk.ok) {
+          res.status(400).json({ ok: false, msg: `Mikan 专用代理校验失败：${chk.reason}` });
+          return;
+        }
+      }
+    }
     if (typeof body.tmdb_image_base === 'string' && body.tmdb_image_base.trim() !== '') {
       const chk = validateTmdbImageBase(body.tmdb_image_base.trim());
       if (!chk.ok) {
@@ -74,6 +95,11 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
 
     const numericFields = [
       'poll_interval_min',
+      'poll_max_shares_per_run',
+      'poll_max_offline_per_run',
+      'poll_max_pending_per_run',
+      'offline_dead_timeout_sec',
+      'dead_magnet_ttl_days',
       'min_score',
       'done_poll_hours',
       'done_upgrade_max_days',
@@ -94,10 +120,14 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'job_clean_empty_min',
       'job_emby_sync_min',
       'job_strm_sync_hours',
+      'job_strm_cloud_reconcile_hours',
       'job_cloud_scan_hours',
       'job_ai_review_min',
       'job_lookback_min',
       'cover_auto_hours',
+      'mikan_max_results',
+      'mikan_html_timeout_sec',
+      'staging_scan_max_videos',
     ] as const;
 
     for (const k of numericFields) {
@@ -133,6 +163,10 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       1,
       Math.min(168, Math.round(Number(store.cfg.job_cloud_scan_hours || 6)))
     );
+    store.cfg.job_strm_cloud_reconcile_hours = Math.max(
+      1,
+      Math.min(168, Math.round(Number(store.cfg.job_strm_cloud_reconcile_hours || 24)))
+    );
     store.cfg.cover_auto_hours = Math.max(
       1,
       Math.min(720, Math.round(Number(store.cfg.cover_auto_hours || 24)))
@@ -141,9 +175,45 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       0,
       Math.min(3650, Math.round(Number(store.cfg.done_upgrade_max_days ?? 180)))
     );
+    store.cfg.poll_max_shares_per_run = Math.max(
+      1,
+      Math.min(10, Math.round(Number(store.cfg.poll_max_shares_per_run || 2)))
+    );
+    store.cfg.poll_max_offline_per_run = Math.max(
+      1,
+      Math.min(30, Math.round(Number(store.cfg.poll_max_offline_per_run || 12)))
+    );
+    store.cfg.poll_max_pending_per_run = Math.max(
+      1,
+      Math.min(10, Math.round(Number(store.cfg.poll_max_pending_per_run || 2)))
+    );
+    store.cfg.offline_dead_timeout_sec = Math.max(
+      15,
+      Math.min(86400, Math.round(Number(store.cfg.offline_dead_timeout_sec || 60)))
+    );
+    store.cfg.dead_magnet_ttl_days = Math.max(
+      1,
+      Math.min(365, Math.round(Number(store.cfg.dead_magnet_ttl_days || 30)))
+    );
+    store.cfg.mikan_max_results = Math.max(
+      10,
+      Math.min(MIKAN_MAX_RESULTS_CAP, Math.round(Number(store.cfg.mikan_max_results || MIKAN_DEFAULT_MAX_RESULTS)))
+    );
+    store.cfg.mikan_html_timeout_sec = Math.max(
+      MIKAN_MIN_HTML_TIMEOUT_SEC,
+      Math.min(
+        MIKAN_MAX_HTML_TIMEOUT_SEC,
+        Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
+      )
+    );
+    store.cfg.staging_scan_max_videos = Math.max(
+      100,
+      Math.min(5000, Math.round(Number(store.cfg.staging_scan_max_videos || 800)))
+    );
 
     const boolFields = [
       'smart_polling_enable',
+      'poll_dedup_episode_per_run',
       'auto_transfer',
       'lib_check',
       'emby_truth',
@@ -169,6 +239,14 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'checkin_115_enable',
       'jobs_enable',
       'cover_auto_enable',
+      'mikan_enable',
+      'special_merge_to_tv_s00',
+      'strm_auto_clean_out_of_range',
+      'strm_dead_check_enable',
+      'staging_offline_owner_first',
+      'staging_clean_small_ad_videos',
+      'staging_reconcile_verify_presence',
+      'offline_selective_download',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {
@@ -267,6 +345,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'ali_parent_id',
       'ali_path',
       'tmdb_base',
+      'mikan_base_url',
       'llm_base',
       'llm_model',
       'wecom_touser',
@@ -292,6 +371,16 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       } else if (rawProxy !== maskedCurrent) {
         const chk = validateTmdbProxyUrl(rawProxy);
         if (chk.ok) store.cfg.tmdb_proxy = chk.normalized;
+      }
+    }
+    if (typeof body.mikan_proxy === 'string') {
+      const rawProxy = body.mikan_proxy.trim();
+      const maskedCurrent = maskProxyUrlForDisplay(store.cfg.mikan_proxy || '');
+      if (rawProxy === '') {
+        store.cfg.mikan_proxy = '';
+      } else if (rawProxy !== maskedCurrent) {
+        const chk = validateTmdbProxyUrl(rawProxy);
+        if (chk.ok) store.cfg.mikan_proxy = chk.normalized;
       }
     }
     if (typeof body.tmdb_image_base === 'string') {
@@ -349,6 +438,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
     const optionalStringFields = [
       'emby_url',
       'pansou_url',
+      'mikan_preferred_subgroups',
       'exclude_words',
       'noise_words',
       'cloud_scan_exclude_dirs',
@@ -531,5 +621,62 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
         msg: `TMDB 连通失败：${(err as Error).message}`,
       });
     }
+  });
+
+  // Dedicated Mikan (蜜柑计划) connectivity test
+  app.post('/api/test/mikan', async (req, res) => {
+    const body = req.body || {};
+    const baseUrl = (
+      typeof body.mikan_base_url === 'string' && body.mikan_base_url.trim()
+        ? body.mikan_base_url.trim()
+        : store.cfg.mikan_base_url || MIKAN_DEFAULT_BASE_URL
+    ).replace(/\/+$/, '');
+    const baseChk = validateServiceUrl(baseUrl, { allowLan: true });
+    if (!baseChk.ok) {
+      res.status(400).json({ ok: false, msg: `Mikan 地址无效：${baseChk.reason}` });
+      return;
+    }
+
+    let proxyUrl = store.cfg.mikan_proxy || '';
+    if (typeof body.mikan_proxy === 'string') {
+      const rawP = body.mikan_proxy.trim();
+      const maskedCur = maskProxyUrlForDisplay(store.cfg.mikan_proxy || '');
+      if (rawP === '') {
+        proxyUrl = '';
+      } else if (rawP !== maskedCur) {
+        const pChk = validateTmdbProxyUrl(rawP);
+        if (!pChk.ok) {
+          res.status(400).json({ ok: false, msg: `Mikan 专用代理无效：${pChk.reason}` });
+          return;
+        }
+        proxyUrl = pChk.normalized;
+      }
+    }
+
+    const kw = typeof body.kw === 'string' && body.kw.trim() ? body.kw.trim() : '芙莉莲';
+    const t0 = Date.now();
+    const sr = await searchMikanReal({
+      baseUrl,
+      kw,
+      limit: 10,
+      proxyUrl,
+      forceRefresh: true,
+    });
+    const ms = Date.now() - t0;
+    const proxyTag = proxyUrl ? `（经代理 ${maskProxyUrlForDisplay(proxyUrl)}）` : '（直连）';
+    if (!sr.ok) {
+      res.json({
+        ok: false,
+        latencyMs: ms,
+        msg: `Mikan 连通失败 ${proxyTag}：${sr.error}`,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      latencyMs: ms,
+      count: sr.items.length,
+      msg: `Mikan RSS 连通成功 ${proxyTag} · 延迟 ${ms}ms · 搜索「${kw}」命中 ${sr.items.length} 条磁力`,
+    });
   });
 }

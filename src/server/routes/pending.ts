@@ -1,6 +1,8 @@
 import type { Express } from 'express';
 import {
+  extractMagnetInfoHash,
   isValidCloudShareUrl,
+  isValidMagnetUrl,
   runWith115Priority,
   searchTmdb,
   verifyShareLinkAliveReal,
@@ -14,14 +16,16 @@ import {
 } from '../matcher.ts';
 import type { Subscription } from '../../types/cloudsub.ts';
 import type { BaseRouteDeps } from './types.ts';
+import { parseReviewSourceFilter, resolvePendingItemSource } from '../../lib/reviewSource.ts';
 
 export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
   const { store } = deps;
 
   app.get('/api/pending', (req, res) => {
+    const source = parseReviewSourceFilter(req.query.source);
     sendJsonWithEtag(req, res, {
-      items: store.getPendingWaitItems(),
-      history: store.getPendingHistoryItems(150),
+      items: store.getPendingWaitItems({ source }),
+      history: store.getPendingHistoryItems(150, { source }),
     });
   });
 
@@ -95,8 +99,9 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
       /链接已失效|分享已取消|分享不存在|分享链接无效|已过期|已取消|提取码错误|访问码错误/.test(msg);
 
     await runWith115Priority('high', async () => {
+      const isMagnet = isValidMagnetUrl(String(item.url || '').trim());
       // Reuse recent live-check result (<= 24h) so background-verified pending items transfer immediately without redundant re-check
-      if (!item.from_staging) {
+      if (!item.from_staging && !isMagnet) {
         const now = Math.floor(Date.now() / 1000);
         if (item.link_status === 'dead') {
           item.state = 'ignored';
@@ -295,18 +300,27 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           }
         }
 
-        const sub = store.addSubscription({
+        const resolvedSub = await store.resolveOrCreateSubscriptionWithSpecialMerge({
           tmdb_id: item.tmdb_id || 700000 + item.id,
           media_type: item.media_type,
           title: item.title,
           year: item.year,
           poster: item.poster,
+          fileNameOnly: item.staging_files?.find((f) => !f.isSubtitle)?.name,
+          parentHint: item.source_sub_title || undefined,
         });
-        await store.enrichSubscriptionMetadata(sub);
+        const sub = resolvedSub.sub;
+        if (!resolvedSub.mergedToMainTv) {
+          await store.enrichSubscriptionMetadata(sub);
+        }
         item.sub_id = sub.id;
+        if (resolvedSub.mergedToMainTv) {
+          item.tmdb_id = sub.tmdb_id;
+          item.media_type = 'tv';
+        }
 
         if (item.from_staging && store.secrets.cookie115.trim()) {
-          const outcome = await tryDirectStagingArchive(sub, true);
+          const outcome = await tryDirectStagingArchive(sub, !resolvedSub.mergedToMainTv);
           if (outcome === 'handled') return;
         }
 
@@ -319,12 +333,14 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           genres: sub.genres,
           region: sub.region,
           cloud: item.cloud,
+          source: resolvePendingItemSource(item),
           url: item.url,
           pw: item.pw,
           note: item.note,
           score: item.score,
           prelistedAliFiles,
           targetFolderHint: aliTargetFolderHint,
+          allowDeadRetry: true,
         });
         if (!result.ok) {
           if (isDeadTransferError(result.msg || '')) {
@@ -352,7 +368,9 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
         store.persist();
         res.json({
           ok: true,
-          msg: `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
+          msg: result.offlineQueued
+            ? `已订阅《${sub.official || sub.title}》并提交 115 云下载：${result.msg}`
+            : `已订阅《${sub.official || sub.title}》并完成归档：${result.record?.archive_path || ''}`,
         });
         return;
       }
@@ -372,12 +390,14 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
         genres: sub?.genres,
         region: sub?.region,
         cloud: item.cloud,
+        source: resolvePendingItemSource(item),
         url: item.url,
         pw: item.pw,
         note: item.note,
         score: item.score,
         prelistedAliFiles,
         targetFolderHint: aliTargetFolderHint,
+        allowDeadRetry: true,
       });
       if (!result.ok) {
         if (isDeadTransferError(result.msg || '')) {
@@ -408,7 +428,8 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
   });
 
   app.get('/api/suspect', (req, res) => {
-    sendJsonWithEtag(req, res, { items: store.getEnrichedSuspects() });
+    const source = parseReviewSourceFilter(req.query.source);
+    sendJsonWithEtag(req, res, { items: store.getEnrichedSuspects({ source }) });
   });
 
   app.post('/api/suspect/clear', (req, res) => {
@@ -445,9 +466,33 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           r.sub_title.toLowerCase().includes(kw)
       );
     }
+    const slice = rows.slice(off, off + lim);
+    // Live backfill legacy magnet FoundRecord rows missing explicit `source` via offlineTasks BTIH lookup
+    let offlineSourceByHash: Map<string, 'mikan' | 'pansou' | 'manual'> | null = null;
+    const enriched = slice.map((r) => {
+      if (r.source || !isValidMagnetUrl(r.url)) return r;
+      if (!offlineSourceByHash) {
+        offlineSourceByHash = new Map<string, 'mikan' | 'pansou' | 'manual'>();
+        for (const task of store.offlineTasks) {
+          const h = (task.info_hash || extractMagnetInfoHash(task.magnet || '')).toLowerCase();
+          if (!h || offlineSourceByHash.has(h)) continue;
+          offlineSourceByHash.set(
+            h,
+            task.source === 'mikan'
+              ? 'mikan'
+              : task.source === 'pansou'
+                ? 'pansou'
+                : 'manual'
+          );
+        }
+      }
+      const h = extractMagnetInfoHash(r.url).toLowerCase();
+      const inferred = h ? offlineSourceByHash.get(h) : undefined;
+      return inferred ? { ...r, source: inferred } : r;
+    });
     res.json({
       total: rows.length,
-      items: rows.slice(off, off + lim),
+      items: enriched,
     });
   });
 }

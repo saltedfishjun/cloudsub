@@ -25,7 +25,11 @@ import {
   upsertCloudLibraryEntry,
   type StandaloneSessionRecord,
 } from '../embyStandalone.ts';
-import { fetchEmbyItemPlayableSourcesReal, fetchEmbyLibraryReal } from '../drivers.ts';
+import {
+  fetchEmbyItemPlayableSourcesReal,
+  fetchEmbyLibraryReal,
+  resolveLibraryItemTotalEps,
+} from '../drivers.ts';
 import { classifyMediaCategory, normalizeText } from '../matcher.ts';
 import {
   listLocalStrmEpisodesForMedia,
@@ -535,6 +539,15 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
         const specialEps = ct.episodes.filter((e) => e.seasonNumber === 0);
         const totalBytes = ct.episodes.reduce((acc, e) => acc + Number(e.sizeBytes || 0), 0);
         const primaryQuality = ct.episodes[0]?.quality || '1080P';
+        const haveEps = ct.mediaType === 'movie' ? (ct.episodes.length > 0 ? 1 : 0) : regularEps.length;
+        const linkedSub =
+          ct.tmdbId && ct.tmdbId > 0
+            ? this.subs.find((s) => s.media_type === ct.mediaType && s.tmdb_id === ct.tmdbId)
+            : this.subs.find(
+                (s) =>
+                  s.media_type === ct.mediaType &&
+                  normalizeText(s.official || s.title) === normalizeText(ct.title)
+              );
         return {
           id: ct.id,
           tmdb_id: ct.tmdbId || 0,
@@ -546,8 +559,12 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
           poster: ct.poster,
           library_path: ct.folderPath,
           quality: primaryQuality,
-          have_eps: ct.mediaType === 'movie' ? (ct.episodes.length > 0 ? 1 : 0) : regularEps.length,
-          total_eps: ct.mediaType === 'movie' ? 1 : Math.max(regularEps.length, 1),
+          have_eps: haveEps,
+          total_eps: resolveLibraryItemTotalEps({
+            mediaType: ct.mediaType,
+            haveEps,
+            linkedSub,
+          }),
           special_eps: specialEps.length,
           file_count: ct.episodes.reduce((acc, e) => acc + Math.max(1, e.versions?.length || 1), 0),
           size_gb: Math.round((totalBytes / (1024 * 1024 * 1024)) * 100) / 100,
@@ -572,7 +589,12 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
           sub.have_eps = lib.have_eps;
           sub.special_eps = lib.special_eps;
           sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - lib.have_eps) : 0;
-          lib.total_eps = Math.max(lib.total_eps, effTotal);
+          lib.total_eps = resolveLibraryItemTotalEps({
+            mediaType: lib.media_type,
+            haveEps: lib.have_eps,
+            linkedSub: sub,
+            existingTotalEps: lib.total_eps,
+          });
         } else {
           sub.have_eps = 0;
           sub.special_eps = 0;
@@ -1031,6 +1053,7 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
         const real = await fetchEmbyLibraryReal({
           embyUrl: this.cfg.emby_url,
           apiKey: this.secrets.emby_api_key,
+          subs: this.subs,
         });
         if (real.ok) {
           if (real.warning) {
@@ -1084,12 +1107,24 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
               if (lib) {
                 lib.have_eps = localReal.regularCount;
                 lib.special_eps = localReal.specialCount;
+                lib.total_eps = resolveLibraryItemTotalEps({
+                  mediaType: lib.media_type,
+                  haveEps: lib.have_eps,
+                  linkedSub: sub,
+                  existingTotalEps: lib.total_eps,
+                });
                 lib.updated_at = t;
               }
             } else if (lib) {
               sub.have_eps = lib.have_eps;
               sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - lib.have_eps) : 0;
               sub.special_eps = lib.special_eps;
+              lib.total_eps = resolveLibraryItemTotalEps({
+                mediaType: lib.media_type,
+                haveEps: lib.have_eps,
+                linkedSub: sub,
+                existingTotalEps: lib.total_eps,
+              });
               lib.updated_at = t;
             } else {
               // Item is absent from both local STRM archive and Emby -> reset library progress so completed subs reopen
@@ -1108,6 +1143,14 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
               await this.enrichSubscriptionMetadata(sub);
               const updatedEffTotal = sub.media_type === 'movie' ? Math.max(1, sub.total_eps) : sub.total_eps;
               sub.missing_eps = updatedEffTotal > 0 ? Math.max(0, updatedEffTotal - sub.have_eps) : 0;
+              if (lib) {
+                lib.total_eps = resolveLibraryItemTotalEps({
+                  mediaType: lib.media_type,
+                  haveEps: lib.have_eps,
+                  linkedSub: sub,
+                  existingTotalEps: lib.total_eps,
+                });
+              }
             }
             const pol = this.applyCompletionPolicy(sub);
             if (pol.reopened) reopenedCount += 1;
@@ -1147,12 +1190,24 @@ export function applyStandaloneMethods(Target: typeof CloudSubStore): void {
           if (lib) {
             lib.have_eps = localReal.regularCount;
             lib.special_eps = localReal.specialCount;
+            lib.total_eps = resolveLibraryItemTotalEps({
+              mediaType: lib.media_type,
+              haveEps: lib.have_eps,
+              linkedSub: sub,
+              existingTotalEps: lib.total_eps,
+            });
             lib.updated_at = t;
           }
         } else if (lib) {
           sub.have_eps = lib.have_eps;
           sub.missing_eps = effTotal > 0 ? Math.max(0, effTotal - lib.have_eps) : 0;
           sub.special_eps = lib.special_eps;
+          lib.total_eps = resolveLibraryItemTotalEps({
+            mediaType: lib.media_type,
+            haveEps: lib.have_eps,
+            linkedSub: sub,
+            existingTotalEps: lib.total_eps,
+          });
           lib.updated_at = t;
         } else {
           sub.have_eps = 0;

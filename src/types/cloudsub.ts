@@ -360,6 +360,32 @@ export interface TmdbSeasonInfo {
   air_date?: string;
 }
 
+export interface TmdbSpecialEpisodeItem {
+  season_number?: number;
+  episode_number: number;
+  name: string;
+  air_date?: string;
+  still_path?: string;
+}
+
+export const ROUND5_CONFIG_DEFAULTS = {
+  special_merge_to_tv_s00: true,
+  strm_auto_clean_out_of_range: true,
+  strm_dead_check_enable: true,
+  job_strm_cloud_reconcile_hours: 24,
+} as const;
+
+export const ROUND6_CONFIG_DEFAULTS = {
+  /** Round 6: Max videos scanned per staging archive pass (replaces hardcoded 160 cap; range 100..5000). */
+  staging_scan_max_videos: 800,
+  /** Round 6: Prioritize offline_tasks (p115_file_id -> sub_id) ownership & dir ordering during staging archive. */
+  staging_offline_owner_first: true,
+  /** Round 6: Clean <1MB ad/promo placeholder videos in staging while preserving real compilations. */
+  staging_clean_small_ad_videos: true,
+  /** Round 6: Verify p115_file_id presence in staging before marking offline tasks archived (revert phantom archived -> completed). */
+  staging_reconcile_verify_presence: true,
+} as const;
+
 export interface RankingItem {
   tmdb_id: number;
   media_type: MediaType;
@@ -377,6 +403,8 @@ export interface RankingItem {
   episodes?: number;
   aired_episodes?: number;
   season_map?: TmdbSeasonInfo[];
+  /** TMDB Season 0 (Specials) episode count; season_map remains regular seasons (>= 1) only. */
+  special_season_count?: number;
   tmdb_status?: string;
   release_date?: string;
   last_episode_to_air?: TmdbEpisodeAirRef;
@@ -386,6 +414,20 @@ export interface RankingItem {
   external_id?: string;
   external_url?: string;
   res: PanCounts;
+}
+
+export type MikanSubgroupMode = 'prefer' | 'only';
+
+export interface MikanBangumiSearchItem {
+  bangumiId: string;
+  title: string;
+  coverUrl?: string;
+}
+
+export interface MikanSubgroupOption {
+  id: string;
+  name: string;
+  updatedAt?: string;
 }
 
 export interface Subscription {
@@ -414,8 +456,15 @@ export interface Subscription {
   missing_eps: number;
   special_eps: number;
   season_map?: TmdbSeasonInfo[];
+  /** TMDB Season 0 (Specials) episode count, used for lazy-loading specials catalog. */
+  special_season_count?: number;
   tmdb_episode_group_id?: string;
   tmdb_episode_group_name?: string;
+  mikan_bangumi_id?: string;
+  mikan_bangumi_title?: string;
+  mikan_subgroup_ids?: string;
+  mikan_subgroup_names?: string;
+  mikan_subgroup_mode?: MikanSubgroupMode;
   tmdb_status?: string;
   /** B1: Smart polling schedule summary fields */
   next_air_date?: string;
@@ -450,10 +499,84 @@ export interface TmdbEpisodeGroupSummary {
   group_count: number;
 }
 
+export type CandidateSource = 'pansou' | 'mikan';
+
+export type ReviewSourceFilter = 'all' | CandidateSource;
+
+export type OfflineTaskStatus =
+  | 'submitted'
+  | 'downloading'
+  | 'completed'
+  | 'archived'
+  | 'failed';
+
+export interface OfflineFallbackCandidate {
+  cloud: CloudKind;
+  source?: CandidateSource;
+  url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
+  pw: string;
+  note: string;
+  score: number;
+}
+
+export interface OfflineDownloadTask {
+  id: number;
+  sub_id: number;
+  tmdb_id?: number;
+  media_type?: MediaType;
+  sub_title: string;
+  source: 'mikan' | 'pansou' | 'manual' | 'other';
+  magnet: string;
+  info_hash: string;
+  note: string;
+  target_cid: string;
+  status: OfflineTaskStatus;
+  percent: number;
+  p115_status?: number;
+  p115_name?: string;
+  p115_file_id?: string;
+  size_bytes?: number;
+  msg: string;
+  created_at: number;
+  updated_at: number;
+  last_checked_at: number;
+  completed_at?: number;
+  archived_at?: number;
+  dead_removed_at?: number;
+  retry_count?: number;
+  /** Selective BT download: comma-separated 0-based file indices passed to `add_task_bt` (`wanted`). */
+  selective_wanted?: string;
+  /** Selective BT download: normalized episode keys selected for this task (e.g. `['S01E03', 'S01E04']`). */
+  selective_episodes?: string[];
+  /** Same-episode backup magnet candidates from other subgroups, tried automatically if this task is removed as dead. */
+  fallback_candidates?: OfflineFallbackCandidate[];
+}
+
+export interface DeadMagnetRecord {
+  info_hash: string;
+  reason: string;
+  sub_id: number;
+  note: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export type CandidateLinkType = 'share' | 'magnet';
+
+export type CandidateChannel = '115' | 'aliyun' | 'magnet';
+
+export type ResourceChannelFilter = 'all' | CandidateChannel;
+
 export interface PanSouItem {
   id: string;
   cloud: CloudKind;
+  source?: CandidateSource;
+  link_type?: CandidateLinkType;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   datetime: string;
@@ -462,6 +585,31 @@ export interface PanSouItem {
   score: number;
   size_gb?: number;
   tags: string[];
+  subgroup?: string;
+  subgroup_id?: string;
+}
+
+export interface DetailResourceSourceMeta {
+  enabled: boolean;
+  queried: boolean;
+  ok: boolean;
+  count: number;
+  share_count?: number;
+  magnet_count?: number;
+  skipped_reason?: string;
+  error?: string;
+  keywords?: string[];
+}
+
+export interface DetailResourceSearchResponse {
+  items: PanSouItem[];
+  source: 'mixed' | 'pansou' | 'mikan' | 'demo';
+  searched_keywords: string[];
+  sources: {
+    pansou: DetailResourceSourceMeta;
+    mikan: DetailResourceSourceMeta;
+  };
+  category?: MediaCategory;
 }
 
 export interface PendingStagedFileRef {
@@ -485,7 +633,10 @@ export interface PendingItem {
   year: string;
   poster: string;
   cloud: CloudKind;
+  source?: CandidateSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   score: number;
@@ -532,6 +683,8 @@ export interface ManualShareInspectResult {
   ok: boolean;
   cloud: CloudKind;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   shareTitle: string;
   totalVideos: number;
@@ -573,7 +726,11 @@ export interface DiscoveredSeriesCandidate {
 
 export interface SuspectCandidateSample {
   cloud: CloudKind;
+  /** Review source of this candidate sample ('pansou' | 'mikan'), optional for legacy rows */
+  source?: CandidateSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   datetime?: string;
@@ -595,6 +752,7 @@ export interface SuspectItem {
   rounds: number;
   reason: string;
   last_note: string;
+  last_source?: CandidateSource;
   last_url?: string;
   last_pw?: string;
   last_cloud?: CloudKind;
@@ -613,17 +771,23 @@ export interface SuspectItem {
   updated_at: number;
 }
 
+export type FoundRecordSource = 'pansou' | 'mikan' | 'manual';
+
 export interface FoundRecord {
   id: number;
   sub_id: number;
   sub_title: string;
   cloud: CloudKind;
+  source?: FoundRecordSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   score: number;
   matched: boolean;
   transferred: boolean;
+  reseek?: boolean;
   msg: string;
   archive_path?: string;
   created_at: number;
@@ -779,6 +943,12 @@ export interface CategoryDirConfig {
 export interface SafeConfig {
   poll_interval_min: number;
   smart_polling_enable: boolean;
+  poll_max_shares_per_run: number;
+  poll_max_offline_per_run: number;
+  poll_max_pending_per_run: number;
+  poll_dedup_episode_per_run: boolean;
+  offline_dead_timeout_sec: number;
+  dead_magnet_ttl_days: number;
   min_score: number;
   auto_transfer: boolean;
   done_action: 'stop' | 'remove' | 'keep';
@@ -844,6 +1014,22 @@ export interface SafeConfig {
   strm_prune_orphans: boolean;
   strm_sync_subtitles: boolean;
   strm_delete_cloud_on_missing: boolean;
+  /** Round 5: Auto-route theatrical/special movies into main TV sub Season 00 (default true). */
+  special_merge_to_tv_s00?: boolean;
+  /** Round 5: Auto-clean out-of-range foreign episode STRM files (default true). */
+  strm_auto_clean_out_of_range?: boolean;
+  /** Round 5: Enable dead-link (502) STRM detection & recovery (default true). */
+  strm_dead_check_enable?: boolean;
+  /** Round 6: Max videos scanned per staging archive pass (default 800, range 100..5000). */
+  staging_scan_max_videos?: number;
+  /** Round 6: Prioritize offline_tasks (p115_file_id -> sub_id) ownership & dir ordering during staging archive (default true). */
+  staging_offline_owner_first?: boolean;
+  /** Round 6: Clean <1MB ad placeholder videos in staging while keeping real compilations blocked (default true). */
+  staging_clean_small_ad_videos?: boolean;
+  /** Round 6: Verify p115_file_id presence in staging before marking offline tasks archived (default true). */
+  staging_reconcile_verify_presence?: boolean;
+  /** Selective 115 offline BT download: fetch torrent file list and only download missing/upgrade episodes via `add_task_bt` (default false). */
+  offline_selective_download?: boolean;
   strm_nfo_mode: StrmNfoMode;
   strm_nfo_download_images: boolean;
   strm_nfo_lockdata: boolean;
@@ -855,6 +1041,12 @@ export interface SafeConfig {
   tmdb_proxy: string;
   tmdb_image_base: string;
   pansou_url: string;
+  mikan_enable: boolean;
+  mikan_base_url: string;
+  mikan_max_results: number;
+  mikan_html_timeout_sec: number;
+  mikan_proxy: string;
+  mikan_preferred_subgroups: string;
   exclude_words: string;
   noise_words: string;
   llm_base: string;
@@ -876,6 +1068,8 @@ export interface SafeConfig {
   job_clean_empty_min: number;
   job_emby_sync_min: number;
   job_strm_sync_hours: number;
+  /** Round 5: Interval in hours for full cloud-directory STRM reconcile (default 24h). */
+  job_strm_cloud_reconcile_hours?: number;
   job_cloud_scan_hours: number;
   cloud_auto_enrich: boolean;
   cloud_scan_extra_roots: CloudScanExtraRoot[];
@@ -1332,6 +1526,7 @@ export interface AppStatePayload {
   suspect_count: number;
   library_count: number;
   transferred_count?: number;
+  offline_active_count?: number;
   push_fail: string;
   now: number;
 }
