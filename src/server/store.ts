@@ -37,7 +37,7 @@ import type {
   VirtualViewKey,
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
-import { ROUND5_CONFIG_DEFAULTS } from '../types/cloudsub.ts';
+import { ROUND5_CONFIG_DEFAULTS, ROUND6_CONFIG_DEFAULTS } from '../types/cloudsub.ts';
 import type { DiscoveredLocalStrmShow } from './strmNfoScraper.ts';
 import { CloudSubDatabase } from './db.ts';
 import type { FunctionalAuditManager } from './functionalAudit.ts';
@@ -219,6 +219,10 @@ export interface InternalConfig {
   strm_auto_clean_out_of_range: boolean;
   strm_dead_check_enable: boolean;
   job_strm_cloud_reconcile_hours: number;
+  staging_scan_max_videos: number;
+  staging_offline_owner_first: boolean;
+  staging_clean_small_ad_videos: boolean;
+  staging_reconcile_verify_presence: boolean;
 }
 
 const POSTER_XIANXIA = '/src/assets/images/poster_xianxia_chronicle_1795964345344.jpg';
@@ -251,6 +255,7 @@ export class CloudSubStore {
   archiveLedger: ArchiveLedgerEntry[];
   instantTasks: InstantIngestTask[] = [];
   offlineTasks: OfflineDownloadTask[] = [];
+  stagingScanCursor = '';
   wordsReplaceText: string;
   pushFail: string;
   auditFindings: AuditFinding[];
@@ -536,6 +541,7 @@ export class CloudSubStore {
       checkin_115_last_msg: '',
       ali_auth_circuit_open: false,
       ...ROUND5_CONFIG_DEFAULTS,
+      ...ROUND6_CONFIG_DEFAULTS,
     };
 
     this.wordsReplaceText = [
@@ -1708,6 +1714,24 @@ export class CloudSubStore {
             rawSnapCfg.job_strm_cloud_reconcile_hours >= 1
               ? Math.max(1, Math.min(168, Math.floor(rawSnapCfg.job_strm_cloud_reconcile_hours)))
               : ROUND5_CONFIG_DEFAULTS.job_strm_cloud_reconcile_hours,
+          staging_scan_max_videos:
+            typeof rawSnapCfg.staging_scan_max_videos === 'number' &&
+            Number.isFinite(rawSnapCfg.staging_scan_max_videos) &&
+            rawSnapCfg.staging_scan_max_videos >= 1
+              ? Math.max(100, Math.min(5000, Math.floor(rawSnapCfg.staging_scan_max_videos)))
+              : ROUND6_CONFIG_DEFAULTS.staging_scan_max_videos,
+          staging_offline_owner_first:
+            typeof rawSnapCfg.staging_offline_owner_first === 'boolean'
+              ? rawSnapCfg.staging_offline_owner_first
+              : ROUND6_CONFIG_DEFAULTS.staging_offline_owner_first,
+          staging_clean_small_ad_videos:
+            typeof rawSnapCfg.staging_clean_small_ad_videos === 'boolean'
+              ? rawSnapCfg.staging_clean_small_ad_videos
+              : ROUND6_CONFIG_DEFAULTS.staging_clean_small_ad_videos,
+          staging_reconcile_verify_presence:
+            typeof rawSnapCfg.staging_reconcile_verify_presence === 'boolean'
+              ? rawSnapCfg.staging_reconcile_verify_presence
+              : ROUND6_CONFIG_DEFAULTS.staging_reconcile_verify_presence,
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(

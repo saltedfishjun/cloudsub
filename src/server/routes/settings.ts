@@ -127,6 +127,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'cover_auto_hours',
       'mikan_max_results',
       'mikan_html_timeout_sec',
+      'staging_scan_max_videos',
     ] as const;
 
     for (const k of numericFields) {
@@ -205,6 +206,10 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
         Math.round(Number(store.cfg.mikan_html_timeout_sec || MIKAN_DEFAULT_HTML_TIMEOUT_SEC))
       )
     );
+    store.cfg.staging_scan_max_videos = Math.max(
+      100,
+      Math.min(5000, Math.round(Number(store.cfg.staging_scan_max_videos || 800)))
+    );
 
     const boolFields = [
       'smart_polling_enable',
@@ -238,6 +243,9 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'special_merge_to_tv_s00',
       'strm_auto_clean_out_of_range',
       'strm_dead_check_enable',
+      'staging_offline_owner_first',
+      'staging_clean_small_ad_videos',
+      'staging_reconcile_verify_presence',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {

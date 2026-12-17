@@ -28,6 +28,8 @@ import {
   receiveAndArchive115Real,
   triggerEmbyRefreshReal,
   type P115OfflineTaskItem,
+  type StagingOfflineTaskHint,
+  type StagingPresenceSummary,
 } from '../drivers.ts';
 import {
   classifyMediaCategory,
@@ -1388,6 +1390,34 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           specialsByTmdbId.set(c.tmdb_id, c.specials);
         }
       }
+      const offlineOwnerFirst = this.cfg.staging_offline_owner_first !== false;
+      const cleanSmallAdVideos = this.cfg.staging_clean_small_ad_videos !== false;
+      const maxVideos = Math.max(
+        100,
+        Math.min(5000, Math.floor(Number(this.cfg.staging_scan_max_videos || 800)))
+      );
+      const offlineTaskHints: StagingOfflineTaskHint[] = [];
+      for (const task of this.offlineTasks) {
+        if ((task.status === 'completed' || task.status === 'archived') && task.p115_file_id && task.sub_id > 0) {
+          offlineTaskHints.push({
+            taskId: task.id,
+            subId: task.sub_id,
+            subTitle: task.sub_title,
+            note: task.note,
+            p115FileId: String(task.p115_file_id).trim(),
+            p115Name: task.p115_name,
+            status: task.status,
+          });
+        }
+      }
+      const extraAliasesBySubId = new Map<number, string>();
+      for (const sub of this.subs) {
+        const rank = this.rankings.find((r) => r.tmdb_id === sub.tmdb_id && r.media_type === sub.media_type);
+        if (rank?.original_title) {
+          extraAliasesBySubId.set(sub.id, rank.original_title);
+        }
+      }
+
       const res = await archive115StagingReal({
         cookie: this.secrets.cookie115,
         stagingCid: stagingCid || '0',
@@ -1406,6 +1436,12 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         specialMergeToTvS00,
         specialsByTmdbId,
         db: this.db,
+        maxVideos,
+        scanCursor: dry ? undefined : this.stagingScanCursor || undefined,
+        offlineTaskHints,
+        offlineOwnerFirst,
+        cleanSmallAdVideos,
+        extraAliasesBySubId,
         dry,
         strmConfig: {
           enable: this.cfg.strm_enable,
@@ -1414,6 +1450,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           secret: this.secrets.strm_secret,
         },
       });
+
+      if (!dry && res.ok) {
+        this.stagingScanCursor = res.scanTruncated && res.nextScanCursor ? res.nextScanCursor : '';
+      }
 
       if (!dry && res.ok && res.pendingSpecialReviews && res.pendingSpecialReviews.length > 0) {
         for (const rev of res.pendingSpecialReviews) {
@@ -1486,8 +1526,20 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         );
       }
 
+      if (!dry && res.ok && (res.archivedCount > 0 || res.junkCleaned > 0 || res.stagingPresence)) {
+        this.reconcileCompletedOfflineTasksAfterArchive(
+          res.archivedTitles || [],
+          res.unmatchedCount || 0,
+          res.stagingPresence,
+          {
+            verifyPresence: this.cfg.staging_reconcile_verify_presence !== false,
+            stagingCid: stagingCid || '',
+            archivedCount: res.archivedCount || 0,
+          }
+        );
+      }
+
       if (!dry && res.ok && res.archivedCount > 0) {
-        this.reconcileCompletedOfflineTasksAfterArchive(res.archivedTitles || [], res.unmatchedCount || 0);
         let embyRefreshed = false;
         if (this.cfg.emby_auto_refresh && this.cfg.emby_url && this.secrets.emby_api_key) {
           const embyRes = await triggerEmbyRefreshReal({
@@ -1636,17 +1688,40 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
 
     /**
      * Marks `completed` offline download tasks as `archived` once `archiveStaging115`
-     * has moved their downloaded files from `cdir_cid` into the formal library.
+     * has verified that their downloaded `p115_file_id` directory/videos are actually gone
+     * from `cdir_cid`, and reverts phantom-`archived` tasks back to `completed` if their
+     * `p115_file_id` still has unarchived videos in staging.
      */
     private reconcileCompletedOfflineTasksAfterArchive(
       archivedTitles: string[],
-      unmatchedCount: number
+      unmatchedCount: number,
+      presence?: StagingPresenceSummary,
+      opts?: { verifyPresence?: boolean; stagingCid?: string; archivedCount?: number }
     ): number {
       const now = nowSec();
       const normArchived = archivedTitles.map((t) => normalizeText(t)).filter((t) => t.length >= 2);
+      const verifyPresence = opts?.verifyPresence !== false && Boolean(presence);
+      const stagingCid = String(opts?.stagingCid || '').trim();
+      const archivedCount = opts?.archivedCount ?? normArchived.length;
+      const stillPresentSet = new Set(presence?.stillPresentFids || []);
+      const emptiedOrGoneSet = new Set(presence?.emptiedOrGoneFids || []);
+      const initialTopLevelSet = new Set(presence?.initialTopLevelFids || []);
       let newlyArchived = 0;
+      let revertedToCompleted = 0;
 
       for (const task of this.offlineTasks) {
+        const taskFid = String(task.p115_file_id || '').trim();
+
+        // Ledger-vs-reality check: revert phantom-archived tasks whose staging folder/video is still present
+        if (verifyPresence && task.status === 'archived' && taskFid && stillPresentSet.has(taskFid)) {
+          task.status = 'completed';
+          task.archived_at = undefined;
+          task.updated_at = now;
+          task.msg = '账实校验：115 暂存目录仍有未入库视频，已退回 completed 等待重试';
+          revertedToCompleted += 1;
+          continue;
+        }
+
         if (task.status !== 'completed') continue;
         const sub = task.sub_id ? this.subs.find((s) => s.id === task.sub_id) : undefined;
         const taskTitleNorms = [
@@ -1658,8 +1733,26 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         const titleMatched =
           normArchived.length > 0 &&
           taskTitleNorms.some((tn) => normArchived.some((an) => an === tn || an.includes(tn) || tn.includes(an)));
-        // If staging had zero unmatched videos left after archiving, completed tasks in staging were consumed
-        if (titleMatched || (unmatchedCount === 0 && normArchived.length > 0)) {
+
+        let shouldMarkArchived = false;
+        if (verifyPresence && taskFid) {
+          if (stillPresentSet.has(taskFid)) {
+            shouldMarkArchived = false;
+          } else if (emptiedOrGoneSet.has(taskFid)) {
+            shouldMarkArchived = true;
+          } else if (
+            presence?.topLevelComplete &&
+            !initialTopLevelSet.has(taskFid) &&
+            (!task.target_cid || !stagingCid || task.target_cid === stagingCid)
+          ) {
+            shouldMarkArchived = true;
+          }
+        } else if (archivedCount > 0) {
+          // Legacy fallback when verifyPresence is disabled or task has no p115_file_id
+          shouldMarkArchived = titleMatched || (unmatchedCount === 0 && normArchived.length > 0);
+        }
+
+        if (shouldMarkArchived) {
           task.status = 'archived';
           task.archived_at = now;
           task.updated_at = now;
@@ -1680,6 +1773,15 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           }
         }
       }
+
+      if (revertedToCompleted > 0) {
+        this.addLog(
+          'WARN',
+          '云下载账实校验',
+          `检测到 ${revertedToCompleted} 条已标 archived 的云下载任务仍在 115 暂存区残留视频，已退回 completed 待重试`
+        );
+      }
+
       return newlyArchived;
     }
 

@@ -375,6 +375,17 @@ export const ROUND5_CONFIG_DEFAULTS = {
   job_strm_cloud_reconcile_hours: 24,
 } as const;
 
+export const ROUND6_CONFIG_DEFAULTS = {
+  /** Round 6: Max videos scanned per staging archive pass (replaces hardcoded 160 cap; range 100..5000). */
+  staging_scan_max_videos: 800,
+  /** Round 6: Prioritize offline_tasks (p115_file_id -> sub_id) ownership & dir ordering during staging archive. */
+  staging_offline_owner_first: true,
+  /** Round 6: Clean <1MB ad/promo placeholder videos in staging while preserving real compilations. */
+  staging_clean_small_ad_videos: true,
+  /** Round 6: Verify p115_file_id presence in staging before marking offline tasks archived (revert phantom archived -> completed). */
+  staging_reconcile_verify_presence: true,
+} as const;
+
 export interface RankingItem {
   tmdb_id: number;
   media_type: MediaType;
@@ -993,6 +1004,14 @@ export interface SafeConfig {
   strm_auto_clean_out_of_range?: boolean;
   /** Round 5: Enable dead-link (502) STRM detection & recovery (default true). */
   strm_dead_check_enable?: boolean;
+  /** Round 6: Max videos scanned per staging archive pass (default 800, range 100..5000). */
+  staging_scan_max_videos?: number;
+  /** Round 6: Prioritize offline_tasks (p115_file_id -> sub_id) ownership & dir ordering during staging archive (default true). */
+  staging_offline_owner_first?: boolean;
+  /** Round 6: Clean <1MB ad placeholder videos in staging while keeping real compilations blocked (default true). */
+  staging_clean_small_ad_videos?: boolean;
+  /** Round 6: Verify p115_file_id presence in staging before marking offline tasks archived (default true). */
+  staging_reconcile_verify_presence?: boolean;
   strm_nfo_mode: StrmNfoMode;
   strm_nfo_download_images: boolean;
   strm_nfo_lockdata: boolean;

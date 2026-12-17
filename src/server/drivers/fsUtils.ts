@@ -22,8 +22,15 @@ const AD_JUNK_NON_VIDEO_RE =
 
 const AD_JUNK_SHORTCUT_EXT_RE = /\.(url|lnk|webloc|desktop)$/i;
 
+export const AD_PLACEHOLDER_MAX_BYTES = 1_048_576; // 1 MiB
+
+const AD_PLACEHOLDER_VIDEO_HINT_RE =
+  /(?:更多(?:免费|优质|高清|精彩|最新)?(?:资源|影视|电影|剧集|视频|大片|内容|…|\.{2,})?|高清剧集网|电影天堂|阳光电影|飘花电影|最新电影|高清电影|剧集网|资源网|发布页|网址|请访问|收藏网址|永久域名|备用域名|宣传片头|片头广告|广告|推广|扫码|公众号|二维码|sample)/i;
+
+const COMPILATION_KEEP_GUARD_RE = /(?:合集篇|合集版|全集|合集)/i;
+
 const MEDIA_EPISODE_OR_TMDB_GUARD_RE =
-  /(?<![A-Za-z0-9])S\d{1,2}\s*E\d{1,4}(?!\d)|第\s*\d{1,4}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,4}(?![A-Za-z0-9])|\{tmdb-\d+\}/i;
+  /(?<![A-Za-z0-9])S\d{1,2}\s*E\d{1,4}(?!\d)|第\s*\d{1,4}\s*[集话話期回]|(?<![A-Za-z0-9])EP?\s*\d{1,4}(?![A-Za-z0-9])|[\[\【]\s*\d{1,3}_\d{1,4}(?:\.5)?(?:v\d)?\s*[\]\】]|(?<![\d全共至到\-~～])\d{1,4}(?:\.5)?\s*[集话話](?![\d\-~～至到])|\{tmdb-\d+\}/i;
 
 const MEDIA_YEAR_GUARD_RE = /(?:^|[^\d])(?:19[5-9]\d|20[0-3]\d)(?!\d)/;
 
@@ -31,13 +38,40 @@ const MEDIA_TECH_GUARD_RE =
   /(?<![A-Za-z0-9])(?:4320p|2160p|1080p|720p|4k|uhd|bluray|blu-?ray|bdrip|web-?dl|webrip|remux|hevc|x26[45]|h\.?26[45])(?![A-Za-z0-9])/i;
 
 /**
- * Identifies unmistakable spam/ad video files bundled inside torrent/pan folders
- * (e.g. "嫂子直播-uuf36.com.mp4", "蜂窝加速器.mp4", "台湾UU聊天室.mp4") while strictly
- * protecting real movies/TV episodes whose titles happen to contain "直播"/"聊天室".
+ * Identifies tiny (<1MB) ad/promo placeholder videos bundled inside torrent/pan folders
+ * (e.g. 636KB "【更多…】.mkv" inside "【高清剧集网…】") while strictly protecting real episodes,
+ * compilations ("合集篇"), and files with unknown/zero size.
  */
-export function isAdJunkVideoFile(name: string): boolean {
+export function isSmallAdPlaceholderVideoFile(name: string, sizeBytes?: number): boolean {
+  if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes)) return false;
+  if (sizeBytes <= 0 || sizeBytes >= AD_PLACEHOLDER_MAX_BYTES) return false;
   const n = String(name || '').trim();
   if (!n || !VIDEO_EXT_RE.test(n)) return false;
+  const stem = n.replace(VIDEO_EXT_RE, '').trim();
+  if (!stem) return true;
+  if (COMPILATION_KEEP_GUARD_RE.test(stem)) return false;
+  if (
+    AD_PLACEHOLDER_VIDEO_HINT_RE.test(stem) ||
+    AD_JUNK_STRONG_RE.test(stem) ||
+    AD_JUNK_NON_VIDEO_RE.test(stem) ||
+    AD_DOMAIN_RE.test(stem)
+  ) {
+    return true;
+  }
+  if (MEDIA_EPISODE_OR_TMDB_GUARD_RE.test(stem)) return false;
+  return true;
+}
+
+/**
+ * Identifies unmistakable spam/ad video files bundled inside torrent/pan folders
+ * (e.g. "嫂子直播-uuf36.com.mp4", "蜂窝加速器.mp4", "台湾UU聊天室.mp4") as well as
+ * <1MB ad placeholder videos (when `sizeBytes` is supplied), while strictly protecting
+ * real movies/TV episodes whose titles happen to contain "直播"/"聊天室".
+ */
+export function isAdJunkVideoFile(name: string, sizeBytes?: number): boolean {
+  const n = String(name || '').trim();
+  if (!n || !VIDEO_EXT_RE.test(n)) return false;
+  if (sizeBytes !== undefined && isSmallAdPlaceholderVideoFile(n, sizeBytes)) return true;
   const stem = n.replace(VIDEO_EXT_RE, '').trim();
   if (!stem) return false;
   if (MEDIA_EPISODE_OR_TMDB_GUARD_RE.test(stem)) return false;

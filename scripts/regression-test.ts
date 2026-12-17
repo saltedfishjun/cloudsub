@@ -13989,6 +13989,563 @@ test('FX-24b: Passive 502 verify (parent dir & orphan >=60s + cookie probe) + ac
   }
 });
 
+// FX-27: Round 6 — 115 staging 183-video non-truncation, offline_tasks owner attribution,
+// English/titleless/arc_abs/_308集/<1MB ad placeholder handling, ledger-vs-reality rollback & switches
+test('FX-27: Round 6 — 183-video non-truncation, offline_tasks owner priority, 4 naming/ad fixes, ledger-vs-reality rollback & switches', async () => {
+  const { isSmallAdPlaceholderVideoFile } = await import('../src/server/drivers/fsUtils.ts');
+
+  // 1) Unit checks: English titles (even with empty alias), episode encodings ([10_99], [1_90-12_101], _308集), <1MB ad videos
+  const evImmortal = evaluateMatchAndNaming({
+    subTitle: '凡人修仙传',
+    subYear: '2025',
+    tmdbId: 240001,
+    mediaType: 'tv',
+    genres: ['剧情'],
+    region: '华语',
+    totalEps: 30,
+    airedEps: 30,
+    minScore: 0.72,
+    note: 'The.Immortal.Ascension.S01.1080p.NF.WEB-DL.DDP5.1.H.264 The.Immortal.Ascension.S01E01.1080p.NF.WEB-DL.mkv',
+    fileNameOnly: 'The.Immortal.Ascension.S01E01.1080p.NF.WEB-DL.mkv',
+    ext: 'mkv',
+  });
+  assert.equal(evImmortal.verdict, 'auto_transfer', `The Immortal Ascension must auto-match 凡人修仙传, got score=${evImmortal.score}`);
+  assert.equal(evImmortal.season, 1);
+  assert.equal(evImmortal.episode, '01');
+
+  const evDragon = evaluateMatchAndNaming({
+    subTitle: '龙族',
+    subYear: '2022',
+    tmdbId: 240004,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 20,
+    airedEps: 20,
+    minScore: 0.72,
+    note: '[Vampire] Dragon Raja (1080p HEVC) [Vampire] Dragon Raja - 05 [1080p HEVC].mkv',
+    fileNameOnly: '[Vampire] Dragon Raja - 05 [1080p HEVC].mkv',
+    ext: 'mkv',
+  });
+  assert.equal(evDragon.verdict, 'auto_transfer', `Dragon Raja must auto-match 龙族, got score=${evDragon.score}`);
+  assert.equal(evDragon.episode, '05');
+
+  // [10_99], [1_90-12_101] parent linear offset, and _308集
+  assert.equal(extractBareEpisodeFromFileName('[MMWEB][狐妖小红娘][尾生篇][10_99][1080P].mp4'), '99');
+  assert.equal(extractBareEpisodeFromFileName('[MMWEB][狐妖小红娘][1_90][1080P].mp4'), '90');
+  assert.equal(extractBareEpisodeFromFileName('狐妖小红娘_12_101_1080p.mp4'), '101');
+  const rangeCov = parseCandidateEpisodeRange('[MMWEB]狐妖小红娘 尾生篇 [1_90-12_101]', 'tv');
+  assert.equal(rangeCov.kind, 'pack');
+  assert.equal(rangeCov.maxEp, 101);
+
+  const evFoxArcOffset = evaluateMatchAndNaming({
+    subTitle: '狐妖小红娘',
+    subYear: '2015',
+    tmdbId: 240011,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 160,
+    airedEps: 160,
+    minScore: 0.72,
+    note: '[MMWEB]狐妖小红娘 尾生篇 [1_90-12_101] 02.mp4',
+    fileNameOnly: '02.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(evFoxArcOffset.verdict, 'auto_transfer');
+  assert.equal(evFoxArcOffset.episode, '91', 'Bare 02.mp4 inside [1_90-12_101] must map via +89 offset to ep 91');
+
+  const evWushen = evaluateMatchAndNaming({
+    subTitle: '武神主宰',
+    subYear: '2020',
+    tmdbId: 240007,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    totalEps: 500,
+    airedEps: 500,
+    minScore: 0.72,
+    note: '[嘀哩嘀哩]武神主宰_308集无水印高清下载.mp4',
+    fileNameOnly: '[嘀哩嘀哩]武神主宰_308集无水印高清下载.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(evWushen.verdict, 'auto_transfer');
+  assert.equal(evWushen.episode, '308', '_308集 must parse episode 308');
+  assert.equal(
+    checkPerFileIngestSafety({
+      fileName: '[嘀哩嘀哩]武神主宰_308集无水印高清下载.mp4',
+      mediaType: 'tv',
+      season: evWushen.season,
+      episode: evWushen.episode,
+      isSpecial: evWushen.is_special,
+      totalEps: 500,
+      airedEps: 500,
+    }).ok,
+    true
+  );
+
+  // Pack phrases must NOT be misparsed as single episode numbers
+  const evPackGuard = evaluateMatchAndNaming({
+    subTitle: '庆余年',
+    subYear: '2019',
+    tmdbId: 240023,
+    mediaType: 'tv',
+    genres: ['剧情'],
+    region: '华语',
+    totalEps: 82,
+    airedEps: 82,
+    minScore: 0.72,
+    note: '庆余年 全36集 1080p.mp4',
+    fileNameOnly: '庆余年 全36集 1080p.mp4',
+    ext: 'mp4',
+  });
+  assert.equal(evPackGuard.episode, null, '全36集 must NOT parse as single episode 36');
+
+  // <1MB ad placeholder video detection + strict compilation/real-video protection
+  assert.equal(isSmallAdPlaceholderVideoFile('【更多…】.mkv', 636 * 1024), true);
+  assert.equal(isAdJunkVideoFile('【更多高清剧集请访问】.mkv', 636 * 1024), true);
+  assert.equal(isAdJunkVideoFile('如果历史是一群喵 合集篇 1080P.mp4', 950_000_000), false);
+  assert.equal(isAdJunkVideoFile('如果历史是一群喵 合集篇 1080P.mp4', 500_000), false);
+  assert.equal(isAdJunkVideoFile('凡人修仙传.S01E01.mp4', 0), false);
+  assert.equal(isAdJunkVideoFile('凡人修仙传.S01E01.mp4', 250_000_000), false);
+
+  // 2) Full 183-video online-mirror E2E via CloudSubStore.archiveStaging115
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx27-'));
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx27.db');
+    process.env.CLOUDSUB_CLEAN_START = '1';
+    st = new CloudSubStore();
+    const drive = createMock115Drive();
+    const stagingCid = drive.addDir('3573193495348774620', '0', '中转暂存');
+    const libraryCid = drive.addDir('3573193495348779999', '0', '媒体库');
+
+    st.secrets.cookie115 = 'UID=mock_fx27';
+    st.cfg.cdir_cid = stagingCid;
+    st.cfg.library_root_cid = libraryCid;
+    st.cfg.strm_enable = false;
+    st.cfg.special_merge_to_tv_s00 = false;
+    st.cfg.min_score = 0.72;
+
+    const mkSub = (partial: Partial<Subscription> & { id: number; title: string; tmdb_id: number; year: string }): Subscription =>
+      ({
+        official: partial.title,
+        alias: '',
+        media_type: 'tv',
+        genres: ['动画'],
+        region: '华语',
+        status: 'active',
+        state: '追更中',
+        state_detail: '',
+        include_words: '',
+        exclude_words: '',
+        year_strict: false,
+        total_eps: 30,
+        aired_eps: 30,
+        have_eps: 0,
+        missing_eps: 30,
+        special_eps: 0,
+        extra_list: [],
+        py: '',
+        pyi: '',
+        poster: '',
+        overview: '',
+        created_at: 1700000000,
+        last_poll_at: 0,
+        ...partial,
+      }) as Subscription;
+
+    st.subs = [
+      mkSub({ id: 1, title: '凡人修仙传', tmdb_id: 240001, year: '2025', genres: ['剧情'], total_eps: 30, aired_eps: 30 }),
+      mkSub({ id: 4, title: '龙族', tmdb_id: 240004, year: '2022', genres: ['动画'], total_eps: 20, aired_eps: 20 }),
+      mkSub({ id: 7, title: '武神主宰', tmdb_id: 240007, year: '2020', genres: ['动画'], total_eps: 500, aired_eps: 500 }),
+      mkSub({ id: 11, title: '狐妖小红娘', tmdb_id: 240011, year: '2015', genres: ['动画'], total_eps: 160, aired_eps: 160 }),
+      mkSub({
+        id: 23,
+        title: '庆余年',
+        tmdb_id: 240023,
+        year: '2019',
+        genres: ['剧情'],
+        total_eps: 82,
+        aired_eps: 82,
+        season_map: [
+          { season_number: 1, episode_count: 46, aired_episode_count: 46 },
+          { season_number: 2, episode_count: 36, aired_episode_count: 36 },
+        ],
+      }),
+      mkSub({ id: 40, title: '鲲吞天下', tmdb_id: 240040, year: '2025', genres: ['动画'], total_eps: 24, aired_eps: 24 }),
+      mkSub({
+        id: 44,
+        title: '如果历史是一群喵',
+        tmdb_id: 116042,
+        year: '2018',
+        genres: ['动画'],
+        total_eps: 156,
+        aired_eps: 156,
+      }),
+    ];
+
+    let nextFid = 8800000;
+    const allocFid = () => String(++nextFid);
+    const now = Math.floor(Date.now() / 1000);
+    const mkTask = (
+      id: number,
+      subId: number,
+      subTitle: string,
+      p115FileId: string,
+      status: 'completed' | 'archived',
+      note: string
+    ) => ({
+      id,
+      sub_id: subId,
+      sub_title: subTitle,
+      source: 'mikan' as const,
+      magnet: `magnet:?xt=urn:btih:${String(id).padStart(40, 'a')}`,
+      info_hash: String(id).padStart(40, 'a'),
+      note,
+      target_cid: stagingCid,
+      status,
+      percent: 100,
+      p115_file_id: p115FileId,
+      msg: status === 'archived' ? '旧版误标 archived' : '云下载完成',
+      created_at: now - 3600,
+      updated_at: now - 1800,
+      last_checked_at: now - 60,
+      completed_at: now - 1800,
+      archived_at: status === 'archived' ? now - 1200 : undefined,
+    });
+
+    // (1) The.Immortal.Ascension: 30 videos (#208 completed -> #1 凡人修仙传)
+    const dirImmortal = drive.addDir(allocFid(), stagingCid, 'The.Immortal.Ascension.S01.1080p.NF.WEB-DL.DDP5.1.H.264');
+    for (let ep = 1; ep <= 30; ep++) {
+      const e = String(ep).padStart(2, '0');
+      drive.addFile(allocFid(), dirImmortal, `The.Immortal.Ascension.S01E${e}.1080p.NF.WEB-DL.mkv`, 900_000_000, `SHA_IMM_${e}`);
+    }
+
+    // (2) Dragon Raja: 17 + 3 = 20 videos (#203-206 phantom-archived -> #4 龙族)
+    const dirDragonPack = drive.addDir(allocFid(), stagingCid, '[Vampire] Dragon Raja (1080p HEVC)');
+    for (let ep = 1; ep <= 17; ep++) {
+      const e = String(ep).padStart(2, '0');
+      drive.addFile(allocFid(), dirDragonPack, `[Vampire] Dragon Raja - ${e} [1080p HEVC].mkv`, 450_000_000, `SHA_DR_${e}`);
+    }
+    const dirDragonSingles: string[] = [];
+    for (let ep = 18; ep <= 20; ep++) {
+      const e = String(ep).padStart(2, '0');
+      const d = drive.addDir(allocFid(), stagingCid, `[Vampire] Dragon Raja - ${e}`);
+      drive.addFile(allocFid(), d, `[Vampire] Dragon Raja - ${e} [1080p HEVC].mkv`, 450_000_000, `SHA_DR_${e}`);
+      dirDragonSingles.push(d);
+    }
+
+    // (3) 庆余年 3 titleless parent dirs: 36 * 3 = 108 videos (#148-150 phantom-archived -> #23 庆余年)
+    const dirQy2160 = drive.addDir(allocFid(), stagingCid, '第二季全.2160p');
+    const dirQyPure1080 = drive.addDir(allocFid(), stagingCid, '第二季.纯净版.1080p');
+    const dirQy1080 = drive.addDir(allocFid(), stagingCid, '第二季全.1080p');
+    for (let ep = 1; ep <= 36; ep++) {
+      const e = String(ep).padStart(2, '0');
+      drive.addFile(allocFid(), dirQy2160, `${e}.2160p.mp4`, 2_200_000_000, `SHA_QY_4K_${e}`);
+      drive.addFile(allocFid(), dirQyPure1080, `${e}.1080p.mp4`, 800_000_000, `SHA_QY_P1080_${e}`);
+      drive.addFile(allocFid(), dirQy1080, `${e}.1080p.mp4`, 750_000_000, `SHA_QY_1080_${e}`);
+    }
+
+    // (4) 狐妖小红娘 5 dirs = 15 videos (#166-169 completed -> #11 狐妖小红娘)
+    const dirFoxSingle = drive.addDir(allocFid(), stagingCid, '[MMWEB][狐妖小红娘][尾生篇][10_99]');
+    drive.addFile(allocFid(), dirFoxSingle, '[MMWEB][狐妖小红娘][尾生篇][10_99][1080P].mp4', 320_000_000, 'SHA_FOX_99');
+
+    const dirFoxPack = drive.addDir(allocFid(), stagingCid, '[MMWEB][狐妖小红娘][尾生篇][1_90-12_101]');
+    // 11 files with [i_abs] + 1 bare arc file ("02.mp4" -> 91); skip 10_99 to avoid dup with dirFoxSingle, add 13_102
+    const foxPackEps = [
+      { name: '[MMWEB][狐妖小红娘][1_90][1080P].mp4', sha: 'SHA_FOX_90' },
+      { name: '02.mp4', sha: 'SHA_FOX_91' }, // mapped via linear [1_90-12_101] offset +89 -> E91
+      { name: '[MMWEB][狐妖小红娘][3_92][1080P].mp4', sha: 'SHA_FOX_92' },
+      { name: '[MMWEB][狐妖小红娘][4_93][1080P].mp4', sha: 'SHA_FOX_93' },
+      { name: '[MMWEB][狐妖小红娘][5_94][1080P].mp4', sha: 'SHA_FOX_94' },
+      { name: '[MMWEB][狐妖小红娘][6_95][1080P].mp4', sha: 'SHA_FOX_95' },
+      { name: '[MMWEB][狐妖小红娘][7_96][1080P].mp4', sha: 'SHA_FOX_96' },
+      { name: '[MMWEB][狐妖小红娘][8_97][1080P].mp4', sha: 'SHA_FOX_97' },
+      { name: '[MMWEB][狐妖小红娘][9_98][1080P].mp4', sha: 'SHA_FOX_98' },
+      { name: '[MMWEB][狐妖小红娘][11_100][1080P].mp4', sha: 'SHA_FOX_100' },
+      { name: '[MMWEB][狐妖小红娘][12_101][1080P].mp4', sha: 'SHA_FOX_101' },
+    ];
+    for (const fe of foxPackEps) {
+      drive.addFile(allocFid(), dirFoxPack, fe.name, 310_000_000, fe.sha);
+    }
+    const dirFoxExtra1 = drive.addDir(allocFid(), stagingCid, '[MMWEB][狐妖小红娘][13_102]');
+    drive.addFile(allocFid(), dirFoxExtra1, '[MMWEB][狐妖小红娘][13_102][1080P].mp4', 310_000_000, 'SHA_FOX_102');
+    const dirFoxExtra2 = drive.addDir(allocFid(), stagingCid, '[MMWEB][狐妖小红娘][14_103]');
+    drive.addFile(allocFid(), dirFoxExtra2, '[MMWEB][狐妖小红娘][14_103][1080P].mp4', 310_000_000, 'SHA_FOX_103');
+    const dirFoxExtra3 = drive.addDir(allocFid(), stagingCid, '[MMWEB][狐妖小红娘][15_104]');
+    drive.addFile(allocFid(), dirFoxExtra3, '[MMWEB][狐妖小红娘][15_104][1080P].mp4', 310_000_000, 'SHA_FOX_104');
+
+    // (5) 武神主宰 _308集: 1 video (#194 completed -> #7 武神主宰)
+    const dirWushen = drive.addDir(allocFid(), stagingCid, '[嘀哩嘀哩]武神主宰_308集无水印高清下载');
+    drive.addFile(allocFid(), dirWushen, '[嘀哩嘀哩]武神主宰_308集无水印高清下载.mp4', 180_000_000, 'SHA_WS_308');
+
+    // (6) 庆余年 3 【高清剧集网…】 dirs with 6 * 636KB ad placeholder videos (#152-154)
+    const dirQyAd1 = drive.addDir(allocFid(), stagingCid, '【高清剧集网www.example.com】庆余年1');
+    const dirQyAd2 = drive.addDir(allocFid(), stagingCid, '【高清剧集网www.example.com】庆余年2');
+    const dirQyAd3 = drive.addDir(allocFid(), stagingCid, '【高清剧集网www.example.com】庆余年3');
+    for (const [idx, d] of [dirQyAd1, dirQyAd2, dirQyAd3].entries()) {
+      drive.addFile(allocFid(), d, `【更多高清剧集请访问】_${idx}a.mkv`, 636 * 1024, `SHA_QY_AD_${idx}A`);
+      drive.addFile(allocFid(), d, `【更多…】_${idx}b.mkv`, 636 * 1024, `SHA_QY_AD_${idx}B`);
+    }
+
+    // (7) 鲲吞天下 2 【高清剧集网…第07/08集…】 dirs with 2 * 636KB ad placeholder videos (#143/#145)
+    const dirKunAd1 = drive.addDir(allocFid(), stagingCid, '【高清剧集网】鲲吞天下第07集');
+    drive.addFile(allocFid(), dirKunAd1, '【更多…】.mkv', 636 * 1024, 'SHA_KUN_AD_7');
+    const dirKunAd2 = drive.addDir(allocFid(), stagingCid, '【高清剧集网】鲲吞天下第08集');
+    drive.addFile(allocFid(), dirKunAd2, '【更多…】.mkv', 636 * 1024, 'SHA_KUN_AD_8');
+
+    // (8) 如果历史是一群喵 合集篇 1080P.mp4: 1 * 950MB video (#70 completed -> #44, MUST stay blocked!)
+    const fidCatComp = drive.addFile(allocFid(), stagingCid, '如果历史是一群喵 合集篇 1080P.mp4', 950_000_000, 'SHA_CAT_COMP_FX27');
+
+    // Wire offlineTasks matching the online audit (30 + 20 + 108 + 15 + 1 + 6 + 2 + 1 = 183 videos!)
+    st.offlineTasks = [
+      mkTask(208, 1, '凡人修仙传', dirImmortal, 'completed', '凡人修仙传 2025 S01 1080p'),
+      mkTask(203, 4, '龙族', dirDragonPack, 'archived', '龙族 1080p HEVC'),
+      mkTask(204, 4, '龙族', dirDragonSingles[0], 'archived', '龙族 E18'),
+      mkTask(205, 4, '龙族', dirDragonSingles[1], 'archived', '龙族 E19'),
+      mkTask(206, 4, '龙族', dirDragonSingles[2], 'archived', '龙族 E20'),
+      mkTask(148, 23, '庆余年', dirQy2160, 'archived', '庆余年 第二季 全36集 2160p'),
+      mkTask(149, 23, '庆余年', dirQyPure1080, 'archived', '庆余年 第二季 纯净版 1080p'),
+      mkTask(150, 23, '庆余年', dirQy1080, 'archived', '庆余年 第二季 全36集 1080p'),
+      mkTask(152, 23, '庆余年', dirQyAd1, 'archived', '庆余年 高清剧集网 1'),
+      mkTask(153, 23, '庆余年', dirQyAd2, 'archived', '庆余年 高清剧集网 2'),
+      mkTask(154, 23, '庆余年', dirQyAd3, 'archived', '庆余年 高清剧集网 3'),
+      mkTask(166, 11, '狐妖小红娘', dirFoxSingle, 'completed', '狐妖小红娘 尾生篇 10_99'),
+      mkTask(167, 11, '狐妖小红娘', dirFoxPack, 'completed', '狐妖小红娘 尾生篇 1_90-12_101'),
+      mkTask(168, 11, '狐妖小红娘', dirFoxExtra1, 'completed', '狐妖小红娘 13_102'),
+      mkTask(169, 11, '狐妖小红娘', dirFoxExtra2, 'completed', '狐妖小红娘 14_103'),
+      mkTask(170, 11, '狐妖小红娘', dirFoxExtra3, 'completed', '狐妖小红娘 15_104'),
+      mkTask(194, 7, '武神主宰', dirWushen, 'completed', '武神主宰 308集'),
+      mkTask(143, 40, '鲲吞天下', dirKunAd1, 'completed', '鲲吞天下 第07集'),
+      mkTask(145, 40, '鲲吞天下', dirKunAd2, 'completed', '鲲吞天下 第08集'),
+      mkTask(70, 44, '如果历史是一群喵', fidCatComp, 'completed', '如果历史是一群喵 合集篇 1080P'),
+    ];
+
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = drive.mockFetch;
+
+    const res = await runWith115Priority('high', () => st!.archiveStaging115(false, { auto: true }));
+    assert.equal(res.ok, true, res.msg);
+    assert.equal(res.scanTruncated, undefined, '183 videos must NOT truncate under default staging_scan_max_videos=800');
+    assert.equal(res.scannedVideos, 175, '183 total - 8 ad placeholder videos = 175 real videos scanned (no 160 cap!)');
+    assert.equal(res.matchedCount, 174, 'All 174 valid videos must match (only 合集篇 blocked)');
+    assert.equal(res.unmatchedCount, 1, 'Only 合集篇 remains unmatched/blocked');
+    assert.equal(res.archivedCount, 102, '30 凡人 + 20 龙族 + 36 庆余年(2160p) + 15 狐妖 + 1 武神 = 102 archived');
+    assert.equal(res.junkCleaned, 8, 'All 8 * 636KB ad placeholder videos must be cleaned');
+
+    // Verify 合集篇 stayed in staging & task #70 stayed completed (NEVER archived!)
+    assert.equal(drive.nodes.has(fidCatComp), true, '合集篇 video must remain untouched in staging');
+    assert.equal(st.offlineTasks.find((t) => t.id === 70)?.status, 'completed', 'Task #70 must stay completed while 合集篇 remains in staging');
+
+    // Verify all ad-only dirs & archived dirs were emptied and deleted
+    for (const dirCid of [dirImmortal, dirDragonPack, ...dirDragonSingles, dirQy2160, dirQyPure1080, dirQy1080, dirFoxSingle, dirFoxPack, dirWushen, dirQyAd1, dirQyAd2, dirQyAd3, dirKunAd1, dirKunAd2]) {
+      assert.equal(drive.nodes.has(dirCid), false, `Emptied staging dir ${dirCid} must be deleted`);
+    }
+    // Verify all completed tasks whose dirs were emptied became archived
+    for (const id of [208, 203, 204, 205, 206, 148, 149, 150, 152, 153, 154, 166, 167, 168, 169, 170, 194, 143, 145]) {
+      assert.equal(
+        st.offlineTasks.find((t) => t.id === id)?.status,
+        'archived',
+        `Task #${id} must be archived after its staging folder was emptied`
+      );
+    }
+
+    // 3) Ledger-vs-reality rollback: phantom-archived task still in staging MUST revert to completed!
+    const dirPhantom = drive.addDir(allocFid(), stagingCid, '假归档残留目录');
+    const fidPhantomVid = drive.addFile(allocFid(), dirPhantom, '如果历史是一群喵 合集篇 1080P.mp4', 900_000_000, 'SHA_PHANTOM');
+    const dirStillCompleted = drive.addDir(allocFid(), stagingCid, '未识别残留目录');
+    drive.addFile(allocFid(), dirStillCompleted, '完全未知无匹配视频.mp4', 500_000_000, 'SHA_UNKNOWN');
+    const goneFid = '999999999999';
+
+    st.offlineTasks = [
+      mkTask(301, 44, '如果历史是一群喵', dirPhantom, 'archived', '如果历史是一群喵 假归档测试'),
+      mkTask(302, 44, '如果历史是一群喵', dirStillCompleted, 'completed', '未识别残留测试'),
+      mkTask(303, 1, '凡人修仙传', goneFid, 'completed', '目录已不在暂存区测试'),
+    ];
+    const resReconcile = await runWith115Priority('high', () => st!.archiveStaging115(false, { auto: true }));
+    assert.equal(resReconcile.ok, true);
+    assert.equal(drive.nodes.has(fidPhantomVid), true);
+    assert.equal(
+      st.offlineTasks.find((t) => t.id === 301)?.status,
+      'completed',
+      'Phantom-archived task #301 whose folder still has video MUST revert to completed'
+    );
+    assert.equal(st.offlineTasks.find((t) => t.id === 301)?.archived_at, undefined);
+    assert.equal(
+      st.offlineTasks.find((t) => t.id === 302)?.status,
+      'completed',
+      'Completed task #302 still in staging must NOT be marked archived'
+    );
+    assert.equal(
+      st.offlineTasks.find((t) => t.id === 303)?.status,
+      'archived',
+      'Completed task #303 whose p115_file_id is absent from staging must be marked archived'
+    );
+
+    // 4) Pagination cursor + offline-task dir priority + incomplete-dir protection + rollback switches
+    const drivePage = createMock115Drive();
+    const stgP = drivePage.addDir('550001', '0', '中转分页');
+    const libP = drivePage.addDir('560001', '0', '媒体库分页');
+    const dirNonTask = drivePage.addDir('551001', stgP, '非任务普通目录');
+    drivePage.addFile('552001', dirNonTask, '未识别普通A.mp4', 300_000_000, 'SHA_PA');
+    drivePage.addFile('552002', dirNonTask, '未识别普通B.mp4', 300_000_000, 'SHA_PB');
+    const dirTaskPrio = drivePage.addDir('551002', stgP, '第二季全.2160p');
+    drivePage.addFile('552003', dirTaskPrio, '01.2160p.mp4', 2_000_000_000, 'SHA_PC');
+    drivePage.addFile('552004', dirTaskPrio, '02.2160p.mp4', 2_000_000_000, 'SHA_PD');
+    const dirSmallAd = drivePage.addDir('551003', stgP, '【高清剧集网】广告测试');
+    drivePage.addFile('552005', dirSmallAd, '【更多…】.mkv', 636 * 1024, 'SHA_PE');
+
+    globalThis.fetch = drivePage.mockFetch;
+    clear115DirCache();
+
+    // 4a) With offlineOwnerFirst=true & maxVideos=2: task dir (listed AFTER non-task dir!) MUST be scanned & archived first,
+    //     non-task dir must be truncated with nextScanCursor set and NOT deleted!
+    const page1 = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx27_p1',
+        stagingCid: stgP,
+        libraryRootCid: libP,
+        subs: [st!.subs.find((s) => s.id === 23)!],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        maxVideos: 2,
+        offlineOwnerFirst: true,
+        cleanSmallAdVideos: true,
+        offlineTaskHints: [
+          {
+            taskId: 401,
+            subId: 23,
+            subTitle: '庆余年',
+            note: '庆余年 第二季 2160p',
+            p115FileId: dirTaskPrio,
+            status: 'completed',
+          },
+        ],
+        dry: false,
+      })
+    );
+    assert.equal(page1.ok, true);
+    assert.equal(page1.archivedCount, 2, 'Offline-task dir must be prioritized and archived first within maxVideos=2');
+    assert.equal(page1.scanTruncated, true, 'Remaining non-task dir must trigger scanTruncated');
+    assert.equal(page1.nextScanCursor, dirNonTask, 'nextScanCursor must point to skipped non-task dir');
+    assert.equal(drivePage.nodes.has(dirNonTask), true, 'Truncated non-task dir must NEVER be deleted');
+    assert.equal(page1.stagingPresence?.stillPresentFids.includes(dirNonTask), true);
+
+    // 4b) Next pass with scanCursor visits remaining dirNonTask + cleans 636KB ad video
+    const page2 = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx27_p2',
+        stagingCid: stgP,
+        libraryRootCid: libP,
+        subs: [st!.subs.find((s) => s.id === 23)!],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        maxVideos: 10,
+        scanCursor: page1.nextScanCursor,
+        offlineOwnerFirst: true,
+        cleanSmallAdVideos: false, // rollback switch: do NOT delete 636KB ad video when switch is off
+        dry: true,
+      })
+    );
+    assert.equal(page2.ok, true);
+    assert.equal(page2.scanTruncated, undefined);
+    assert.equal(page2.scannedVideos, 3, 'With cleanSmallAdVideos=false, 636KB ad video is scanned as normal video (2+1=3)');
+
+    // 4c) Rollback switch offlineOwnerFirst=false on titleless dir -> 0 matches
+    const driveOff = createMock115Drive();
+    const stgOff = driveOff.addDir('570001', '0', '中转回滚');
+    const libOff = driveOff.addDir('580001', '0', '媒体库回滚');
+    const dirNoTitle = driveOff.addDir('571001', stgOff, '第二季全.2160p');
+    driveOff.addFile('572001', dirNoTitle, '01.2160p.mp4', 2_000_000_000, 'SHA_OFF1');
+    globalThis.fetch = driveOff.mockFetch;
+    clear115DirCache();
+    const offRes = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx27_off',
+        stagingCid: stgOff,
+        libraryRootCid: libOff,
+        subs: [st!.subs.find((s) => s.id === 23)!],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        offlineOwnerFirst: false,
+        offlineTaskHints: [
+          {
+            taskId: 402,
+            subId: 23,
+            subTitle: '庆余年',
+            note: '庆余年 第二季 2160p',
+            p115FileId: dirNoTitle,
+            status: 'completed',
+          },
+        ],
+        dry: true,
+      })
+    );
+    assert.equal(offRes.matchedCount, 0, 'With offlineOwnerFirst=false, titleless dir must fall back to legacy matching');
+
+    // 4d) Settings route clamping & toggles for all 4 Round 6 switches (offline fakeApp, 0 sockets)
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
+    registerSettingsRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+      embyProxyManager: { getStatus: () => ({ running: false }), clearMediaCache: () => {} } as any,
+      reconcileEmbyProxy: async () => {},
+    } as any);
+    const saveSettings = postHandlers.get('/api/settings');
+    assert.ok(saveSettings);
+    const invokeSave = async (body: Record<string, unknown>) => {
+      let status = 200;
+      let payload: any = null;
+      await saveSettings(
+        { body },
+        {
+          status(code: number) { status = code; return this; },
+          json(p: any) { payload = p; return this; },
+        }
+      );
+      return { status, payload };
+    };
+    const r1 = await invokeSave({
+      staging_scan_max_videos: 99999,
+      staging_offline_owner_first: false,
+      staging_clean_small_ad_videos: false,
+      staging_reconcile_verify_presence: false,
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(st.cfg.staging_scan_max_videos, 5000);
+    assert.equal(st.cfg.staging_offline_owner_first, false);
+    assert.equal(st.cfg.staging_clean_small_ad_videos, false);
+    assert.equal(st.cfg.staging_reconcile_verify_presence, false);
+
+    const r2 = await invokeSave({
+      staging_scan_max_videos: 10,
+      staging_offline_owner_first: true,
+      staging_clean_small_ad_videos: true,
+      staging_reconcile_verify_presence: true,
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(st.cfg.staging_scan_max_videos, 100);
+    assert.equal(st.cfg.staging_offline_owner_first, true);
+    assert.equal(st.cfg.staging_clean_small_ad_videos, true);
+    assert.equal(st.cfg.staging_reconcile_verify_presence, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
