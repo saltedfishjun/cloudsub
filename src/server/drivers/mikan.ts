@@ -299,6 +299,9 @@ export function parseMikanRssXml(
       source: 'mikan',
       link_type: 'magnet',
       url: magnet,
+      ...(enclosureUrl && /^https?:\/\/.+\.torrent(?:[?#].*)?$/i.test(enclosureUrl)
+        ? { torrent_url: enclosureUrl }
+        : {}),
       pw: '',
       note,
       datetime,

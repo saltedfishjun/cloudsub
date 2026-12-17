@@ -514,6 +514,8 @@ export interface OfflineFallbackCandidate {
   cloud: CloudKind;
   source?: CandidateSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   score: number;
@@ -544,6 +546,10 @@ export interface OfflineDownloadTask {
   archived_at?: number;
   dead_removed_at?: number;
   retry_count?: number;
+  /** Selective BT download: comma-separated 0-based file indices passed to `add_task_bt` (`wanted`). */
+  selective_wanted?: string;
+  /** Selective BT download: normalized episode keys selected for this task (e.g. `['S01E03', 'S01E04']`). */
+  selective_episodes?: string[];
   /** Same-episode backup magnet candidates from other subgroups, tried automatically if this task is removed as dead. */
   fallback_candidates?: OfflineFallbackCandidate[];
 }
@@ -569,6 +575,8 @@ export interface PanSouItem {
   source?: CandidateSource;
   link_type?: CandidateLinkType;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   datetime: string;
@@ -627,6 +635,8 @@ export interface PendingItem {
   cloud: CloudKind;
   source?: CandidateSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   score: number;
@@ -673,6 +683,8 @@ export interface ManualShareInspectResult {
   ok: boolean;
   cloud: CloudKind;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   shareTitle: string;
   totalVideos: number;
@@ -717,6 +729,8 @@ export interface SuspectCandidateSample {
   /** Review source of this candidate sample ('pansou' | 'mikan'), optional for legacy rows */
   source?: CandidateSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   datetime?: string;
@@ -766,6 +780,8 @@ export interface FoundRecord {
   cloud: CloudKind;
   source?: FoundRecordSource;
   url: string;
+  /** Optional direct `.torrent` download URL (e.g. Mikan RSS enclosure) used for selective BT file listing. */
+  torrent_url?: string;
   pw: string;
   note: string;
   score: number;
@@ -1012,6 +1028,8 @@ export interface SafeConfig {
   staging_clean_small_ad_videos?: boolean;
   /** Round 6: Verify p115_file_id presence in staging before marking offline tasks archived (default true). */
   staging_reconcile_verify_presence?: boolean;
+  /** Selective 115 offline BT download: fetch torrent file list and only download missing/upgrade episodes via `add_task_bt` (default false). */
+  offline_selective_download?: boolean;
   strm_nfo_mode: StrmNfoMode;
   strm_nfo_download_images: boolean;
   strm_nfo_lockdata: boolean;

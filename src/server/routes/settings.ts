@@ -246,6 +246,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'staging_offline_owner_first',
       'staging_clean_small_ad_videos',
       'staging_reconcile_verify_presence',
+      'offline_selective_download',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {

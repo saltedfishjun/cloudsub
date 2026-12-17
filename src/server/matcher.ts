@@ -1507,7 +1507,7 @@ export function extractExplicitSingleSeasonFromText(raw: string): number | null 
   return null;
 }
 
-function parseSeasonAndEpisode(
+export function parseSeasonAndEpisode(
   note: string,
   mediaType: 'movie' | 'tv',
   options?: { fileNameOnly?: string; seasonMap?: TmdbSeasonInfo[]; subTitle?: string }

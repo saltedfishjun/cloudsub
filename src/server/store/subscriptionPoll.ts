@@ -1523,10 +1523,25 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
             cloud: item.cand.cloud,
             source: item.cand.source || (isMagnet ? 'mikan' : 'pansou'),
             url: item.cand.url,
+            torrentUrl: isMagnet ? item.cand.torrent_url : undefined,
             pw: item.cand.pw,
             note: item.cand.note,
             score: item.evalRes.score,
             fallbackCandidates: isMagnet ? fallbackCandidates : undefined,
+            existingEpisodeKeys:
+              isMagnet && sub.media_type === 'tv' ? Array.from(existingEpisodeKeys) : undefined,
+            inFlightEpisodeKeys:
+              isMagnet && sub.media_type === 'tv'
+                ? Array.from(new Set([...inFlightEpisodeKeys, ...queuedSingleEpKeys]))
+                : undefined,
+            upgradeEpisodeKeys:
+              isMagnet && item.isUpgrade && sub.media_type === 'tv'
+                ? epKey
+                  ? [epKey]
+                  : existingEpisodeKeys.size > 0
+                    ? Array.from(existingEpisodeKeys)
+                    : undefined
+                : undefined,
           });
           markCandidateSeen(item.cand.url);
           if (xfer.ok) {

@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
-import type { CloudDirItem } from '../../types/cloudsub.ts';
+import type { CloudDirItem, MediaType, TmdbSeasonInfo } from '../../types/cloudsub.ts';
+import { parseSeasonAndEpisode } from '../matcher.ts';
 import { sleep, UA_115 } from './common.ts';
+import { isAdJunkFile, isAdJunkVideoFile, SUBTITLE_EXT_RE, VIDEO_EXT_RE } from './fsUtils.ts';
+import { extractEpisodeKeyFromFile } from './p115Dedup.ts';
 import { emit115Alert, P115_COOKIE_EXPIRED_RE, p115FetchJsonGuarded } from './p115Queue.ts';
 import { extractMagnetInfoHash } from './share.ts';
 
@@ -818,10 +821,720 @@ export function parse115OfflineAddResponse(
   };
 }
 
+export interface P115OfflineAddOptions {
+  /** 0-based file indices to selectively download via `ac=add_task_bt` (`wanted=0,2,...`). Omit or empty for legacy full-package `ac=add_task_url`. */
+  wantedIndices?: number[];
+  /** Optional relative savepath passed to `add_task_bt` (defaults to empty string). */
+  savepath?: string;
+  /** Optional 115-uploaded `.torrent` file SHA-1 (not required for `add_task_bt`, passed if present). */
+  torrentSha1?: string;
+}
+
+export interface P115OfflineTorrentFile {
+  /** 0-based file index matching 115 `add_task_bt` `wanted` parameter. */
+  index: number;
+  /** Basename of the file (e.g. `Show - 03.mkv`). */
+  name: string;
+  /** Relative path inside the torrent (POSIX `/`-separated). */
+  path: string;
+  /** File size in bytes. */
+  size: number;
+  /** 1 = selectable/default wanted, 0 = optional, -1 = padding/unselectable. */
+  wanted?: number;
+}
+
+export interface P115OfflineFileListResult {
+  ok: boolean;
+  infoHash: string;
+  torrentName: string;
+  totalSize: number;
+  files: P115OfflineTorrentFile[];
+  source?: '115_torrent' | 'torrent_url' | 'torrent_cache';
+  torrentSha1?: string;
+  rateLimited?: boolean;
+  error?: string;
+}
+
+export interface OfflineTorrentSelectionPlan {
+  mode: 'selective' | 'fallback_full' | 'skip_all_owned';
+  wantedIndices: number[];
+  selectedEpisodes: string[];
+  skippedOwnedEpisodes: string[];
+  totalFiles: number;
+  selectedBytes: number;
+  totalBytes: number;
+  reason: string;
+}
+
+type BencodeValue = number | Buffer | BencodeValue[] | { [key: string]: BencodeValue };
+
+function decodeBencodeAt(
+  buf: Buffer,
+  offset: number,
+  depth = 0,
+  infoSliceOut?: { start: number; end: number }
+): { value: BencodeValue; next: number } {
+  if (depth > 32) throw new Error('bencode nesting too deep');
+  if (offset >= buf.length) throw new Error('unexpected end of bencode buffer');
+  const ch = buf[offset];
+  if (ch === 0x69) {
+    // 'i' <int> 'e'
+    const end = buf.indexOf(0x65, offset + 1);
+    if (end === -1) throw new Error('unterminated bencode integer');
+    const raw = buf.subarray(offset + 1, end).toString('ascii');
+    if (!/^-?\d+$/.test(raw)) throw new Error('invalid bencode integer');
+    return { value: Number(raw), next: end + 1 };
+  }
+  if (ch === 0x6c) {
+    // 'l' <items...> 'e'
+    const list: BencodeValue[] = [];
+    let pos = offset + 1;
+    while (pos < buf.length && buf[pos] !== 0x65) {
+      const item = decodeBencodeAt(buf, pos, depth + 1);
+      list.push(item.value);
+      pos = item.next;
+    }
+    if (pos >= buf.length) throw new Error('unterminated bencode list');
+    return { value: list, next: pos + 1 };
+  }
+  if (ch === 0x64) {
+    // 'd' (<key><val>...) 'e'
+    const dict: Record<string, BencodeValue> = {};
+    let pos = offset + 1;
+    while (pos < buf.length && buf[pos] !== 0x65) {
+      const k = decodeBencodeAt(buf, pos, depth + 1);
+      if (!Buffer.isBuffer(k.value)) throw new Error('non-string bencode dict key');
+      const keyStr = k.value.toString('utf8');
+      const valStart = k.next;
+      const v = decodeBencodeAt(buf, valStart, depth + 1);
+      if (depth === 0 && keyStr === 'info' && infoSliceOut) {
+        infoSliceOut.start = valStart;
+        infoSliceOut.end = v.next;
+      }
+      dict[keyStr] = v.value;
+      pos = v.next;
+    }
+    if (pos >= buf.length) throw new Error('unterminated bencode dict');
+    return { value: dict, next: pos + 1 };
+  }
+  if (ch >= 0x30 && ch <= 0x39) {
+    const colon = buf.indexOf(0x3a, offset);
+    if (colon === -1) throw new Error('missing colon in bencode byte string');
+    const lenStr = buf.subarray(offset, colon).toString('ascii');
+    if (!/^\d+$/.test(lenStr)) throw new Error('invalid bencode string length');
+    const len = Number(lenStr);
+    const start = colon + 1;
+    const end = start + len;
+    if (end > buf.length) throw new Error('bencode string exceeds buffer');
+    return { value: buf.subarray(start, end), next: end };
+  }
+  throw new Error(`unexpected bencode token 0x${ch.toString(16)} at ${offset}`);
+}
+
+/**
+ * Pure zero-dependency `.torrent` bencode parser producing 0-based file entries
+ * strictly aligned with 115 `add_task_bt` `wanted` indices.
+ */
+export function parseTorrentBufferFileList(
+  buf: Buffer,
+  expectedInfoHash?: string
+): P115OfflineFileListResult {
+  const expected = String(expectedInfoHash || '').trim().toLowerCase();
+  if (!buf || buf.length < 16 || buf[0] !== 0x64) {
+    return {
+      ok: false,
+      infoHash: expected,
+      torrentName: '',
+      totalSize: 0,
+      files: [],
+      error: '无效的 .torrent 种子内容（非 bencode 字典）',
+    };
+  }
+  try {
+    const infoSlice = { start: -1, end: -1 };
+    const { value } = decodeBencodeAt(buf, 0, 0, infoSlice);
+    if (!value || typeof value !== 'object' || Buffer.isBuffer(value) || Array.isArray(value)) {
+      return { ok: false, infoHash: expected, torrentName: '', totalSize: 0, files: [], error: '种子根节点无效' };
+    }
+    if (infoSlice.start < 0 || infoSlice.end <= infoSlice.start) {
+      return { ok: false, infoHash: expected, torrentName: '', totalSize: 0, files: [], error: '种子缺少 info 字典' };
+    }
+    const computedHash = crypto
+      .createHash('sha1')
+      .update(buf.subarray(infoSlice.start, infoSlice.end))
+      .digest('hex')
+      .toLowerCase();
+    if (expected && /^[0-9a-f]{40}$/i.test(expected) && computedHash !== expected) {
+      return {
+        ok: false,
+        infoHash: computedHash,
+        torrentName: '',
+        totalSize: 0,
+        files: [],
+        error: `种子 info_hash 不匹配（期望 ${expected.slice(0, 12)}，实际 ${computedHash.slice(0, 12)}）`,
+      };
+    }
+
+    const info = value.info;
+    if (!info || typeof info !== 'object' || Buffer.isBuffer(info) || Array.isArray(info)) {
+      return { ok: false, infoHash: computedHash, torrentName: '', totalSize: 0, files: [], error: '种子 info 字段无效' };
+    }
+    const rawName = (Buffer.isBuffer(info['name.utf-8']) ? info['name.utf-8'] : info.name) as Buffer | undefined;
+    const torrentName = Buffer.isBuffer(rawName) ? rawName.toString('utf8').trim() : '';
+
+    const files: P115OfflineTorrentFile[] = [];
+    let totalSize = 0;
+
+    if (Array.isArray(info.files)) {
+      for (let idx = 0; idx < info.files.length; idx++) {
+        const entry = info.files[idx];
+        if (!entry || typeof entry !== 'object' || Buffer.isBuffer(entry) || Array.isArray(entry)) continue;
+        const size = typeof entry.length === 'number' && Number.isFinite(entry.length) ? Math.max(0, entry.length) : 0;
+        const rawPathParts = Array.isArray(entry['path.utf-8'])
+          ? entry['path.utf-8']
+          : Array.isArray(entry.path)
+            ? entry.path
+            : [];
+        const parts = rawPathParts
+          .map((p) => (Buffer.isBuffer(p) ? p.toString('utf8') : String(p || '')))
+          .filter(Boolean);
+        const relPath = parts.join('/') || `file_${idx}`;
+        const baseName = parts.length > 0 ? parts[parts.length - 1] : relPath;
+        const attrStr = Buffer.isBuffer(entry.attr) ? entry.attr.toString('ascii') : '';
+        const isPadding =
+          attrStr.includes('p') || parts.some((seg) => /^_____padding_file_/i.test(seg));
+        if (!isPadding) totalSize += size;
+        files.push({
+          index: idx,
+          name: baseName,
+          path: relPath,
+          size,
+          wanted: isPadding ? -1 : 1,
+        });
+      }
+    } else if (typeof info.length === 'number' && Number.isFinite(info.length)) {
+      const size = Math.max(0, info.length);
+      totalSize = size;
+      const singleName = torrentName || `${computedHash.slice(0, 12)}.bin`;
+      files.push({
+        index: 0,
+        name: singleName,
+        path: singleName,
+        size,
+        wanted: 1,
+      });
+    }
+
+    if (files.length === 0) {
+      return {
+        ok: false,
+        infoHash: computedHash,
+        torrentName,
+        totalSize: 0,
+        files: [],
+        error: '种子内未解析到任何文件条目',
+      };
+    }
+
+    return {
+      ok: true,
+      infoHash: computedHash,
+      torrentName,
+      totalSize,
+      files,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      infoHash: expected,
+      torrentName: '',
+      totalSize: 0,
+      files: [],
+      error: `解析 .torrent 失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Parses 115 official `POST https://clouddownload.115.com/web/?ac=torrent` response.
+ */
+export function parse115OfflineTorrentResponse(
+  json: unknown,
+  fallbackHash?: string
+): P115OfflineFileListResult {
+  const fbHash = String(fallbackHash || '').trim().toLowerCase();
+  if (!json || typeof json !== 'object') {
+    return {
+      ok: false,
+      infoHash: fbHash,
+      torrentName: '',
+      totalSize: 0,
+      files: [],
+      error: '115 种子解析接口返回空响应',
+    };
+  }
+  const obj = json as {
+    state?: boolean;
+    errno?: number;
+    errcode?: number;
+    error_msg?: string;
+    error?: string;
+    info_hash?: string;
+    torrent_name?: string;
+    file_size?: number | string;
+    torrent_filelist_web?: Array<{
+      path?: string;
+      size?: number | string;
+      wanted?: number | string;
+    }> | null;
+  };
+  if (obj.state !== true || !Array.isArray(obj.torrent_filelist_web)) {
+    const errMsg = String(obj.error_msg || obj.error || '').trim();
+    const code = Number(obj.errcode ?? obj.errno ?? 0) || 0;
+    return {
+      ok: false,
+      infoHash: String(obj.info_hash || fbHash).trim().toLowerCase(),
+      torrentName: String(obj.torrent_name || '').trim(),
+      totalSize: 0,
+      files: [],
+      error: errMsg || (code ? `115 种子解析失败 (errcode=${code})` : '115 种子解析失败'),
+    };
+  }
+  const files: P115OfflineTorrentFile[] = [];
+  let sumSize = 0;
+  for (let i = 0; i < obj.torrent_filelist_web.length; i++) {
+    const row = obj.torrent_filelist_web[i];
+    if (!row || typeof row !== 'object') continue;
+    const rawPath = String(row.path || '').replace(/\\/g, '/').trim();
+    const baseName = rawPath.split('/').filter(Boolean).pop() || rawPath || `file_${i}`;
+    const size = Math.max(0, Number(row.size || 0) || 0);
+    const wanted = row.wanted !== undefined && row.wanted !== null ? Number(row.wanted) : 1;
+    if (wanted !== -1) sumSize += size;
+    files.push({
+      index: i,
+      name: baseName,
+      path: rawPath || baseName,
+      size,
+      wanted: Number.isFinite(wanted) ? wanted : 1,
+    });
+  }
+  const totalSize = Math.max(sumSize, Number(obj.file_size || 0) || 0);
+  return {
+    ok: files.length > 0,
+    infoHash: String(obj.info_hash || fbHash).trim().toLowerCase(),
+    torrentName: String(obj.torrent_name || '').trim(),
+    totalSize,
+    files,
+    source: '115_torrent',
+    ...(files.length === 0 ? { error: '115 种子文件列表为空' } : {}),
+  };
+}
+
+/**
+ * Read-only query of torrent file list (`{ name, path, size, index }`) for 115 selective BT download (0 quota).
+ *
+ * Resolution order:
+ * 1. If `options.torrentSha1` (a `.torrent` already in 115 drive) is given:
+ *    calls official `POST https://clouddownload.115.com/web/?ac=torrent`.
+ * 2. Otherwise fetches `.torrent` bytes from `options.torrentUrl` (e.g. Mikan RSS enclosure)
+ *    and falls back to public torrent cache (`https://itorrents.org/torrent/<INFO_HASH>.torrent`),
+ *    then bencode-parses `info.files` locally with SHA-1 `info_hash` verification.
+ */
+export async function cloud115OfflineFileListReal(
+  cookie: string,
+  infoHash: string,
+  options?: {
+    torrentUrl?: string;
+    torrentSha1?: string;
+    pickCode?: string;
+    fetchTimeoutMs?: number;
+  }
+): Promise<P115OfflineFileListResult> {
+  const cleanHash = (() => {
+    const raw = String(infoHash || '').trim();
+    if (/^[0-9a-f]{40}$/i.test(raw)) return raw.toLowerCase();
+    return extractMagnetInfoHash(raw).toLowerCase();
+  })();
+  const torrentSha1 = String(options?.torrentSha1 || '').trim();
+  const timeoutMs = Math.max(3000, Math.min(30000, Number(options?.fetchTimeoutMs || 12000)));
+
+  // Path 1: Official 115 `ac=torrent` when 115-uploaded `.torrent` SHA-1 is provided
+  if (torrentSha1) {
+    if (!cookie.trim()) {
+      return { ok: false, infoHash: cleanHash, torrentName: '', totalSize: 0, files: [], error: '未配置 115 Cookie' };
+    }
+    const body = new URLSearchParams({ sha1: torrentSha1 });
+    if (options?.pickCode) body.set('pickcode', String(options.pickCode).trim());
+    const req = await p115FetchJsonGuarded<Record<string, unknown>>(
+      'https://clouddownload.115.com/web/?ac=torrent',
+      {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          'User-Agent': UA_115,
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Referer: 'https://115.com/',
+        },
+        body,
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      { minGapMs: 350 }
+    );
+    if (!req.ok) {
+      return {
+        ok: false,
+        infoHash: cleanHash,
+        torrentName: '',
+        totalSize: 0,
+        files: [],
+        rateLimited: req.rateLimited,
+        error: req.error || '115 种子解析请求失败',
+      };
+    }
+    const parsed = parse115OfflineTorrentResponse(req.json, cleanHash);
+    if (!parsed.ok && P115_COOKIE_EXPIRED_RE.test(parsed.error || '')) {
+      emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${parsed.error}），请重新扫码登录`);
+    }
+    return { ...parsed, torrentSha1 };
+  }
+
+  if (!cleanHash || !/^[0-9a-f]{40}$/i.test(cleanHash)) {
+    return {
+      ok: false,
+      infoHash: cleanHash,
+      torrentName: '',
+      totalSize: 0,
+      files: [],
+      error: '缺少有效的 40 位 info_hash',
+    };
+  }
+
+  // Path 2: Fetch `.torrent` metadata from explicit torrentUrl or public torrent cache (0 quota, no 115 upload needed)
+  const sources: Array<{ url: string; source: 'torrent_url' | 'torrent_cache' }> = [];
+  const cleanTorrentUrl = String(options?.torrentUrl || '').trim();
+  if (cleanTorrentUrl && /^https?:\/\//i.test(cleanTorrentUrl)) {
+    sources.push({ url: cleanTorrentUrl, source: 'torrent_url' });
+  }
+  sources.push({
+    url: `https://itorrents.org/torrent/${cleanHash.toUpperCase()}.torrent`,
+    source: 'torrent_cache',
+  });
+
+  let lastError = '无法获取种子文件清单';
+  for (const cand of sources) {
+    try {
+      const res = await fetch(cand.url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': UA_115,
+          Accept: 'application/x-bittorrent, application/octet-stream, */*',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        lastError = `种子获取失败 (HTTP ${res.status})`;
+        continue;
+      }
+      const arrBuf = await res.arrayBuffer();
+      const buf = Buffer.from(arrBuf);
+      // Guard against HTML error pages / oversized payloads (>20MB)
+      if (buf.length < 16 || buf.length > 20 * 1024 * 1024 || buf[0] !== 0x64) {
+        lastError = '种子响应非有效 .torrent bencode 格式';
+        continue;
+      }
+      const parsed = parseTorrentBufferFileList(buf, cleanHash);
+      if (parsed.ok) {
+        return { ...parsed, source: cand.source };
+      }
+      lastError = parsed.error || lastError;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return {
+    ok: false,
+    infoHash: cleanHash,
+    torrentName: '',
+    totalSize: 0,
+    files: [],
+    error: lastError,
+  };
+}
+
+function normalizeEpisodeKeyFromParts(season: number, episodeRaw: string | null): string | null {
+  if (!episodeRaw) return null;
+  const cleanEp = String(episodeRaw).trim();
+  const m = cleanEp.match(/^0*(\d{1,4})(\.5)?$/);
+  if (!m) return null;
+  const sNum = Math.max(0, Math.floor(Number(season) || 0));
+  const eNum = Number(m[1]);
+  if (!Number.isFinite(eNum) || eNum < 0) return null;
+  const sPad = String(sNum).padStart(2, '0');
+  const ePad = String(eNum).padStart(2, '0') + (m[2] || '');
+  return `S${sPad}E${ePad}`;
+}
+
+function normalizeExternalEpisodeKey(rawKey: string, defaultSeason = 1): string | null {
+  const s = String(rawKey || '').trim().toUpperCase();
+  if (!s) return null;
+  const se = s.match(/^S0*(\d{1,2})E0*(\d{1,4})(\.5)?$/);
+  if (se) {
+    return `S${String(Number(se[1])).padStart(2, '0')}E${String(Number(se[2])).padStart(2, '0')}${se[3] || ''}`;
+  }
+  const ep = s.match(/^E0*(\d{1,4})(\.5)?$/);
+  if (ep) {
+    return `S${String(Math.max(1, defaultSeason)).padStart(2, '0')}E${String(Number(ep[1])).padStart(2, '0')}${ep[2] || ''}`;
+  }
+  return null;
+}
+
+/**
+ * Maps torrent files to normalized `SxxEyy` episode keys via `parseSeasonAndEpisode` /
+ * `extractEpisodeKeyFromFile` and intersects with missing or upgrade target episodes
+ * to produce exact 0-based `wantedIndices` for 115 `add_task_bt`.
+ */
+export function selectOfflineTorrentFilesForSubscription(
+  files: P115OfflineTorrentFile[],
+  params: {
+    mediaType: MediaType;
+    subTitle?: string;
+    seasonMap?: TmdbSeasonInfo[];
+    totalEps?: number;
+    airedEps?: number;
+    existingEpisodeKeys?: Iterable<string>;
+    inFlightEpisodeKeys?: Iterable<string>;
+    upgradeEpisodeKeys?: Iterable<string>;
+    wantedEpisodeKeys?: Iterable<string>;
+    includeSubtitles?: boolean;
+  }
+): OfflineTorrentSelectionPlan {
+  const validFiles = (files || []).filter((f) => f && Number.isInteger(f.index) && f.index >= 0);
+  const totalBytes = validFiles.reduce((acc, f) => acc + (f.wanted === -1 ? 0 : Math.max(0, f.size || 0)), 0);
+
+  if (validFiles.length === 0 || params.mediaType === 'movie') {
+    return {
+      mode: 'fallback_full',
+      wantedIndices: [],
+      selectedEpisodes: [],
+      skippedOwnedEpisodes: [],
+      totalFiles: validFiles.length,
+      selectedBytes: totalBytes,
+      totalBytes,
+      reason: params.mediaType === 'movie' ? '电影类型走整包下载' : '种子文件列表为空，回退整包下载',
+    };
+  }
+
+  const defaultRegularSeason = (() => {
+    const regs = (params.seasonMap || []).filter((s) => s.season_number >= 1 && s.episode_count > 0);
+    return regs.length === 1 ? regs[0].season_number : 1;
+  })();
+
+  const toKeySet = (iter?: Iterable<string>): Set<string> => {
+    const set = new Set<string>();
+    if (!iter) return set;
+    for (const raw of iter) {
+      const k = normalizeExternalEpisodeKey(raw, defaultRegularSeason);
+      if (k) set.add(k);
+    }
+    return set;
+  };
+
+  const existingSet = toKeySet(params.existingEpisodeKeys);
+  const inFlightSet = toKeySet(params.inFlightEpisodeKeys);
+  const upgradeSet = toKeySet(params.upgradeEpisodeKeys);
+  const explicitWantedSet = toKeySet(params.wantedEpisodeKeys);
+  const includeSubtitles = params.includeSubtitles !== false;
+
+  // Compute allowed regular episode bounds from seasonMap / airedEps / totalEps when available
+  const seasonCapBySeason = new Map<number, number>();
+  if (params.seasonMap && params.seasonMap.length > 0) {
+    for (const s of params.seasonMap) {
+      if (s.season_number >= 1) {
+        const cap =
+          typeof s.aired_episode_count === 'number' && s.aired_episode_count > 0
+            ? s.aired_episode_count
+            : s.episode_count;
+        if (cap > 0) seasonCapBySeason.set(s.season_number, cap);
+      }
+    }
+  }
+  const singleSeasonCap =
+    seasonCapBySeason.size === 0
+      ? typeof params.airedEps === 'number' && params.airedEps > 0
+        ? params.airedEps
+        : typeof params.totalEps === 'number' && params.totalEps > 0
+          ? params.totalEps
+          : 0
+      : 0;
+
+  const isEpisodeInBounds = (epKey: string): boolean => {
+    const m = epKey.match(/^S(\d{2})E(\d{2,4})(\.5)?$/);
+    if (!m) return false;
+    const sNum = Number(m[1]);
+    const eNum = Number(m[2]);
+    if (sNum === 0) return false; // Regular selection skips specials unless explicitly wanted/upgraded
+    if (seasonCapBySeason.size > 0) {
+      const cap = seasonCapBySeason.get(sNum);
+      if (cap === undefined) return false;
+      return eNum >= 1 && eNum <= cap;
+    }
+    if (singleSeasonCap > 0) {
+      return eNum >= 1 && eNum <= singleSeasonCap;
+    }
+    return eNum >= 1;
+  };
+
+  const parseFileEpisodeKey = (f: P115OfflineTorrentFile): string | null => {
+    const parsed = parseSeasonAndEpisode(f.path || f.name, params.mediaType, {
+      fileNameOnly: f.name,
+      seasonMap: params.seasonMap,
+      subTitle: params.subTitle,
+    });
+    if (parsed.episode) {
+      const k = normalizeEpisodeKeyFromParts(parsed.season, parsed.episode);
+      if (k) return k;
+    }
+    const fb = extractEpisodeKeyFromFile(f.name, params.mediaType);
+    if (fb) return normalizeExternalEpisodeKey(fb, defaultRegularSeason);
+    return null;
+  };
+
+  const videoByEpisode = new Map<string, P115OfflineTorrentFile>();
+  const subsByEpisode = new Map<string, P115OfflineTorrentFile[]>();
+  let parsedVideoCount = 0;
+
+  for (const f of validFiles) {
+    if (f.wanted === -1) continue;
+    if (isAdJunkFile(f.name) || isAdJunkVideoFile(f.name, f.size)) continue;
+    const isVideo = VIDEO_EXT_RE.test(f.name);
+    const isSub = !isVideo && SUBTITLE_EXT_RE.test(f.name);
+    if (!isVideo && !isSub) continue;
+
+    const epKey = parseFileEpisodeKey(f);
+    if (!epKey) continue;
+
+    if (isVideo) {
+      parsedVideoCount += 1;
+      const prev = videoByEpisode.get(epKey);
+      // Prefer larger video file if duplicate versions of the same episode exist in one torrent
+      if (!prev || f.size > prev.size) {
+        videoByEpisode.set(epKey, f);
+      }
+    } else if (isSub && includeSubtitles) {
+      const list = subsByEpisode.get(epKey) || [];
+      list.push(f);
+      subsByEpisode.set(epKey, list);
+    }
+  }
+
+  if (parsedVideoCount === 0 || videoByEpisode.size === 0) {
+    return {
+      mode: 'fallback_full',
+      wantedIndices: [],
+      selectedEpisodes: [],
+      skippedOwnedEpisodes: [],
+      totalFiles: validFiles.length,
+      selectedBytes: totalBytes,
+      totalBytes,
+      reason: '种子内未识别出带集号的视频文件，回退整包下载',
+    };
+  }
+
+  const hasExplicitTargets = explicitWantedSet.size > 0 || upgradeSet.size > 0;
+  const selectedEpisodes: string[] = [];
+  const skippedOwnedEpisodes: string[] = [];
+  const selectedFileList: P115OfflineTorrentFile[] = [];
+
+  const sortedEpKeys = Array.from(videoByEpisode.keys()).sort();
+  for (const epKey of sortedEpKeys) {
+    const vid = videoByEpisode.get(epKey)!;
+    let shouldSelect = false;
+
+    if (hasExplicitTargets) {
+      if (upgradeSet.has(epKey)) {
+        shouldSelect = true;
+      } else if (explicitWantedSet.has(epKey) && !existingSet.has(epKey) && !inFlightSet.has(epKey)) {
+        shouldSelect = true;
+      } else if (existingSet.has(epKey) || inFlightSet.has(epKey)) {
+        skippedOwnedEpisodes.push(epKey);
+      }
+    } else {
+      if (existingSet.has(epKey) || inFlightSet.has(epKey)) {
+        skippedOwnedEpisodes.push(epKey);
+      } else if (isEpisodeInBounds(epKey)) {
+        shouldSelect = true;
+      }
+    }
+
+    if (shouldSelect) {
+      selectedEpisodes.push(epKey);
+      selectedFileList.push(vid);
+      if (includeSubtitles) {
+        const subs = subsByEpisode.get(epKey);
+        if (subs) selectedFileList.push(...subs);
+      }
+    }
+  }
+
+  if (selectedFileList.length === 0) {
+    if (skippedOwnedEpisodes.length > 0 && !hasExplicitTargets) {
+      return {
+        mode: 'skip_all_owned',
+        wantedIndices: [],
+        selectedEpisodes: [],
+        skippedOwnedEpisodes,
+        totalFiles: validFiles.length,
+        selectedBytes: 0,
+        totalBytes,
+        reason: `种子内识别到的 ${skippedOwnedEpisodes.length} 集均已入库或在途，跳过重复下载`,
+      };
+    }
+    if (skippedOwnedEpisodes.length > 0 && explicitWantedSet.size > 0 && upgradeSet.size === 0) {
+      return {
+        mode: 'skip_all_owned',
+        wantedIndices: [],
+        selectedEpisodes: [],
+        skippedOwnedEpisodes,
+        totalFiles: validFiles.length,
+        selectedBytes: 0,
+        totalBytes,
+        reason: `目标缺集均已入库或在途，跳过重复下载`,
+      };
+    }
+    return {
+      mode: 'fallback_full',
+      wantedIndices: [],
+      selectedEpisodes: [],
+      skippedOwnedEpisodes,
+      totalFiles: validFiles.length,
+      selectedBytes: totalBytes,
+      totalBytes,
+      reason: '种子文件与目标缺集/洗版集无交集，回退整包兜底',
+    };
+  }
+
+  const wantedIndices = Array.from(new Set(selectedFileList.map((f) => f.index))).sort((a, b) => a - b);
+  const selectedBytes = selectedFileList.reduce((acc, f) => acc + Math.max(0, f.size || 0), 0);
+
+  return {
+    mode: 'selective',
+    wantedIndices,
+    selectedEpisodes,
+    skippedOwnedEpisodes,
+    totalFiles: validFiles.length,
+    selectedBytes,
+    totalBytes,
+    reason: `精确选集 ${selectedEpisodes.length} 集（${wantedIndices.length}/${validFiles.length} 个文件）`,
+  };
+}
+
 export async function cloud115OfflineAddReal(
   cookie: string,
   url: string,
-  targetCid: string
+  targetCid: string,
+  options?: P115OfflineAddOptions
 ): Promise<{
   ok: boolean;
   msg: string;
@@ -830,10 +1543,82 @@ export async function cloud115OfflineAddReal(
   alreadyExists?: boolean;
   errcode?: number;
   rateLimited?: boolean;
+  selective?: boolean;
+  wantedIndices?: number[];
 }> {
   if (!cookie.trim()) return { ok: false, msg: '未配置 115 Cookie' };
   const cleanUrl = String(url || '').trim();
   if (!cleanUrl) return { ok: false, msg: '云下载链接不能为空' };
+
+  const cleanWanted = Array.isArray(options?.wantedIndices)
+    ? Array.from(
+        new Set(
+          options.wantedIndices.filter((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+        )
+      ).sort((a, b) => a - b)
+    : [];
+
+  // Selective BT download path: POST https://clouddownload.115.com/web/?ac=add_task_bt
+  if (cleanWanted.length > 0) {
+    const infoHash = /^[0-9a-f]{40}$/i.test(cleanUrl)
+      ? cleanUrl.toLowerCase()
+      : extractMagnetInfoHash(cleanUrl).toLowerCase();
+    if (!infoHash || !/^[0-9a-f]{40}$/i.test(infoHash)) {
+      return { ok: false, msg: '选集下载缺少有效的 40 位 info_hash' };
+    }
+
+    const body = new URLSearchParams({
+      info_hash: infoHash,
+      wanted: cleanWanted.join(','),
+      savepath: String(options?.savepath || ''),
+      wp_path_id: String(targetCid || '0'),
+    });
+    const torrentSha1 = String(options?.torrentSha1 || '').trim();
+    if (torrentSha1) body.set('sha1', torrentSha1);
+
+    const req = await p115FetchJsonGuarded<{
+      state?: boolean;
+      errno?: number;
+      errcode?: number;
+      error_msg?: string;
+      error?: string;
+      info_hash?: string;
+      name?: string;
+      start_torrent?: number;
+    }>(
+      'https://clouddownload.115.com/web/?ac=add_task_bt',
+      {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          'User-Agent': UA_115,
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Referer: 'https://115.com/',
+        },
+        body,
+        signal: AbortSignal.timeout(30000),
+      },
+      { minGapMs: 500 }
+    );
+
+    if (!req.ok) {
+      return {
+        ok: false,
+        rateLimited: req.rateLimited,
+        msg: req.error || '115 选集云下载请求失败',
+      };
+    }
+
+    const parsed = parse115OfflineAddResponse(req.json, `magnet:?xt=urn:btih:${infoHash}`);
+    if (!parsed.ok && (parsed.errcode === 99 || P115_COOKIE_EXPIRED_RE.test(parsed.msg))) {
+      emit115Alert('cookie_expired', `115 Cookie 可能已过期或失效（${parsed.msg}），请重新扫码登录`);
+    }
+    return {
+      ...parsed,
+      selective: true,
+      wantedIndices: cleanWanted,
+    };
+  }
 
   const signInfo = await fetch115OfflineSignReal(cookie);
   if (!signInfo.ok && (signInfo.rateLimited || P115_COOKIE_EXPIRED_RE.test(signInfo.error || ''))) {

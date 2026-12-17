@@ -223,6 +223,7 @@ export interface InternalConfig {
   staging_offline_owner_first: boolean;
   staging_clean_small_ad_videos: boolean;
   staging_reconcile_verify_presence: boolean;
+  offline_selective_download: boolean;
 }
 
 const POSTER_XIANXIA = '/src/assets/images/poster_xianxia_chronicle_1795964345344.jpg';
@@ -542,6 +543,7 @@ export class CloudSubStore {
       ali_auth_circuit_open: false,
       ...ROUND5_CONFIG_DEFAULTS,
       ...ROUND6_CONFIG_DEFAULTS,
+      offline_selective_download: false,
     };
 
     this.wordsReplaceText = [
@@ -1732,6 +1734,10 @@ export class CloudSubStore {
             typeof rawSnapCfg.staging_reconcile_verify_presence === 'boolean'
               ? rawSnapCfg.staging_reconcile_verify_presence
               : ROUND6_CONFIG_DEFAULTS.staging_reconcile_verify_presence,
+          offline_selective_download:
+            typeof rawSnapCfg.offline_selective_download === 'boolean'
+              ? rawSnapCfg.offline_selective_download
+              : false,
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(

@@ -19,6 +19,7 @@ import {
   archivePendingStagedItem115Real,
   cloud115OfflineAddReal,
   cloud115OfflineDeleteTasksReal,
+  cloud115OfflineFileListReal,
   cloud115OfflineTaskListReal,
   detectTmdbCrossFormatConflictReal,
   extractMagnetInfoHash,
@@ -26,7 +27,9 @@ import {
   hasActive115Receive,
   isValidMagnetUrl,
   receiveAndArchive115Real,
+  selectOfflineTorrentFilesForSubscription,
   triggerEmbyRefreshReal,
+  type P115OfflineAddOptions,
   type P115OfflineTaskItem,
   type StagingOfflineTaskHint,
   type StagingPresenceSummary,
@@ -85,6 +88,11 @@ export interface TransferStoreMethods {
     targetFolderHint?: string;
     fallbackCandidates?: OfflineFallbackCandidate[];
     allowDeadRetry?: boolean;
+    torrentUrl?: string;
+    existingEpisodeKeys?: string[];
+    inFlightEpisodeKeys?: string[];
+    upgradeEpisodeKeys?: string[];
+    wantedEpisodeKeys?: string[];
   }): Promise<{
     ok: boolean;
     skippedDuplicate?: boolean;
@@ -578,6 +586,11 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       targetFolderHint?: string;
       fallbackCandidates?: OfflineFallbackCandidate[];
       allowDeadRetry?: boolean;
+      torrentUrl?: string;
+      existingEpisodeKeys?: string[];
+      inFlightEpisodeKeys?: string[];
+      upgradeEpisodeKeys?: string[];
+      wantedEpisodeKeys?: string[];
     }): Promise<{
       ok: boolean;
       skippedDuplicate?: boolean;
@@ -620,6 +633,11 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       targetFolderHint?: string;
       fallbackCandidates?: OfflineFallbackCandidate[];
       allowDeadRetry?: boolean;
+      torrentUrl?: string;
+      existingEpisodeKeys?: string[];
+      inFlightEpisodeKeys?: string[];
+      upgradeEpisodeKeys?: string[];
+      wantedEpisodeKeys?: string[];
     }): Promise<{
       ok: boolean;
       skippedDuplicate?: boolean;
@@ -686,7 +704,64 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           };
         }
 
-        const addRes = await cloud115OfflineAddReal(this.secrets.cookie115, params.url, stagingCid);
+        let addOptions: P115OfflineAddOptions | undefined;
+        let selectiveEpisodes: string[] | undefined;
+        let selectiveSummary = '';
+
+        // Selective 115 BT episode download (opt-in via `offline_selective_download`, default false)
+        const effectiveMediaType = params.mediaType || sub?.media_type || 'tv';
+        if (this.cfg.offline_selective_download === true && effectiveMediaType === 'tv') {
+          const fileListRes = await cloud115OfflineFileListReal(this.secrets.cookie115, infoHash, {
+            torrentUrl: params.torrentUrl,
+          });
+          if (fileListRes.ok && fileListRes.files.length > 0) {
+            let existingKeys = params.existingEpisodeKeys ? [...params.existingEpisodeKeys] : [];
+            if (existingKeys.length === 0 && sub) {
+              const localCounts = this.getRealLocalArchivedCounts(sub);
+              if (localCounts?.regularKeys?.length) {
+                existingKeys = [...localCounts.regularKeys];
+              }
+            }
+            const plan = selectOfflineTorrentFilesForSubscription(fileListRes.files, {
+              mediaType: effectiveMediaType,
+              subTitle: sub?.official || sub?.title || params.subTitle,
+              seasonMap: sub?.season_map,
+              totalEps: sub?.total_eps,
+              airedEps: sub?.aired_eps,
+              existingEpisodeKeys: existingKeys,
+              inFlightEpisodeKeys: params.inFlightEpisodeKeys,
+              upgradeEpisodeKeys: params.upgradeEpisodeKeys,
+              wantedEpisodeKeys: params.wantedEpisodeKeys,
+            });
+            if (plan.mode === 'skip_all_owned') {
+              this.addLog(
+                'INFO',
+                '选集跳过',
+                `[${params.subTitle}] ${plan.reason}（${infoHash.slice(0, 12)}）`
+              );
+              return {
+                ok: true,
+                skippedDuplicate: true,
+                msg: plan.reason,
+              };
+            }
+            if (plan.mode === 'selective' && plan.wantedIndices.length > 0) {
+              addOptions = {
+                wantedIndices: plan.wantedIndices,
+                torrentSha1: fileListRes.torrentSha1,
+              };
+              selectiveEpisodes = plan.selectedEpisodes;
+              selectiveSummary = `精确选集(${plan.selectedEpisodes.join(',')}, wanted=${plan.wantedIndices.join(',')})`;
+            }
+          }
+        }
+
+        const addRes = await cloud115OfflineAddReal(
+          this.secrets.cookie115,
+          params.url,
+          stagingCid,
+          addOptions
+        );
         if (!addRes.ok) {
           this.addLog('WARN', '115云下载失败', `[${params.subTitle}] ${addRes.msg}`);
           this.persist();
@@ -709,9 +784,15 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             : undefined;
         const existingFailed = this.offlineTasks.find((t) => t.info_hash === finalHash);
         let task: OfflineDownloadTask;
+        const selectiveWantedStr =
+          addRes.selective && addRes.wantedIndices && addRes.wantedIndices.length > 0
+            ? addRes.wantedIndices.join(',')
+            : undefined;
         const taskMsg = addRes.alreadyExists
           ? '115 已存在同 hash 离线任务，已接入状态跟踪，完成后由中转暂存区自动归档'
-          : '已提交 115 云下载至中转暂存目录，完成后将自动归档入库';
+          : selectiveSummary
+            ? `已提交 115 云下载（${selectiveSummary}）至中转暂存目录，完成后将自动归档入库`
+            : '已提交 115 云下载至中转暂存目录，完成后将自动归档入库';
 
         const resolvedOfflineSource: OfflineDownloadTask['source'] =
           params.source === 'mikan'
@@ -741,6 +822,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           existingFailed.updated_at = now;
           existingFailed.last_checked_at = 0;
           existingFailed.retry_count = (existingFailed.retry_count || 0) + 1;
+          existingFailed.selective_wanted = selectiveWantedStr;
+          existingFailed.selective_episodes = selectiveEpisodes;
           if (sanitizedFallbacks && sanitizedFallbacks.length > 0) {
             existingFailed.fallback_candidates = sanitizedFallbacks;
           }
@@ -764,6 +847,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             created_at: now,
             updated_at: now,
             last_checked_at: 0,
+            ...(selectiveWantedStr ? { selective_wanted: selectiveWantedStr } : {}),
+            ...(selectiveEpisodes && selectiveEpisodes.length > 0
+              ? { selective_episodes: selectiveEpisodes }
+              : {}),
             ...(sanitizedFallbacks && sanitizedFallbacks.length > 0
               ? { fallback_candidates: sanitizedFallbacks }
               : {}),

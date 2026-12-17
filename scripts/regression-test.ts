@@ -94,6 +94,8 @@ import {
   classifyIncomingAgainstExisting115Folder,
   clear115DirCache,
   clearMikanSearchCache,
+  cloud115OfflineAddReal,
+  cloud115OfflineFileListReal,
   decodeXmlEntities,
   extractEpisodeKeyFromFile,
   extractMagnetInfoHash,
@@ -117,6 +119,8 @@ import {
   parse115OfflineAddResponse,
   parse115OfflineDeleteResponse,
   parse115OfflineTaskListResponse,
+  parse115OfflineTorrentResponse,
+  parseTorrentBufferFileList,
   parseMikanBangumiIdInput,
   parseMikanBangumiSearchHtml,
   parseMikanBangumiSearchRss,
@@ -131,6 +135,7 @@ import {
   searchMikanBangumiReal,
   searchPanSouReal,
   select115DuplicateEpisodeDeletions,
+  selectOfflineTorrentFilesForSubscription,
 } from '../src/server/drivers.ts';
 import { reconcileOfflineTaskWithRemote } from '../src/server/store/transfer.ts';
 import { findDuplicatePendingForCandidate } from '../src/server/store/subscriptionPoll.ts';
@@ -14534,6 +14539,414 @@ test('FX-27: Round 6 — 183-video non-truncation, offline_tasks owner priority,
     assert.equal(st.cfg.staging_offline_owner_first, true);
     assert.equal(st.cfg.staging_clean_small_ad_videos, true);
     assert.equal(st.cfg.staging_reconcile_verify_presence, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// FX-28: 115 selective BT offline download (file list -> episode selection, missing/upgrade only,
+// full-package fallback, and default-off switch preserving legacy add_task_url behavior)
+test('FX-28: 115 selective BT offline download — file list mapping, missing/upgrade selection, fallback & switch gate', async () => {
+  const bencode = (val: unknown): Buffer => {
+    if (typeof val === 'number') return Buffer.from(`i${Math.trunc(val)}e`, 'ascii');
+    if (typeof val === 'string') {
+      const b = Buffer.from(val, 'utf8');
+      return Buffer.concat([Buffer.from(`${b.length}:`, 'ascii'), b]);
+    }
+    if (Buffer.isBuffer(val)) {
+      return Buffer.concat([Buffer.from(`${val.length}:`, 'ascii'), val]);
+    }
+    if (Array.isArray(val)) {
+      return Buffer.concat([Buffer.from('l'), ...val.map(bencode), Buffer.from('e')]);
+    }
+    if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      const keys = Object.keys(obj).sort();
+      const parts: Buffer[] = [Buffer.from('d')];
+      for (const k of keys) {
+        parts.push(bencode(k), bencode(obj[k]));
+      }
+      parts.push(Buffer.from('e'));
+      return Buffer.concat(parts);
+    }
+    throw new Error('unsupported bencode type');
+  };
+
+  // Build synthetic multi-file torrent containing:
+  // idx 0: Ep01 (owned)
+  // idx 1: Ep02 (owned, upgrade target in upgrade test)
+  // idx 2: Ep03 (missing)
+  // idx 3: Ep03 subtitle (auto-paired with Ep03)
+  // idx 4: BitComet padding file (wanted = -1, must keep index alignment!)
+  // idx 5: small ad junk video (must be excluded)
+  // idx 6: Ep04 (missing)
+  const infoDict = {
+    name: '[SubGroup] Sword of Coming S01 (01-04)',
+    'piece length': 262144,
+    pieces: Buffer.alloc(20, 0xab),
+    files: [
+      { length: 1_200_000_000, path: ['[SubGroup] Sword of Coming - 01 [1080p].mkv'] },
+      { length: 1_250_000_000, path: ['[SubGroup] Sword of Coming - 02 [1080p].mkv'] },
+      { length: 1_300_000_000, path: ['[SubGroup] Sword of Coming - 03 [1080p].mkv'] },
+      { length: 120_000, path: ['[SubGroup] Sword of Coming - 03 [1080p].ass'] },
+      { length: 65_536, path: ['_____padding_file_0_if you see this file, please update to BitComet'], attr: 'p' },
+      { length: 500_000, path: ['【更多高清影视请访问 www.example.com】宣传.mp4'] },
+      { length: 1_350_000_000, path: ['[SubGroup] Sword of Coming - 04 [1080p].mkv'] },
+    ],
+  };
+  const infoRaw = bencode(infoDict);
+  const infoHash = crypto.createHash('sha1').update(infoRaw).digest('hex').toLowerCase();
+  const torrentBuf = Buffer.concat([
+    Buffer.from('d8:announce'),
+    bencode('http://tracker.test/ann'),
+    Buffer.from('4:info'),
+    infoRaw,
+    Buffer.from('e'),
+  ]);
+  const magnetUrl = `magnet:?xt=urn:btih:${infoHash}&dn=SwordOfComing`;
+  const torrentUrl = `https://mikanani.me/Download/20261217/${infoHash}.torrent`;
+
+  // 1) Pure bencode parser & Mikan RSS torrent_url extraction
+  const parsedTor = parseTorrentBufferFileList(torrentBuf, infoHash);
+  assert.equal(parsedTor.ok, true, parsedTor.error);
+  assert.equal(parsedTor.infoHash, infoHash);
+  assert.equal(parsedTor.files.length, 7);
+  assert.equal(parsedTor.files[4].index, 4);
+  assert.equal(parsedTor.files[4].wanted, -1, 'BitComet padding file must be marked wanted=-1 while keeping index=4');
+  assert.equal(parsedTor.files[6].index, 6);
+  assert.equal(parsedTor.files[6].size, 1_350_000_000);
+
+  const mismatchTor = parseTorrentBufferFileList(torrentBuf, '0'.repeat(40));
+  assert.equal(mismatchTor.ok, false, 'mismatched info_hash must be rejected');
+
+  const rssXml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><item>
+    <title>[SubGroup] 剑来 01-04 合集 [1080p]</title>
+    <link>https://mikanani.me/Home/Episode/${infoHash}</link>
+    <enclosure type="application/x-bittorrent" length="5100000000" url="${torrentUrl}"/>
+  </item></channel></rss>`;
+  const rssItems = parseMikanRssXml(rssXml, '剑来');
+  assert.equal(rssItems.length, 1);
+  assert.equal(rssItems[0].torrent_url, torrentUrl, 'Mikan RSS parser must preserve enclosure .torrent URL');
+
+  // 2) Official 115 `ac=torrent` parser
+  const parsed115Tor = parse115OfflineTorrentResponse(
+    {
+      state: true,
+      info_hash: infoHash,
+      torrent_name: 'Sword of Coming',
+      file_size: 2_550_000_000,
+      torrent_filelist_web: [
+        { path: 'Sword of Coming S01E01.mkv', size: 1_200_000_000, wanted: 1 },
+        { path: '_____padding_file_0', size: 1024, wanted: -1 },
+        { path: 'Sword of Coming S01E02.mkv', size: 1_350_000_000, wanted: 1 },
+      ],
+    },
+    infoHash
+  );
+  assert.equal(parsed115Tor.ok, true);
+  assert.equal(parsed115Tor.files.length, 3);
+  assert.equal(parsed115Tor.files[1].wanted, -1);
+  assert.equal(parsed115Tor.files[2].index, 2);
+
+  // 3) Selection mapping: missing episodes only, upgrade target, all-owned skip, movie/unparseable fallback
+  const planMissing = selectOfflineTorrentFilesForSubscription(parsedTor.files, {
+    mediaType: 'tv',
+    subTitle: 'Sword of Coming',
+    totalEps: 12,
+    existingEpisodeKeys: ['S01E01', 'S01E02'],
+  });
+  assert.equal(planMissing.mode, 'selective');
+  assert.deepEqual(planMissing.selectedEpisodes, ['S01E03', 'S01E04']);
+  assert.deepEqual(planMissing.wantedIndices, [2, 3, 6], 'must select Ep03 video, Ep03 subtitle, and Ep04 video (skip Ep01/Ep02/padding/ad)');
+  assert.deepEqual(planMissing.skippedOwnedEpisodes, ['S01E01', 'S01E02']);
+
+  const planUpgrade = selectOfflineTorrentFilesForSubscription(parsedTor.files, {
+    mediaType: 'tv',
+    subTitle: 'Sword of Coming',
+    totalEps: 12,
+    existingEpisodeKeys: ['S01E01', 'S01E02', 'S01E03', 'S01E04'],
+    upgradeEpisodeKeys: ['S01E02'],
+  });
+  assert.equal(planUpgrade.mode, 'selective');
+  assert.deepEqual(planUpgrade.selectedEpisodes, ['S01E02']);
+  assert.deepEqual(planUpgrade.wantedIndices, [1], 'upgrade mode must select ONLY the target upgrade episode index');
+
+  const planAllOwned = selectOfflineTorrentFilesForSubscription(parsedTor.files, {
+    mediaType: 'tv',
+    subTitle: 'Sword of Coming',
+    totalEps: 12,
+    existingEpisodeKeys: ['S01E01', 'S01E02', 'S01E03', 'S01E04'],
+  });
+  assert.equal(planAllOwned.mode, 'skip_all_owned');
+  assert.equal(planAllOwned.wantedIndices.length, 0);
+
+  const planMovie = selectOfflineTorrentFilesForSubscription(parsedTor.files, {
+    mediaType: 'movie',
+    subTitle: 'Some Movie',
+  });
+  assert.equal(planMovie.mode, 'fallback_full');
+
+  const planUnparseable = selectOfflineTorrentFilesForSubscription(
+    [{ index: 0, name: 'random_bonus_clip.mkv', path: 'random_bonus_clip.mkv', size: 100_000_000, wanted: 1 }],
+    { mediaType: 'tv', subTitle: 'Sword of Coming' }
+  );
+  assert.equal(planUnparseable.mode, 'fallback_full');
+
+  // 4) E2E with CloudSubStore + mocked fetch: switch OFF (default) vs switch ON (selective / all-owned / fallback) + official ac=torrent
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx28-'));
+  let st: CloudSubStore | null = null;
+
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx28.db');
+    process.env.CLOUDSUB_CLEAN_START = '1';
+    reset115RateLimitState();
+
+    st = new CloudSubStore();
+    assert.equal(st.cfg.offline_selective_download, false, 'offline_selective_download must default to false');
+    st.secrets.cookie115 = 'UID=100986871_A1_1; CID=abc; SEID=def';
+    st.cfg.cdir_cid = '3573193495348774620';
+    st.cfg.library_root_cid = '999999999';
+    st.subs = [
+      {
+        id: 88,
+        tmdb_id: 88888,
+        media_type: 'tv',
+        title: 'Sword of Coming',
+        official: 'Sword of Coming',
+        year: '2026',
+        poster: '',
+        overview: '',
+        genres: ['动画'],
+        region: '华语',
+        status: 'active',
+        state: '追更中',
+        state_detail: '',
+        alias: '',
+        include_words: '',
+        exclude_words: '',
+        year_strict: false,
+        total_eps: 12,
+        aired_eps: 12,
+        have_eps: 2,
+        missing_eps: 10,
+        special_eps: 0,
+        extra_list: [],
+        py: 'jl',
+        pyi: 'jl',
+        created_at: 1700000000,
+        last_poll_at: 0,
+      },
+    ];
+
+    const calls: Array<{ url: string; body?: string }> = [];
+    let torrentEndpointFail = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyStr = init?.body ? String(init.body) : undefined;
+      calls.push({ url: u, body: bodyStr });
+
+      if (u.includes('ct=offline&ac=space')) {
+        return new Response(JSON.stringify({ state: true, sign: 'sig_fx28', time: 1797494000, uid: '100986871' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('clouddownload.115.com/web/?ac=torrent')) {
+        return new Response(
+          JSON.stringify({
+            state: true,
+            info_hash: infoHash,
+            torrent_name: 'Sword of Coming',
+            file_size: 2_550_000_000,
+            torrent_filelist_web: [
+              { path: 'Sword of Coming - 01.mkv', size: 1_200_000_000, wanted: 1 },
+              { path: 'Sword of Coming - 02.mkv', size: 1_350_000_000, wanted: 1 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === torrentUrl || u.includes('itorrents.org/torrent/')) {
+        if (torrentEndpointFail) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(new Uint8Array(torrentBuf), {
+          status: 200,
+          headers: { 'content-type': 'application/x-bittorrent' },
+        });
+      }
+      if (u.includes('clouddownload.115.com/web/?ac=add_task_bt')) {
+        const sp = new URLSearchParams(bodyStr || '');
+        return new Response(
+          JSON.stringify({
+            state: true,
+            errno: 0,
+            errcode: 0,
+            info_hash: sp.get('info_hash') || infoHash,
+            name: '',
+            start_torrent: 1,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('115.com/web/lixian/?ct=lixian&ac=add_task_url')) {
+        return new Response(
+          JSON.stringify({
+            state: true,
+            errno: 0,
+            errcode: 0,
+            info_hash: infoHash,
+            name: 'Full Pack Fallback',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch in FX-28: ${u}`);
+    }) as typeof fetch;
+
+    // 4a) Official `cloud115OfflineFileListReal` with `torrentSha1` calls `clouddownload.115.com/web/?ac=torrent`
+    const officialList = await cloud115OfflineFileListReal(st.secrets.cookie115, infoHash, {
+      torrentSha1: '1AF0CBBE44FD361BAE324A17D47B4486245142D0',
+    });
+    assert.equal(officialList.ok, true);
+    assert.equal(officialList.source, '115_torrent');
+    assert.equal(officialList.files.length, 2);
+
+    // 4b) Switch OFF (default): MUST call legacy add_task_url and NEVER touch torrent/add_task_bt
+    calls.length = 0;
+    const offRes = await st.executeTransferReal({
+      subId: 88,
+      tmdbId: 88888,
+      mediaType: 'tv',
+      subTitle: 'Sword of Coming',
+      cloud: '115',
+      source: 'mikan',
+      url: magnetUrl,
+      torrentUrl,
+      pw: '',
+      note: '[SubGroup] Sword of Coming 01-04',
+      score: 0.9,
+      existingEpisodeKeys: ['S01E01', 'S01E02'],
+    });
+    assert.equal(offRes.ok, true, offRes.msg);
+    assert.equal(offRes.offlineQueued, true);
+    assert.equal(calls.some((c) => c.url.includes('ac=add_task_url')), true, 'switch OFF must call legacy add_task_url');
+    assert.equal(calls.some((c) => c.url.includes('ac=add_task_bt')), false, 'switch OFF must NEVER call add_task_bt');
+    assert.equal(calls.some((c) => c.url === torrentUrl), false, 'switch OFF must NEVER fetch .torrent');
+    assert.equal(offRes.offlineTask?.selective_wanted, undefined);
+
+    // 4c) Switch ON via settings route -> selective missing-episode download via `add_task_bt`
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = { get: () => {}, post: (r: string, h: any) => postHandlers.set(r, h) };
+    registerSettingsRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+      embyProxyManager: { getStatus: () => ({ running: false }), clearMediaCache: () => {} } as any,
+      reconcileEmbyProxy: async () => {},
+    } as any);
+    const saveSettings = postHandlers.get('/api/settings');
+    assert.ok(saveSettings);
+    let saveStatus = 200;
+    await saveSettings!(
+      { body: { offline_selective_download: true } },
+      { status(code: number) { saveStatus = code; return this; }, json: (x: unknown) => x }
+    );
+    assert.equal(saveStatus, 200);
+    assert.equal(st.cfg.offline_selective_download, true);
+
+    st.offlineTasks = [];
+    calls.length = 0;
+    const onRes = await st.executeTransferReal({
+      subId: 88,
+      tmdbId: 88888,
+      mediaType: 'tv',
+      subTitle: 'Sword of Coming',
+      cloud: '115',
+      source: 'mikan',
+      url: magnetUrl,
+      torrentUrl,
+      pw: '',
+      note: '[SubGroup] Sword of Coming 01-04',
+      score: 0.9,
+      existingEpisodeKeys: ['S01E01', 'S01E02'],
+    });
+    assert.equal(onRes.ok, true, onRes.msg);
+    assert.equal(onRes.offlineQueued, true);
+    const btCall = calls.find((c) => c.url.includes('clouddownload.115.com/web/?ac=add_task_bt'));
+    assert.ok(btCall, 'switch ON must call add_task_bt');
+    const btParams = new URLSearchParams(btCall!.body || '');
+    assert.equal(btParams.get('info_hash'), infoHash);
+    assert.equal(btParams.get('wanted'), '2,3,6', 'wanted must contain only missing Ep03 + Ep03.ass + Ep04');
+    assert.equal(btParams.get('wp_path_id'), '3573193495348774620');
+    assert.equal(calls.some((c) => c.url.includes('ac=add_task_url')), false, 'selective hit must NOT call add_task_url');
+    assert.equal(onRes.offlineTask?.selective_wanted, '2,3,6');
+    assert.deepEqual(onRes.offlineTask?.selective_episodes, ['S01E03', 'S01E04']);
+
+    // 4d) Switch ON + all episodes already owned -> skip without consuming 115 quota
+    st.offlineTasks = [];
+    calls.length = 0;
+    const skipRes = await st.executeTransferReal({
+      subId: 88,
+      tmdbId: 88888,
+      mediaType: 'tv',
+      subTitle: 'Sword of Coming',
+      cloud: '115',
+      source: 'mikan',
+      url: magnetUrl,
+      torrentUrl,
+      pw: '',
+      note: '[SubGroup] Sword of Coming 01-04',
+      score: 0.9,
+      existingEpisodeKeys: ['S01E01', 'S01E02', 'S01E03', 'S01E04'],
+    });
+    assert.equal(skipRes.ok, true);
+    assert.equal(skipRes.skippedDuplicate, true);
+    assert.equal(calls.some((c) => c.url.includes('add_task_bt') || c.url.includes('add_task_url')), false, 'all-owned torrent must NOT spend 115 offline quota');
+
+    // 4e) Switch ON + torrent fetch fails (404) -> graceful fallback to legacy full-package add_task_url
+    st.offlineTasks = [];
+    calls.length = 0;
+    torrentEndpointFail = true;
+    const fbRes = await st.executeTransferReal({
+      subId: 88,
+      tmdbId: 88888,
+      mediaType: 'tv',
+      subTitle: 'Sword of Coming',
+      cloud: '115',
+      source: 'mikan',
+      url: magnetUrl,
+      torrentUrl,
+      pw: '',
+      note: '[SubGroup] Sword of Coming 01-04',
+      score: 0.9,
+      existingEpisodeKeys: ['S01E01', 'S01E02'],
+    });
+    assert.equal(fbRes.ok, true, fbRes.msg);
+    assert.equal(fbRes.offlineQueued, true);
+    assert.equal(calls.some((c) => c.url.includes('ac=add_task_url')), true, '404 torrent fetch must gracefully fall back to add_task_url');
+    assert.equal(calls.some((c) => c.url.includes('ac=add_task_bt')), false);
+    assert.equal(fbRes.offlineTask?.selective_wanted, undefined);
+
+    // 4f) Direct `cloud115OfflineAddReal` with empty wantedIndices keeps legacy add_task_url
+    calls.length = 0;
+    const directLegacy = await cloud115OfflineAddReal(st.secrets.cookie115, magnetUrl, '3573193495348774620', {
+      wantedIndices: [],
+    });
+    assert.equal(directLegacy.ok, true);
+    assert.equal(calls.some((c) => c.url.includes('ac=add_task_url')), true);
   } finally {
     globalThis.fetch = origFetch;
     reset115RateLimitState();
