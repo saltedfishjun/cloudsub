@@ -360,6 +360,21 @@ export interface TmdbSeasonInfo {
   air_date?: string;
 }
 
+export interface TmdbSpecialEpisodeItem {
+  season_number?: number;
+  episode_number: number;
+  name: string;
+  air_date?: string;
+  still_path?: string;
+}
+
+export const ROUND5_CONFIG_DEFAULTS = {
+  special_merge_to_tv_s00: true,
+  strm_auto_clean_out_of_range: true,
+  strm_dead_check_enable: true,
+  job_strm_cloud_reconcile_hours: 24,
+} as const;
+
 export interface RankingItem {
   tmdb_id: number;
   media_type: MediaType;
@@ -377,6 +392,8 @@ export interface RankingItem {
   episodes?: number;
   aired_episodes?: number;
   season_map?: TmdbSeasonInfo[];
+  /** TMDB Season 0 (Specials) episode count; season_map remains regular seasons (>= 1) only. */
+  special_season_count?: number;
   tmdb_status?: string;
   release_date?: string;
   last_episode_to_air?: TmdbEpisodeAirRef;
@@ -428,6 +445,8 @@ export interface Subscription {
   missing_eps: number;
   special_eps: number;
   season_map?: TmdbSeasonInfo[];
+  /** TMDB Season 0 (Specials) episode count, used for lazy-loading specials catalog. */
+  special_season_count?: number;
   tmdb_episode_group_id?: string;
   tmdb_episode_group_name?: string;
   mikan_bangumi_id?: string;
@@ -967,6 +986,12 @@ export interface SafeConfig {
   strm_prune_orphans: boolean;
   strm_sync_subtitles: boolean;
   strm_delete_cloud_on_missing: boolean;
+  /** Round 5: Auto-route theatrical/special movies into main TV sub Season 00 (default true). */
+  special_merge_to_tv_s00?: boolean;
+  /** Round 5: Auto-clean out-of-range foreign episode STRM files (default true). */
+  strm_auto_clean_out_of_range?: boolean;
+  /** Round 5: Enable dead-link (502) STRM detection & recovery (default true). */
+  strm_dead_check_enable?: boolean;
   strm_nfo_mode: StrmNfoMode;
   strm_nfo_download_images: boolean;
   strm_nfo_lockdata: boolean;
@@ -1005,6 +1030,8 @@ export interface SafeConfig {
   job_clean_empty_min: number;
   job_emby_sync_min: number;
   job_strm_sync_hours: number;
+  /** Round 5: Interval in hours for full cloud-directory STRM reconcile (default 24h). */
+  job_strm_cloud_reconcile_hours?: number;
   job_cloud_scan_hours: number;
   cloud_auto_enrich: boolean;
   cloud_scan_extra_roots: CloudScanExtraRoot[];

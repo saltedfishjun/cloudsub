@@ -56,8 +56,12 @@ import {
   buildSubscriptionCalendar,
 } from '../src/server/calendar.ts';
 import {
+  clearTmdbSpecialsCatalogCache,
   countAiredEpisodesFromTmdbSeasonPayload,
   deriveAiredSeasonsFromTmdbDetail,
+  fetchTmdbSeasonEpisodes,
+  fetchTmdbSpecialsCatalogReal,
+  mapTmdbItem,
 } from '../src/server/drivers/tmdb.ts';
 import { matchesRectifyTargetShow } from '../src/hooks/useRectifyTask.ts';
 import { CloudSubDatabase } from '../src/server/db.ts';
@@ -131,6 +135,8 @@ import { collectProtected115Cids } from '../src/server/libraryManage.ts';
 import { LibraryRectifyService } from '../src/server/libraryRectifyService.ts';
 import { applyLocalStrmRectifyReal, scanLocalStrmAuditReal } from '../src/server/localStrmRectify.ts';
 import {
+  analyzeShareVideoOwnership,
+  buildSpecialsEpisodeIndex,
   checkPerFileIngestSafety,
   compareSubscriptionMatchCandidates,
   computeTitleSimilarityFast,
@@ -146,8 +152,11 @@ import {
   mapAbsoluteEpisodeToTmdbSeason,
   matchPreferredSubgroup,
   parseCandidateEpisodeRange,
+  parseTheatricalSpecialCandidate,
+  resolveTheatricalSpecialToTvSub,
   shouldRemapExplicitSeasonAsAbsolute,
   stripBracketNoiseSmart,
+  type SpecialsTvSubCandidate,
 } from '../src/server/matcher.ts';
 import {
   createRectifyShowResolver,
@@ -170,17 +179,22 @@ import {
   buildEpisodeNfoXml,
   buildMovieNfoXml,
   buildTvShowNfoXml,
+  clearNfoSeasonDetailCache,
   discoverLocalStrmShows,
+  fetchTmdbTvShowForNfo,
   parseTmdbEpisodeGroupToSeasonEpisodes,
+  scrapeDiscoveredStrmShowReal,
 } from '../src/server/strmNfoScraper.ts';
 import { convertSubtitleToWebVtt, decodeSubtitleBuffer } from '../src/server/subtitleVtt.ts';
-import type {
-  CategoryDirConfig,
-  LibraryItem,
-  OfflineDownloadTask,
-  PendingItem,
-  Subscription,
-  TmdbSeasonInfo,
+import {
+  ROUND5_CONFIG_DEFAULTS,
+  type CategoryDirConfig,
+  type LibraryItem,
+  type OfflineDownloadTask,
+  type PendingItem,
+  type Subscription,
+  type TmdbSeasonInfo,
+  type TmdbSpecialEpisodeItem,
 } from '../src/types/cloudsub.ts';
 
 interface TestCase {
@@ -10057,7 +10071,7 @@ test('FX-17: Perfect World Movie 01/02/03 matches #65 as S01E01-E03 and keeps 21
     });
     assert.equal(safe.ok, true);
 
-    // Main TV series 完美世界 must NOT steal 完美世界剧场版
+    // Main TV series 完美世界 without specialsCatalog (or on untitled 完美世界剧场版01 without subtitle) must NOT auto-transfer
     const evTv = evaluateMatchAndNaming({
       subTitle: '完美世界',
       subYear: '2021',
@@ -10775,6 +10789,820 @@ test('FX-19: Subscription tie-break selects #65 火之灰烬 regardless of subs 
   } finally {
     globalThis.fetch = origFetch;
     reset115RateLimitState();
+  }
+});
+
+// ============================================================================
+// Round 5 Phase 1 Regression Tests (FX-20, FX-21, FX-22, FX-25)
+// ============================================================================
+
+// FX-20: TMDB Season 0 driver + Perfect World multi-part (火之灰烬 S00E01-E03) & single-part (九劫焚天 S00E04) auto-routing to main TV Season 00
+test('FX-20: TMDB Season 0 catalog + Perfect World 火之灰烬 (S00E01-E03) & 九劫焚天 (S00E04) route cleanly to main TV Season 00', async () => {
+  // 1) Round 5 config defaults match approved plan
+  assert.equal(ROUND5_CONFIG_DEFAULTS.special_merge_to_tv_s00, true);
+  assert.equal(ROUND5_CONFIG_DEFAULTS.strm_auto_clean_out_of_range, true);
+  assert.equal(ROUND5_CONFIG_DEFAULTS.strm_dead_check_enable, true);
+  assert.equal(ROUND5_CONFIG_DEFAULTS.job_strm_cloud_reconcile_hours, 24);
+
+  // 2) mapTmdbItem exposes special_season_count while keeping season_map regular-only (>= 1)
+  const mappedPw = mapTmdbItem(
+    {
+      id: 124101,
+      name: '完美世界',
+      first_air_date: '2021-04-23',
+      number_of_seasons: 1,
+      number_of_episodes: 260,
+      status: 'Returning Series',
+      origin_country: ['CN'],
+      original_language: 'zh',
+      genres: [{ id: 16, name: '动画' }],
+      seasons: [
+        { season_number: 0, episode_count: 4, name: '特别篇', air_date: '2024-09-14' },
+        { season_number: 1, episode_count: 260, name: '第 1 季', air_date: '2021-04-23' },
+      ],
+    },
+    'tv'
+  );
+  assert.equal(mappedPw.special_season_count, 4);
+  assert.equal(mappedPw.season_map?.length, 1);
+  assert.equal(mappedPw.season_map?.[0].season_number, 1);
+  assert.equal(mappedPw.season_map?.[0].episode_count, 260);
+
+  // 3) fetchTmdbSeasonEpisodes allows sn=0 (still rejects sn<0) & fetchTmdbSpecialsCatalogReal caches 12h + writes season_number=0 to DB writer
+  const origFetch = globalThis.fetch;
+  let tmdbCalls = 0;
+  const dbWrites: Array<{ tmdbId: number; mediaType: string; seasonNumber: number; rows: Array<{ episode_number: number; air_date: string; title?: string }> }> = [];
+  const mockDbWriter = {
+    upsertEpisodeScheduleRows(
+      tmdbId: number,
+      mediaType: 'movie' | 'tv',
+      seasonNumber: number,
+      rows: Array<{ episode_number: number; air_date: string; title?: string; still_path?: string }>
+    ) {
+      dbWrites.push({ tmdbId, mediaType, seasonNumber, rows });
+    },
+  };
+
+  try {
+    clearTmdbSpecialsCatalogCache(124101);
+    clearTmdbSpecialsCatalogCache(999123);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      tmdbCalls += 1;
+      if (url.includes('/tv/124101/season/0')) {
+        return new Response(
+          JSON.stringify({
+            season_number: 0,
+            episodes: [
+              { episode_number: 1, name: '完美世界剧场版：火之灰烬（上）', air_date: '2024-09-14', still_path: '/s00e01.jpg' },
+              { episode_number: 2, name: '完美世界剧场版：火之灰烬（中）', air_date: '2024-09-14', still_path: '/s00e02.jpg' },
+              { episode_number: 3, name: '完美世界剧场版：火之灰烬（下）', air_date: '2024-09-14', still_path: '/s00e03.jpg' },
+              { episode_number: 4, name: '完美世界剧场版：九劫焚天', air_date: '2026-01-10', still_path: '/s00e04.jpg' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/tv/999123/season/0')) {
+        return new Response(JSON.stringify({ status_message: 'Not Found' }), { status: 404 });
+      }
+      return new Response('unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    const negSn = await fetchTmdbSeasonEpisodes({
+      base: 'https://api.themoviedb.org/3',
+      apiKey: 'mock_key',
+      tmdbId: 124101,
+      seasonNumber: -1,
+    });
+    assert.equal(negSn.ok, false);
+
+    const cat1 = await fetchTmdbSpecialsCatalogReal({
+      base: 'https://api.themoviedb.org/3',
+      apiKey: 'mock_key',
+      tmdbId: 124101,
+      db: mockDbWriter,
+    });
+    assert.equal(cat1.ok, true);
+    assert.equal(cat1.fromCache, false);
+    assert.equal(cat1.episodes.length, 4);
+    assert.equal(cat1.episodes[0].season_number, 0);
+    assert.equal(cat1.episodes[3].episode_number, 4);
+    assert.equal(tmdbCalls, 1);
+    assert.equal(dbWrites.length, 1);
+    assert.equal(dbWrites[0].tmdbId, 124101);
+    assert.equal(dbWrites[0].seasonNumber, 0);
+    assert.equal(dbWrites[0].rows.length, 4);
+
+    // Second call must hit 12h memory cache without extra fetch
+    const cat2 = await fetchTmdbSpecialsCatalogReal({
+      base: 'https://api.themoviedb.org/3',
+      apiKey: 'mock_key',
+      tmdbId: 124101,
+      db: mockDbWriter,
+    });
+    assert.equal(cat2.ok, true);
+    assert.equal(cat2.fromCache, true);
+    assert.equal(cat2.episodes.length, 4);
+    assert.equal(tmdbCalls, 1, '12h memory cache must prevent duplicate TMDB fetches');
+
+    // 404 on show without Season 0 returns empty catalog cleanly
+    const cat404 = await fetchTmdbSpecialsCatalogReal({
+      base: 'https://api.themoviedb.org/3',
+      apiKey: 'mock_key',
+      tmdbId: 999123,
+    });
+    assert.equal(cat404.ok, true);
+    assert.equal(cat404.episodes.length, 0);
+
+    // 4) buildSpecialsEpisodeIndex groups multi-part and single-part specials accurately
+    const idx = buildSpecialsEpisodeIndex(cat1.episodes, { showTitle: '完美世界', tmdbId: 124101 });
+    assert.equal(idx.groups.length, 2);
+    assert.equal(idx.groups[0].baseTitle, '火之灰烬');
+    assert.deepEqual(idx.groups[0].episodeNumbers, [1, 2, 3]);
+    assert.equal(idx.groups[0].isMultiPart, true);
+    assert.deepEqual(idx.groups[0].years, ['2024']);
+    assert.equal(idx.groups[1].baseTitle, '九劫焚天');
+    assert.deepEqual(idx.groups[1].episodeNumbers, [4]);
+    assert.equal(idx.groups[1].isMultiPart, false);
+    assert.deepEqual(idx.groups[1].years, ['2026']);
+
+    // Also verify numeric suffix variant ("火之灰烬", "火之灰烬2", "火之灰烬3" within 60 days)
+    const idxNumVariant = buildSpecialsEpisodeIndex(
+      [
+        { episode_number: 1, name: '火之灰烬', air_date: '2024-09-14' },
+        { episode_number: 2, name: '火之灰烬2', air_date: '2024-09-14' },
+        { episode_number: 3, name: '火之灰烬3', air_date: '2024-09-14' },
+      ],
+      { showTitle: '完美世界', tmdbId: 124101 }
+    );
+    assert.equal(idxNumVariant.groups.length, 1);
+    assert.deepEqual(idxNumVariant.groups[0].episodeNumbers, [1, 2, 3]);
+
+    // 5) resolveTheatricalSpecialToTvSub + evaluateMatchAndNaming route 火之灰烬 01/02/03 -> S00E01..E03 & 九劫焚天 -> S00E04
+    const pwSub: SpecialsTvSubCandidate = {
+      id: 12,
+      tmdb_id: 124101,
+      media_type: 'tv',
+      title: '完美世界',
+      official: '完美世界',
+      year: '2021',
+      status: 'active',
+      genres: ['动画'],
+      region: '华语',
+      specials: cat1.episodes,
+    };
+    const pwSeasonMap: TmdbSeasonInfo[] = [{ season_number: 1, episode_count: 260, aired_episode_count: 260 }];
+
+    for (const [idxNum, fn, parent] of [
+      ['01', '完美世界剧场版 火之灰烬 01.2160p.WEB-DL.H265.AAC.mp4', ''],
+      ['02', '完美世界剧场版02.2160p.WEB-DL.H265.AAC.mp4', '完美世界剧场版 火之灰烬'],
+      ['03', '完美世界剧场版 火之灰烬 (下).2160p.WEB-DL.H265.AAC.mp4', ''],
+    ] as Array<[string, string, string]>) {
+      const note = parent ? `${parent} ${fn}` : fn;
+      const res = resolveTheatricalSpecialToTvSub({ note, fileNameOnly: fn, parentHint: parent || undefined, subs: [pwSub] });
+      assert.equal(res.confidence, 'high', `Expected high confidence for ${note}, got ${res.confidence} (${res.reasonCode}: ${res.reason})`);
+      assert.equal(res.season, 0);
+      assert.equal(res.episodeStr, idxNum);
+      assert.equal(res.matchedSub?.tmdb_id, 124101);
+
+      const ev = evaluateMatchAndNaming({
+        subTitle: '完美世界',
+        subYear: '2021',
+        tmdbId: 124101,
+        mediaType: 'tv',
+        genres: ['动画'],
+        region: '华语',
+        totalEps: 260,
+        airedEps: 260,
+        seasonMap: pwSeasonMap,
+        minScore: 0.72,
+        note,
+        fileNameOnly: fn,
+        ext: 'mp4',
+        specialsCatalog: cat1.episodes,
+      });
+      assert.equal(ev.verdict, 'auto_transfer', `evaluateMatchAndNaming expected auto_transfer for ${note}, got ${ev.verdict}`);
+      assert.equal(ev.season, 0);
+      assert.equal(ev.episode, idxNum);
+      assert.equal(ev.is_special, true);
+      assert.equal(ev.season_dir, 'Season 00');
+      assert.equal(ev.formatted_file, `完美世界 (2021) - S00E${idxNum}.2160P.WEB-DL.H265.AAC.mp4`);
+      assert.ok(ev.archive_path.endsWith(`动漫/国产动画/完美世界 (2021) {tmdb-124101}/Season 00/完美世界 (2021) - S00E${idxNum}.2160P.WEB-DL.H265.AAC.mp4`));
+    }
+
+    // Single-episode theatrical movie 九劫焚天 (both prefixed and bare subtitle) -> S00E04
+    for (const jjFn of ['完美世界剧场版 九劫焚天.2160p.WEB-DL.H265.AAC.mp4', '九劫焚天.2160p.WEB-DL.H265.AAC.mp4']) {
+      const jjRes = resolveTheatricalSpecialToTvSub({ note: jjFn, fileNameOnly: jjFn, subs: [pwSub] });
+      assert.equal(jjRes.confidence, 'high', `${jjFn}: ${jjRes.reason}`);
+      assert.equal(jjRes.season, 0);
+      assert.equal(jjRes.episodeStr, '04');
+      assert.equal(jjRes.reasonCode, 'matched_s00_single');
+    }
+
+    const evJiuJie = evaluateMatchAndNaming({
+      subTitle: '完美世界',
+      subYear: '2021',
+      tmdbId: 124101,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '华语',
+      totalEps: 260,
+      airedEps: 260,
+      seasonMap: pwSeasonMap,
+      minScore: 0.72,
+      note: '完美世界剧场版 九劫焚天.2160p.WEB-DL.H265.AAC.mp4',
+      fileNameOnly: '完美世界剧场版 九劫焚天.2160p.WEB-DL.H265.AAC.mp4',
+      ext: 'mp4',
+      specialsCatalog: cat1.episodes,
+    });
+    assert.equal(evJiuJie.verdict, 'auto_transfer');
+    assert.equal(evJiuJie.season, 0);
+    assert.equal(evJiuJie.episode, '04');
+    assert.equal(evJiuJie.season_dir, 'Season 00');
+    assert.equal(evJiuJie.formatted_file, '完美世界 (2021) - S00E04.2160P.WEB-DL.H265.AAC.mp4');
+
+    // 6) S00 dedup: S00E01 2160p beats 1080p, while S00E01 and S00E04 coexist cleanly
+    assert.equal(extractEpisodeKeyFromFile('完美世界 (2021) - S00E01.2160P.mp4', 'tv'), 'S0E1');
+    assert.equal(extractEpisodeKeyFromFile('完美世界 (2021) - S00E04.2160P.mp4', 'tv'), 'S0E4');
+    const s00Dedup = classifyIncomingAgainstExisting115Folder(
+      [
+        {
+          file: { fid: 's00_1_1080', cid: 's0', pickCode: 'p1', name: '火之灰烬01.1080p.mp4', isDir: false, size: 600_000_000 },
+          finalName: '完美世界 (2021) - S00E01.1080P.mp4',
+          isVideo: true,
+        },
+        {
+          file: { fid: 's00_1_2160', cid: 's0', pickCode: 'p2', name: '火之灰烬01.2160p.mp4', isDir: false, size: 1_800_000_000 },
+          finalName: '完美世界 (2021) - S00E01.2160P.mp4',
+          isVideo: true,
+        },
+        {
+          file: { fid: 's00_4_2160', cid: 's0', pickCode: 'p4', name: '九劫焚天.2160p.mp4', isDir: false, size: 2_100_000_000 },
+          finalName: '完美世界 (2021) - S00E04.2160P.mp4',
+          isVideo: true,
+        },
+      ],
+      [],
+      'tv'
+    );
+    assert.deepEqual(s00Dedup.keepItems.map((x) => x.file.fid).sort(), ['s00_1_2160', 's00_4_2160']);
+    assert.deepEqual(s00Dedup.skipItems.map((x) => x.file.fid), ['s00_1_1080']);
+
+    // 7) Regular episode must remain completely unaffected by specialsCatalog
+    const evRegular = evaluateMatchAndNaming({
+      subTitle: '完美世界',
+      subYear: '2021',
+      tmdbId: 124101,
+      mediaType: 'tv',
+      genres: ['动画'],
+      region: '华语',
+      totalEps: 260,
+      airedEps: 260,
+      seasonMap: pwSeasonMap,
+      minScore: 0.72,
+      note: '完美世界 S01E200.2160p.WEB-DL.H265.mp4',
+      fileNameOnly: '完美世界 S01E200.2160p.WEB-DL.H265.mp4',
+      ext: 'mp4',
+      specialsCatalog: cat1.episodes,
+    });
+    assert.equal(evRegular.verdict, 'auto_transfer');
+    assert.equal(evRegular.season, 1);
+    assert.equal(evRegular.episode, '200');
+    assert.equal(evRegular.is_special, false);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearTmdbSpecialsCatalogCache();
+  }
+});
+
+// FX-21: Cross-IP universality (斗破苍穹 + 吞噬星空 + 海贼王 synonym + emoji censorship) + discover_companion hints + Non-Video priority
+test('FX-21: Cross-IP S00 resolution (斗破苍穹/吞噬星空/海贼王), share companion hints & Non-Video top priority', () => {
+  const dpcqSub: SpecialsTvSubCandidate = {
+    id: 21,
+    tmdb_id: 76311,
+    media_type: 'tv',
+    title: '斗破苍穹',
+    official: '斗破苍穹',
+    year: '2017',
+    status: 'active',
+    genres: ['动画'],
+    region: '华语',
+    specials: [
+      { episode_number: 1, name: '特别篇 沙之澜歌 第1集', air_date: '2019-04-14' },
+      { episode_number: 2, name: '特别篇 沙之澜歌 第2集', air_date: '2019-04-21' },
+      { episode_number: 3, name: '特别篇 沙之澜歌 第3集', air_date: '2019-04-28' },
+      { episode_number: 4, name: '斗破苍穹剧场版：双帝之战', air_date: '2026-05-01' },
+    ],
+  };
+
+  const tsxkSub: SpecialsTvSubCandidate = {
+    id: 22,
+    tmdb_id: 113878,
+    media_type: 'tv',
+    title: '吞噬星空',
+    official: '吞噬星空',
+    year: '2020',
+    status: 'active',
+    genres: ['动画'],
+    region: '华语',
+    specials: [
+      { episode_number: 1, name: '吞噬星空剧场版 血洛大陆', air_date: '2024-12-07' },
+      { episode_number: 2, name: '吞噬星空剧场版 决战原始星', air_date: '2025-11-01' },
+    ],
+  };
+
+  const opSub: SpecialsTvSubCandidate = {
+    id: 23,
+    tmdb_id: 37854,
+    media_type: 'tv',
+    title: '海贼王',
+    official: '海贼王',
+    alias: 'ONE PIECE',
+    year: '1999',
+    status: 'active',
+    genres: ['动画'],
+    region: '日韩',
+    specials: [{ episode_number: 15, name: '航海王：红发歌姬', air_date: '2022-08-06' }],
+  };
+
+  const allSubs = [dpcqSub, tsxkSub, opSub];
+
+  // 1) 斗破苍穹 双帝之战 & 沙之澜歌 第2集 / Part 3
+  const rShuangDi = resolveTheatricalSpecialToTvSub({
+    note: '斗破苍穹剧场版 双帝之战.2160p.WEB-DL.H265.mp4',
+    fileNameOnly: '斗破苍穹剧场版 双帝之战.2160p.WEB-DL.H265.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rShuangDi.confidence, 'high');
+  assert.equal(rShuangDi.matchedSub?.id, 21);
+  assert.equal(rShuangDi.episodeStr, '04');
+
+  const rSha2 = resolveTheatricalSpecialToTvSub({
+    note: '斗破苍穹 特别篇 沙之澜歌 第2集.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rSha2.confidence, 'high');
+  assert.equal(rSha2.matchedSub?.id, 21);
+  assert.equal(rSha2.episodeStr, '02');
+
+  const rSha3 = resolveTheatricalSpecialToTvSub({
+    note: '斗破苍穹 特别篇 沙之澜歌 Part 3.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rSha3.confidence, 'high');
+  assert.equal(rSha3.episodeStr, '03');
+
+  // 2) 吞噬星空 血洛大陆 (prefixed & bare) + 决战原始星
+  const rXueLuo = resolveTheatricalSpecialToTvSub({
+    note: '吞噬星空剧场版 血洛大陆 2024 4K.mkv',
+    subs: allSubs,
+  });
+  assert.equal(rXueLuo.confidence, 'high');
+  assert.equal(rXueLuo.matchedSub?.id, 22);
+  assert.equal(rXueLuo.episodeStr, '01');
+
+  const rXueLuoBare = resolveTheatricalSpecialToTvSub({
+    note: '血洛大陆.2160p.mkv',
+    subs: allSubs,
+  });
+  assert.equal(rXueLuoBare.confidence, 'high');
+  assert.equal(rXueLuoBare.matchedSub?.id, 22);
+  assert.equal(rXueLuoBare.episodeStr, '01');
+
+  const rYuanShi = resolveTheatricalSpecialToTvSub({
+    note: '吞噬星空剧场版 决战原始星 2025.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rYuanShi.confidence, 'high');
+  assert.equal(rYuanShi.matchedSub?.id, 22);
+  assert.equal(rYuanShi.episodeStr, '02');
+
+  // 3) Builtin synonym matching: 航海王 -> 海贼王 S00E15
+  const rRed = resolveTheatricalSpecialToTvSub({
+    note: '航海王 剧场版 红发歌姬 2022.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rRed.confidence, 'high');
+  assert.equal(rRed.matchedSub?.id, 23);
+  assert.equal(rRed.episodeStr, '15');
+
+  // 4) Share ownership discover_companion carries franchisePrefix/specialSubtitle hints & emoji censorship resolves to S00E01
+  const shareAnalysis = analyzeShareVideoOwnership({
+    entries: [
+      { id: 'v1', fileName: '吞噬星空 S01E120.2160p.mp4', relFolders: ['吞噬星空'] },
+      { id: 'v2', fileName: '🩸落大🦌.2160p.mp4', relFolders: ['吞噬星空', '吞噬星空剧场版 🩸落大🦌'] },
+    ],
+    targetSub: { id: 22, title: '吞噬星空', mediaType: 'tv', status: 'active', year: '2020', category: '动漫', subCategory: '国产动画' },
+    allSubs: [{ id: 22, title: '吞噬星空', mediaType: 'tv', status: 'active', year: '2020', category: '动漫', subCategory: '国产动画' }],
+  });
+  const decV2 = shareAnalysis.decisions.get('v2');
+  assert.equal(decV2?.action, 'discover_companion');
+  if (decV2?.action === 'discover_companion') {
+    assert.ok(decV2.franchisePrefix);
+    assert.ok(decV2.specialSubtitle);
+    const s00FromShare = resolveTheatricalSpecialToTvSub({
+      note: `${decV2.rawFolderName} 🩸落大🦌.2160p.mp4`,
+      fileNameOnly: '🩸落大🦌.2160p.mp4',
+      parentHint: decV2.rawFolderName,
+      subs: allSubs,
+      lockedSub: tsxkSub,
+      trustLockedSubFranchise: true,
+    });
+    assert.equal(s00FromShare.confidence, 'high', `Emoji-censored companion must resolve to S00E01, got ${s00FromShare.reason}`);
+    assert.equal(s00FromShare.episodeStr, '01');
+  }
+
+  // 5) Non-Video Resource Guard keeps highest priority (OST/FLAC & Comic/AVIF NEVER enter S00)
+  for (const badNote of [
+    '完美世界剧场版 火之灰烬 OST FLAC',
+    '吞噬星空 血洛大陆 设定集 漫画 AVIF',
+  ]) {
+    const nvRes = resolveTheatricalSpecialToTvSub({ note: badNote, subs: allSubs });
+    assert.equal(nvRes.confidence, 'unmatched');
+    assert.equal(nvRes.reasonCode, 'non_video_blocked');
+    assert.equal(nvRes.blockMovieFallback, false);
+  }
+  const evOst = evaluateMatchAndNaming({
+    subTitle: '吞噬星空',
+    subYear: '2020',
+    tmdbId: 113878,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '吞噬星空 血洛大陆 OST FLAC 无损音乐',
+    specialsCatalog: tsxkSub.specials,
+  });
+  assert.equal(evOst.verdict, 'rejected');
+});
+
+// FX-22: S00 safety gates & Boss Decision 1 (missing subtitle, S00 not found, compilation, narrow gap, year conflict, multi-show ambiguity, cross-IP, cross-format)
+test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format specials without guessing S00E01 or movie fallback', () => {
+  const pwSpecials: TmdbSpecialEpisodeItem[] = [
+    { episode_number: 1, name: '火之灰烬（上）', air_date: '2024-09-14' },
+    { episode_number: 2, name: '火之灰烬（中）', air_date: '2024-09-14' },
+    { episode_number: 3, name: '火之灰烬（下）', air_date: '2024-09-14' },
+    { episode_number: 4, name: '九劫焚天', air_date: '2026-01-10' },
+  ];
+  const pwSub: SpecialsTvSubCandidate = {
+    id: 12,
+    tmdb_id: 124101,
+    media_type: 'tv',
+    title: '完美世界',
+    official: '完美世界',
+    year: '2021',
+    status: 'active',
+    genres: ['动画'],
+    region: '华语',
+    specials: pwSpecials,
+  };
+  const dragonSub: SpecialsTvSubCandidate = {
+    id: 16,
+    tmdb_id: 158101,
+    media_type: 'tv',
+    title: '龙族',
+    official: '龙族',
+    year: '2022',
+    status: 'active',
+    genres: ['动画'],
+    region: '华语',
+    specials: [{ episode_number: 1, name: '龙族特别篇 哀悼之翼', air_date: '2023-08-01' }],
+  };
+  const opSub: SpecialsTvSubCandidate = {
+    id: 23,
+    tmdb_id: 37854,
+    media_type: 'tv',
+    title: '海贼王',
+    official: '海贼王',
+    year: '1999',
+    status: 'active',
+    genres: ['动画'],
+    region: '日韩',
+    specials: [{ episode_number: 1, name: '黄金岛冒险', air_date: '2000-03-04' }],
+  };
+  const allSubs = [pwSub, dragonSub, opSub];
+
+  // 1) Bare "完美世界剧场版01.2160p.mp4" without subtitle in parent or filename -> ambiguous, NEVER auto S00E01!
+  const bareParsed = parseTheatricalSpecialCandidate(
+    '完美世界剧场版.2160p 完美世界剧场版01.2160p.WEB-DL.H265.mp4',
+    '完美世界剧场版01.2160p.WEB-DL.H265.mp4',
+    '完美世界剧场版.2160p'
+  );
+  assert.equal(bareParsed.franchisePrefix, '完美世界');
+  assert.equal(bareParsed.specialSubtitle, '');
+  assert.equal(bareParsed.partIndex, 1);
+
+  const rBare = resolveTheatricalSpecialToTvSub({
+    note: '完美世界剧场版.2160p 完美世界剧场版01.2160p.WEB-DL.H265.mp4',
+    fileNameOnly: '完美世界剧场版01.2160p.WEB-DL.H265.mp4',
+    parentHint: '完美世界剧场版.2160p',
+    subs: allSubs,
+  });
+  assert.equal(rBare.confidence, 'ambiguous');
+  assert.equal(rBare.reasonCode, 's00_missing_subtitle');
+  assert.equal(rBare.matchedSub?.id, 12);
+  assert.equal(rBare.blockMovieFallback, true);
+  assert.equal(rBare.episodeNumber, undefined);
+
+  const evBare = evaluateMatchAndNaming({
+    subTitle: '完美世界',
+    subYear: '2021',
+    tmdbId: 124101,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '完美世界剧场版.2160p 完美世界剧场版01.2160p.WEB-DL.H265.mp4',
+    fileNameOnly: '完美世界剧场版01.2160p.WEB-DL.H265.mp4',
+    specialsCatalog: pwSpecials,
+  });
+  assert.equal(evBare.verdict, 'pending_review');
+  assert.equal(evBare.episode, null, 'Must never silently guess S00E01 on untitled theatrical file');
+
+  // 2) Boss Decision 1: S00 does NOT list this new theatrical movie -> unmatched + blockMovieFallback=true + pending_review (no movie fallback, no guessed S00E05!)
+  const rUnlisted = resolveTheatricalSpecialToTvSub({
+    note: '完美世界剧场版 未知新篇章 2027.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rUnlisted.confidence, 'unmatched');
+  assert.equal(rUnlisted.reasonCode, 's00_not_found');
+  assert.equal(rUnlisted.matchedSub?.id, 12);
+  assert.equal(rUnlisted.blockMovieFallback, true);
+  assert.equal(rUnlisted.episodeNumber, undefined);
+
+  const evUnlisted = evaluateMatchAndNaming({
+    subTitle: '完美世界',
+    subYear: '2021',
+    tmdbId: 124101,
+    mediaType: 'tv',
+    genres: ['动画'],
+    region: '华语',
+    note: '完美世界剧场版 未知新篇章 2027.2160p.mp4',
+    specialsCatalog: pwSpecials,
+  });
+  assert.equal(evUnlisted.verdict, 'pending_review');
+  assert.equal(evUnlisted.episode, null);
+
+  // 3) Multi-part compilation / missing part index / out-of-range part index -> ambiguous
+  const rComp = resolveTheatricalSpecialToTvSub({
+    note: '完美世界剧场版 火之灰烬 完整合集.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rComp.confidence, 'ambiguous');
+  assert.equal(rComp.reasonCode, 's00_compilation_ambiguous');
+
+  const rNoPart = resolveTheatricalSpecialToTvSub({
+    note: '完美世界剧场版 火之灰烬.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rNoPart.confidence, 'ambiguous');
+  assert.equal(rNoPart.reasonCode, 's00_missing_part_index');
+
+  const rBadPart = resolveTheatricalSpecialToTvSub({
+    note: '完美世界剧场版 火之灰烬 05.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rBadPart.confidence, 'ambiguous');
+  assert.equal(rBadPart.reasonCode, 's00_part_out_of_range');
+
+  // 4) Narrow score gap (< 0.10) between two similar S00 groups -> ambiguous
+  const closeGapSub: SpecialsTvSubCandidate = {
+    id: 30,
+    tmdb_id: 300001,
+    media_type: 'tv',
+    title: '星辰变',
+    official: '星辰变',
+    year: '2018',
+    genres: ['动画'],
+    region: '华语',
+    specials: [
+      { episode_number: 1, name: '苍穹之战秘境篇', air_date: '2023-01-01' },
+      { episode_number: 2, name: '苍穹之战终极篇', air_date: '2025-01-01' },
+    ],
+  };
+  const rGap = resolveTheatricalSpecialToTvSub({
+    note: '星辰变剧场版 苍穹之战.2160p.mp4',
+    subs: [closeGapSub],
+  });
+  assert.equal(rGap.confidence, 'ambiguous');
+  assert.equal(rGap.reasonCode, 's00_gap_too_small');
+
+  // 5) Year conflict (|Δy| > 1) -> ambiguous
+  const rYear = resolveTheatricalSpecialToTvSub({
+    note: '完美世界剧场版 九劫焚天 2020.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rYear.confidence, 'ambiguous');
+  assert.equal(rYear.reasonCode, 's00_year_conflict');
+
+  // 6) Multi-show bare subtitle ambiguity -> ambiguous with both candidateSubs
+  const multiA: SpecialsTvSubCandidate = {
+    id: 41,
+    tmdb_id: 410001,
+    media_type: 'tv',
+    title: '甲剧',
+    genres: ['动画'],
+    specials: [{ episode_number: 1, name: '星辰之战', air_date: '2025-01-01' }],
+  };
+  const multiB: SpecialsTvSubCandidate = {
+    id: 42,
+    tmdb_id: 420001,
+    media_type: 'tv',
+    title: '乙剧',
+    genres: ['动画'],
+    specials: [{ episode_number: 1, name: '星辰之战', air_date: '2025-02-01' }],
+  };
+  const rMultiShow = resolveTheatricalSpecialToTvSub({
+    note: '星辰之战.2160p.mp4',
+    subs: [multiA, multiB],
+  });
+  assert.equal(rMultiShow.confidence, 'ambiguous');
+  assert.equal(rMultiShow.reasonCode, 'multi_tv_sub_ambiguous');
+  assert.equal(rMultiShow.candidateSubs?.length, 2);
+
+  // 7) Cross-IP collisions (权力的游戏前传：龙族 vs 龙族, 海贼王女 vs 海贼王) -> unmatched, NO blockMovieFallback
+  const rGotDragon = resolveTheatricalSpecialToTvSub({
+    note: '权力的游戏前传：龙族.2022.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rGotDragon.confidence, 'unmatched');
+  assert.equal(rGotDragon.reasonCode, 'no_tv_sub_matched');
+  assert.equal(rGotDragon.blockMovieFallback, false);
+
+  const rPiratePrincess = resolveTheatricalSpecialToTvSub({
+    note: '海贼王女.2021.1080p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rPiratePrincess.confidence, 'unmatched');
+  assert.equal(rPiratePrincess.reasonCode, 'no_tv_sub_matched');
+  assert.equal(rPiratePrincess.blockMovieFallback, false);
+
+  // 8) Cross-format conflict (live-action movie vs anime TV sub) -> cross_format_conflict
+  const rLiveAction = resolveTheatricalSpecialToTvSub({
+    note: '完美世界 真人电影 火之灰烬 2024.2160p.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rLiveAction.confidence, 'unmatched');
+  assert.equal(rLiveAction.reasonCode, 'cross_format_conflict');
+  assert.equal(rLiveAction.blockMovieFallback, false);
+
+  // 9) Unrelated standalone movie -> untouched (no_tv_sub_matched, blockMovieFallback=false)
+  const rStandalone = resolveTheatricalSpecialToTvSub({
+    note: '流浪地球2.2023.2160p.WEB-DL.H265.mp4',
+    subs: allSubs,
+  });
+  assert.equal(rStandalone.confidence, 'unmatched');
+  assert.equal(rStandalone.reasonCode, 'no_tv_sub_matched');
+  assert.equal(rStandalone.blockMovieFallback, false);
+});
+
+// FX-25 (Phase 1 offline): Episode Group omitting Specials still scrapes Season 00 NFO via `/tv/{id}/season/0` fallback
+test('FX-25: NFO scraper falls back to /tv/{id}/season/0 when bound Episode Group omits Specials', async () => {
+  const origFetch = globalThis.fetch;
+  const tmdbId = 551234;
+  const egId = '64f000000000000000000001';
+  let season0Fetched = 0;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx25-'));
+  const showDir = path.join(tmpRoot, '动漫', '国产动画', `完美世界 (2021) {tmdb-${tmdbId}}`);
+  const s01Dir = path.join(showDir, 'Season 01');
+  const s00Dir = path.join(showDir, 'Season 00');
+  fs.mkdirSync(s01Dir, { recursive: true });
+  fs.mkdirSync(s00Dir, { recursive: true });
+  fs.writeFileSync(path.join(s01Dir, '完美世界 (2021) - S01E01.2160P.strm'), 'http://localhost/play/1', 'utf8');
+  fs.writeFileSync(path.join(s00Dir, '完美世界 (2021) - S00E01.2160P.strm'), 'http://localhost/play/s1', 'utf8');
+  fs.writeFileSync(path.join(s00Dir, '完美世界 (2021) - S00E04.2160P.strm'), 'http://localhost/play/s4', 'utf8');
+
+  try {
+    clearNfoSeasonDetailCache(tmdbId);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/tv/episode_group/${egId}`)) {
+        return new Response(
+          JSON.stringify({
+            id: egId,
+            name: '标准年番分组（不含特别篇）',
+            groups: [
+              {
+                id: 'g1',
+                name: '第 1 季',
+                order: 1,
+                episodes: [
+                  {
+                    id: 90001,
+                    name: '大荒石村',
+                    overview: '石昊出生',
+                    air_date: '2021-04-23',
+                    season_number: 1,
+                    episode_number: 1,
+                    still_path: '/ep1.jpg',
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes(`/tv/${tmdbId}/season/0`)) {
+        season0Fetched += 1;
+        return new Response(
+          JSON.stringify({
+            season_number: 0,
+            name: '特别篇',
+            overview: '完美世界剧场版特辑',
+            air_date: '2024-09-14',
+            poster_path: '/s00-poster.jpg',
+            episodes: [
+              {
+                id: 91001,
+                name: '火之灰烬（上）',
+                overview: '火桑林之战',
+                air_date: '2024-09-14',
+                season_number: 0,
+                episode_number: 1,
+                still_path: '/s00e01.jpg',
+              },
+              {
+                id: 91004,
+                name: '九劫焚天',
+                overview: '九劫焚天剧场版',
+                air_date: '2026-01-10',
+                season_number: 0,
+                episode_number: 4,
+                still_path: '/s00e04.jpg',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes(`/tv/${tmdbId}`)) {
+        return new Response(
+          JSON.stringify({
+            id: tmdbId,
+            name: '完美世界',
+            original_name: '完美世界',
+            overview: '一粒尘可填海',
+            first_air_date: '2021-04-23',
+            vote_average: 8.5,
+            poster_path: '/poster.jpg',
+            backdrop_path: '/backdrop.jpg',
+            genres: [{ name: '动画' }],
+            seasons: [
+              { season_number: 0, name: '特别篇', overview: '特辑', air_date: '2024-09-14', poster_path: '/s00-poster.jpg' },
+              { season_number: 1, name: '第 1 季', overview: '正片', air_date: '2021-04-23', poster_path: '/s01-poster.jpg' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('unexpected', { status: 404 });
+    }) as typeof fetch;
+
+    // 1) Direct fetchTmdbTvShowForNfo verification
+    const fetched = await fetchTmdbTvShowForNfo({
+      base: 'https://api.themoviedb.org/3',
+      apiKey: 'mock_key',
+      tmdbId,
+      episodeGroupId: egId,
+      neededSeasons: [0, 1],
+    });
+    assert.equal(fetched.ok, true, fetched.error);
+    assert.equal(season0Fetched, 1, 'Must fall back to /tv/{id}/season/0 when Episode Group omits Season 0');
+    assert.equal(fetched.show?.seasons.has(0), true);
+    assert.equal(fetched.show?.seasons.has(1), true);
+    assert.equal(fetched.show?.episodes.get('S00E01')?.title, '火之灰烬（上）');
+    assert.equal(fetched.show?.episodes.get('S00E04')?.title, '九劫焚天');
+    assert.equal(fetched.show?.episodes.get('S01E01')?.title, '大荒石村');
+
+    // 2) Full local STRM directory scrape writes Season 00/season.nfo and S00E01/S00E04 .nfo
+    const shows = discoverLocalStrmShows({ strmRoot: tmpRoot, skipTopDirs: [] });
+    assert.equal(shows.length, 1);
+    const scrapeRes = await scrapeDiscoveredStrmShowReal({
+      show: shows[0],
+      strmRoot: tmpRoot,
+      tmdbBase: 'https://api.themoviedb.org/3',
+      tmdbApiKey: 'mock_key',
+      downloadImages: false,
+      lockdata: false,
+      force: true,
+      episodeGroupIdOverride: egId,
+    });
+    assert.equal(scrapeRes.ok, true, scrapeRes.msg);
+    assert.equal(scrapeRes.usedEpisodeGroup, true);
+    assert.equal(scrapeRes.episodesMatched, 3);
+    assert.equal(scrapeRes.episodesUnmatched, 0);
+    assert.equal(fs.existsSync(path.join(s00Dir, 'season.nfo')), true, 'Season 00/season.nfo must be written');
+    assert.equal(fs.existsSync(path.join(s00Dir, '完美世界 (2021) - S00E01.2160P.nfo')), true);
+    assert.equal(fs.existsSync(path.join(s00Dir, '完美世界 (2021) - S00E04.2160P.nfo')), true);
+    const s00e04Xml = fs.readFileSync(path.join(s00Dir, '完美世界 (2021) - S00E04.2160P.nfo'), 'utf8');
+    assert.ok(s00e04Xml.includes('<title>九劫焚天</title>'));
+    assert.ok(s00e04Xml.includes('<season>0</season>'));
+    assert.ok(s00e04Xml.includes('<episode>4</episode>'));
+  } finally {
+    globalThis.fetch = origFetch;
+    clearNfoSeasonDetailCache(tmdbId);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 
