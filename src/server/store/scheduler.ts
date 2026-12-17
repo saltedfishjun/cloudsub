@@ -190,6 +190,13 @@ export function applySchedulerMethods(Target: typeof CloudSubStore): void {
             job.next_run_at = nextInterval(job.last_run_at, strmHours * 3600, job.enabled, isRunning);
             break;
           }
+          case 'specials_merge': {
+            job.name = '剧场版自动归入主剧S00';
+            job.interval_label = '每 6 小时';
+            job.enabled = Boolean(this.cfg.special_merge_to_tv_s00 && this.secrets.cookie115.trim());
+            job.next_run_at = nextInterval(job.last_run_at, 6 * 3600, job.enabled, isRunning);
+            break;
+          }
           case 'cloud_scan': {
             job.interval_label = `每 ${cloudScanHours} 小时`;
             job.enabled = isPureStandalone && Boolean(this.secrets.cookie115.trim());

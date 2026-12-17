@@ -3,13 +3,19 @@ import type {
   StrmNfoJobState,
   StrmNfoMode,
   StrmNfoShowScrapeResult,
+  TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import {
   discoverLocalStrmShows,
   scrapeDiscoveredStrmShowReal,
   type DiscoveredLocalStrmShow,
 } from '../strmNfoScraper.ts';
-import { triggerEmbyRefreshReal } from '../drivers.ts';
+import {
+  planAndExecuteSpecialsMergeToTvS00Real,
+  triggerEmbyRefreshReal,
+  type SpecialsMergeResult,
+} from '../drivers.ts';
+import { parseWordsReplaceText } from '../matcher.ts';
 import {
   countStrmFiles,
   reconcileStrmFromCloud115DbReal,
@@ -59,6 +65,16 @@ export interface StrmNfoStoreMethods {
   }): StrmNfoJobState;
   pauseStrmNfoScrapeBackground(): StrmNfoJobState;
   resumeStrmNfoScrapeBackground(delayMs?: number): StrmNfoJobState;
+  runSpecialsMergeToTvS00Real(opts?: {
+    dry?: boolean;
+    isAuto?: boolean;
+    maxShows?: number;
+    maxFiles?: number;
+    circuitBreakShows?: number;
+    sourceSubIds?: number[];
+    triggerEmbyRefresh?: boolean;
+    specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+  }): Promise<SpecialsMergeResult>;
 }
 
 declare module '../store.ts' {
@@ -574,6 +590,175 @@ export function applyStrmNfoMethods(Target: typeof CloudSubStore): void {
         }
       };
       this.strmNfoLoopPromise = run();
+    }
+
+    async runSpecialsMergeToTvS00Real(opts?: {
+      dry?: boolean;
+      isAuto?: boolean;
+      maxShows?: number;
+      maxFiles?: number;
+      circuitBreakShows?: number;
+      sourceSubIds?: number[];
+      triggerEmbyRefresh?: boolean;
+      specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+    }): Promise<SpecialsMergeResult> {
+      const dry = opts?.dry !== false;
+      const isAuto = Boolean(opts?.isAuto);
+      if (isAuto && this.cfg.special_merge_to_tv_s00 === false) {
+        return {
+          ok: true,
+          dry,
+          scannedSources: 0,
+          eligibleCount: 0,
+          skippedLowConfidenceCount: 0,
+          mergedShowsCount: 0,
+          movedVideosCount: 0,
+          skippedExistingVideosCount: 0,
+          cleanedSourceDirsCount: 0,
+          strmWrittenCount: 0,
+          oldStrmRemovedCount: 0,
+          oldSidecarsRemovedCount: 0,
+          deletedSubsCount: 0,
+          reassignedFoundCount: 0,
+          reconciledTvSubIds: [],
+          plans: [],
+          msg: '已关闭 special_merge_to_tv_s00 开关，跳过定时存量剧场版归并',
+        };
+      }
+
+      const specialsByTmdbId = new Map<number, TmdbSpecialEpisodeItem[]>();
+      const tvCandidates = await this.buildSpecialsTvSubCandidates(this.subs, {
+        allowFetch: true,
+        specialsByTmdbId: opts?.specialsByTmdbId,
+      });
+      for (const c of tvCandidates) {
+        if (c.specials.length > 0) {
+          specialsByTmdbId.set(c.tmdb_id, c.specials);
+        }
+      }
+
+      const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const res = await planAndExecuteSpecialsMergeToTvS00Real({
+        cookie: this.secrets.cookie115,
+        libraryRootCid: this.cfg.library_root_cid || '0',
+        subs: [...this.subs],
+        categoryDirs: this.cfg.category_dirs,
+        tmdbBase: this.cfg.tmdb_base,
+        tmdbApiKey: this.secrets.tmdb_api_key,
+        customReplaceRules: customRules,
+        specialsByTmdbId,
+        db: this.db,
+        upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
+        dry,
+        isAuto,
+        maxShows: opts?.maxShows,
+        maxFiles: opts?.maxFiles,
+        circuitBreakShows: opts?.circuitBreakShows,
+        sourceSubIds: opts?.sourceSubIds,
+        strmConfig: {
+          enable: this.cfg.strm_enable,
+          dir: this.cfg.strm_dir,
+          baseUrl: this.cfg.strm_base_url,
+          secret: this.secrets.strm_secret,
+        },
+        onPlanApplied: (plan) => {
+          let deletedSub = false;
+          let reassignedFound = 0;
+
+          // Step ⑥: Delete old independent subscription & re-attach found history to main TV sub
+          if (plan.sourceSubId && plan.sourceSubId > 0) {
+            for (const rec of this.found) {
+              if (rec.sub_id === plan.sourceSubId) {
+                rec.sub_id = plan.targetTvSubId;
+                rec.sub_title = plan.targetTvTitle;
+                reassignedFound += 1;
+              }
+            }
+            for (const task of this.offlineTasks) {
+              if (task.sub_id === plan.sourceSubId) {
+                task.sub_id = plan.targetTvSubId;
+                task.sub_title = plan.targetTvTitle;
+              }
+            }
+            for (const p of this.pending) {
+              if (p.sub_id === plan.sourceSubId && p.state === 'wait') {
+                p.sub_id = plan.targetTvSubId;
+                p.media_type = 'tv';
+                p.tmdb_id = plan.targetTvTmdbId;
+              }
+            }
+            this.suspects = this.suspects.filter((s) => s.sub_id !== plan.sourceSubId);
+            const idx = this.subs.findIndex((s) => s.id === plan.sourceSubId);
+            if (idx >= 0) {
+              this.subs.splice(idx, 1);
+              deletedSub = true;
+            }
+          }
+
+          // Remove stale Emby library card for the migrated standalone movie folder
+          if (plan.sourceTmdbId && plan.sourceMediaType === 'movie') {
+            this.library = this.library.filter(
+              (l) => !(l.tmdb_id === plan.sourceTmdbId && l.media_type === 'movie')
+            );
+          }
+
+          // Reconcile target TV main subscription counts (updates special_eps from Season 00 on disk)
+          const targetTvSub = this.subs.find((s) => s.id === plan.targetTvSubId);
+          if (targetTvSub) {
+            this.reconcileSubscriptionCountsFromLocalDisk(targetTvSub);
+          }
+
+          return { deletedSub, reassignedFound };
+        },
+      });
+
+      // Step ⑦: Scrape Season 00 NFO/images & trigger ONE debounced Emby refresh
+      if (!dry && res.ok && res.mergedShowsCount > 0) {
+        if (
+          this.cfg.strm_nfo_mode !== 'off' &&
+          this.cfg.strm_enable &&
+          this.secrets.tmdb_api_key.trim()
+        ) {
+          for (const tvSubId of res.reconciledTvSubIds) {
+            try {
+              await this.scrapeSingleStrmShowReal({
+                subId: tvSubId,
+                refreshEmby: false,
+              });
+            } catch {
+              // non-fatal NFO scrape error
+            }
+          }
+        }
+        if (
+          opts?.triggerEmbyRefresh !== false &&
+          this.cfg.emby_auto_refresh &&
+          this.cfg.emby_url &&
+          this.secrets.emby_api_key &&
+          this.cfg.emby_server_mode !== 'pure_standalone'
+        ) {
+          try {
+            await triggerEmbyRefreshReal({
+              embyUrl: this.cfg.emby_url,
+              apiKey: this.secrets.emby_api_key,
+            });
+          } catch {
+            // non-fatal Emby refresh error
+          }
+        }
+      }
+
+      if (!isAuto || res.mergedShowsCount > 0 || res.circuitBroken) {
+        this.addLog(
+          res.circuitBroken ? 'WARN' : res.ok ? 'INFO' : 'WARN',
+          dry ? '剧场版归并演练' : isAuto ? '定时剧场版归并' : '剧场版归并执行',
+          res.msg
+        );
+      }
+      if (!dry && (res.mergedShowsCount > 0 || res.deletedSubsCount > 0)) {
+        this.persist();
+      }
+      return res;
     }
   }
   mountPrototypeMethods(Target, StrmNfoStoreMixin);

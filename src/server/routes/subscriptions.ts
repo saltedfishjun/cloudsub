@@ -54,7 +54,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       }
     }
 
-    const sub = store.addSubscription({
+    const created = await store.resolveOrCreateSubscriptionWithSpecialMerge({
       tmdb_id,
       media_type,
       title,
@@ -65,8 +65,21 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       genres: Array.isArray(req.body?.genres) && req.body.genres.length > 0 ? req.body.genres : undefined,
       region: req.body?.region as MediaRegion | undefined,
     });
-    await store.enrichSubscriptionMetadata(sub);
-    res.json({ ok: true, item: sub });
+    if (created.mergedToMainTv) {
+      const epStr = created.specialResolution?.episodeStr
+        ? `S00E${created.specialResolution.episodeStr}`
+        : 'Season 00';
+      res.json({
+        ok: true,
+        item: created.sub,
+        merged_to_main_tv: true,
+        special_episode: epStr,
+        msg: `「${title}」高置信归属已有主剧《${created.sub.official || created.sub.title}》${epStr}，已直接绑定主剧（未新建独立订阅）`,
+      });
+      return;
+    }
+    await store.enrichSubscriptionMetadata(created.sub);
+    res.json({ ok: true, item: created.sub });
   });
 
   app.get('/api/tmdb/episode_groups', async (req, res) => {

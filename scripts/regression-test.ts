@@ -77,13 +77,18 @@ import {
 } from '../src/server/routes/auth.ts';
 import { registerLibraryRoutes } from '../src/server/routes/library.ts';
 import { registerPendingRoutes } from '../src/server/routes/pending.ts';
+import { registerRectifyRoutes } from '../src/server/routes/rectify.ts';
 import { registerSettingsRoutes } from '../src/server/routes/settings.ts';
 import { registerTmdbRoutes } from '../src/server/routes/tmdb.ts';
 import { registerTransferRoutes } from '../src/server/routes/transfer.ts';
 import { registerSubscriptionRoutes } from '../src/server/routes/subscriptions.ts';
-import { splitCloudPathSegments } from '../src/server/cloud115Rectify.ts';
+import {
+  planAndExecuteSpecialsMergeToTvS00Real,
+  splitCloudPathSegments,
+} from '../src/server/cloud115Rectify.ts';
 import {
   archive115StagingReal,
+  receiveAndArchive115Real,
   buildMikanMagnet,
   classifyIncomingAgainstExisting115Folder,
   clear115DirCache,
@@ -11237,7 +11242,7 @@ test('FX-21: Cross-IP S00 resolution (斗破苍穹/吞噬星空/海贼王), shar
 });
 
 // FX-22: S00 safety gates & Boss Decision 1 (missing subtitle, S00 not found, compilation, narrow gap, year conflict, multi-show ambiguity, cross-IP, cross-format)
-test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format specials without guessing S00E01 or movie fallback', () => {
+test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format specials without guessing S00E01 or movie fallback', async () => {
   const pwSpecials: TmdbSpecialEpisodeItem[] = [
     { episode_number: 1, name: '火之灰烬（上）', air_date: '2024-09-14' },
     { episode_number: 2, name: '火之灰烬（中）', air_date: '2024-09-14' },
@@ -11453,6 +11458,349 @@ test('FX-22: S00 safety gates block ambiguous/unlisted/cross-IP/cross-format spe
   assert.equal(rStandalone.confidence, 'unmatched');
   assert.equal(rStandalone.reasonCode, 'no_tv_sub_matched');
   assert.equal(rStandalone.blockMovieFallback, false);
+
+  // 10) Stock independent movie/theatrical sub -> main TV Season 00 migration E2E:
+  //     dry (default true via POST /api/library/specials-merge) -> apply (Steps ①~⑥) -> idempotent re-run (0 changes) -> circuit breaker
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx22-merge-'));
+  const strmDir = path.join(tmpDir, 'strm');
+  const dbPath = path.join(tmpDir, 'cloudsub.db');
+  let testStore: CloudSubStore | null = null;
+
+  try {
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    testStore = new CloudSubStore();
+    testStore.secrets.cookie115 = 'UID=mock_fx22_merge';
+    testStore.secrets.tmdb_api_key = '';
+    testStore.cfg.library_root_cid = '840001';
+    testStore.cfg.strm_enable = true;
+    testStore.cfg.strm_dir = strmDir;
+    testStore.cfg.strm_base_url = 'http://127.0.0.1:3000';
+    testStore.cfg.strm_nfo_mode = 'off';
+    testStore.cfg.emby_auto_refresh = false;
+    testStore.cfg.special_merge_to_tv_s00 = true;
+
+    const mainPwSub: Subscription = {
+      id: 12,
+      tmdb_id: 124101,
+      media_type: 'tv',
+      title: '完美世界',
+      official: '完美世界',
+      alias: '',
+      year: '2021',
+      poster: '',
+      overview: '',
+      genres: ['动画'],
+      region: '华语',
+      status: 'active',
+      state: '追更中',
+      state_detail: '',
+      include_words: '',
+      exclude_words: '',
+      year_strict: false,
+      total_eps: 260,
+      aired_eps: 260,
+      have_eps: 1,
+      missing_eps: 259,
+      special_eps: 0,
+      special_season_count: 4,
+      season_map: [{ season_number: 1, episode_count: 260, aired_episode_count: 260 }],
+      extra_list: [],
+      py: 'wm',
+      pyi: 'wm',
+      created_at: 1700000000,
+      last_poll_at: 0,
+    };
+    const oldJiuJieSub: Subscription = {
+      ...mainPwSub,
+      id: 73,
+      tmdb_id: 1598732,
+      media_type: 'movie',
+      title: '完美世界剧场版 九劫焚天',
+      official: '完美世界剧场版 九劫焚天',
+      year: '2026',
+      total_eps: 1,
+      have_eps: 1,
+      missing_eps: 0,
+      special_season_count: undefined,
+      season_map: undefined,
+    };
+    const oldFireSub: Subscription = {
+      ...mainPwSub,
+      id: 65,
+      tmdb_id: 271413,
+      media_type: 'tv',
+      title: '完美世界剧场版 火之灰烬',
+      official: '完美世界剧场版 火之灰烬',
+      year: '2024',
+      total_eps: 3,
+      have_eps: 3,
+      missing_eps: 0,
+      special_season_count: 0,
+      season_map: [{ season_number: 1, episode_count: 3, aired_episode_count: 3 }],
+    };
+    const lowConfSub: Subscription = {
+      ...mainPwSub,
+      id: 74,
+      tmdb_id: 1599999,
+      media_type: 'movie',
+      title: '完美世界剧场版 未知新篇章',
+      official: '完美世界剧场版 未知新篇章',
+      year: '2026',
+      total_eps: 1,
+      have_eps: 1,
+      missing_eps: 0,
+      special_season_count: undefined,
+      season_map: undefined,
+    };
+    const standaloneMovieSub: Subscription = {
+      ...mainPwSub,
+      id: 99,
+      tmdb_id: 842675,
+      media_type: 'movie',
+      title: '流浪地球2',
+      official: '流浪地球2',
+      year: '2023',
+      genres: ['科幻'],
+      total_eps: 1,
+      have_eps: 1,
+      missing_eps: 0,
+      special_season_count: undefined,
+      season_map: undefined,
+    };
+
+    testStore.subs = [mainPwSub, oldJiuJieSub, oldFireSub, lowConfSub, standaloneMovieSub];
+    testStore.found = [
+      {
+        id: 501,
+        sub_id: 73,
+        sub_title: '完美世界剧场版 九劫焚天',
+        cloud: '115',
+        url: 'https://115cdn.com/s/jiujie1',
+        pw: '1234',
+        note: '九劫焚天 4K',
+        score: 0.95,
+        matched: true,
+        transferred: true,
+        msg: 'ok',
+        created_at: 1700000100,
+        updated_at: 1700000100,
+      },
+      {
+        id: 502,
+        sub_id: 73,
+        sub_title: '完美世界剧场版 九劫焚天',
+        cloud: '115',
+        url: 'https://115cdn.com/s/jiujie2',
+        pw: '',
+        note: '九劫焚天 1080p',
+        score: 0.85,
+        matched: true,
+        transferred: false,
+        msg: 'skip',
+        created_at: 1700000200,
+        updated_at: 1700000200,
+      },
+      {
+        id: 503,
+        sub_id: 65,
+        sub_title: '完美世界剧场版 火之灰烬',
+        cloud: '115',
+        url: 'https://115cdn.com/s/fire1',
+        pw: '',
+        note: '火之灰烬 01-03',
+        score: 0.96,
+        matched: true,
+        transferred: true,
+        msg: 'ok',
+        created_at: 1700000300,
+        updated_at: 1700000300,
+      },
+    ];
+
+    // Persist Season 0 catalog into SQLite episode_schedule_cache (offline cache path)
+    testStore.db.upsertEpisodeScheduleRows(124101, 'tv', 0, [
+      { episode_number: 1, air_date: '2024-09-14', title: '火之灰烬（上）' },
+      { episode_number: 2, air_date: '2024-09-14', title: '火之灰烬（中）' },
+      { episode_number: 3, air_date: '2024-09-14', title: '火之灰烬（下）' },
+      { episode_number: 4, air_date: '2026-01-10', title: '九劫焚天' },
+    ]);
+
+    // Build mock 115 drive tree
+    const drive = createMock115Drive();
+    const libCid = drive.addDir('840001', '0', '媒体库');
+    const movieCatCid = drive.addDir('840100', libCid, '电影');
+    const aniMovieCid = drive.addDir('840101', movieCatCid, '动画电影');
+    const cnMovieCid = drive.addDir('840102', movieCatCid, '华语电影');
+    const animeCatCid = drive.addDir('840200', libCid, '动漫');
+    const cnAnimeCid = drive.addDir('840201', animeCatCid, '国产动画');
+
+    // #73 九劫焚天 movie dir on 115 + subtitle + scraped junk (assign valid alphanumeric 115 pickCodes for STRM generation)
+    const jiuJieDirCid = drive.addDir('841073', aniMovieCid, '完美世界剧场版 九劫焚天 (2026) {tmdb-1598732}');
+    const jiuJieVidFid = drive.addFile('842073', jiuJieDirCid, '完美世界剧场版 九劫焚天 (2026).2160P.WEB-DL.HEVC.mp4', 2_400_000_000, 'SHA_MERGE_JJ');
+    drive.nodes.get(jiuJieVidFid)!.pc = 'fx22pc000000842073';
+    const jiuJieSubFid = drive.addFile('842074', jiuJieDirCid, '完美世界剧场版 九劫焚天 (2026).2160P.WEB-DL.HEVC.chs.ass', 120_000);
+    drive.addFile('842075', jiuJieDirCid, 'poster.jpg', 50_000);
+
+    // #65 火之灰烬 standalone TV dir on 115 (Season 01 with 3 eps)
+    const fireDirCid = drive.addDir('841065', cnAnimeCid, '完美世界剧场版 火之灰烬 (2024) {tmdb-271413}');
+    const fireS01Cid = drive.addDir('841066', fireDirCid, 'Season 01');
+    drive.addFile('842061', fireS01Cid, '完美世界剧场版 火之灰烬 (2024) - S01E01.2160P.WEB-DL.HEVC.mp4', 1_800_000_000, 'SHA_MERGE_F1');
+    drive.addFile('842062', fireS01Cid, '完美世界剧场版 火之灰烬 (2024) - S01E02.2160P.WEB-DL.HEVC.mp4', 1_850_000_000, 'SHA_MERGE_F2');
+    drive.addFile('842063', fireS01Cid, '完美世界剧场版 火之灰烬 (2024) - S01E03.2160P.WEB-DL.HEVC.mp4', 1_900_000_000, 'SHA_MERGE_F3');
+    drive.nodes.get('842061')!.pc = 'fx22pc000000842061';
+    drive.nodes.get('842062')!.pc = 'fx22pc000000842062';
+    drive.nodes.get('842063')!.pc = 'fx22pc000000842063';
+
+    // #74 low-confidence movie dir on 115 (must remain untouched!)
+    const lowConfDirCid = drive.addDir('841074', aniMovieCid, '完美世界剧场版 未知新篇章 (2026) {tmdb-1599999}');
+    drive.addFile('842079', lowConfDirCid, '完美世界剧场版 未知新篇章.2160p.mp4', 2_100_000_000, 'SHA_MERGE_UNK');
+
+    // #99 truly independent movie dir on 115 (must remain untouched!)
+    const earthDirCid = drive.addDir('841099', cnMovieCid, '流浪地球2 (2023) {tmdb-842675}');
+    drive.addFile('842099', earthDirCid, '流浪地球2 (2023).2160P.WEB-DL.HEVC.mp4', 5_000_000_000, 'SHA_MERGE_EARTH');
+
+    // Prepare local STRM files & old movie sidecars
+    const mainS01Local = path.join(strmDir, '动漫', '国产动画', '完美世界 (2021) {tmdb-124101}', 'Season 01');
+    const oldJiuJieLocal = path.join(strmDir, '电影', '动画电影', '完美世界剧场版 九劫焚天 (2026) {tmdb-1598732}');
+    const oldFireLocal = path.join(strmDir, '动漫', '国产动画', '完美世界剧场版 火之灰烬 (2024) {tmdb-271413}', 'Season 01');
+    fs.mkdirSync(mainS01Local, { recursive: true });
+    fs.mkdirSync(oldJiuJieLocal, { recursive: true });
+    fs.mkdirSync(oldFireLocal, { recursive: true });
+    fs.writeFileSync(path.join(mainS01Local, '完美世界 (2021) - S01E01.2160P.strm'), 'http://127.0.0.1:3000/play/s1e1', 'utf8');
+    fs.writeFileSync(path.join(oldJiuJieLocal, '完美世界剧场版 九劫焚天 (2026).2160P.WEB-DL.HEVC.strm'), 'http://127.0.0.1:3000/play/jj', 'utf8');
+    fs.writeFileSync(path.join(oldJiuJieLocal, 'movie.nfo'), '<movie><title>九劫焚天</title></movie>', 'utf8');
+    fs.writeFileSync(path.join(oldJiuJieLocal, 'poster.jpg'), 'fake-poster', 'utf8');
+    fs.writeFileSync(path.join(oldJiuJieLocal, 'fanart.jpg'), 'fake-fanart', 'utf8');
+    fs.writeFileSync(path.join(oldFireLocal, '完美世界剧场版 火之灰烬 (2024) - S01E01.2160P.WEB-DL.HEVC.strm'), 'http://127.0.0.1:3000/play/f1', 'utf8');
+
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = drive.mockFetch;
+
+    // Wire POST /api/library/specials-merge route to test default dry=true
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = {
+      get: () => {},
+      post: (r: string, h: any) => postHandlers.set(r, h),
+    };
+    registerRectifyRoutes(fakeApp, { store: testStore } as any);
+    const mergeRoute = postHandlers.get('/api/library/specials-merge')!;
+    const callMergeRoute = async (body: Record<string, unknown>) => {
+      let status = 200;
+      let payload: any = null;
+      await mergeRoute(
+        { body },
+        {
+          status(code: number) { status = code; return this; },
+          json(p: any) { payload = p; return this; },
+        }
+      );
+      return { status, payload };
+    };
+
+    // (a) Default dry=true: previews 2 eligible shows (#73, #65), blocks #74, zero mutations
+    const dryResp = await callMergeRoute({});
+    assert.equal(dryResp.status, 200);
+    assert.equal(dryResp.payload.ok, true);
+    assert.equal(dryResp.payload.dry, true, 'POST /api/library/specials-merge must default dry=true');
+    assert.equal(dryResp.payload.eligibleCount, 2, 'Expected #73 九劫焚天 and #65 火之灰烬 eligible');
+    assert.equal(dryResp.payload.skippedLowConfidenceCount, 1, 'Expected #74 未知新篇章 blocked as low confidence');
+    assert.equal(dryResp.payload.mergedShowsCount, 0);
+    assert.equal(drive.nodes.has(jiuJieDirCid), true, 'Dry-run must not mutate 115 drive');
+    assert.equal(fs.existsSync(path.join(oldJiuJieLocal, 'movie.nfo')), true, 'Dry-run must not delete local sidecars');
+    assert.equal(testStore.subs.length, 5, 'Dry-run must not modify subscriptions');
+
+    // (b) Circuit breaker test in auto mode when eligible > circuitBreakShows
+    const cbRes = await testStore.runSpecialsMergeToTvS00Real({
+      dry: false,
+      isAuto: true,
+      circuitBreakShows: 1,
+    });
+    assert.equal(cbRes.circuitBroken, true, 'Circuit breaker must trip when auto eligible > circuitBreakShows');
+    assert.equal(cbRes.mergedShowsCount, 0);
+    assert.equal(testStore.subs.length, 5, 'Circuit break must execute 0 mutations');
+
+    // (c) Real apply (dry: false): migrates #73 & #65 to main TV Season 00, cleans old dirs/STRM/sidecars, reassigns found, recalcs special_eps
+    const applyResp = await callMergeRoute({ dry: false, triggerEmbyRefresh: false });
+    assert.equal(applyResp.status, 200);
+    assert.equal(applyResp.payload.ok, true, applyResp.payload.msg);
+    assert.equal(applyResp.payload.dry, false);
+    assert.equal(applyResp.payload.mergedShowsCount, 2);
+    assert.equal(applyResp.payload.movedVideosCount, 4);
+    assert.equal(applyResp.payload.cleanedSourceDirsCount, 2);
+    assert.equal(applyResp.payload.deletedSubsCount, 2);
+    assert.equal(applyResp.payload.reassignedFoundCount, 3);
+    assert.equal(applyResp.payload.strmWrittenCount, 4);
+    assert.ok(applyResp.payload.oldStrmRemovedCount >= 2);
+    assert.ok(applyResp.payload.oldSidecarsRemovedCount >= 3);
+
+    // Verify 115 Season 00 has S00E01..S00E04 + paired subtitle, and old dirs #73 & #65 deleted
+    assert.equal(drive.nodes.has(jiuJieDirCid), false, 'Emptied #73 movie folder must be deleted on 115');
+    assert.equal(drive.nodes.has(fireDirCid), false, 'Emptied #65 theatrical folder must be deleted on 115');
+    assert.equal(drive.nodes.has(lowConfDirCid), true, 'Low-confidence #74 folder must stay untouched');
+    assert.equal(drive.nodes.has(earthDirCid), true, 'Independent movie #99 folder must stay untouched');
+
+    const movedJiuJie = drive.nodes.get(jiuJieVidFid);
+    const movedJiuJieSub = drive.nodes.get(jiuJieSubFid);
+    assert.equal(movedJiuJie?.name, '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.mp4');
+    assert.equal(movedJiuJieSub?.name, '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.chs.ass');
+    const s00Cid = movedJiuJie!.pid;
+    assert.equal(drive.nodes.get(s00Cid)?.name, 'Season 00');
+    const s00Files = drive.listChildren(s00Cid).map((n) => n.name).sort();
+    assert.deepEqual(s00Files, [
+      '完美世界 (2021) - S00E01.2160P.WEB-DL.HEVC.mp4',
+      '完美世界 (2021) - S00E02.2160P.WEB-DL.HEVC.mp4',
+      '完美世界 (2021) - S00E03.2160P.WEB-DL.HEVC.mp4',
+      '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.chs.ass',
+      '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.mp4',
+    ]);
+
+    // Verify local STRM: new Season 00 strms written, old movie.nfo/poster.jpg/fanart.jpg/dir removed
+    const mainS00Local = path.join(strmDir, '动漫', '国产动画', '完美世界 (2021) {tmdb-124101}', 'Season 00');
+    assert.equal(fs.existsSync(path.join(mainS00Local, '完美世界 (2021) - S00E01.2160P.WEB-DL.HEVC.strm')), true);
+    assert.equal(fs.existsSync(path.join(mainS00Local, '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.strm')), true);
+    assert.equal(fs.existsSync(oldJiuJieLocal), false, 'Old movie local dir + movie.nfo/poster.jpg/fanart.jpg must be cleaned');
+    assert.equal(fs.existsSync(oldFireLocal), false, 'Old theatrical local dir must be cleaned');
+
+    // Verify subscriptions, found history reassignment & special_eps recalculation
+    assert.deepEqual(
+      testStore.subs.map((s) => s.id).sort((a, b) => a - b),
+      [12, 74, 99],
+      'Only #73 and #65 deleted; #12 main TV, #74 low-conf, #99 independent movie preserved'
+    );
+    assert.equal(
+      testStore.found.every((f) => f.sub_id === 12),
+      true,
+      'All 3 found history records must be re-attached to main TV sub #12'
+    );
+    const updatedMain = testStore.subs.find((s) => s.id === 12)!;
+    assert.equal(updatedMain.special_eps, 4, 'Main TV sub special_eps must recalculate to 4');
+    assert.equal(updatedMain.have_eps, 1, 'Main TV sub regular have_eps must stay 1');
+
+    // (d) Idempotent re-run: 0 eligible, 0 changes
+    const rerunResp = await callMergeRoute({ dry: false, triggerEmbyRefresh: false });
+    assert.equal(rerunResp.status, 200);
+    assert.equal(rerunResp.payload.ok, true);
+    assert.equal(rerunResp.payload.eligibleCount, 0, 'Idempotent re-run must have 0 eligible items');
+    assert.equal(rerunResp.payload.mergedShowsCount, 0, 'Idempotent re-run must perform 0 merges');
+    assert.equal(rerunResp.payload.movedVideosCount, 0);
+    assert.equal(rerunResp.payload.deletedSubsCount, 0);
+    assert.equal(rerunResp.payload.reassignedFoundCount, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    testStore?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // FX-25 (Phase 1 offline): Episode Group omitting Specials still scrapes Season 00 NFO via `/tv/{id}/season/0` fallback
@@ -11603,6 +11951,386 @@ test('FX-25: NFO scraper falls back to /tv/{id}/season/0 when bound Episode Grou
     globalThis.fetch = origFetch;
     clearNfoSeasonDetailCache(tmdbId);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// FX-26 (Phase 2 E2E offline): Staging S00 routing + Share package companion absorption + Subscription creation merge + Settings & Scheduler Option B
+test('FX-26: Phase 2 entry points (staging, share receive, companion handler, subscription creation, settings & scheduler auto-merge)', async () => {
+  const origFetch = globalThis.fetch;
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx26-phase2-'));
+  const strmDir = path.join(tmpDir, 'strm');
+  const dbPath = path.join(tmpDir, 'cloudsub.db');
+  let st: CloudSubStore | null = null;
+
+  const pwSpecials: TmdbSpecialEpisodeItem[] = [
+    { season_number: 0, episode_number: 1, name: '火之灰烬（上）', air_date: '2024-09-14' },
+    { season_number: 0, episode_number: 2, name: '火之灰烬（中）', air_date: '2024-09-14' },
+    { season_number: 0, episode_number: 3, name: '火之灰烬（下）', air_date: '2024-09-14' },
+    { season_number: 0, episode_number: 4, name: '九劫焚天', air_date: '2026-01-10' },
+  ];
+  const swSpecials: TmdbSpecialEpisodeItem[] = [
+    { season_number: 0, episode_number: 1, name: '血洛大陆', air_date: '2024-12-07' },
+    { season_number: 0, episode_number: 2, name: '决战原始星', air_date: '2026-01-01' },
+  ];
+
+  const mainPwSub: Subscription = {
+    id: 12,
+    tmdb_id: 124101,
+    media_type: 'tv',
+    title: '完美世界',
+    official: '完美世界',
+    alias: '',
+    year: '2021',
+    poster: '',
+    overview: '',
+    genres: ['动画'],
+    region: '华语',
+    status: 'active',
+    state: '追更中',
+    state_detail: '',
+    include_words: '',
+    exclude_words: '',
+    year_strict: false,
+    total_eps: 260,
+    aired_eps: 260,
+    have_eps: 0,
+    missing_eps: 260,
+    special_eps: 0,
+    special_season_count: 4,
+    season_map: [{ season_number: 1, episode_count: 260, aired_episode_count: 260 }],
+    extra_list: [],
+    py: 'wm',
+    pyi: 'wm',
+    created_at: 1700000000,
+    last_poll_at: 0,
+  };
+  const mainSwSub: Subscription = {
+    ...mainPwSub,
+    id: 15,
+    tmdb_id: 114306,
+    title: '吞噬星空',
+    official: '吞噬星空',
+    year: '2020',
+    total_eps: 180,
+    aired_eps: 180,
+    missing_eps: 180,
+    special_season_count: 2,
+    season_map: [{ season_number: 1, episode_count: 180, aired_episode_count: 180 }],
+  };
+
+  try {
+    // 1) Staging (archive115StagingReal): high-confidence S00 -> Season 00 + 2160p/1080p dedup + STRM/manifest;
+    //    low-confidence unlisted theatrical special -> pendingSpecialReviews, NEVER calls TMDB movie lookup!
+    const stgDrive = createMock115Drive();
+    const stgCid = stgDrive.addDir('710001', '0', '中转暂存');
+    const libCid = stgDrive.addDir('720001', '0', '媒体库');
+    const fireDir2160 = stgDrive.addDir('711001', stgCid, '完美世界剧场版 火之灰烬 2160p');
+    const fireDir1080 = stgDrive.addDir('711002', stgCid, '完美世界剧场版 火之灰烬 1080p');
+    for (let i = 1; i <= 3; i++) {
+      const ep = String(i).padStart(2, '0');
+      const fid2160 = String(712000 + i);
+      const fid1080 = String(712100 + i);
+      stgDrive.addFile(fid2160, fireDir2160, `火之灰烬${ep}.2160p.WEB-DL.HEVC.AAC.mp4`, 1_900_000_000, `SHA_STG_2160_${ep}`);
+      stgDrive.addFile(fid1080, fireDir1080, `火之灰烬${ep}.1080p.WEB-DL.H264.AAC.mp4`, 700_000_000, `SHA_STG_1080_${ep}`);
+      stgDrive.nodes.get(fid2160)!.pc = `fx26pc000000${fid2160}`;
+      stgDrive.nodes.get(fid1080)!.pc = `fx26pc000000${fid1080}`;
+    }
+    stgDrive.addFile('712201', fireDir2160, '火之灰烬01.2160p.WEB-DL.HEVC.AAC.chs.srt', 80_000);
+    stgDrive.addFile('712301', stgCid, '完美世界剧场版 九劫焚天.2160p.WEB-DL.HEVC.mp4', 2_400_000_000, 'SHA_STG_JJ');
+    stgDrive.nodes.get('712301')!.pc = 'fx26pc000000712301';
+    stgDrive.addFile('712401', stgCid, '完美世界剧场版 未知新篇章.2160p.mp4', 2_000_000_000, 'SHA_STG_UNK');
+    stgDrive.nodes.get('712401')!.pc = 'fx26pc000000712401';
+
+    let tmdbLookupHits = 0;
+    const stgFetch = (async (input: any, init?: any) => {
+      const urlStr = String(input);
+      if (urlStr.includes('api.themoviedb.org')) {
+        tmdbLookupHits += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }
+      return stgDrive.mockFetch(input, init);
+    }) as typeof fetch;
+
+    registerCloud115IndexBackend(null);
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = stgFetch;
+
+    const stgRes = await runWith115Priority('high', () =>
+      archive115StagingReal({
+        cookie: 'UID=mock_fx26_stg',
+        stagingCid: stgCid,
+        libraryRootCid: libCid,
+        subs: [mainPwSub, mainSwSub],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        tmdbBase: 'https://api.themoviedb.org/3',
+        tmdbApiKey: 'mock_key_should_not_be_called',
+        minScore: 0.72,
+        specialMergeToTvS00: true,
+        specialsByTmdbId: new Map<number, TmdbSpecialEpisodeItem[]>([
+          [124101, pwSpecials],
+          [114306, swSpecials],
+        ]),
+        dry: false,
+        strmConfig: {
+          enable: true,
+          dir: strmDir,
+          baseUrl: 'http://127.0.0.1:3000',
+          secret: 'mock_secret',
+        },
+      })
+    );
+
+    assert.equal(stgRes.ok, true, stgRes.msg);
+    assert.equal(stgRes.archivedCount, 4, '3 winning 2160p 火之灰烬 + 1 九劫焚天 must archive into Season 00');
+    assert.equal(stgRes.unmatchedCount, 1, 'Unlisted 未知新篇章 must stay held in staging');
+    assert.equal(tmdbLookupHits, 0, 'Boss Decision 1: unlisted theatrical special must NEVER trigger TMDB movie fallback lookup');
+    assert.equal(stgRes.pendingSpecialReviews?.length, 1);
+    assert.equal(stgRes.pendingSpecialReviews![0].matchedSubId, 12);
+    assert.equal(stgRes.pendingSpecialReviews![0].reasonCode, 's00_not_found');
+    // Verify 1080p dupes deleted, 2160p S00E01..E04 + subtitle archived in Season 00, and STRM written
+    assert.equal(stgDrive.deletedFids.includes('712101'), true);
+    assert.equal(stgDrive.deletedFids.includes('712102'), true);
+    assert.equal(stgDrive.deletedFids.includes('712103'), true);
+    assert.equal(stgDrive.nodes.get('712301')?.name, '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.mp4');
+    assert.equal(stgDrive.nodes.get('712201')?.name, '完美世界 (2021) - S00E01.2160P.WEB-DL.HEVC.AAC.chs.srt');
+    const stgS00Dir = path.join(strmDir, '动漫', '国产动画', '完美世界 (2021) {tmdb-124101}', 'Season 00');
+    assert.equal(fs.existsSync(path.join(stgS00Dir, '完美世界 (2021) - S00E01.2160P.WEB-DL.HEVC.AAC.strm')), true);
+    assert.equal(fs.existsSync(path.join(stgS00Dir, '完美世界 (2021) - S00E04.2160P.WEB-DL.HEVC.strm')), true);
+    assert.equal(stgDrive.nodes.has('712401'), true, 'Unlisted 未知新篇章 file must remain intact in staging');
+
+    // 2) Share package receive (receiveAndArchive115Real):
+    //    High-confidence discover_companion (吞噬星空剧场版 血洛大陆) absorbed directly into Season 00;
+    //    Unlisted companion (吞噬星空剧场版 神秘未收录) stays in discoveredSeries with S00 explanation.
+    const rxDrive = createMock115Drive();
+    const rxStgCid = rxDrive.addDir('730001', '0', '暂存');
+    const rxLibCid = rxDrive.addDir('740001', '0', '媒体库');
+    const rxFetch = (async (input: any, init?: any) => {
+      const urlStr = String(input);
+      const u = new URL(urlStr);
+      if (u.hostname === 'webapi.115.com' && u.pathname === '/share/receive') {
+        const bodyText = init?.body instanceof URLSearchParams ? init.body.toString() : String(init?.body || '');
+        const p = new URLSearchParams(bodyText);
+        const destCid = p.get('cid') || rxStgCid;
+        const rootShareDir = rxDrive.addDir('735000', destCid, '吞噬星空 4K合集');
+        rxDrive.addFile('735001', rootShareDir, '吞噬星空.S01E10.2160p.WEB-DL.HEVC.mp4', 1_200_000_000, 'SHA_RX_S1E10');
+        const xlDir = rxDrive.addDir('735010', rootShareDir, '吞噬星空剧场版 血洛大陆');
+        rxDrive.addFile('735011', xlDir, '血洛大陆.2160p.WEB-DL.HEVC.mp4', 2_300_000_000, 'SHA_RX_XL');
+        const unkDir = rxDrive.addDir('735020', rootShareDir, '吞噬星空剧场版 神秘未收录');
+        rxDrive.addFile('735021', unkDir, '神秘未收录.2160p.WEB-DL.HEVC.mp4', 2_100_000_000, 'SHA_RX_UNK');
+        return new Response(JSON.stringify({ state: true }), { status: 200 });
+      }
+      return rxDrive.mockFetch(input, init);
+    }) as typeof fetch;
+
+    clear115DirCache();
+    reset115RateLimitState();
+    globalThis.fetch = rxFetch;
+
+    const rxRes = await runWith115Priority('high', () =>
+      receiveAndArchive115Real({
+        cookie: 'UID=mock_fx26_rx',
+        shareUrl: 'https://115cdn.com/s/swMockShare1?password=abcd',
+        sharePw: 'abcd',
+        stagingCid: rxStgCid,
+        libraryRootCid: rxLibCid,
+        sourceSubId: 15,
+        title: '吞噬星空',
+        year: '2020',
+        tmdbId: 114306,
+        mediaType: 'tv',
+        genres: ['动画'],
+        region: '华语',
+        seasonMap: mainSwSub.season_map,
+        totalEps: 180,
+        airedEps: 180,
+        allSubs: [mainPwSub, mainSwSub],
+        categoryDirs: { movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片' },
+        specialMergeToTvS00: true,
+        specialsCatalog: swSpecials,
+      })
+    );
+    assert.equal(rxRes.ok, true, rxRes.msg);
+    assert.equal(rxRes.receivedCount, 2, 'Main S01E10 + absorbed special 血洛大陆 S00E01 must both archive');
+    assert.equal(rxDrive.nodes.get('735011')?.name, '吞噬星空 (2020) - S00E01.2160P.WEB-DL.HEVC.mp4');
+    const xlParent = rxDrive.nodes.get(rxDrive.nodes.get('735011')!.pid);
+    assert.equal(xlParent?.name, 'Season 00');
+    assert.equal(rxRes.discoveredSeries?.length, 1, 'Only unlisted 神秘未收录 should remain in discoveredSeries');
+    assert.ok(rxRes.discoveredSeries![0].rawFolderName.includes('神秘未收录'));
+    assert.ok(
+      rxRes.discoveredSeries![0].relationReason.includes('Season 0'),
+      `Expected S00 explanation in relationReason, got: ${rxRes.discoveredSeries![0].relationReason}`
+    );
+
+    // 3) Subscription creation route (POST /api/subscriptions) + Companion handler + Settings + Scheduler Option B
+    process.env.CLOUDSUB_DB = dbPath;
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.subs = [{ ...mainPwSub }, { ...mainSwSub }];
+    st.secrets.tmdb_api_key = '';
+    st.db.upsertEpisodeScheduleRows(124101, 'tv', 0, [
+      { episode_number: 1, air_date: '2024-09-14', title: '火之灰烬（上）' },
+      { episode_number: 2, air_date: '2024-09-14', title: '火之灰烬（中）' },
+      { episode_number: 3, air_date: '2024-09-14', title: '火之灰烬（下）' },
+      { episode_number: 4, air_date: '2026-01-10', title: '九劫焚天' },
+    ]);
+    st.db.upsertEpisodeScheduleRows(114306, 'tv', 0, [
+      { episode_number: 1, air_date: '2024-12-07', title: '血洛大陆' },
+      { episode_number: 2, air_date: '2026-01-01', title: '决战原始星' },
+    ]);
+
+    const postHandlers = new Map<string, (req: any, res: any) => any>();
+    const fakeApp: any = {
+      get: () => {},
+      post: (r: string, h: any) => postHandlers.set(r, h),
+    };
+    registerSubscriptionRoutes(fakeApp, { store: st } as any);
+    registerSettingsRoutes(fakeApp, {
+      store: st,
+      authMiddleware: (_req: any, _res: any, next: () => void) => next(),
+      withJobLock: async (_k: string, fn: () => any) => fn(),
+      getRuntimeMeta: () => ({}),
+      embyProxyManager: { getStatus: () => ({ running: false }), clearMediaCache: () => {} } as any,
+      reconcileEmbyProxy: async () => {},
+    } as any);
+
+    const invokePost = async (route: string, body: Record<string, unknown>) => {
+      const handler = postHandlers.get(route)!;
+      let status = 200;
+      let payload: any = null;
+      await handler(
+        { body },
+        {
+          status(code: number) { status = code; return this; },
+          json(p: any) { payload = p; return this; },
+        }
+      );
+      return { status, payload };
+    };
+
+    // 3a) Creating movie sub for 九劫焚天 binds directly to main TV sub #12 (no standalone movie sub created!)
+    const subCreateMerged = await invokePost('/api/subscriptions', {
+      tmdb_id: 1598732,
+      media_type: 'movie',
+      title: '完美世界剧场版 九劫焚天',
+      year: '2026',
+    });
+    assert.equal(subCreateMerged.status, 200);
+    assert.equal(subCreateMerged.payload.ok, true);
+    assert.equal(subCreateMerged.payload.merged_to_main_tv, true);
+    assert.equal(subCreateMerged.payload.special_episode, 'S00E04');
+    assert.equal(subCreateMerged.payload.item.id, 12);
+    assert.equal(st.subs.length, 2, 'No standalone movie subscription may be created when S00 matches');
+
+    // 3b) Creating genuinely independent movie 流浪地球2 still creates normally
+    const subCreateNormal = await invokePost('/api/subscriptions', {
+      tmdb_id: 842675,
+      media_type: 'movie',
+      title: '流浪地球2',
+      year: '2023',
+    });
+    assert.equal(subCreateNormal.status, 200);
+    assert.equal(subCreateNormal.payload.merged_to_main_tv, undefined);
+    assert.equal(st.subs.length, 3);
+
+    // 3c) handleDiscoveredCompanionSeries on unlisted 神秘未收录 keeps media_type='tv' & never falls back to TMDB movie
+    st.pending = [];
+    const addedPending = await st.handleDiscoveredCompanionSeries(rxRes.discoveredSeries!);
+    assert.equal(addedPending, 1);
+    assert.equal(st.pending[0].media_type, 'tv', 'Unlisted same-IP special must NOT become media_type=movie');
+    assert.equal(st.pending[0].sub_id, 15, 'Should attach candidate main TV sub_id');
+    assert.ok(st.pending[0].ai_verdict.includes('不自动回退独立电影'));
+
+    // 3d) Settings switches & clamping + getSafeConfig exposure
+    assert.equal(st.getSafeConfig().special_merge_to_tv_s00, true);
+    assert.equal(st.getSafeConfig().strm_auto_clean_out_of_range, true);
+    assert.equal(st.getSafeConfig().strm_dead_check_enable, true);
+    assert.equal(st.getSafeConfig().job_strm_cloud_reconcile_hours, 24);
+    await invokePost('/api/settings', {
+      special_merge_to_tv_s00: false,
+      strm_auto_clean_out_of_range: false,
+      strm_dead_check_enable: false,
+      job_strm_cloud_reconcile_hours: 999,
+    });
+    assert.equal(st.cfg.special_merge_to_tv_s00, false);
+    assert.equal(st.cfg.strm_auto_clean_out_of_range, false);
+    assert.equal(st.cfg.strm_dead_check_enable, false);
+    assert.equal(st.cfg.job_strm_cloud_reconcile_hours, 168, 'job_strm_cloud_reconcile_hours must clamp to 168');
+
+    // 3e) Scheduler Option B: specials_merge respects special_merge_to_tv_s00 toggle
+    const origStoreCookie = store.secrets.cookie115;
+    const origStoreCfg = { ...store.cfg };
+    const origRunSpecialsMerge = store.runSpecialsMergeToTvS00Real;
+    let schedulerMergeCalls = 0;
+    try {
+      resetSchedulerStateForTest();
+      store.cfg.jobs_enable = true;
+      store.cfg.pansou_url = '';
+      store.cfg.mikan_enable = false;
+      store.cfg.emby_url = '';
+      store.cfg.strm_enable = false;
+      store.cfg.instant_enable = false;
+      store.cfg.cover_auto_enable = false;
+      store.cfg.checkin_115_enable = false;
+      store.cfg.llm_base = '';
+      store.cfg.cdir_cid = '';
+      store.cfg.daily_report_last_date = '2099-12-31';
+      store.secrets.cookie115 = 'UID=mock_sched_specials';
+      store.runSpecialsMergeToTvS00Real = async (opts) => {
+        schedulerMergeCalls += 1;
+        assert.equal(opts?.dry, false);
+        assert.equal(opts?.isAuto, true);
+        return {
+          ok: true,
+          dry: false,
+          scannedSources: 0,
+          eligibleCount: 0,
+          skippedLowConfidenceCount: 0,
+          mergedShowsCount: 0,
+          movedVideosCount: 0,
+          skippedExistingVideosCount: 0,
+          cleanedSourceDirsCount: 0,
+          strmWrittenCount: 0,
+          oldStrmRemovedCount: 0,
+          oldSidecarsRemovedCount: 0,
+          deletedSubsCount: 0,
+          reassignedFoundCount: 0,
+          reconciledTvSubIds: [],
+          plans: [],
+          msg: 'mock specials merge ok',
+        };
+      };
+
+      // Toggle OFF -> specials_merge MUST NOT launch
+      store.cfg.special_merge_to_tv_s00 = false;
+      const offLaunched = await runScheduledTick({ awaitAll: true, nowSecOverride: 1800000000 });
+      assert.equal(offLaunched.includes('specials_merge'), false, 'specials_merge must be disabled when toggle is false');
+      assert.equal(schedulerMergeCalls, 0);
+
+      // Toggle ON -> specials_merge launches and updates job status
+      store.cfg.special_merge_to_tv_s00 = true;
+      const onLaunched = await runScheduledTick({ awaitAll: true, nowSecOverride: 1800000100 });
+      assert.equal(onLaunched.includes('specials_merge'), true, 'specials_merge must launch when toggle is true');
+      assert.equal(schedulerMergeCalls, 1);
+      const mergeJob = store.jobs.find((j) => j.key === 'specials_merge');
+      assert.equal(mergeJob?.last_status, 'ok');
+    } finally {
+      store.runSpecialsMergeToTvS00Real = origRunSpecialsMerge;
+      store.secrets.cookie115 = origStoreCookie;
+      store.cfg = origStoreCfg;
+      resetSchedulerStateForTest();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

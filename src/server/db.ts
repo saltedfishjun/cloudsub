@@ -1838,6 +1838,7 @@ export class CloudSubDatabase {
   listEpisodeScheduleRows(params?: {
     tmdbId?: number;
     mediaType?: MediaType;
+    seasonNumber?: number;
     fromYmd?: string;
     toYmd?: string;
   }): EpisodeScheduleCacheRow[] {
@@ -1851,6 +1852,10 @@ export class CloudSubDatabase {
     if (params?.mediaType) {
       clauses.push('media_type = ?');
       values.push(params.mediaType);
+    }
+    if (typeof params?.seasonNumber === 'number' && Number.isFinite(params.seasonNumber)) {
+      clauses.push('season_number = ?');
+      values.push(Math.floor(params.seasonNumber));
     }
     if (params?.fromYmd) {
       clauses.push('air_date >= ?');
@@ -1889,7 +1894,9 @@ export class CloudSubDatabase {
     if (this.closed || !olderThanYmd) return 0;
     try {
       const res = this.db
-        .prepare("DELETE FROM episode_schedule_cache WHERE air_date != '' AND air_date < ?")
+        .prepare(
+          "DELETE FROM episode_schedule_cache WHERE air_date != '' AND air_date < ? AND NOT (media_type = 'tv' AND season_number = 0)"
+        )
         .run(olderThanYmd);
       return Number(res.changes || 0);
     } catch {

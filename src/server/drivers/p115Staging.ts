@@ -3,6 +3,7 @@ import type {
   PendingStagedFileRef,
   RankingItem,
   Subscription,
+  TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import {
   checkPerFileIngestSafety,
@@ -13,9 +14,13 @@ import {
   detectOverflowingSeasonBatches,
   evaluateMatchAndNaming,
   extractReleaseTags,
+  formatSpecialEpisodeFileName,
   isAdPollutedFileName,
   normalizeText,
+  resolveTheatricalSpecialToTvSub,
   stripAdPromoSegments,
+  type ResolveSpecialReasonCode,
+  type SpecialsTvSubCandidate,
 } from '../matcher.ts';
 import { recordStrmManifestEntry, writeStrmFile } from '../strm.ts';
 import {
@@ -47,7 +52,27 @@ import {
   mutate115FolderCache,
   type P115FileEntry,
 } from './p115Files.ts';
-import { smartResolveTmdbCandidate } from './tmdb.ts';
+import {
+  fetchTmdbSpecialsCatalogReal,
+  smartResolveTmdbCandidate,
+  type SpecialsScheduleCacheWriter,
+} from './tmdb.ts';
+
+export interface StagingPendingSpecialReview {
+  fid: string;
+  cid: string;
+  pickCode?: string;
+  fileName: string;
+  parentHint: string;
+  size: number;
+  sha1?: string;
+  matchedSubId?: number;
+  matchedSubTitle?: string;
+  matchedSubTmdbId?: number;
+  candidateSubs?: Array<{ subId: number; tmdbId: number; title: string; score: number }>;
+  reasonCode: ResolveSpecialReasonCode;
+  reason: string;
+}
 
 /**
  * Combines parentHint + fileName for matcher evaluation without duplicating the filename
@@ -96,6 +121,12 @@ export async function archive115StagingReal(params: {
   upgradeDeleteOld?: boolean;
   protectedFolderNames?: string[];
   skipRecentRxMinutes?: number;
+  /** Enable Round 5 theatrical special -> main TV Season 00 routing before TMDB movie fallback (default true). */
+  specialMergeToTvS00?: boolean;
+  /** Optional pre-loaded TMDB Season 0 catalogs keyed by TV show tmdb_id (enables offline/cached S00 resolution). */
+  specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+  /** Optional DB writer for persisting lazily fetched Season 0 catalogs into episode_schedule_cache. */
+  db?: SpecialsScheduleCacheWriter;
   dry: boolean;
   strmConfig?: {
     enable: boolean;
@@ -114,6 +145,8 @@ export async function archive115StagingReal(params: {
   junkCleaned: number;
   renamedFiles: Array<{ oldName: string; newName: string }>;
   archivedTitles: string[];
+  matchedSubIds?: number[];
+  pendingSpecialReviews?: StagingPendingSpecialReview[];
   preview: Array<{ fileName: string; targetPath: string; finalName: string; matchedBy: string }>;
   msg: string;
 }> {
@@ -452,8 +485,60 @@ export async function archive115StagingReal(params: {
       customReplaceRules: params.customReplaceRules,
       minSim: 0.72,
     });
-    tmdbCache.set(cacheKey, resolved.item);
-    return resolved.item;
+    // Boss Decision 1: Episodic TV files must NEVER auto-fallback to an independent movie entry.
+    const safeItem = looksEpisodic && resolved.item?.media_type === 'movie' ? null : resolved.item;
+    tmdbCache.set(cacheKey, safeItem);
+    return safeItem;
+  };
+
+  const specialMergeEnabled = params.specialMergeToTvS00 !== false;
+  let cachedSpecialsTvCandidates: SpecialsTvSubCandidate[] | null = null;
+  const loadSpecialsTvCandidates = async (): Promise<SpecialsTvSubCandidate[]> => {
+    if (cachedSpecialsTvCandidates) return cachedSpecialsTvCandidates;
+    const tvSubs = params.subs.filter((s) => s.media_type === 'tv' && s.status !== 'paused');
+    const out: SpecialsTvSubCandidate[] = [];
+    for (const s of tvSubs) {
+      let specials: TmdbSpecialEpisodeItem[] | undefined;
+      if (params.specialsByTmdbId instanceof Map) {
+        specials = params.specialsByTmdbId.get(s.tmdb_id);
+      } else if (params.specialsByTmdbId && typeof params.specialsByTmdbId === 'object') {
+        specials = params.specialsByTmdbId[s.tmdb_id];
+      }
+      if (
+        specials === undefined &&
+        params.tmdbApiKey?.trim() &&
+        s.tmdb_id > 0 &&
+        s.tmdb_id < 9000000 &&
+        s.special_season_count !== 0
+      ) {
+        const fetched = await fetchTmdbSpecialsCatalogReal({
+          base: params.tmdbBase || 'https://api.themoviedb.org/3',
+          apiKey: params.tmdbApiKey,
+          tmdbId: s.tmdb_id,
+          db: params.db,
+        });
+        if (fetched.ok) {
+          specials = fetched.episodes;
+        }
+      }
+      out.push({
+        id: s.id,
+        tmdb_id: s.tmdb_id,
+        media_type: 'tv',
+        title: s.title,
+        official: s.official || s.title,
+        alias: s.alias,
+        year: s.year,
+        status: s.status,
+        genres: s.genres,
+        region: s.region,
+        category_override: s.category_override,
+        overview: s.overview,
+        specials: specials || [],
+      });
+    }
+    cachedSpecialsTvCandidates = out;
+    return out;
   };
 
   interface PlannedGroup {
@@ -476,6 +561,8 @@ export async function archive115StagingReal(params: {
   let matchedCount = 0;
   let unmatchedCount = 0;
   const safetyBlockedReasons: string[] = [];
+  const pendingSpecialReviews: StagingPendingSpecialReview[] = [];
+  const matchedSubIdsSet = new Set<number>();
 
   for (const entry of videos) {
     const ext = entry.file.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
@@ -567,6 +654,7 @@ export async function archive115StagingReal(params: {
     let finalName = entry.file.name;
 
     if (bestSub && bestEval) {
+      matchedSubIdsSet.add(bestSub.id);
       matchedBy = `订阅 #${bestSub.id}`;
       targetMediaType = bestSub.media_type;
       const cls = classifyMediaCategory({
@@ -586,64 +674,153 @@ export async function archive115StagingReal(params: {
       if (bestEval.season_dir) targetSegments.push(bestEval.season_dir);
       finalName = bestEval.formatted_file;
     } else {
-      const tmdbHit = await lookupTmdbByQuery(
-        cleanParentHint || cleanFileName || entry.file.name,
-        cleanFileName || entry.file.name
-      );
-      if (tmdbHit) {
-        const ev = evaluateMatchAndNaming({
-          subTitle: tmdbHit.title,
-          alias: tmdbHit.original_title || '',
-          subYear: tmdbHit.year,
-          tmdbId: tmdbHit.tmdb_id,
-          mediaType: tmdbHit.media_type,
-          genres: tmdbHit.genres,
-          region: tmdbHit.region,
-          overview: tmdbHit.overview,
-          excludeWords: params.excludeWords,
-          noiseWords: params.noiseWords,
-          minScore: params.minScore,
-          categoryDirs: params.categoryDirs,
-          note: evalNote,
-          fileNameOnly: cleanFileName || entry.file.name,
-          seasonMap: tmdbHit.season_map,
-          totalEps: tmdbHit.episodes,
-          airedEps: tmdbHit.aired_episodes,
-          tmdbStatus: tmdbHit.tmdb_status,
-          ext: ext.replace(/^\./, ''),
-          customReplaceRules: params.customReplaceRules,
-        });
-        const tmdbSafety = checkPerFileIngestSafety({
-          fileName: cleanFileName || entry.file.name,
-          mediaType: tmdbHit.media_type,
-          season: ev.season,
-          episode: ev.episode,
-          isSpecial: ev.is_special,
-          seasonMap: tmdbHit.season_map,
-          totalEps: tmdbHit.episodes,
-          airedEps: tmdbHit.aired_episodes,
-          tmdbStatus: tmdbHit.tmdb_status,
-          excludeWords: params.excludeWords,
-        });
-        if (tmdbSafety.ok && ev.verdict === 'auto_transfer') {
-          matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
-          displayTitle = tmdbHit.title;
-          targetMediaType = tmdbHit.media_type;
-          const cls = classifyMediaCategory({
+      // Round 5 (Boss Decision 1): Before falling back to TMDB movie lookup, check if this candidate
+      // belongs to an existing TV subscription's TMDB Season 0 (Specials).
+      let s00BlockedMovieFallback = false;
+      if (specialMergeEnabled) {
+        const specialsCandidates = await loadSpecialsTvCandidates();
+        if (specialsCandidates.length > 0) {
+          const s00Res = resolveTheatricalSpecialToTvSub({
+            note: evalNote,
+            fileNameOnly: cleanFileName || entry.file.name,
+            parentHint: cleanParentHint || undefined,
+            subs: specialsCandidates,
+            customReplaceRules: params.customReplaceRules,
+          });
+          if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+            const tvSub = params.subs.find((s) => s.id === s00Res.matchedSub!.id);
+            if (tvSub) {
+              const subExclude = [tvSub.exclude_words, params.excludeWords].filter(Boolean).join(',');
+              const s00Safety = checkPerFileIngestSafety({
+                fileName: cleanFileName || entry.file.name,
+                mediaType: 'tv',
+                season: 0,
+                episode: s00Res.episodeStr,
+                isSpecial: true,
+                seasonMap: tvSub.season_map,
+                totalEps: tvSub.total_eps,
+                airedEps: tvSub.aired_eps,
+                tmdbStatus: tvSub.tmdb_status,
+                hasEpisodeGroup: Boolean((tvSub.tmdb_episode_group_id || '').trim()),
+                excludeWords: subExclude,
+              });
+              if (s00Safety.ok) {
+                matchedSubIdsSet.add(tvSub.id);
+                matchedBy = `主剧 #${tvSub.id} Season 00 (S00E${s00Res.episodeStr})`;
+                targetMediaType = 'tv';
+                const cls = classifyMediaCategory({
+                  mediaType: 'tv',
+                  genres: tvSub.genres,
+                  region: tvSub.region,
+                  categoryDirs: params.categoryDirs,
+                  categoryOverride: tvSub.category_override,
+                  title: tvSub.official || tvSub.title,
+                  alias: tvSub.alias,
+                  overview: tvSub.overview,
+                });
+                const title = tvSub.official || tvSub.title;
+                displayTitle = title;
+                const showDir = `${title}${tvSub.year ? ` (${tvSub.year})` : ''}${tvSub.tmdb_id ? ` {tmdb-${tvSub.tmdb_id}}` : ''}`;
+                targetSegments = [cls.categoryFolder, cls.subCategory, showDir, 'Season 00'];
+                finalName = formatSpecialEpisodeFileName({
+                  subTitle: title,
+                  subYear: tvSub.year,
+                  episodeStr: s00Res.episodeStr,
+                  sourceName: cleanFileName || entry.file.name,
+                  ext,
+                });
+              } else {
+                s00BlockedMovieFallback = true;
+                blockedReason = `[主剧 #${tvSub.id} ${tvSub.official || tvSub.title} S00] ${s00Safety.reason || '安全闸口拦截'}`;
+              }
+            }
+          } else if (s00Res.blockMovieFallback) {
+            // Matched a subscribed TV franchise, but S00 could not uniquely identify the episode:
+            // NEVER fallback to independent movie and NEVER guess S00E0N; hold for pending_review.
+            s00BlockedMovieFallback = true;
+            const mainLabel = s00Res.matchedSub
+              ? `#${s00Res.matchedSub.id} ${s00Res.matchedSub.official || s00Res.matchedSub.title}`
+              : s00Res.candidateSubs?.map((c) => `#${c.subId} ${c.title}`).join(' / ') || '候选主剧';
+            blockedReason = `[S00待确认 · ${mainLabel}] ${s00Res.reason}`;
+            pendingSpecialReviews.push({
+              fid: entry.file.fid,
+              cid: entry.parentCid,
+              pickCode: entry.file.pickCode || undefined,
+              fileName: entry.file.name,
+              parentHint: entry.parentHint || '',
+              size: Number(entry.file.size || 0),
+              sha1: entry.file.sha1 || undefined,
+              matchedSubId: s00Res.matchedSub?.id,
+              matchedSubTitle: s00Res.matchedSub ? s00Res.matchedSub.official || s00Res.matchedSub.title : undefined,
+              matchedSubTmdbId: s00Res.matchedSub?.tmdb_id,
+              candidateSubs: s00Res.candidateSubs,
+              reasonCode: s00Res.reasonCode,
+              reason: s00Res.reason,
+            });
+          }
+        }
+      }
+
+      if (targetSegments.length === 0 && !s00BlockedMovieFallback) {
+        const tmdbHit = await lookupTmdbByQuery(
+          cleanParentHint || cleanFileName || entry.file.name,
+          cleanFileName || entry.file.name
+        );
+        if (tmdbHit) {
+          const ev = evaluateMatchAndNaming({
+            subTitle: tmdbHit.title,
+            alias: tmdbHit.original_title || '',
+            subYear: tmdbHit.year,
+            tmdbId: tmdbHit.tmdb_id,
             mediaType: tmdbHit.media_type,
             genres: tmdbHit.genres,
             region: tmdbHit.region,
-            categoryDirs: params.categoryDirs,
-            title: tmdbHit.title,
-            alias: tmdbHit.original_title,
             overview: tmdbHit.overview,
+            excludeWords: params.excludeWords,
+            noiseWords: params.noiseWords,
+            minScore: params.minScore,
+            categoryDirs: params.categoryDirs,
+            note: evalNote,
+            fileNameOnly: cleanFileName || entry.file.name,
+            seasonMap: tmdbHit.season_map,
+            totalEps: tmdbHit.episodes,
+            airedEps: tmdbHit.aired_episodes,
+            tmdbStatus: tmdbHit.tmdb_status,
+            ext: ext.replace(/^\./, ''),
+            customReplaceRules: params.customReplaceRules,
           });
-          const showDir = `${tmdbHit.title}${tmdbHit.year ? ` (${tmdbHit.year})` : ''} {tmdb-${tmdbHit.tmdb_id}}`;
-          targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
-          if (ev.season_dir) targetSegments.push(ev.season_dir);
-          finalName = ev.formatted_file;
-        } else if (!tmdbSafety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {
-          blockedReason = `[TMDB #${tmdbHit.tmdb_id} ${tmdbHit.title}] ${tmdbSafety.reason || '安全闸口拦截'}`;
+          const tmdbSafety = checkPerFileIngestSafety({
+            fileName: cleanFileName || entry.file.name,
+            mediaType: tmdbHit.media_type,
+            season: ev.season,
+            episode: ev.episode,
+            isSpecial: ev.is_special,
+            seasonMap: tmdbHit.season_map,
+            totalEps: tmdbHit.episodes,
+            airedEps: tmdbHit.aired_episodes,
+            tmdbStatus: tmdbHit.tmdb_status,
+            excludeWords: params.excludeWords,
+          });
+          if (tmdbSafety.ok && ev.verdict === 'auto_transfer') {
+            matchedBy = `TMDB #${tmdbHit.tmdb_id}`;
+            displayTitle = tmdbHit.title;
+            targetMediaType = tmdbHit.media_type;
+            const cls = classifyMediaCategory({
+              mediaType: tmdbHit.media_type,
+              genres: tmdbHit.genres,
+              region: tmdbHit.region,
+              categoryDirs: params.categoryDirs,
+              title: tmdbHit.title,
+              alias: tmdbHit.original_title,
+              overview: tmdbHit.overview,
+            });
+            const showDir = `${tmdbHit.title}${tmdbHit.year ? ` (${tmdbHit.year})` : ''} {tmdb-${tmdbHit.tmdb_id}}`;
+            targetSegments = [cls.categoryFolder, cls.subCategory, showDir];
+            if (ev.season_dir) targetSegments.push(ev.season_dir);
+            finalName = ev.formatted_file;
+          } else if (!tmdbSafety.ok && ev.verdict === 'auto_transfer' && !blockedReason) {
+            blockedReason = `[TMDB #${tmdbHit.tmdb_id} ${tmdbHit.title}] ${tmdbSafety.reason || '安全闸口拦截'}`;
+          }
         }
       }
     }
@@ -799,8 +976,12 @@ export async function archive115StagingReal(params: {
       junkCleaned: 0,
       renamedFiles: [],
       archivedTitles: [],
+      matchedSubIds: [...matchedSubIdsSet],
+      pendingSpecialReviews: pendingSpecialReviews.length > 0 ? pendingSpecialReviews : undefined,
       preview,
-      msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位${dupNote}）`,
+      msg: `演练扫描完成：暂存区共 ${videos.length} 个视频，成功匹配 ${matchedCount} 个（未识别 ${unmatchedCount} 个保留原位${dupNote}${
+        pendingSpecialReviews.length > 0 ? `，S00 待确认留置 ${pendingSpecialReviews.length} 个` : ''
+      }）`,
     };
   }
 
@@ -990,6 +1171,8 @@ export async function archive115StagingReal(params: {
     junkCleaned,
     renamedFiles,
     archivedTitles: [...archivedTitlesSet],
+    matchedSubIds: [...matchedSubIdsSet],
+    pendingSpecialReviews: pendingSpecialReviews.length > 0 ? pendingSpecialReviews : undefined,
     preview,
     msg: `存量归档完成：扫描 ${videos.length} 个视频，成功归档 ${archivedCount} 个${extraStr}`,
   };
@@ -1024,6 +1207,7 @@ export async function archivePendingStagedItem115Real(params: {
   stagingFolderCids?: string[];
   stagingRxCid?: string;
   rawFolderHint?: string;
+  specialsCatalog?: TmdbSpecialEpisodeItem[];
 }): Promise<{
   ok: boolean;
   archivedCount: number;
@@ -1347,6 +1531,7 @@ export async function archivePendingStagedItem115Real(params: {
       hasEpisodeGroup: Boolean((sub.tmdb_episode_group_id || '').trim()),
       ext: ext.replace(/^\./, ''),
       customReplaceRules: params.customReplaceRules,
+      specialsCatalog: params.specialsCatalog,
     });
     return {
       entry,

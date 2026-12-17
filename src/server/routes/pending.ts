@@ -300,18 +300,27 @@ export function registerPendingRoutes(app: Express, deps: BaseRouteDeps): void {
           }
         }
 
-        const sub = store.addSubscription({
+        const resolvedSub = await store.resolveOrCreateSubscriptionWithSpecialMerge({
           tmdb_id: item.tmdb_id || 700000 + item.id,
           media_type: item.media_type,
           title: item.title,
           year: item.year,
           poster: item.poster,
+          fileNameOnly: item.staging_files?.find((f) => !f.isSubtitle)?.name,
+          parentHint: item.source_sub_title || undefined,
         });
-        await store.enrichSubscriptionMetadata(sub);
+        const sub = resolvedSub.sub;
+        if (!resolvedSub.mergedToMainTv) {
+          await store.enrichSubscriptionMetadata(sub);
+        }
         item.sub_id = sub.id;
+        if (resolvedSub.mergedToMainTv) {
+          item.tmdb_id = sub.tmdb_id;
+          item.media_type = 'tv';
+        }
 
         if (item.from_staging && store.secrets.cookie115.trim()) {
-          const outcome = await tryDirectStagingArchive(sub, true);
+          const outcome = await tryDirectStagingArchive(sub, !resolvedSub.mergedToMainTv);
           if (outcome === 'handled') return;
         }
 

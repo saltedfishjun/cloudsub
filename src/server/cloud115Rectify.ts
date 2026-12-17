@@ -3,9 +3,12 @@ import type {
   LibraryRectifyTargetRoot,
   MediaType,
   Subscription,
+  TmdbSpecialEpisodeItem,
 } from '../types/cloudsub.ts';
 import {
   batchRename115Real,
+  classifyIncomingAgainstExisting115Folder,
+  clean115DuplicateEpisodesInFolderReal,
   clear115DirCache,
   CS_RX_FOLDER_RE,
   delete115Real,
@@ -14,12 +17,16 @@ import {
   extractSubtitleLangAndExt,
   fetchTmdbAlternativeTitles,
   fetchTmdbDetail,
+  fetchTmdbSpecialsCatalogReal,
   findMatching115Dir,
+  isAdJunkDir,
+  isAdJunkFile,
   isScrapedJunkDir,
   isScrapedJunkFile,
   list115AllFilesReal,
   list115FilesReal,
   move115Real,
+  mutate115FolderCache,
   rename115Real,
   saveCloud115FolderSnapshot,
   select115DuplicateEpisodeDeletions,
@@ -29,6 +36,7 @@ import {
   SUBTITLE_EXT_RE,
   VIDEO_EXT_RE,
   type P115FileEntry,
+  type SpecialsScheduleCacheWriter,
 } from './drivers.ts';
 import {
   classifyMediaCategory,
@@ -36,11 +44,18 @@ import {
   compareSubscriptionMatchCandidates,
   computeTitleSimilarityFast,
   evaluateMatchAndNaming,
+  formatSpecialEpisodeFileName,
   hasShareEntryFormatOrYearConflict,
   inferSmartRegion,
   normalizeText,
+  resolveTheatricalSpecialToTvSub,
+  type ResolveSpecialReasonCode,
   type ShareOwnershipSubRef,
+  type SpecialMatchConfidence,
+  type SpecialsTvSubCandidate,
 } from './matcher.ts';
+import { cleanMigratedMovieStrmFolder } from './localStrmRectify.ts';
+import { recordStrmManifestEntry, writeStrmFile } from './strm.ts';
 import {
   collectShowExistingSeasonEps,
   createRectifyShowResolver,
@@ -1811,6 +1826,1099 @@ export async function apply115LibraryRectifyReal(params: {
     failed,
     results,
     msg: `媒体库矫正执行完成：成功 ${succeeded} 项${failed > 0 ? `，失败 ${failed} 项` : ''}`,
+  };
+}
+
+// ============================================================================
+// Round 5 Phase 2: Stock Independent Movie / Theatrical Sub -> Main TV Season 00 Merge
+// ============================================================================
+
+const THEATRICAL_STANDALONE_SUB_RE =
+  /(?:剧场版|大电影|电影版|动画电影|特别篇|番外篇?|SP\d*|OVA\d*|OAD\d*|THE\s*MOVIE)/i;
+
+export interface SpecialsMergePlanFile {
+  fid: string;
+  pickCode?: string;
+  sha1?: string;
+  size?: number;
+  sourceParentCid: string;
+  sourceName: string;
+  targetSeasonDir: 'Season 00';
+  targetEpisodeStr: string;
+  targetFileName: string;
+  confidence: SpecialMatchConfidence;
+  reasonCode: ResolveSpecialReasonCode;
+  reason: string;
+  conflictAction?: 'move' | 'skip_existing' | 'upgrade_replace' | 'blocked';
+  companionSubtitles: Array<{
+    fid: string;
+    sourceParentCid: string;
+    sourceName: string;
+    targetFileName: string;
+  }>;
+}
+
+export interface SpecialsMergePlanItem {
+  sourceSubId: number | null;
+  sourceSubTitle: string;
+  sourceMediaType: MediaType;
+  sourceTmdbId?: number;
+  sourceDirCid: string;
+  sourceDirSegments: string[];
+  sourceDirPath: string;
+  targetTvSubId: number;
+  targetTvTmdbId: number;
+  targetTvTitle: string;
+  targetSeason00Segments: string[];
+  targetSeason00Path: string;
+  confidence: SpecialMatchConfidence;
+  reason: string;
+  eligibleForAuto: boolean;
+  files: SpecialsMergePlanFile[];
+  skippedFiles: Array<{
+    fid: string;
+    sourceName: string;
+    confidence: SpecialMatchConfidence;
+    reasonCode: ResolveSpecialReasonCode;
+    reason: string;
+  }>;
+}
+
+export interface SpecialsMergeResult {
+  ok: boolean;
+  dry: boolean;
+  circuitBroken?: boolean;
+  circuitReason?: string;
+  scannedSources: number;
+  eligibleCount: number;
+  skippedLowConfidenceCount: number;
+  mergedShowsCount: number;
+  movedVideosCount: number;
+  skippedExistingVideosCount: number;
+  cleanedSourceDirsCount: number;
+  strmWrittenCount: number;
+  oldStrmRemovedCount: number;
+  oldSidecarsRemovedCount: number;
+  deletedSubsCount: number;
+  reassignedFoundCount: number;
+  reconciledTvSubIds: number[];
+  plans: SpecialsMergePlanItem[];
+  msg: string;
+}
+
+async function find115FolderBySegmentsReadOnly(
+  cookie: string,
+  rootCid: string,
+  segments: string[]
+): Promise<{ found: boolean; cid: string; rateLimited?: boolean; error?: string }> {
+  let curCid = String(rootCid || '').trim();
+  if (!curCid) return { found: false, cid: '' };
+  for (const seg of segments) {
+    const cleanSeg = String(seg || '').trim();
+    if (!cleanSeg) continue;
+    const listed = await list115AllFilesReal(cookie, curCid, 1000);
+    if (listed.rateLimited) {
+      return { found: false, cid: '', rateLimited: true, error: listed.error };
+    }
+    if (!listed.ok) {
+      return { found: false, cid: '', error: listed.error };
+    }
+    const dirs = listed.items.filter((it) => it.isDir);
+    const hit =
+      findMatching115Dir(dirs, cleanSeg) ||
+      dirs.find((d) => normalizeText(d.name) === normalizeText(cleanSeg));
+    if (!hit) return { found: false, cid: '' };
+    curCid = hit.fid;
+  }
+  return { found: true, cid: curCid };
+}
+
+async function collect115SourceFolderMedia(
+  cookie: string,
+  rootDirCid: string
+): Promise<{
+  ok: boolean;
+  rateLimited?: boolean;
+  error?: string;
+  videos: Array<{ file: P115FileEntry; parentCid: string; subDirHint: string }>;
+  subtitles: Array<{ file: P115FileEntry; parentCid: string }>;
+  childDirs: Array<{ fid: string; parentCid: string; name: string }>;
+  junkFids: string[];
+}> {
+  const videos: Array<{ file: P115FileEntry; parentCid: string; subDirHint: string }> = [];
+  const subtitles: Array<{ file: P115FileEntry; parentCid: string }> = [];
+  const childDirs: Array<{ fid: string; parentCid: string; name: string }> = [];
+  const junkFids: string[] = [];
+
+  const scanDir = async (dirCid: string, subDirHint: string, depth: number): Promise<{ ok: boolean; rateLimited?: boolean; error?: string }> => {
+    const res = await list115AllFilesReal(cookie, dirCid, 1000);
+    if (res.rateLimited) return { ok: false, rateLimited: true, error: res.error };
+    if (!res.ok) return { ok: false, error: res.error };
+    for (const item of res.items) {
+      if (item.isDir) {
+        if (isScrapedJunkDir(item.name) || isAdJunkDir(item.name)) {
+          junkFids.push(item.fid);
+          continue;
+        }
+        childDirs.push({ fid: item.fid, parentCid: dirCid, name: item.name });
+        if (depth < 2) {
+          const subRes = await scanDir(item.fid, subDirHint ? `${subDirHint} ${item.name}` : item.name, depth + 1);
+          if (!subRes.ok) return subRes;
+        }
+      } else if (VIDEO_EXT_RE.test(item.name)) {
+        videos.push({ file: item, parentCid: dirCid, subDirHint });
+      } else if (SUBTITLE_EXT_RE.test(item.name)) {
+        subtitles.push({ file: item, parentCid: dirCid });
+      } else if (isScrapedJunkFile(item.name) || isAdJunkFile(item.name)) {
+        junkFids.push(item.fid);
+      }
+    }
+    return { ok: true };
+  };
+
+  const out = await scanDir(rootDirCid, '', 0);
+  return {
+    ok: out.ok,
+    rateLimited: out.rateLimited,
+    error: out.error,
+    videos,
+    subtitles,
+    childDirs,
+    junkFids,
+  };
+}
+
+/**
+ * Round 5 Phase 2 (Plan A.4 Step 4 & Boss Decision 2 Option B):
+ * Scans stock independent movie / standalone theatrical subscriptions and 115 movie folders,
+ * matches them against subscribed TV main shows' TMDB Season 0 catalogs, previews on `dry: true`,
+ * and atomically migrates high-confidence matches on `dry: false` (steps ①~⑦) with strict
+ * low-confidence rejection, batch caps, and circuit-breaker protection.
+ */
+export async function planAndExecuteSpecialsMergeToTvS00Real(params: {
+  cookie: string;
+  libraryRootCid: string;
+  subs: Subscription[];
+  categoryDirs: { movie: string; tv: string; anime: string; documentary: string };
+  tmdbBase?: string;
+  tmdbApiKey?: string;
+  customReplaceRules?: Array<[string, string]>;
+  specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+  db?: SpecialsScheduleCacheWriter;
+  upgradeDeleteOld?: boolean;
+  dry: boolean;
+  isAuto?: boolean;
+  maxShows?: number;
+  maxFiles?: number;
+  circuitBreakShows?: number;
+  sourceSubIds?: number[];
+  strmConfig?: {
+    enable: boolean;
+    dir: string;
+    baseUrl: string;
+    secret: string;
+  };
+  onPlanApplied?: (
+    plan: SpecialsMergePlanItem,
+    stats: {
+      movedVideos: number;
+      skippedExisting: number;
+      cleanedSourceDir: boolean;
+      movedFids: string[];
+      skippedFids: string[];
+    }
+  ) => Promise<{ deletedSub: boolean; reassignedFound: number }> | { deletedSub: boolean; reassignedFound: number };
+}): Promise<SpecialsMergeResult> {
+  const emptyResult = (msg: string, ok = false): SpecialsMergeResult => ({
+    ok,
+    dry: params.dry,
+    scannedSources: 0,
+    eligibleCount: 0,
+    skippedLowConfidenceCount: 0,
+    mergedShowsCount: 0,
+    movedVideosCount: 0,
+    skippedExistingVideosCount: 0,
+    cleanedSourceDirsCount: 0,
+    strmWrittenCount: 0,
+    oldStrmRemovedCount: 0,
+    oldSidecarsRemovedCount: 0,
+    deletedSubsCount: 0,
+    reassignedFoundCount: 0,
+    reconciledTvSubIds: [],
+    plans: [],
+    msg,
+  });
+
+  if (!params.cookie.trim()) {
+    return emptyResult('未登录 115 网盘，无法执行存量剧场版归并扫描');
+  }
+  const libRootCid = String(params.libraryRootCid || '').trim();
+  if (!libRootCid) {
+    return emptyResult('未配置 115 媒体库根目录，无法执行存量剧场版归并扫描');
+  }
+
+  const readSpecialsOverride = (tmdbId: number): TmdbSpecialEpisodeItem[] | undefined => {
+    if (!params.specialsByTmdbId) return undefined;
+    if (params.specialsByTmdbId instanceof Map) return params.specialsByTmdbId.get(tmdbId);
+    return params.specialsByTmdbId[tmdbId];
+  };
+
+  // 1. Identify candidate source subscriptions (movie subs + standalone theatrical TV subs)
+  //    and candidate target main TV subscriptions with TMDB Season 0 catalogs.
+  const sourceSubFilter =
+    Array.isArray(params.sourceSubIds) && params.sourceSubIds.length > 0
+      ? new Set(params.sourceSubIds.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))
+      : null;
+
+  const isStandaloneTheatricalSub = (sub: Subscription): boolean => {
+    if (sub.media_type === 'movie') return true;
+    const title = sub.official || sub.title || '';
+    if (!THEATRICAL_STANDALONE_SUB_RE.test(title)) return false;
+    const overrideSpecials = readSpecialsOverride(sub.tmdb_id);
+    if (overrideSpecials && overrideSpecials.length > 0) return false;
+    if ((sub.special_season_count || 0) > 0) return false;
+    return true;
+  };
+
+  const candidateSourceSubs = params.subs.filter(
+    (s) => isStandaloneTheatricalSub(s) && (!sourceSubFilter || sourceSubFilter.has(s.id))
+  );
+  const candidateSourceSubIds = new Set(candidateSourceSubs.map((s) => s.id));
+
+  // Build target TV specials candidates (all non-paused TV subs that are NOT standalone theatrical source subs)
+  const allTargetTvCandidates: SpecialsTvSubCandidate[] = [];
+  for (const s of params.subs) {
+    if (s.media_type !== 'tv' || s.status === 'paused') continue;
+    if (candidateSourceSubIds.has(s.id)) continue;
+    let specials = readSpecialsOverride(s.tmdb_id);
+    if (
+      specials === undefined &&
+      params.tmdbApiKey?.trim() &&
+      s.tmdb_id > 0 &&
+      s.tmdb_id < 9000000 &&
+      s.special_season_count !== 0
+    ) {
+      const fetched = await fetchTmdbSpecialsCatalogReal({
+        base: params.tmdbBase || 'https://api.themoviedb.org/3',
+        apiKey: params.tmdbApiKey,
+        tmdbId: s.tmdb_id,
+        db: params.db,
+      });
+      if (fetched.ok) specials = fetched.episodes;
+    }
+    if (!specials || specials.length === 0) continue;
+    allTargetTvCandidates.push({
+      id: s.id,
+      tmdb_id: s.tmdb_id,
+      media_type: 'tv',
+      title: s.title,
+      official: s.official || s.title,
+      alias: s.alias,
+      year: s.year,
+      status: s.status,
+      genres: s.genres,
+      region: s.region,
+      category_override: s.category_override,
+      overview: s.overview,
+      specials,
+    });
+  }
+
+  if (allTargetTvCandidates.length === 0) {
+    return emptyResult('当前无带 TMDB Season 0 目录的已订阅 TV 主剧，无需迁移', true);
+  }
+
+  interface SourceWork {
+    sourceSub: Subscription | null;
+    sourceTitle: string;
+    sourceYear: string;
+    sourceMediaType: MediaType;
+    sourceTmdbId?: number;
+    sourceDirCid: string;
+    sourceDirSegments: string[];
+  }
+  const sourceWorks: SourceWork[] = [];
+  const seenDirCids = new Set<string>();
+  const seenSubIds = new Set<number>();
+
+  // 1a. Map source subscriptions to their 115 directories
+  for (const srcSub of candidateSourceSubs) {
+    const cls = classifyMediaCategory({
+      mediaType: srcSub.media_type,
+      genres: srcSub.genres,
+      region: srcSub.region,
+      categoryDirs: params.categoryDirs,
+      categoryOverride: srcSub.category_override,
+      title: srcSub.official || srcSub.title,
+      alias: srcSub.alias,
+      overview: srcSub.overview,
+    });
+    const title = srcSub.official || srcSub.title;
+    const showDir = `${title}${srcSub.year ? ` (${srcSub.year})` : ''}${srcSub.tmdb_id ? ` {tmdb-${srcSub.tmdb_id}}` : ''}`;
+    const expectedSegs = [cls.categoryFolder, cls.subCategory, showDir];
+    let dirCid = '';
+    let dirSegments = expectedSegs;
+
+    const directLookup = await find115FolderBySegmentsReadOnly(params.cookie, libRootCid, expectedSegs);
+    if (directLookup.rateLimited) {
+      return {
+        ...emptyResult(`115 触发频率保护，已中止扫描：${directLookup.error || '限流'}`),
+        circuitBroken: true,
+        circuitReason: directLookup.error || '115 触发频率保护',
+      };
+    }
+    if (directLookup.found && directLookup.cid) {
+      dirCid = directLookup.cid;
+    } else if (srcSub.tmdb_id > 0) {
+      // Fallback: look inside [categoryFolder, subCategory] for a directory with {tmdb-ID}
+      const parentLookup = await find115FolderBySegmentsReadOnly(params.cookie, libRootCid, [
+        cls.categoryFolder,
+        cls.subCategory,
+      ]);
+      if (parentLookup.found && parentLookup.cid) {
+        const siblings = await list115AllFilesReal(params.cookie, parentLookup.cid, 1000);
+        if (siblings.ok) {
+          const tmdbTag = `{tmdb-${srcSub.tmdb_id}}`;
+          const hitDir = siblings.items.find(
+            (it) =>
+              it.isDir &&
+              (it.name.includes(tmdbTag) ||
+                normalizeText(it.name).includes(normalizeText(title)))
+          );
+          if (hitDir) {
+            dirCid = hitDir.fid;
+            dirSegments = [cls.categoryFolder, cls.subCategory, hitDir.name];
+          }
+        }
+      }
+    }
+
+    if (dirCid) seenDirCids.add(dirCid);
+    seenSubIds.add(srcSub.id);
+    sourceWorks.push({
+      sourceSub: srcSub,
+      sourceTitle: title,
+      sourceYear: srcSub.year || '',
+      sourceMediaType: srcSub.media_type,
+      sourceTmdbId: srcSub.tmdb_id || undefined,
+      sourceDirCid: dirCid,
+      sourceDirSegments: dirSegments,
+    });
+  }
+
+  // 1b. Scan 115 movie partition folders for unsubscribed movie dirs (unless filtered to specific subIds)
+  if (!sourceSubFilter) {
+    const movieCatName = (params.categoryDirs.movie || '电影').trim();
+    const movieRootLookup = await find115FolderBySegmentsReadOnly(params.cookie, libRootCid, [movieCatName]);
+    if (movieRootLookup.rateLimited) {
+      return {
+        ...emptyResult(`115 触发频率保护，已中止扫描：${movieRootLookup.error || '限流'}`),
+        circuitBroken: true,
+        circuitReason: movieRootLookup.error || '115 触发频率保护',
+      };
+    }
+    if (movieRootLookup.found && movieRootLookup.cid) {
+      const subCatRes = await list115AllFilesReal(params.cookie, movieRootLookup.cid, 200);
+      if (subCatRes.ok) {
+        for (const subCatDir of subCatRes.items.filter((x) => x.isDir && !isScrapedJunkDir(x.name))) {
+          const moviesRes = await list115AllFilesReal(params.cookie, subCatDir.fid, 1000);
+          if (moviesRes.rateLimited) {
+            return {
+              ...emptyResult(`115 触发频率保护，已中止扫描：${moviesRes.error || '限流'}`),
+              circuitBroken: true,
+              circuitReason: moviesRes.error || '115 触发频率保护',
+            };
+          }
+          if (!moviesRes.ok) continue;
+          for (const mDir of moviesRes.items.filter((x) => x.isDir && !isScrapedJunkDir(x.name))) {
+            if (seenDirCids.has(mDir.fid)) continue;
+            seenDirCids.add(mDir.fid);
+            const tmdbM = mDir.name.match(/\{tmdb-(\d+)\}/i);
+            const dirTmdbId = tmdbM ? Number(tmdbM[1]) : undefined;
+            const yearM = mDir.name.match(/\((19\d{2}|20\d{2})\)/);
+            const dirYear = yearM ? yearM[1] : '';
+            const cleanDirTitle = mDir.name
+              .replace(/\{tmdb-\d+\}/gi, '')
+              .replace(/\((?:19|20)\d{2}\)/g, '')
+              .trim();
+            const linkedSub =
+              (dirTmdbId
+                ? params.subs.find((s) => s.tmdb_id === dirTmdbId && s.media_type === 'movie' && !seenSubIds.has(s.id))
+                : undefined) || null;
+            if (linkedSub) seenSubIds.add(linkedSub.id);
+            sourceWorks.push({
+              sourceSub: linkedSub,
+              sourceTitle: linkedSub ? linkedSub.official || linkedSub.title : cleanDirTitle || mDir.name,
+              sourceYear: linkedSub?.year || dirYear,
+              sourceMediaType: linkedSub?.media_type || 'movie',
+              sourceTmdbId: linkedSub?.tmdb_id || dirTmdbId,
+              sourceDirCid: mDir.fid,
+              sourceDirSegments: [movieCatName, subCatDir.name, mDir.name],
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Plan migration for each candidate source
+  const plans: SpecialsMergePlanItem[] = [];
+  const planMediaCache = new Map<
+    string,
+    Awaited<ReturnType<typeof collect115SourceFolderMedia>>
+  >();
+  let skippedLowConfidenceCount = 0;
+
+  for (const work of sourceWorks) {
+    const targetCandidates = allTargetTvCandidates.filter(
+      (c) => !work.sourceSub || c.id !== work.sourceSub.id
+    );
+    if (targetCandidates.length === 0) continue;
+
+    let media: Awaited<ReturnType<typeof collect115SourceFolderMedia>> = {
+      ok: true,
+      videos: [],
+      subtitles: [],
+      childDirs: [],
+      junkFids: [],
+    };
+    if (work.sourceDirCid) {
+      media = await collect115SourceFolderMedia(params.cookie, work.sourceDirCid);
+      if (media.rateLimited) {
+        return {
+          ...emptyResult(`115 触发频率保护，已中止扫描：${media.error || '限流'}`),
+          circuitBroken: true,
+          circuitReason: media.error || '115 触发频率保护',
+        };
+      }
+      planMediaCache.set(work.sourceDirCid, media);
+    }
+
+    // Case A: Directory has videos -> EVERY video must match the SAME TV main sub with HIGH confidence
+    if (media.videos.length > 0) {
+      const matchedFiles: SpecialsMergePlanFile[] = [];
+      const skippedFiles: SpecialsMergePlanItem['skippedFiles'] = [];
+      const targetTvIds = new Set<number>();
+      let primaryTvSub: Subscription | undefined;
+      let anyRelatedBlock = false;
+      let firstNonHighReason = '';
+
+      for (const vid of media.videos) {
+        const parentHint = [work.sourceTitle, work.sourceYear, vid.subDirHint].filter(Boolean).join(' ');
+        const evalNote = [parentHint, vid.file.name].filter(Boolean).join(' ');
+        const s00Res = resolveTheatricalSpecialToTvSub({
+          note: evalNote,
+          fileNameOnly: vid.file.name,
+          parentHint,
+          subs: targetCandidates,
+          customReplaceRules: params.customReplaceRules,
+        });
+
+        if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+          const tvSub = params.subs.find((s) => s.id === s00Res.matchedSub!.id);
+          if (!tvSub) {
+            skippedFiles.push({
+              fid: vid.file.fid,
+              sourceName: vid.file.name,
+              confidence: 'unmatched',
+              reasonCode: 'no_tv_sub_matched',
+              reason: '未找到目标主剧订阅',
+            });
+            continue;
+          }
+          targetTvIds.add(tvSub.id);
+          if (!primaryTvSub) primaryTvSub = tvSub;
+          const ext = vid.file.name.match(/(\.[A-Za-z0-9]{2,5})$/)?.[1] || '.mkv';
+          const tvTitle = tvSub.official || tvSub.title;
+          const targetFileName = formatSpecialEpisodeFileName({
+            subTitle: tvTitle,
+            subYear: tvSub.year,
+            episodeStr: s00Res.episodeStr,
+            sourceName: vid.file.name,
+            ext,
+          });
+
+          const origStem = vid.file.name.replace(VIDEO_EXT_RE, '').toLowerCase();
+          const finalStem = targetFileName.replace(/\.[A-Za-z0-9]{2,5}$/, '');
+          const siblingVideosInParent = media.videos.filter((x) => x.parentCid === vid.parentCid);
+          const pairedSubs = media.subtitles
+            .filter((sf) => sf.parentCid === vid.parentCid)
+            .filter((sf) => {
+              const { stem } = extractSubtitleLangAndExt(sf.file.name);
+              const low = stem.toLowerCase();
+              return (
+                low === origStem ||
+                low.startsWith(`${origStem}.`) ||
+                siblingVideosInParent.length === 1
+              );
+            })
+            .map((sf) => {
+              const { suffix } = extractSubtitleLangAndExt(sf.file.name);
+              return {
+                fid: sf.file.fid,
+                sourceParentCid: sf.parentCid,
+                sourceName: sf.file.name,
+                targetFileName: `${finalStem}${suffix}`,
+              };
+            });
+
+          matchedFiles.push({
+            fid: vid.file.fid,
+            pickCode: vid.file.pickCode || undefined,
+            sha1: vid.file.sha1 || undefined,
+            size: vid.file.size,
+            sourceParentCid: vid.parentCid,
+            sourceName: vid.file.name,
+            targetSeasonDir: 'Season 00',
+            targetEpisodeStr: s00Res.episodeStr,
+            targetFileName,
+            confidence: 'high',
+            reasonCode: s00Res.reasonCode,
+            reason: s00Res.reason,
+            conflictAction: 'move',
+            companionSubtitles: pairedSubs,
+          });
+        } else {
+          if (s00Res.blockMovieFallback || s00Res.matchedSub) anyRelatedBlock = true;
+          if (!firstNonHighReason) firstNonHighReason = s00Res.reason;
+          if (!primaryTvSub && s00Res.matchedSub) {
+            primaryTvSub = params.subs.find((s) => s.id === s00Res.matchedSub!.id);
+          }
+          skippedFiles.push({
+            fid: vid.file.fid,
+            sourceName: vid.file.name,
+            confidence: s00Res.confidence,
+            reasonCode: s00Res.reasonCode,
+            reason: s00Res.reason,
+          });
+        }
+      }
+
+      // Skip genuinely unrelated independent movies (e.g., 流浪地球2) completely
+      if (matchedFiles.length === 0 && !anyRelatedBlock) {
+        continue;
+      }
+
+      const allFilesHighSingleTarget =
+        matchedFiles.length === media.videos.length &&
+        skippedFiles.length === 0 &&
+        targetTvIds.size === 1 &&
+        Boolean(primaryTvSub);
+
+      if (!primaryTvSub) {
+        skippedLowConfidenceCount += 1;
+        plans.push({
+          sourceSubId: work.sourceSub?.id ?? null,
+          sourceSubTitle: work.sourceTitle,
+          sourceMediaType: work.sourceMediaType,
+          sourceTmdbId: work.sourceTmdbId,
+          sourceDirCid: work.sourceDirCid,
+          sourceDirSegments: work.sourceDirSegments,
+          sourceDirPath: work.sourceDirSegments.join('/'),
+          targetTvSubId: 0,
+          targetTvTmdbId: 0,
+          targetTvTitle: '',
+          targetSeason00Segments: [],
+          targetSeason00Path: '',
+          confidence: 'ambiguous',
+          reason: firstNonHighReason || '无法唯一锁定目标 TV 主剧，低置信已拦截不动',
+          eligibleForAuto: false,
+          files: matchedFiles,
+          skippedFiles,
+        });
+        continue;
+      }
+
+      const tvCls = classifyMediaCategory({
+        mediaType: 'tv',
+        genres: primaryTvSub.genres,
+        region: primaryTvSub.region,
+        categoryDirs: params.categoryDirs,
+        categoryOverride: primaryTvSub.category_override,
+        title: primaryTvSub.official || primaryTvSub.title,
+        alias: primaryTvSub.alias,
+        overview: primaryTvSub.overview,
+      });
+      const tvTitle = primaryTvSub.official || primaryTvSub.title;
+      const tvShowDir = `${tvTitle}${primaryTvSub.year ? ` (${primaryTvSub.year})` : ''}${primaryTvSub.tmdb_id ? ` {tmdb-${primaryTvSub.tmdb_id}}` : ''}`;
+      const targetSeason00Segments = [tvCls.categoryFolder, tvCls.subCategory, tvShowDir, 'Season 00'];
+
+      if (!allFilesHighSingleTarget) {
+        skippedLowConfidenceCount += 1;
+        plans.push({
+          sourceSubId: work.sourceSub?.id ?? null,
+          sourceSubTitle: work.sourceTitle,
+          sourceMediaType: work.sourceMediaType,
+          sourceTmdbId: work.sourceTmdbId,
+          sourceDirCid: work.sourceDirCid,
+          sourceDirSegments: work.sourceDirSegments,
+          sourceDirPath: work.sourceDirSegments.join('/'),
+          targetTvSubId: primaryTvSub.id,
+          targetTvTmdbId: primaryTvSub.tmdb_id,
+          targetTvTitle: tvTitle,
+          targetSeason00Segments,
+          targetSeason00Path: targetSeason00Segments.join('/'),
+          confidence: 'ambiguous',
+          reason:
+            targetTvIds.size > 1
+              ? '目录内视频指向多部不同主剧，安全闸门拦截不自动迁移'
+              : firstNonHighReason || '目录内存在低置信/未命中 S00 的视频，安全闸门拦截不自动迁移',
+          eligibleForAuto: false,
+          files: matchedFiles,
+          skippedFiles,
+        });
+        continue;
+      }
+
+      // Dry-run conflict preview against existing target Season 00 folder (read-only)
+      if (params.dry && matchedFiles.length > 0) {
+        const destLookup = await find115FolderBySegmentsReadOnly(
+          params.cookie,
+          libRootCid,
+          targetSeason00Segments
+        );
+        if (destLookup.found && destLookup.cid) {
+          const existingRes = await list115AllFilesReal(params.cookie, destLookup.cid, 500);
+          if (existingRes.ok) {
+            const incomingForCheck = matchedFiles.map((mf) => ({
+              file: {
+                fid: mf.fid,
+                cid: mf.sourceParentCid,
+                pickCode: mf.pickCode || '',
+                name: mf.sourceName,
+                isDir: false,
+                size: mf.size || 0,
+                sha1: mf.sha1,
+              },
+              finalName: mf.targetFileName,
+              isVideo: true,
+            }));
+            const dedupPreview = classifyIncomingAgainstExisting115Folder(
+              incomingForCheck,
+              existingRes.items,
+              'tv'
+            );
+            const skippedFids = new Set(dedupPreview.skipItems.map((x) => x.file.fid));
+            for (const mf of matchedFiles) {
+              mf.conflictAction = skippedFids.has(mf.fid) ? 'skip_existing' : 'move';
+            }
+          }
+        }
+      }
+
+      plans.push({
+        sourceSubId: work.sourceSub?.id ?? null,
+        sourceSubTitle: work.sourceTitle,
+        sourceMediaType: work.sourceMediaType,
+        sourceTmdbId: work.sourceTmdbId,
+        sourceDirCid: work.sourceDirCid,
+        sourceDirSegments: work.sourceDirSegments,
+        sourceDirPath: work.sourceDirSegments.join('/'),
+        targetTvSubId: primaryTvSub.id,
+        targetTvTmdbId: primaryTvSub.tmdb_id,
+        targetTvTitle: tvTitle,
+        targetSeason00Segments,
+        targetSeason00Path: targetSeason00Segments.join('/'),
+        confidence: 'high',
+        reason: `全部 ${matchedFiles.length} 个视频高置信匹配主剧《${tvTitle}》Season 00`,
+        eligibleForAuto: true,
+        files: matchedFiles,
+        skippedFiles: [],
+      });
+    } else if (work.sourceSub) {
+      // Case B: Orphaned standalone movie/theatrical subscription with 0 videos on 115
+      const s00Res = resolveTheatricalSpecialToTvSub({
+        note: [work.sourceTitle, work.sourceYear].filter(Boolean).join(' '),
+        subs: targetCandidates,
+        customReplaceRules: params.customReplaceRules,
+      });
+      if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+        const tvSub = params.subs.find((s) => s.id === s00Res.matchedSub!.id);
+        if (tvSub) {
+          const tvCls = classifyMediaCategory({
+            mediaType: 'tv',
+            genres: tvSub.genres,
+            region: tvSub.region,
+            categoryDirs: params.categoryDirs,
+            categoryOverride: tvSub.category_override,
+            title: tvSub.official || tvSub.title,
+            alias: tvSub.alias,
+            overview: tvSub.overview,
+          });
+          const tvTitle = tvSub.official || tvSub.title;
+          const tvShowDir = `${tvTitle}${tvSub.year ? ` (${tvSub.year})` : ''}${tvSub.tmdb_id ? ` {tmdb-${tvSub.tmdb_id}}` : ''}`;
+          const targetSeason00Segments = [tvCls.categoryFolder, tvCls.subCategory, tvShowDir, 'Season 00'];
+          plans.push({
+            sourceSubId: work.sourceSub.id,
+            sourceSubTitle: work.sourceTitle,
+            sourceMediaType: work.sourceMediaType,
+            sourceTmdbId: work.sourceTmdbId,
+            sourceDirCid: work.sourceDirCid,
+            sourceDirSegments: work.sourceDirSegments,
+            sourceDirPath: work.sourceDirSegments.join('/'),
+            targetTvSubId: tvSub.id,
+            targetTvTmdbId: tvSub.tmdb_id,
+            targetTvTitle: tvTitle,
+            targetSeason00Segments,
+            targetSeason00Path: targetSeason00Segments.join('/'),
+            confidence: 'high',
+            reason: `独立订阅无残留视频，高置信归属主剧《${tvTitle}》Season 00 (S00E${s00Res.episodeStr})，将清理空目录并合并订阅历史`,
+            eligibleForAuto: true,
+            files: [],
+            skippedFiles: [],
+          });
+        }
+      } else if (s00Res.blockMovieFallback) {
+        skippedLowConfidenceCount += 1;
+      }
+    }
+  }
+
+  const eligiblePlans = plans.filter((p) => p.eligibleForAuto);
+  if (params.dry) {
+    return {
+      ok: true,
+      dry: true,
+      scannedSources: sourceWorks.length,
+      eligibleCount: eligiblePlans.length,
+      skippedLowConfidenceCount,
+      mergedShowsCount: 0,
+      movedVideosCount: 0,
+      skippedExistingVideosCount: 0,
+      cleanedSourceDirsCount: 0,
+      strmWrittenCount: 0,
+      oldStrmRemovedCount: 0,
+      oldSidecarsRemovedCount: 0,
+      deletedSubsCount: 0,
+      reassignedFoundCount: 0,
+      reconciledTvSubIds: [],
+      plans,
+      msg: `存量剧场版归并演练完成：扫描 ${sourceWorks.length} 个来源，高置信可迁移 ${eligiblePlans.length} 部${
+        skippedLowConfidenceCount > 0 ? `，低置信安全拦截 ${skippedLowConfidenceCount} 部` : ''
+      }`,
+    };
+  }
+
+  // 3. Circuit breaker & batch cap protection (Boss Decision 2 Option B)
+  const circuitBreakShows = Math.max(1, Number(params.circuitBreakShows ?? 20));
+  const maxShowsPerRun = Math.max(1, Number(params.maxShows ?? (params.isAuto ? 10 : 50)));
+  const maxFilesPerRun = Math.max(1, Number(params.maxFiles ?? 50));
+
+  if (params.isAuto && eligiblePlans.length > circuitBreakShows) {
+    const circuitReason = `单次自动归并命中 ${eligiblePlans.length} 部作品，超过熔断上限（${circuitBreakShows} 部），已安全中止自动迁移，请先通过 dry-run 接口核对清单`;
+    return {
+      ok: false,
+      dry: false,
+      circuitBroken: true,
+      circuitReason,
+      scannedSources: sourceWorks.length,
+      eligibleCount: eligiblePlans.length,
+      skippedLowConfidenceCount,
+      mergedShowsCount: 0,
+      movedVideosCount: 0,
+      skippedExistingVideosCount: 0,
+      cleanedSourceDirsCount: 0,
+      strmWrittenCount: 0,
+      oldStrmRemovedCount: 0,
+      oldSidecarsRemovedCount: 0,
+      deletedSubsCount: 0,
+      reassignedFoundCount: 0,
+      reconciledTvSubIds: [],
+      plans,
+      msg: circuitReason,
+    };
+  }
+
+  // 4. Atomic execution Steps ①~⑥
+  let mergedShowsCount = 0;
+  let movedVideosCount = 0;
+  let skippedExistingVideosCount = 0;
+  let cleanedSourceDirsCount = 0;
+  let strmWrittenCount = 0;
+  let oldStrmRemovedCount = 0;
+  let oldSidecarsRemovedCount = 0;
+  let deletedSubsCount = 0;
+  let reassignedFoundCount = 0;
+  const reconciledTvSubIdsSet = new Set<number>();
+  let rateLimitErr = '';
+  let processedShows = 0;
+  let processedFiles = 0;
+
+  for (const plan of eligiblePlans) {
+    if (rateLimitErr) break;
+    if (processedShows >= maxShowsPerRun) break;
+    if (processedFiles > 0 && processedFiles + plan.files.length > maxFilesPerRun) break;
+
+    let planMovedVideos = 0;
+    let planSkippedExisting = 0;
+    let planCleanedSourceDir = false;
+    const movedFids: string[] = [];
+    const skippedFids: string[] = [];
+    const movedVideoEntries: Array<{ file: P115FileEntry; finalName: string }> = [];
+
+    if (plan.files.length > 0) {
+      // Step ①: Ensure target Season 00 folder & list existing files
+      const ensured = await ensure115PathReal(params.cookie, libRootCid, plan.targetSeason00Segments);
+      if (!ensured.ok || !ensured.cid) {
+        if (ensured.error && /频繁|限流|风控/.test(ensured.error)) {
+          rateLimitErr = ensured.error;
+          break;
+        }
+        continue;
+      }
+      const existingRes = await list115AllFilesReal(params.cookie, ensured.cid, 500);
+      if (existingRes.rateLimited) {
+        rateLimitErr = existingRes.error || '115 触发频率保护';
+        break;
+      }
+      if (!existingRes.ok) {
+        continue;
+      }
+
+      // Step ②: Collision / quality dedup via classifyIncomingAgainstExisting115Folder(..., 'tv')
+      const incomingItems: Array<{ file: P115FileEntry; finalName: string; isVideo: boolean }> = [];
+      for (const mf of plan.files) {
+        incomingItems.push({
+          file: {
+            fid: mf.fid,
+            cid: mf.sourceParentCid,
+            pickCode: mf.pickCode || '',
+            name: mf.sourceName,
+            isDir: false,
+            size: mf.size || 0,
+            sha1: mf.sha1,
+          },
+          finalName: mf.targetFileName,
+          isVideo: true,
+        });
+        for (const sf of mf.companionSubtitles) {
+          incomingItems.push({
+            file: {
+              fid: sf.fid,
+              cid: sf.sourceParentCid,
+              pickCode: '',
+              name: sf.sourceName,
+              isDir: false,
+              size: 0,
+            },
+            finalName: sf.targetFileName,
+            isVideo: false,
+          });
+        }
+      }
+
+      const { keepItems, skipItems } = classifyIncomingAgainstExisting115Folder(
+        incomingItems,
+        existingRes.items,
+        'tv'
+      );
+
+      // Delete duplicate/lower-quality skipped files from source folder
+      if (skipItems.length > 0) {
+        const delSkip = await delete115Real(
+          params.cookie,
+          skipItems.map((x) => x.file.fid)
+        );
+        if (delSkip.rateLimited) {
+          rateLimitErr = delSkip.error || '115 触发频率保护';
+          break;
+        }
+        if (delSkip.ok) {
+          for (const sk of skipItems) {
+            skippedFids.push(sk.file.fid);
+            if (sk.isVideo) planSkippedExisting += 1;
+          }
+        }
+      }
+
+      // Step ③: Rename + move kept items (videos + companion subtitles) to Season 00
+      if (keepItems.length > 0) {
+        const toRename = keepItems
+          .filter((x) => x.file.name !== x.finalName)
+          .map((x) => ({ fid: x.file.fid, newName: x.finalName }));
+        if (toRename.length > 0) {
+          const rn = await batchRename115Real(params.cookie, toRename);
+          if (rn.rateLimited) {
+            rateLimitErr = rn.error || '115 触发频率保护';
+            break;
+          }
+          if (!rn.ok) {
+            continue;
+          }
+        }
+        const mv = await move115Real(
+          params.cookie,
+          keepItems.map((x) => x.file.fid),
+          ensured.cid
+        );
+        if (mv.rateLimited) {
+          rateLimitErr = mv.error || '115 触发频率保护';
+          break;
+        }
+        if (!mv.ok) {
+          continue;
+        }
+
+        mutate115FolderCache(params.cookie, ensured.cid, {
+          added: keepItems.map((x) => ({ ...x.file, cid: ensured.cid!, name: x.finalName })),
+          relPath: plan.targetSeason00Segments.join('/'),
+        });
+        for (const it of keepItems) {
+          movedFids.push(it.file.fid);
+          if (it.isVideo) {
+            planMovedVideos += 1;
+            movedVideoEntries.push({ file: it.file, finalName: it.finalName });
+          }
+        }
+
+        if (params.upgradeDeleteOld) {
+          await clean115DuplicateEpisodesInFolderReal(params.cookie, ensured.cid, 'tv', {
+            deleteLowerQuality: true,
+            strmDir: params.strmConfig?.enable ? params.strmConfig.dir : undefined,
+            relativeSegments: plan.targetSeason00Segments,
+          });
+        }
+      }
+    }
+
+    // Step ④: Clean emptied source 115 directory (only when confirmed empty or scraped-junk-only)
+    if (plan.sourceDirCid) {
+      const cachedMedia = planMediaCache.get(plan.sourceDirCid);
+      const childDirs = cachedMedia ? [...cachedMedia.childDirs].reverse() : [];
+      // First delete any junk files inside child dirs & source dir
+      if (cachedMedia && cachedMedia.junkFids.length > 0) {
+        await delete115Real(params.cookie, cachedMedia.junkFids);
+      }
+      // Check and remove empty child dirs bottom-up
+      for (const cd of childDirs) {
+        const chkChild = await list115FilesReal(params.cookie, cd.fid, 10);
+        if (chkChild.ok && chkChild.items.every((it) => isScrapedJunkFile(it.name) || isAdJunkFile(it.name))) {
+          if (chkChild.items.length > 0) {
+            await delete115Real(params.cookie, chkChild.items.map((x) => x.fid));
+          }
+          await delete115Real(params.cookie, [cd.fid]);
+        }
+      }
+      // Finally verify sourceDirCid itself is empty (or junk-only) before deleting
+      const chkRoot = await list115FilesReal(params.cookie, plan.sourceDirCid, 10);
+      if (chkRoot.ok) {
+        const nonJunkRemaining = chkRoot.items.filter(
+          (it) =>
+            !(
+              (!it.isDir && (isScrapedJunkFile(it.name) || isAdJunkFile(it.name))) ||
+              (it.isDir && (isScrapedJunkDir(it.name) || isAdJunkDir(it.name)))
+            )
+        );
+        if (nonJunkRemaining.length === 0) {
+          if (chkRoot.items.length > 0) {
+            await delete115Real(params.cookie, chkRoot.items.map((x) => x.fid));
+          }
+          const delDir = await delete115Real(params.cookie, [plan.sourceDirCid]);
+          if (delDir.ok) {
+            planCleanedSourceDir = true;
+            cleanedSourceDirsCount += 1;
+          }
+        }
+      }
+    }
+
+    // Step ⑤: Write new Season 00 .strm + update manifest + delete old movie .strm & sidecars
+    if (params.strmConfig?.enable && params.strmConfig.dir) {
+      for (const mv of movedVideoEntries) {
+        if (!mv.file.pickCode) continue;
+        try {
+          const written = writeStrmFile({
+            strmRoot: params.strmConfig.dir,
+            relativeSegments: plan.targetSeason00Segments,
+            mediaFileName: mv.finalName,
+            baseUrl: params.strmConfig.baseUrl,
+            pickCode: mv.file.pickCode,
+            secret: params.strmConfig.secret,
+          });
+          if (written.ok && written.strmPath) {
+            recordStrmManifestEntry({
+              strmRoot: params.strmConfig.dir,
+              strmPath: written.strmPath,
+              fid: mv.file.fid,
+              pickCode: mv.file.pickCode,
+              fileName: mv.finalName,
+            });
+            strmWrittenCount += 1;
+          }
+        } catch {
+          // non-fatal per-file STRM write error
+        }
+      }
+      if (plan.sourceDirSegments.length > 0) {
+        const cleaned = cleanMigratedMovieStrmFolder({
+          strmRoot: params.strmConfig.dir,
+          sourceRelSegments: plan.sourceDirSegments,
+          movedOrSkippedFids: [...movedFids, ...skippedFids],
+        });
+        oldStrmRemovedCount += cleaned.removedStrm;
+        oldSidecarsRemovedCount += cleaned.removedSidecars;
+      }
+    }
+
+    // Step ⑥: Delete old independent subscription & re-attach found history + reconcile special_eps
+    if (params.onPlanApplied) {
+      const applied = await params.onPlanApplied(plan, {
+        movedVideos: planMovedVideos,
+        skippedExisting: planSkippedExisting,
+        cleanedSourceDir: planCleanedSourceDir,
+        movedFids,
+        skippedFids,
+      });
+      if (applied.deletedSub) deletedSubsCount += 1;
+      reassignedFoundCount += applied.reassignedFound;
+    }
+
+    movedVideosCount += planMovedVideos;
+    skippedExistingVideosCount += planSkippedExisting;
+    mergedShowsCount += 1;
+    processedShows += 1;
+    processedFiles += plan.files.length;
+    if (plan.targetTvSubId > 0) reconciledTvSubIdsSet.add(plan.targetTvSubId);
+  }
+
+  clear115DirCache();
+
+  const extras: string[] = [];
+  if (movedVideosCount > 0) extras.push(`迁移视频 ${movedVideosCount} 个`);
+  if (skippedExistingVideosCount > 0) extras.push(`去重跳过 ${skippedExistingVideosCount} 个`);
+  if (cleanedSourceDirsCount > 0) extras.push(`清理旧目录 ${cleanedSourceDirsCount} 个`);
+  if (strmWrittenCount > 0) extras.push(`写入新 STRM ${strmWrittenCount} 个`);
+  if (oldStrmRemovedCount > 0 || oldSidecarsRemovedCount > 0) {
+    extras.push(`清理旧 STRM ${oldStrmRemovedCount} 个 / sidecar ${oldSidecarsRemovedCount} 项`);
+  }
+  if (deletedSubsCount > 0) extras.push(`合并删除旧订阅 ${deletedSubsCount} 条`);
+  if (reassignedFoundCount > 0) extras.push(`重挂 found 历史 ${reassignedFoundCount} 条`);
+  if (skippedLowConfidenceCount > 0) extras.push(`低置信安全保留 ${skippedLowConfidenceCount} 部`);
+  if (rateLimitErr) extras.push(`中途触发限流保护：${rateLimitErr}`);
+
+  return {
+    ok: !rateLimitErr || mergedShowsCount > 0,
+    dry: false,
+    circuitBroken: Boolean(rateLimitErr),
+    circuitReason: rateLimitErr || undefined,
+    scannedSources: sourceWorks.length,
+    eligibleCount: eligiblePlans.length,
+    skippedLowConfidenceCount,
+    mergedShowsCount,
+    movedVideosCount,
+    skippedExistingVideosCount,
+    cleanedSourceDirsCount,
+    strmWrittenCount,
+    oldStrmRemovedCount,
+    oldSidecarsRemovedCount,
+    deletedSubsCount,
+    reassignedFoundCount,
+    reconciledTvSubIds: [...reconciledTvSubIdsSet],
+    plans,
+    msg:
+      mergedShowsCount > 0
+        ? `存量剧场版归并完成：已合入 ${mergedShowsCount} 部至主剧 Season 00（${extras.join('，')}）`
+        : `存量剧场版归并扫描完成：无高置信待迁移项${extras.length > 0 ? `（${extras.join('，')}）` : ''}`,
   };
 }
 

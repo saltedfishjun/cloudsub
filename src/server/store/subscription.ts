@@ -8,6 +8,7 @@ import type {
   PanSouItem,
   QualityCeiling,
   TmdbEpisodeGroupSummary,
+  TmdbSpecialEpisodeItem,
   SubSource,
   Subscription,
 } from '../../types/cloudsub.ts';
@@ -21,6 +22,7 @@ import {
   fetchTmdbEpisodeGroups,
   fetchTmdbMovieDigitalReleaseDate,
   fetchTmdbSeasonEpisodes,
+  fetchTmdbSpecialsCatalogReal,
   isValidMagnetUrl,
   MIKAN_DEFAULT_BASE_URL,
   MIKAN_DEFAULT_MAX_RESULTS,
@@ -38,7 +40,11 @@ import {
   matchPreferredSubgroup,
   mergeAliasStrings,
   normalizeText,
+  parseWordsReplaceText,
+  resolveTheatricalSpecialToTvSub,
   splitAliasList,
+  type ResolveTheatricalSpecialResult,
+  type SpecialsTvSubCandidate,
 } from '../matcher.ts';
 import { isMagnetCandidate, resolveCandidateSource } from '../../lib/reviewSource.ts';
 import { isSyntheticExternalId, resolveExternalToTmdb } from '../externalRankings.ts';
@@ -225,6 +231,40 @@ export interface SubscriptionStoreMethods {
     localFound: boolean;
   };
   reconcileAllSubscriptionsRealCounts(opts?: { silent?: boolean }): { corrected: number; reopened: number };
+  getSpecialsCatalogForTvSub(
+    sub: Subscription,
+    opts?: { allowFetch?: boolean; forceRefresh?: boolean }
+  ): Promise<TmdbSpecialEpisodeItem[]>;
+  buildSpecialsTvSubCandidates(
+    subs?: Subscription[],
+    opts?: {
+      allowFetch?: boolean;
+      onlySubId?: number;
+      excludeSubIds?: Set<number>;
+      specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+    }
+  ): Promise<SpecialsTvSubCandidate[]>;
+  resolveOrCreateSubscriptionWithSpecialMerge(input: {
+    tmdb_id: number;
+    media_type: 'movie' | 'tv';
+    title: string;
+    year: string;
+    poster?: string;
+    overview?: string;
+    alias?: string;
+    genres?: string[];
+    region?: MediaRegion;
+    category_override?: MediaCategory | '';
+    sub_source?: SubSource;
+    fileNameOnly?: string;
+    parentHint?: string;
+    allowFetch?: boolean;
+    specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+  }): Promise<{
+    sub: Subscription;
+    mergedToMainTv: boolean;
+    specialResolution?: ResolveTheatricalSpecialResult;
+  }>;
   applyCompletionPolicy(sub: Subscription): { removed: boolean; reopened?: boolean };
   getLastTmdbRefreshSec(subId: number): number;
   refreshSubscriptionPollingTier(sub: Subscription, nowSecOverride?: number): PollingTierDecision;
@@ -664,8 +704,22 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
             sub.tmdb_status = nextStatus;
           }
           // Refresh current season episode_schedule_cache for active TV series (6h TTL)
+          if (sub.media_type === 'tv' && typeof detail.item.special_season_count === 'number') {
+            sub.special_season_count = detail.item.special_season_count;
+          }
           if (sub.media_type === 'tv' && sub.status === 'active' && !hasBoundEpisodeGroup) {
             await this.refreshSubscriptionScheduleCacheReal(sub, { force: Boolean(opts?.forceRefreshStatus) });
+          }
+          // Lazily warm TMDB Season 0 (Specials) catalog into episode_schedule_cache (12h TTL) when show has specials
+          if (
+            sub.media_type === 'tv' &&
+            (sub.special_season_count || 0) > 0 &&
+            this.cfg.special_merge_to_tv_s00 !== false
+          ) {
+            await this.getSpecialsCatalogForTvSub(sub, {
+              allowFetch: true,
+              forceRefresh: Boolean(opts?.forceRefreshStatus),
+            });
           }
           if (
             sub.total_eps !== prevTotalEps ||
@@ -2256,6 +2310,184 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         );
       }
       return { checked, graduated, reopened };
+    }
+
+    async getSpecialsCatalogForTvSub(
+      sub: Subscription,
+      opts?: { allowFetch?: boolean; forceRefresh?: boolean }
+    ): Promise<TmdbSpecialEpisodeItem[]> {
+      if (!sub || sub.media_type !== 'tv') return [];
+      const tmdbId = Math.floor(Number(sub.tmdb_id || 0));
+      if (!tmdbId || tmdbId <= 0 || tmdbId >= 9000000 || isSyntheticExternalId(tmdbId)) return [];
+
+      const ttlSec = 12 * 3600;
+      const now = nowSec();
+      const cachedRows = this.db.listEpisodeScheduleRows({
+        tmdbId,
+        mediaType: 'tv',
+        seasonNumber: 0,
+      });
+      const cachedItems: TmdbSpecialEpisodeItem[] = cachedRows
+        .filter((r) => r.episode_number >= 1)
+        .map((r) => ({
+          season_number: 0,
+          episode_number: r.episode_number,
+          name: r.title || '',
+          air_date: r.air_date || '',
+          still_path: r.still_path || '',
+        }));
+      const lastUpdated = this.db.getEpisodeScheduleUpdatedAt(tmdbId, 'tv', 0);
+      const isFresh = lastUpdated > 0 && now - lastUpdated < ttlSec;
+
+      if (!opts?.forceRefresh && isFresh && cachedItems.length > 0) {
+        return cachedItems;
+      }
+
+      if (opts?.allowFetch !== false && this.secrets.tmdb_api_key.trim()) {
+        // Avoid redundant TMDB requests for TV shows explicitly known to have 0 specials unless forceRefresh
+        if (opts?.forceRefresh || sub.special_season_count === undefined || sub.special_season_count > 0) {
+          const res = await fetchTmdbSpecialsCatalogReal({
+            base: this.cfg.tmdb_base,
+            apiKey: this.secrets.tmdb_api_key,
+            tmdbId,
+            forceRefresh: opts?.forceRefresh,
+            db: this.db,
+          });
+          if (res.ok) {
+            if (typeof sub.special_season_count !== 'number' || res.episodes.length > 0) {
+              sub.special_season_count = res.episodes.length;
+            }
+            return res.episodes;
+          }
+        }
+      }
+
+      return cachedItems;
+    }
+
+    async buildSpecialsTvSubCandidates(
+      subs?: Subscription[],
+      opts?: {
+        allowFetch?: boolean;
+        onlySubId?: number;
+        excludeSubIds?: Set<number>;
+        specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+      }
+    ): Promise<SpecialsTvSubCandidate[]> {
+      const sourceSubs = subs || this.subs;
+      const out: SpecialsTvSubCandidate[] = [];
+      const readOverride = (tmdbId: number): TmdbSpecialEpisodeItem[] | undefined => {
+        if (!opts?.specialsByTmdbId) return undefined;
+        if (opts.specialsByTmdbId instanceof Map) {
+          return opts.specialsByTmdbId.get(tmdbId);
+        }
+        return opts.specialsByTmdbId[tmdbId];
+      };
+
+      for (const s of sourceSubs) {
+        if (s.media_type !== 'tv' || s.status === 'paused') continue;
+        if (opts?.onlySubId && s.id !== opts.onlySubId) continue;
+        if (opts?.excludeSubIds?.has(s.id)) continue;
+        const override = readOverride(s.tmdb_id);
+        const specials =
+          override !== undefined
+            ? override
+            : await this.getSpecialsCatalogForTvSub(s, { allowFetch: opts?.allowFetch !== false });
+        out.push({
+          id: s.id,
+          tmdb_id: s.tmdb_id,
+          media_type: 'tv',
+          title: s.title,
+          official: s.official || s.title,
+          alias: s.alias,
+          year: s.year,
+          status: s.status,
+          genres: s.genres,
+          region: s.region,
+          category_override: s.category_override,
+          overview: s.overview,
+          specials,
+        });
+      }
+      return out;
+    }
+
+    async resolveOrCreateSubscriptionWithSpecialMerge(input: {
+      tmdb_id: number;
+      media_type: 'movie' | 'tv';
+      title: string;
+      year: string;
+      poster?: string;
+      overview?: string;
+      alias?: string;
+      genres?: string[];
+      region?: MediaRegion;
+      category_override?: MediaCategory | '';
+      sub_source?: SubSource;
+      fileNameOnly?: string;
+      parentHint?: string;
+      allowFetch?: boolean;
+      specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+    }): Promise<{
+      sub: Subscription;
+      mergedToMainTv: boolean;
+      specialResolution?: ResolveTheatricalSpecialResult;
+    }> {
+      const shouldCheckS00 =
+        this.cfg.special_merge_to_tv_s00 !== false &&
+        (input.media_type === 'movie' ||
+          /(?:剧场版|大电影|电影版|动画电影|特别篇|番外篇?|SP\d*|OVA\d*|OAD\d*|THE\s*MOVIE)/i.test(input.title));
+
+      if (shouldCheckS00) {
+        const excludeIds = new Set<number>();
+        for (const existing of this.subs) {
+          if (existing.tmdb_id === input.tmdb_id && existing.media_type === input.media_type) {
+            excludeIds.add(existing.id);
+          }
+        }
+        const tvCandidates = await this.buildSpecialsTvSubCandidates(undefined, {
+          allowFetch: input.allowFetch !== false,
+          excludeSubIds: excludeIds,
+          specialsByTmdbId: input.specialsByTmdbId,
+        });
+        if (tvCandidates.length > 0) {
+          const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+          const noteText = [input.title, input.alias, input.year].filter(Boolean).join(' ');
+          const s00Res = resolveTheatricalSpecialToTvSub({
+            note: noteText,
+            fileNameOnly: input.fileNameOnly,
+            parentHint: input.parentHint,
+            subs: tvCandidates,
+            customReplaceRules: customRules,
+          });
+          if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+            const mainTvSub = this.subs.find((s) => s.id === s00Res.matchedSub!.id);
+            if (mainTvSub) {
+              this.addLog(
+                'INFO',
+                '剧场版归并主剧',
+                `「${input.title}」高置信命中已订阅主剧《${mainTvSub.official || mainTvSub.title}》Season 00（S00E${s00Res.episodeStr}），已跳过独立订阅创建并直接绑定主剧 #${mainTvSub.id}`
+              );
+              return { sub: mainTvSub, mergedToMainTv: true, specialResolution: s00Res };
+            }
+          }
+        }
+      }
+
+      const sub = this.addSubscription({
+        tmdb_id: input.tmdb_id,
+        media_type: input.media_type,
+        title: input.title,
+        year: input.year,
+        poster: input.poster,
+        overview: input.overview,
+        alias: input.alias,
+        genres: input.genres,
+        region: input.region,
+        category_override: input.category_override,
+        sub_source: input.sub_source,
+      });
+      return { sub, mergedToMainTv: false };
     }
   }
   mountPrototypeMethods(Target, SubscriptionStoreMixin);

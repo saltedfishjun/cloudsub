@@ -26,6 +26,7 @@ const JOB_MAX_DURATION_SEC: Record<string, number> = {
   checkin_115: 10 * 60,
   daily: 10 * 60,
   schedule_warm: 10 * 60,
+  specials_merge: 20 * 60,
 };
 
 interface ActiveRunMeta {
@@ -569,6 +570,35 @@ export async function runScheduledTick(opts?: ScheduledTickOptions): Promise<str
     ) && now - getEffectiveLastRun('cover_auto') >= coverInterval,
     async () => {
       await store.runAutoCoverUpdateReal();
+    }
+  );
+
+  // 10. Periodic Automatic Stock Movie/Theatrical -> Main TV Season 00 Merge (Boss Decision 2 Option B)
+  // Controlled by `special_merge_to_tv_s00`, yields to active 115 receive, enforces batch cap & circuit breaker.
+  const specialsMergeInterval = 6 * 3600;
+  scheduleIfDue(
+    'specials_merge',
+    '剧场版自动归入主剧S00',
+    Boolean(
+      store.cfg.special_merge_to_tv_s00 &&
+        store.secrets.cookie115.trim() &&
+        !hasActive115Receive()
+    ) && now - getEffectiveLastRun('specials_merge') >= specialsMergeInterval,
+    async () => {
+      const mergeRes = await store.runSpecialsMergeToTvS00Real({
+        dry: false,
+        isAuto: true,
+        maxShows: 10,
+        maxFiles: 50,
+        circuitBreakShows: 20,
+      });
+      const doneAt = nowSecNow();
+      const job = store.jobs.find((j) => j.key === 'specials_merge');
+      if (job) {
+        job.last_run_at = doneAt;
+        job.last_status = mergeRes.ok && !mergeRes.circuitBroken ? 'ok' : 'warn';
+        job.last_summary = mergeRes.msg;
+      }
     }
   );
 

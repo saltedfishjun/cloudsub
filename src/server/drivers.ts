@@ -32,8 +32,12 @@ export * from './drivers/emby.ts';
 export * from './drivers/integrations.ts';
 export {
   apply115LibraryRectifyReal,
+  planAndExecuteSpecialsMergeToTvS00Real,
   scan115LibraryAuditReal,
   splitCloudPathSegments,
   type LibraryRectifyExecPlan,
   type LibraryRectifySubCorrection,
+  type SpecialsMergePlanFile,
+  type SpecialsMergePlanItem,
+  type SpecialsMergeResult,
 } from './cloud115Rectify.ts';

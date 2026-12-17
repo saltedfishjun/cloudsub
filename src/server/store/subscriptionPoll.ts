@@ -8,6 +8,7 @@ import type {
   RankingItem,
   Subscription,
   SuspectCandidateSample,
+  TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import {
   detectTmdbCrossFormatConflictReal,
@@ -42,8 +43,10 @@ import {
   normalizeText,
   parseCandidateEpisodeRange,
   parseWordsReplaceText,
+  resolveTheatricalSpecialToTvSub,
   scoreCompanionTmdbCandidate,
   splitAliasList,
+  type SpecialsTvSubCandidate,
 } from '../matcher.ts';
 import {
   formatQualityCeilingLabel,
@@ -145,7 +148,10 @@ export function findDuplicatePendingForCandidate(params: {
 export interface SubscriptionPollStoreMethods {
   handleDiscoveredCompanionSeries(
     discovered: DiscoveredSeriesCandidate[],
-    opts?: { allowExistingSubs?: boolean }
+    opts?: {
+      allowExistingSubs?: boolean;
+      specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+    }
   ): Promise<number>;
   pollSubscriptionReal(subId: number): Promise<{ ok: boolean; msg: string }>;
 }
@@ -162,13 +168,23 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
      */
     async handleDiscoveredCompanionSeries(
       discovered: DiscoveredSeriesCandidate[],
-      opts?: { allowExistingSubs?: boolean }
+      opts?: {
+        allowExistingSubs?: boolean;
+        specialsByTmdbId?: Map<number, TmdbSpecialEpisodeItem[]> | Record<number, TmdbSpecialEpisodeItem[]>;
+      }
     ): Promise<number> {
       if (!discovered.length) return 0;
       let added = 0;
       const allowExistingSubs = Boolean(opts?.allowExistingSubs);
       const allowUpgradeDoneSubs = this.cfg.done_action === 'keep';
       const customRules = parseWordsReplaceText(this.wordsReplaceText).rows;
+      const specialMergeToTvS00 = this.cfg.special_merge_to_tv_s00 !== false;
+      const specialTvCandidates: SpecialsTvSubCandidate[] = specialMergeToTvS00
+        ? await this.buildSpecialsTvSubCandidates(this.subs, {
+            allowFetch: true,
+            specialsByTmdbId: opts?.specialsByTmdbId,
+          })
+        : [];
       const linkCheckCache = new Map<
         string,
         { status: 'ok' | 'dead' | 'unknown'; msg: string; checkedAt: number }
@@ -391,8 +407,110 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         let resolvedTmdbId: number | undefined = matchedExistingSub?.tmdb_id || undefined;
         let resolvedMediaType = matchedExistingSub?.media_type || cand.mediaTypeGuess;
         let tmdbMatched = Boolean(matchedExistingSub && matchedExistingSub.tmdb_id > 0);
+        let s00BlockedMovieFallback = false;
+        let s00PendingNote = '';
+        let s00MatchedSubIdForPending: number | null = null;
 
-        if (!tmdbMatched && this.secrets.tmdb_api_key.trim()) {
+        // Round 5 (Boss Decision 1): Before searching TMDB for an independent movie entry,
+        // check whether this companion folder belongs to an existing TV subscription's Season 00.
+        if (!matchedExistingSub && specialMergeToTvS00 && specialTvCandidates.length > 0) {
+          const firstVideoName = cand.stagingFiles?.find((f) => !f.isSubtitle)?.name;
+          const lockedSourceCand = sourceSub
+            ? specialTvCandidates.find((c) => c.id === sourceSub.id)
+            : undefined;
+          let s00Res = resolveTheatricalSpecialToTvSub({
+            note: cand.rawFolderName || cand.cleanedTitle,
+            fileNameOnly: firstVideoName,
+            parentHint: cand.rawFolderName || cand.sourceSubTitle || undefined,
+            subs: specialTvCandidates,
+            customReplaceRules: customRules,
+          });
+          if (
+            s00Res.confidence !== 'high' &&
+            !s00Res.blockMovieFallback &&
+            lockedSourceCand
+          ) {
+            s00Res = resolveTheatricalSpecialToTvSub({
+              note: cand.rawFolderName || cand.cleanedTitle,
+              fileNameOnly: firstVideoName,
+              parentHint: cand.rawFolderName || cand.sourceSubTitle || undefined,
+              subs: [lockedSourceCand],
+              lockedSub: lockedSourceCand,
+              trustLockedSubFranchise: true,
+              customReplaceRules: customRules,
+            });
+          }
+
+          if (s00Res.confidence === 'high' && s00Res.matchedSub && s00Res.episodeStr) {
+            const mainTvSub = this.subs.find((s) => s.id === s00Res.matchedSub!.id);
+            if (mainTvSub) {
+              // If already in 115 staging with valid cookie, directly archive into main TV Season 00 now
+              if (cand.fromStaging && cand.stagingFiles && cand.stagingFiles.length > 0 && this.secrets.cookie115.trim()) {
+                const transientPending: PendingItem = {
+                  id: 0,
+                  sub_id: mainTvSub.id,
+                  tmdb_id: mainTvSub.tmdb_id,
+                  media_type: 'tv',
+                  title: mainTvSub.official || mainTvSub.title,
+                  year: mainTvSub.year,
+                  poster: mainTvSub.poster,
+                  cloud: cand.cloud,
+                  source: 'pansou',
+                  url: cand.shareUrl,
+                  pw: cand.sharePw,
+                  note: `【同系列发现】${cand.rawFolderName}`,
+                  score: s00Res.score,
+                  reason: s00Res.reason,
+                  ai_verdict: '',
+                  state: 'wait',
+                  from_staging: true,
+                  source_sub_title: cand.sourceSubTitle,
+                  staging_rx_cid: cand.stagingRxCid,
+                  staging_folder_cids: cand.stagingFolderCids,
+                  staging_files: cand.stagingFiles,
+                  created_at: nowSec(),
+                };
+                const stgArchive = await this.archivePendingStagingItem115(transientPending, mainTvSub);
+                if (stgArchive.ok) {
+                  this.addLog(
+                    'INFO',
+                    '同系列直归主剧S00',
+                    `「${cand.rawFolderName}」高置信命中主剧《${mainTvSub.official || mainTvSub.title}》Season 00（S00E${s00Res.episodeStr}），已直接归档至主剧 Season 00`
+                  );
+                  continue;
+                }
+              }
+              // Otherwise bind pending directly to the main TV subscription (NEVER create a standalone movie sub)
+              matchedExistingSub = mainTvSub;
+              matchedRouteCheck = { allow: true, isWashUpgrade: false };
+              resolvedTitle = mainTvSub.official || mainTvSub.title;
+              resolvedYear = mainTvSub.year || resolvedYear;
+              resolvedPoster = mainTvSub.poster || resolvedPoster;
+              resolvedTmdbId = mainTvSub.tmdb_id;
+              resolvedMediaType = 'tv';
+              tmdbMatched = true;
+              s00PendingNote = `高置信命中主剧《${resolvedTitle}》Season 00（S00E${s00Res.episodeStr}），确认后直接归入主剧 Season 00，不新建独立电影订阅`;
+            }
+          } else if (s00Res.blockMovieFallback) {
+            // Franchise belongs to a subscribed TV show, but TMDB Season 0 has no unique match:
+            // Boss Decision 1: Do NOT fallback to TMDB movie search; keep in pending_review with main TV info.
+            s00BlockedMovieFallback = true;
+            resolvedMediaType = 'tv';
+            resolvedTmdbId = s00Res.matchedSub?.tmdb_id || sourceSub?.tmdb_id;
+            resolvedPoster =
+              (s00Res.matchedSub ? this.subs.find((s) => s.id === s00Res.matchedSub!.id)?.poster : '') ||
+              sourceSub?.poster ||
+              '';
+            s00MatchedSubIdForPending = s00Res.matchedSub?.id ?? null;
+            const candMainDesc = s00Res.matchedSub
+              ? `#${s00Res.matchedSub.id}《${s00Res.matchedSub.official || s00Res.matchedSub.title}》`
+              : s00Res.candidateSubs?.map((c) => `#${c.subId}《${c.title}》`).join(' / ') ||
+                (sourceSub ? `#${sourceSub.id}《${sourceSub.official || sourceSub.title}》` : '候选主剧');
+            s00PendingNote = `【同IP特辑待确认】候选主剧 ${candMainDesc}：${s00Res.reason}（不自动回退独立电影、不猜顺延集号，待 TMDB Season 00 补录后再自动归入）`;
+          }
+        }
+
+        if (!tmdbMatched && !s00BlockedMovieFallback && this.secrets.tmdb_api_key.trim()) {
           const searchKind = cand.mediaTypeGuess === 'movie' ? 'movie' : 'multi';
           const seenTmdb = new Set<string>();
           let bestHit: RankingItem | null = null;
@@ -471,7 +589,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
 
         // Post-TMDB dedup check: merge staging_files when two variants (e.g. 黄金岛大冒险 & 黄金岛冒险) resolve to the same TMDB movie
         const normResolved = normalizeText(resolvedTitle);
-        if (!matchedExistingSub) {
+        if (!matchedExistingSub && !s00BlockedMovieFallback) {
           matchedExistingSub = findMatchingExistingSub(normResolved, resolvedTmdbId);
           if (matchedExistingSub) {
             matchedRouteCheck = canRouteExistingSubForSplit(matchedExistingSub, cand.stagingFiles);
@@ -500,7 +618,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         const isWashUpgrade = isBoundExisting && matchedRouteCheck.isWashUpgrade;
         const item: PendingItem = {
           id: ++this.nextPendingId,
-          sub_id: matchedExistingSub ? matchedExistingSub.id : null,
+          sub_id: matchedExistingSub ? matchedExistingSub.id : s00MatchedSubIdForPending,
           tmdb_id: resolvedTmdbId,
           media_type: resolvedMediaType,
           title: resolvedTitle,
@@ -512,26 +630,30 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           pw: cand.sharePw,
           note: `【同系列发现】${cand.rawFolderName}（共 ${cand.fileCount} 个视频，来自《${cand.sourceSubTitle}》分享包）`,
           score: tmdbMatched ? 0.88 : 0.72,
-          reason: isWashUpgrade
-            ? `${cand.relationReason} · 命中已完成订阅（洗版升级候选）`
-            : isBoundExisting
-              ? `${cand.relationReason} · 命中已有追更订阅`
-              : cand.relationReason,
-          ai_verdict: isWashUpgrade
-            ? '已绑定已完成订阅，确认后将按洗版策略比对画质并升级入库'
-            : isBoundExisting
-              ? '已绑定现有订阅并记录包内文件清单，确认后直接归档入库'
-              : cand.fromStaging
-                ? tmdbMatched
-                  ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
-                  : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
-                : cand.stagingFiles && cand.stagingFiles.length > 0
+          reason: s00PendingNote
+            ? s00PendingNote
+            : isWashUpgrade
+              ? `${cand.relationReason} · 命中已完成订阅（洗版升级候选）`
+              : isBoundExisting
+                ? `${cand.relationReason} · 命中已有追更订阅`
+                : cand.relationReason,
+          ai_verdict: s00PendingNote
+            ? s00PendingNote
+            : isWashUpgrade
+              ? '已绑定已完成订阅，确认后将按洗版策略比对画质并升级入库'
+              : isBoundExisting
+                ? '已绑定现有订阅并记录包内文件清单，确认后直接归档入库'
+                : cand.fromStaging
                   ? tmdbMatched
-                    ? '已记录阿里分享文件清单（含 SHA1），确认后免扫目录直接秒传入库'
-                    : '已记录阿里分享文件清单（TMDB 未高置信匹配，请人工核对原目录名后决定）'
-                  : tmdbMatched
-                    ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
-                    : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
+                    ? '已保留在 115 暂存目录，确认后可一键新增订阅并直接归档入库'
+                    : '已保留在 115 暂存目录（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+                  : cand.stagingFiles && cand.stagingFiles.length > 0
+                    ? tmdbMatched
+                      ? '已记录阿里分享文件清单（含 SHA1），确认后免扫目录直接秒传入库'
+                      : '已记录阿里分享文件清单（TMDB 未高置信匹配，请人工核对原目录名后决定）'
+                    : tmdbMatched
+                      ? '来自同分享包且链接验活通过，确认后可新增订阅并归档入库'
+                      : '链接验活通过，但 TMDB 未高置信匹配，请核对原目录名后再决定',
           state: 'wait',
           from_staging: cand.fromStaging,
           source_sub_title: cand.sourceSubTitle,
@@ -1002,6 +1124,17 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           }
         }
       }
+      if (localCounts?.specialKeys?.length) {
+        for (const k of localCounts.specialKeys) {
+          if (/^S00E\d{2,}$/i.test(k)) {
+            existingEpisodeKeys.add(k.toUpperCase());
+          }
+        }
+      }
+      const subSpecialsCatalog =
+        sub.media_type === 'tv' && this.cfg.special_merge_to_tv_s00 !== false
+          ? await this.getSpecialsCatalogForTvSub(sub, { allowFetch: true })
+          : undefined;
       if (existingEpisodeKeys.size === 0 && sub.media_type === 'tv') {
         const cloudTitles = this.getStandaloneCloudTitles();
         const cloudMatch =
@@ -1175,6 +1308,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           categoryDirs: this.cfg.category_dirs,
           hasCrossFormatCounterpart: crossConflict.hasConflict,
           counterpartYear: crossConflict.conflictYear,
+          specialsCatalog: subSpecialsCatalog,
         });
 
         const subgroupPriorityBoost = computeSubgroupPriorityBoost(cand);

@@ -12,6 +12,7 @@ import type {
   PendingItem,
   PendingStagedFileRef,
   Subscription,
+  TmdbSpecialEpisodeItem,
 } from '../../types/cloudsub.ts';
 import {
   archive115StagingReal,
@@ -885,6 +886,11 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
 
       // If real 115 cookie is present, execute real 115 API transfer/rename/archive + STRM!
       if (this.secrets.cookie115.trim()) {
+        const specialMergeToTvS00 = this.cfg.special_merge_to_tv_s00 !== false;
+        const targetSpecialsCatalog =
+          specialMergeToTvS00 && mediaType === 'tv' && sub
+            ? await this.getSpecialsCatalogForTvSub(sub, { allowFetch: true })
+            : undefined;
         if (params.cloud === '115') {
           const realRes = await receiveAndArchive115Real({
             cookie: this.secrets.cookie115,
@@ -919,6 +925,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             rejectAboveCeilingRemux,
             hasCrossFormatCounterpart: crossConflict.hasConflict,
             counterpartYear: crossConflict.conflictYear,
+            specialMergeToTvS00,
+            specialsCatalog: targetSpecialsCatalog,
             strmConfig: {
               enable: this.cfg.strm_enable,
               dir: this.cfg.strm_dir,
@@ -1046,6 +1054,8 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             rejectAboveCeilingRemux,
             hasCrossFormatCounterpart: crossConflict.hasConflict,
             counterpartYear: crossConflict.conflictYear,
+            specialMergeToTvS00,
+            specialsCatalog: targetSpecialsCatalog,
             strmConfig: {
               enable: this.cfg.strm_enable,
               dir: this.cfg.strm_dir,
@@ -1370,6 +1380,14 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       }
 
       const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
+      const specialMergeToTvS00 = this.cfg.special_merge_to_tv_s00 !== false;
+      const specialsByTmdbId = new Map<number, TmdbSpecialEpisodeItem[]>();
+      if (specialMergeToTvS00) {
+        const tvCandidates = await this.buildSpecialsTvSubCandidates(this.subs, { allowFetch: true });
+        for (const c of tvCandidates) {
+          specialsByTmdbId.set(c.tmdb_id, c.specials);
+        }
+      }
       const res = await archive115StagingReal({
         cookie: this.secrets.cookie115,
         stagingCid: stagingCid || '0',
@@ -1385,6 +1403,9 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         upgradeDeleteOld: Boolean(this.cfg.upgrade_delete_old),
         protectedFolderNames,
         skipRecentRxMinutes: isAuto ? 3 : 0,
+        specialMergeToTvS00,
+        specialsByTmdbId,
+        db: this.db,
         dry,
         strmConfig: {
           enable: this.cfg.strm_enable,
@@ -1393,6 +1414,68 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           secret: this.secrets.strm_secret,
         },
       });
+
+      if (!dry && res.ok && res.pendingSpecialReviews && res.pendingSpecialReviews.length > 0) {
+        for (const rev of res.pendingSpecialReviews) {
+          const existing = this.pending.find(
+            (p) =>
+              p.state === 'wait' &&
+              p.from_staging &&
+              (p.staging_files?.some((sf) => sf.fid === rev.fid) ||
+                (p.sub_id === (rev.matchedSubId ?? null) && p.note.includes(rev.fileName)))
+          );
+          if (existing) continue;
+          const mainSub = rev.matchedSubId ? this.subs.find((s) => s.id === rev.matchedSubId) : undefined;
+          const candDesc =
+            mainSub
+              ? `候选主剧：#${mainSub.id}《${mainSub.official || mainSub.title}》`
+              : rev.candidateSubs?.length
+                ? `候选主剧：${rev.candidateSubs.map((c) => `#${c.subId}《${c.title}》`).join(' / ')}`
+                : '候选主剧待人工核对';
+          this.pending.unshift({
+            id: ++this.nextPendingId,
+            sub_id: mainSub ? mainSub.id : null,
+            tmdb_id: mainSub?.tmdb_id || rev.matchedSubTmdbId,
+            media_type: 'tv',
+            title: rev.parentHint || rev.fileName.replace(/\.[A-Za-z0-9]{2,5}$/, ''),
+            year: mainSub?.year || '',
+            poster: mainSub?.poster || '',
+            cloud: '115',
+            source: 'pansou',
+            url: '',
+            pw: '',
+            note: `【暂存特辑待确认】${rev.parentHint ? `${rev.parentHint} / ` : ''}${rev.fileName}`,
+            score: 0.7,
+            reason: `${rev.reason}（${candDesc}，未自动回退独立电影）`,
+            ai_verdict: `${candDesc}；${rev.reason}。已安全留置在 115 暂存目录，不自动回退为独立电影，待 TMDB Season 00 补录或人工确认后再归入`,
+            state: 'wait',
+            from_staging: true,
+            source_sub_title: mainSub ? mainSub.official || mainSub.title : rev.matchedSubTitle,
+            staging_files: [
+              {
+                fid: rev.fid,
+                cid: rev.cid,
+                pickCode: rev.pickCode,
+                name: rev.fileName,
+                size: rev.size,
+                sha1: rev.sha1,
+                parentHint: rev.parentHint || undefined,
+                isSubtitle: false,
+              },
+            ],
+            created_at: nowSec(),
+          });
+        }
+      }
+
+      if (!dry && res.ok && res.archivedCount > 0 && res.matchedSubIds?.length) {
+        for (const subId of res.matchedSubIds) {
+          const touched = this.subs.find((s) => s.id === subId);
+          if (touched) {
+            this.reconcileSubscriptionCountsFromLocalDisk(touched);
+          }
+        }
+      }
 
       const quietEmptyAuto = isAuto && res.ok && res.scannedVideos === 0 && (res.junkCleaned || 0) === 0;
       if (!quietEmptyAuto) {
@@ -1464,6 +1547,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
       const parsedRules = parseWordsReplaceText(this.wordsReplaceText);
       const rawMatch = item.note.match(/【同系列发现】([^（(]+)/);
       const rawFolderHint = rawMatch?.[1]?.trim() || item.title;
+      const specialsCatalog =
+        sub.media_type === 'tv' && this.cfg.special_merge_to_tv_s00 !== false
+          ? await this.getSpecialsCatalogForTvSub(sub, { allowFetch: true })
+          : undefined;
 
       const res = await archivePendingStagedItem115Real({
         cookie: this.secrets.cookie115,
@@ -1479,6 +1566,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         stagingFolderCids: item.staging_folder_cids,
         stagingRxCid: item.staging_rx_cid,
         rawFolderHint,
+        specialsCatalog,
         strmConfig: {
           enable: this.cfg.strm_enable,
           dir: this.cfg.strm_dir,
@@ -1486,6 +1574,10 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
           secret: this.secrets.strm_secret,
         },
       });
+
+      if (res.ok && res.archivedCount > 0) {
+        this.reconcileSubscriptionCountsFromLocalDisk(sub);
+      }
 
       this.addLog(
         res.ok ? 'INFO' : 'WARN',

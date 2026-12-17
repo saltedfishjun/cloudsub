@@ -37,6 +37,7 @@ import type {
   VirtualViewKey,
   WecomMsgStyle,
 } from '../types/cloudsub.ts';
+import { ROUND5_CONFIG_DEFAULTS } from '../types/cloudsub.ts';
 import type { DiscoveredLocalStrmShow } from './strmNfoScraper.ts';
 import { CloudSubDatabase } from './db.ts';
 import type { FunctionalAuditManager } from './functionalAudit.ts';
@@ -214,6 +215,10 @@ export interface InternalConfig {
   checkin_115_last_date: string;
   checkin_115_last_msg: string;
   ali_auth_circuit_open: boolean;
+  special_merge_to_tv_s00: boolean;
+  strm_auto_clean_out_of_range: boolean;
+  strm_dead_check_enable: boolean;
+  job_strm_cloud_reconcile_hours: number;
 }
 
 const POSTER_XIANXIA = '/src/assets/images/poster_xianxia_chronicle_1795964345344.jpg';
@@ -530,6 +535,7 @@ export class CloudSubStore {
       checkin_115_last_date: '',
       checkin_115_last_msg: '',
       ali_auth_circuit_open: false,
+      ...ROUND5_CONFIG_DEFAULTS,
     };
 
     this.wordsReplaceText = [
@@ -1375,6 +1381,15 @@ export class CloudSubStore {
         last_summary: '直读本地 115 数据库索引核对并补齐缺失 STRM（首次无索引时自动云端全量建库一次）',
       },
       {
+        key: 'specials_merge',
+        name: '剧场版自动归入主剧S00',
+        interval_label: '每 6 小时',
+        enabled: true,
+        last_run_at: 0,
+        last_status: 'idle',
+        last_summary: '定期扫描存量独立电影/剧场版订阅与目录，高置信自动并入主剧 Season 00',
+      },
+      {
         key: 'cloud_scan',
         name: '115 云端片库直连索引',
         interval_label: '每 6 小时',
@@ -1675,6 +1690,24 @@ export class CloudSubStore {
             typeof rawSnapCfg.mikan_preferred_subgroups === 'string'
               ? rawSnapCfg.mikan_preferred_subgroups.trim()
               : '',
+          special_merge_to_tv_s00:
+            typeof rawSnapCfg.special_merge_to_tv_s00 === 'boolean'
+              ? rawSnapCfg.special_merge_to_tv_s00
+              : ROUND5_CONFIG_DEFAULTS.special_merge_to_tv_s00,
+          strm_auto_clean_out_of_range:
+            typeof rawSnapCfg.strm_auto_clean_out_of_range === 'boolean'
+              ? rawSnapCfg.strm_auto_clean_out_of_range
+              : ROUND5_CONFIG_DEFAULTS.strm_auto_clean_out_of_range,
+          strm_dead_check_enable:
+            typeof rawSnapCfg.strm_dead_check_enable === 'boolean'
+              ? rawSnapCfg.strm_dead_check_enable
+              : ROUND5_CONFIG_DEFAULTS.strm_dead_check_enable,
+          job_strm_cloud_reconcile_hours:
+            typeof rawSnapCfg.job_strm_cloud_reconcile_hours === 'number' &&
+            Number.isFinite(rawSnapCfg.job_strm_cloud_reconcile_hours) &&
+            rawSnapCfg.job_strm_cloud_reconcile_hours >= 1
+              ? Math.max(1, Math.min(168, Math.floor(rawSnapCfg.job_strm_cloud_reconcile_hours)))
+              : ROUND5_CONFIG_DEFAULTS.job_strm_cloud_reconcile_hours,
         };
         if (migratedFromLegacyStandalone) {
           this.addLog(

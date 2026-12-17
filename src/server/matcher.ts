@@ -2844,8 +2844,22 @@ export function evaluateCandidatePriorityAndDedup(params: {
     };
   }
 
-  // TV / Anime special episode: allow when not duplicate
+  // TV / Anime special episode: skip when S00E0N already exists in Season 00 unless quality upgrade
   if (evalRes.is_special) {
+    if (evalRes.episode && hasExactKeys) {
+      const s00Key = `S00E${String(evalRes.episode).padStart(2, '0')}`;
+      if (existingEpisodeKeys!.has(s00Key)) {
+        if (isQualityUpgrade) {
+          return { priorityScore: priorityScore + 8, allow: true, isUpgrade: true };
+        }
+        return {
+          priorityScore,
+          allow: false,
+          isUpgrade: false,
+          skipReason: `Season 00 已存在特辑 ${s00Key}（现有规格分 ${existingRank || '默认'} vs 候选 ${evalRes.quality_rank}），跳过重复转存`,
+        };
+      }
+    }
     return { priorityScore, allow: true, isUpgrade: false };
   }
 
@@ -5524,8 +5538,9 @@ function stripSpecialPartAndNoise(raw: string): string {
   s = s.replace(SPECIAL_RELEASE_TECH_STRIP_RE, ' ');
   s = s.replace(/(?:^|[\s._\-(（])(?:19[5-9]\d|20[0-3]\d)(?=$|[\s._\-)）])/g, ' ');
   s = s.replace(/(?:[\s._\-])+$/g, '');
-  // Strip trailing standalone episode digits (e.g. "火之灰烬 01" -> "火之灰烬")
+  // Strip trailing standalone episode digits (e.g. "火之灰烬 01" -> "火之灰烬") and CJK-glued 2-digit part numbers ("火之灰烬01" -> "火之灰烬")
   s = s.replace(/(?:[\s._\-]+)\d{1,2}(?:[\s._\-]*)$/, '');
+  s = s.replace(/([\u4e00-\u9fff])(?:0\d|[12]\d|30)$/, '$1');
   s = s.replace(/^[\s:：\-—–_·.|/\\()（）]+|[\s:：\-—–_·.|/\\()（）]+$/g, '');
   s = s.replace(/\s+/g, ' ').trim();
   return s;
@@ -5604,6 +5619,11 @@ function extractPartFromSegment(raw: string): {
   const trailingNum = withoutTech.match(/(?:[\s._\-\[【(（]+)(\d{1,2})(?:[\]】)）\s._\-]*)$/);
   if (trailingNum) {
     const n = parseInt(trailingNum[1], 10);
+    if (n >= 1 && n <= 30) return { partIndex: n, explicitS00Episode };
+  }
+  const cjkGluedNum = withoutTech.match(/[\u4e00-\u9fff](0\d|[12]\d|30)$/);
+  if (cjkGluedNum) {
+    const n = parseInt(cjkGluedNum[1], 10);
     if (n >= 1 && n <= 30) return { partIndex: n, explicitS00Episode };
   }
 
@@ -6076,6 +6096,36 @@ function hasSpecialCrossFormatConflict(combinedText: string, sub: SpecialsTvSubC
     return `主剧《${sub.official || sub.title}》为真人剧集，候选标注为动漫/动画版，跨类型冲突拦截`;
   }
   return null;
+}
+
+export function formatSpecialEpisodeFileName(params: {
+  subTitle: string;
+  subYear?: string;
+  episodeStr: string;
+  sourceName: string;
+  ext: string;
+}): string {
+  const sanitized = isAdPollutedFileName(params.sourceName)
+    ? stripAdPromoSegments(params.sourceName) || params.sourceName
+    : params.sourceName;
+  const tags = extractReleaseTags(sanitized);
+  const orderedTagTokens = [
+    ...(tags.res || []).slice(0, 1),
+    ...(tags.src || []).slice(0, 1),
+    ...(tags.codec || []).slice(0, 1),
+    ...(tags.effect || []).slice(0, 2),
+    ...(tags.audio || []).slice(0, 1),
+    ...(tags.sub || []).slice(0, 2),
+    ...(tags.team || []).slice(0, 1),
+  ];
+  const tagString = orderedTagTokens.join('.');
+  const cleanExt = String(params.ext || 'mkv').replace(/^\./, '').toLowerCase() || 'mkv';
+  const yearPart = params.subYear ? ` (${params.subYear})` : '';
+  const epDigits = String(params.episodeStr || '').replace(/\D+/g, '') || '01';
+  const eStr = epDigits.padStart(2, '0');
+  let out = `${params.subTitle}${yearPart} - S00E${eStr}`;
+  if (tagString) out += `.${tagString}`;
+  return `${out}.${cleanExt}`;
 }
 
 /**

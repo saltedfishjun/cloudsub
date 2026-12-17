@@ -120,6 +120,7 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'job_clean_empty_min',
       'job_emby_sync_min',
       'job_strm_sync_hours',
+      'job_strm_cloud_reconcile_hours',
       'job_cloud_scan_hours',
       'job_ai_review_min',
       'job_lookback_min',
@@ -160,6 +161,10 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
     store.cfg.job_cloud_scan_hours = Math.max(
       1,
       Math.min(168, Math.round(Number(store.cfg.job_cloud_scan_hours || 6)))
+    );
+    store.cfg.job_strm_cloud_reconcile_hours = Math.max(
+      1,
+      Math.min(168, Math.round(Number(store.cfg.job_strm_cloud_reconcile_hours || 24)))
     );
     store.cfg.cover_auto_hours = Math.max(
       1,
@@ -230,6 +235,9 @@ export function registerSettingsRoutes(app: Express, deps: SettingsRouteDeps): v
       'jobs_enable',
       'cover_auto_enable',
       'mikan_enable',
+      'special_merge_to_tv_s00',
+      'strm_auto_clean_out_of_range',
+      'strm_dead_check_enable',
     ] as const;
     for (const k of boolFields) {
       if (typeof body[k] === 'boolean') {
