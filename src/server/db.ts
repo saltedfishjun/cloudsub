@@ -1064,12 +1064,20 @@ export class CloudSubDatabase {
       this.db.exec('BEGIN IMMEDIATE');
       try {
         const delFile = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
-        const delFolderFiles = this.db.prepare('DELETE FROM cloud115_files WHERE cid = ?');
-        const delFolder = this.db.prepare('DELETE FROM cloud115_folders WHERE cid = ?');
+        const getCid = this.db.prepare('SELECT cid FROM cloud115_files WHERE fid = ?');
+        const affectedCids = new Set<string>();
         for (const fid of clean) {
+          const row = getCid.get(fid) as { cid?: string } | undefined;
+          if (row?.cid) affectedCids.add(String(row.cid));
           delFile.run(fid);
-          delFolderFiles.run(fid);
-          delFolder.run(fid);
+        }
+        const cids = [...affectedCids];
+        if (cids.length > 0) {
+          this.db.prepare(`
+            UPDATE cloud115_folders
+            SET item_count = (SELECT COUNT(*) FROM cloud115_files f WHERE f.cid = cloud115_folders.cid)
+            WHERE cid IN (${cids.map(() => '?').join(',')})
+          `).run(...cids);
         }
         this.db.exec('COMMIT');
       } catch (err) {
@@ -1157,19 +1165,36 @@ export class CloudSubDatabase {
     try {
       this.db.exec('BEGIN IMMEDIATE');
       try {
+        const affectedCids = new Set<string>();
         if (cleanPcs.length > 0) {
+          const getCidByPc = this.db.prepare('SELECT cid FROM cloud115_files WHERE pick_code = ?');
           const delByPc = this.db.prepare('DELETE FROM cloud115_files WHERE pick_code = ?');
           for (const pc of cleanPcs) {
+            const rows = getCidByPc.all(pc) as Array<{ cid?: string }>;
+            for (const row of rows) {
+              if (row.cid) affectedCids.add(String(row.cid));
+            }
             const r = delByPc.run(pc);
             deleted += Number(r.changes || 0);
           }
         }
         if (cleanFids.length > 0) {
+          const getCidByFid = this.db.prepare('SELECT cid FROM cloud115_files WHERE fid = ?');
           const delByFid = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
           for (const fid of cleanFids) {
+            const row = getCidByFid.get(fid) as { cid?: string } | undefined;
+            if (row?.cid) affectedCids.add(String(row.cid));
             const r = delByFid.run(fid);
             deleted += Number(r.changes || 0);
           }
+        }
+        const cids = [...affectedCids];
+        if (cids.length > 0) {
+          this.db.prepare(`
+            UPDATE cloud115_folders
+            SET item_count = (SELECT COUNT(*) FROM cloud115_files f WHERE f.cid = cloud115_folders.cid)
+            WHERE cid IN (${cids.map(() => '?').join(',')})
+          `).run(...cids);
         }
         this.db.exec('COMMIT');
       } catch (err) {

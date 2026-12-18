@@ -112,6 +112,7 @@ import {
   isValidCloudShareUrl,
   isValidMagnetUrl,
   isValidTransferSourceUrl,
+  list115FilesReal,
   MIKAN_DEFAULT_HTML_TIMEOUT_SEC,
   MIKAN_DEFAULT_MAX_RESULTS,
   MIKAN_DISCOVERY_TIMEOUT_MS,
@@ -14959,9 +14960,109 @@ test('FX-28: 115 selective BT offline download — file list mapping, missing/up
   }
 });
 
-// ---------------------------------------------------------------------------
-// Runner
-// ---------------------------------------------------------------------------
+test('FX-29a: deleteCloud115FilesByFids keeps a colliding folder cid and its files intact', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx29a-'));
+  const db = new CloudSubDatabase(path.join(tmpDir, 'fx29a.db'));
+  try {
+    db.replaceCloud115FolderSnapshot(
+      'cid-target',
+      [{ fid: 'fid-collision', cid: 'cid-target', pickCode: 'pc-target', name: 'delete.mkv', size: 1 }],
+      'target'
+    );
+    db.replaceCloud115FolderSnapshot(
+      'fid-collision',
+      [{ fid: 'fid-keep', cid: 'fid-collision', pickCode: 'pc-keep', name: 'keep.mkv', size: 2 }],
+      'keep'
+    );
+
+    db.deleteCloud115FilesByFids(['fid-collision']);
+
+    assert.equal(db.getCloud115FolderSnapshot('cid-target')?.items.length, 0, 'Only the target file row must be deleted');
+    const collidingFolder = db.getCloud115FolderSnapshot('fid-collision');
+    assert.ok(collidingFolder, 'A folder whose cid equals the deleted fid must remain');
+    assert.deepEqual(collidingFolder.items.map((f) => f.fid), ['fid-keep'], 'Files in the colliding folder must remain');
+    const counts = new Map(db.listCloud115FoldersForAudit().map((f) => [f.cid, f.itemCount]));
+    assert.equal(counts.get('cid-target'), 0);
+    assert.equal(counts.get('fid-collision'), 1);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-29b: deleting 115 index files recalculates item_count across folders in the same transaction', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx29b-'));
+  const db = new CloudSubDatabase(path.join(tmpDir, 'fx29b.db'));
+  try {
+    db.replaceCloud115FolderSnapshot(
+      'cid-a',
+      [
+        { fid: 'fid-a1', cid: 'cid-a', pickCode: 'pc-a1', name: 'a1.mkv', size: 1 },
+        { fid: 'fid-a2', cid: 'cid-a', pickCode: 'pc-a2', name: 'a2.mkv', size: 1 },
+      ],
+      'a'
+    );
+    db.replaceCloud115FolderSnapshot(
+      'cid-b',
+      [
+        { fid: 'fid-b1', cid: 'cid-b', pickCode: 'pc-b1', name: 'b1.mkv', size: 1 },
+        { fid: 'fid-b2', cid: 'cid-b', pickCode: 'pc-b2', name: 'b2.mkv', size: 1 },
+      ],
+      'b'
+    );
+
+    const deleted = db.deleteCloud115FilesByPickCodesOrFids({
+      pickCodes: ['pc-a1'],
+      fids: ['fid-b1', 'fid-b2'],
+    });
+    assert.equal(deleted, 3);
+    const folders = db.listCloud115FoldersForAudit();
+    const counts = new Map(folders.map((f) => [f.cid, f.itemCount]));
+    assert.equal(counts.get('cid-a'), 1, 'cid-a item_count must equal its one remaining row');
+    assert.equal(counts.get('cid-b'), 0, 'cid-b item_count must be recalculated after its rows are deleted');
+    assert.deepEqual(folders.find((f) => f.cid === 'cid-a')?.files.map((f) => f.fid), ['fid-a2']);
+    assert.deepEqual(folders.find((f) => f.cid === 'cid-b')?.files, []);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-29c: missing 115 folder invalidates its index, but cookie expiry does not', async () => {
+  const origFetch = globalThis.fetch;
+  const invalidated: string[] = [];
+  try {
+    registerCloud115IndexBackend({
+      invalidateCloud115Folder: (cid: string) => invalidated.push(cid),
+    } as any);
+    reset115RateLimitState();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const cid = new URL(raw).searchParams.get('cid');
+      const payload =
+        cid === 'fx29-missing'
+          ? { state: true, cid: '0', count: 0, data: [] }
+          : { state: false, errno: 99, error: '登录已失效' };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const missing = await list115FilesReal('UID=fx29', 'fx29-missing', 200, 0);
+    assert.equal(missing.ok, false);
+    assert.match(missing.error || '', /不存在或已失效/);
+    assert.deepEqual(invalidated, ['fx29-missing']);
+
+    const expired = await list115FilesReal('UID=fx29', 'fx29-cookie-expired', 200, 0);
+    assert.equal(expired.ok, false);
+    assert.deepEqual(invalidated, ['fx29-missing'], 'Cookie expiry must not invalidate a folder index');
+  } finally {
+    globalThis.fetch = origFetch;
+    registerCloud115IndexBackend(null);
+    reset115RateLimitState();
+  }
+});
 (async () => {
   let passed = 0;
   let failed = 0;
