@@ -1,5 +1,5 @@
 /**
- * Virtual TMDB Library & Item Engine for the CloudSub Emby 302 Reverse Proxy (port 8095).
+ * Virtual TMDB Library & Item Engine for the CloudSub Emby 302 Reverse Proxy (default 8095, production overrides via STRM_PORT (NAS=9096)).
  *
  * Capabilities:
  * - Exposes 3 cached built-in TMDB Virtual Libraries directly on Emby Home:

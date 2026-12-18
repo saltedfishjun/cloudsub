@@ -48,6 +48,7 @@ import {
 import type { ReviewSourceFilter } from '../../types/cloudsub.ts';
 
 export interface PendingStoreMethods {
+  markOrphanedReferences(subId: number): void;
   /** @internal */
   upsertSuspect(
     sub: Subscription,
@@ -127,6 +128,23 @@ declare module '../store.ts' {
 
 export function applyPendingMethods(Target: typeof CloudSubStore): void {
   class PendingStoreMixin extends Target {
+    markOrphanedReferences(subId: number): void {
+      const orphanedAt = nowSec();
+      for (const item of this.pending) {
+        if (item.sub_id === subId) {
+          item.orphaned = true;
+          item.orphaned_at = orphanedAt;
+        }
+      }
+      for (const task of this.offlineTasks) {
+        if (task.sub_id === subId) {
+          task.orphaned = true;
+          task.orphaned_at = orphanedAt;
+        }
+      }
+      this.persist();
+    }
+
     upsertSuspect(
       sub: Subscription,
       kind: 'skip' | 'miss',
@@ -178,6 +196,7 @@ export function applyPendingMethods(Target: typeof CloudSubStore): void {
         samples: samples && samples.length > 0 ? samples.slice(0, 8) : undefined,
         updated_at: now,
       });
+      if (this.suspects.length > 500) this.suspects.length = 500;
     }
 
     /**

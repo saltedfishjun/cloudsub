@@ -56,7 +56,7 @@ import {
 import { resolvePendingItemSource } from '../../lib/reviewSource.ts';
 import { computeSimpleQualityRank, listExistingLocalEpisodeRanks } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
-import { mountPrototypeMethods, nowSec } from './helpers.ts';
+import { mountPrototypeMethods, nowSec, trimPendingItems } from './helpers.ts';
 
 export function extractPendingEpisodeKey(note: string, mediaType: 'movie' | 'tv'): string {
   if (mediaType !== 'tv') return '';
@@ -650,6 +650,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           created_at: nowSec(),
         };
         this.pending.unshift(item);
+        trimPendingItems(this.pending);
         added += 1;
 
         this.addLog(
@@ -1697,6 +1698,7 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
           link_checked_at: linkCheckedAt,
           created_at: nowSec(),
         });
+        trimPendingItems(this.pending);
         queuedPending += 1;
       }
 

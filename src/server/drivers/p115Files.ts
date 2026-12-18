@@ -296,6 +296,7 @@ export async function list115FilesReal(
   // Anti-root-fallback guard: if cid doesn't exist, 115 silently returns cid=0
   const respCid = json.cid !== undefined && json.cid !== null ? String(json.cid) : '';
   if (cid !== '0' && cid !== '' && respCid !== '' && respCid !== String(cid)) {
+    cloud115IndexBackend?.invalidateCloud115Folder(cid);
     return { ok: false, items: [], error: `115 目录 cid=${cid} 不存在或已失效` };
   }
 

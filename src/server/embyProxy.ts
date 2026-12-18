@@ -1,7 +1,7 @@
 /**
- * True Emby 302 Reverse Proxy Server + TMDB Virtual Search & Play Engine (port 8095).
+ * True Emby 302 Reverse Proxy Server + TMDB Virtual Search & Play Engine (default 8095, production overrides via STRM_PORT (NAS=9096)).
  *
- * Exposes a dedicated port (default 8095) that transparently reverse-proxies
+ * Exposes a dedicated port (default 8095, production overrides via STRM_PORT (NAS=9096)) that transparently reverse-proxies
  * the user's entire Emby server (Web UI, API, posters, subtitles, playback progress,
  * and WebSockets `/embywebsocket` / `/socket`), while:
  * 1. Intercepting direct video playback (`/(emby/)?videos/:id/(stream|original).*` and

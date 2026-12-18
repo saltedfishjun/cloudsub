@@ -935,7 +935,7 @@ export function applyInstantMethods(Target: typeof CloudSubStore): void {
           emby_refresh_status: embyRefreshed ? '自动刷新成功' : '等待下次扫描',
           ts: doneAt,
         });
-        if (this.ingested.length > 500) this.ingested.length = 500;
+        if (this.ingested.length > 5000) this.ingested.length = 5000;
 
         // 5. Reconcile any existing subscription (even when auto-subscribe is off, e.g. virtual-play promotion
         // or emby_no_source), or optionally auto-add a Completed Subscription for future 4K/REMUX upgrading.

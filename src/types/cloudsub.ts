@@ -552,6 +552,9 @@ export interface OfflineDownloadTask {
   selective_episodes?: string[];
   /** Same-episode backup magnet candidates from other subgroups, tried automatically if this task is removed as dead. */
   fallback_candidates?: OfflineFallbackCandidate[];
+  /** Set when its subscription was deleted; retained for historical audit. */
+  orphaned?: boolean;
+  orphaned_at?: number;
 }
 
 export interface DeadMagnetRecord {
@@ -657,6 +660,9 @@ export interface PendingItem {
   link_check_msg?: string;
   link_checked_at?: number;
   created_at: number;
+  /** Set when its subscription was deleted; retained for historical audit. */
+  orphaned?: boolean;
+  orphaned_at?: number;
 }
 
 export interface ManualShareWorkPreview {

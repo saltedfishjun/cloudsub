@@ -21,6 +21,15 @@ import type {
   SubscriptionQualityCeiling,
   SuspectItem,
 } from '../types/cloudsub.ts';
+import { trimPendingItems } from './store/helpers.ts';
+
+export interface IdCounters {
+  sub: number;
+  found: number;
+  ledger: number;
+  ingest: number;
+  log: number;
+}
 
 export interface PersistedSnapshot {
   cfg: Record<string, unknown>;
@@ -37,6 +46,7 @@ export interface PersistedSnapshot {
   offlineTasks?: OfflineDownloadTask[];
   logs: LogEntry[];
   jobs: JobStatusItem[];
+  idCounters?: IdCounters;
 }
 
 export interface Cloud115IndexedFile {
@@ -437,6 +447,7 @@ export class CloudSubDatabase {
     const wordsReplaceText = this.getKv<string>('words_replace') || undefined;
     const jobs = this.getKv<JobStatusItem[]>('jobs') || undefined;
     const instantTasks = this.getKv<InstantIngestTask[]>('instant_tasks') || undefined;
+    const idCounters = this.getKv<IdCounters>('id_counters_v1') || undefined;
 
     const subRows = this.db.prepare('SELECT * FROM subs ORDER BY created_at DESC, id DESC').all() as Array<
       Record<string, unknown>
@@ -608,6 +619,7 @@ export class CloudSubDatabase {
       ingested,
       archiveLedger,
       instantTasks,
+      idCounters,
       offlineTasks,
       logs,
     };
@@ -664,6 +676,11 @@ export class CloudSubDatabase {
 
     const jobsJson = JSON.stringify(snapshot.jobs);
     consider('kv:jobs', jobsJson, () => setKvRaw('jobs', jobsJson));
+
+    if (snapshot.idCounters) {
+      const idCountersJson = JSON.stringify(snapshot.idCounters);
+      consider('kv:id_counters_v1', idCountersJson, () => setKvRaw('id_counters_v1', idCountersJson));
+    }
 
     const instantTasksSlice = (snapshot.instantTasks || []).slice(0, 120);
     const instantJson = JSON.stringify(instantTasksSlice);
@@ -803,13 +820,15 @@ export class CloudSubDatabase {
       });
     };
 
-    considerJsonTable('pending', snapshot.pending.slice(0, 300));
-    considerJsonTable('suspects', snapshot.suspects.slice(0, 200));
+    const pendingSlice = snapshot.pending.slice();
+    trimPendingItems(pendingSlice);
+    considerJsonTable('pending', pendingSlice);
+    considerJsonTable('suspects', snapshot.suspects.slice(0, 500));
     considerJsonTable('library', snapshot.library, true);
-    considerJsonTable('ingested', snapshot.ingested.slice(0, 500));
-    considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 500));
+    considerJsonTable('ingested', snapshot.ingested.slice(0, 5000));
+    considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 5000));
 
-    const offlineSlice = (snapshot.offlineTasks || []).slice(0, 300);
+    const offlineSlice = (snapshot.offlineTasks || []).slice(0, 1000);
     const offlineEncoded = offlineSlice.map((row) => ({
       id: row.id,
       infoHash: String(row.info_hash || '').toLowerCase(),
@@ -1064,12 +1083,20 @@ export class CloudSubDatabase {
       this.db.exec('BEGIN IMMEDIATE');
       try {
         const delFile = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
-        const delFolderFiles = this.db.prepare('DELETE FROM cloud115_files WHERE cid = ?');
-        const delFolder = this.db.prepare('DELETE FROM cloud115_folders WHERE cid = ?');
+        const getCid = this.db.prepare('SELECT cid FROM cloud115_files WHERE fid = ?');
+        const affectedCids = new Set<string>();
         for (const fid of clean) {
+          const row = getCid.get(fid) as { cid?: string } | undefined;
+          if (row?.cid) affectedCids.add(String(row.cid));
           delFile.run(fid);
-          delFolderFiles.run(fid);
-          delFolder.run(fid);
+        }
+        const cids = [...affectedCids];
+        if (cids.length > 0) {
+          this.db.prepare(`
+            UPDATE cloud115_folders
+            SET item_count = (SELECT COUNT(*) FROM cloud115_files f WHERE f.cid = cloud115_folders.cid)
+            WHERE cid IN (${cids.map(() => '?').join(',')})
+          `).run(...cids);
         }
         this.db.exec('COMMIT');
       } catch (err) {
@@ -1157,19 +1184,36 @@ export class CloudSubDatabase {
     try {
       this.db.exec('BEGIN IMMEDIATE');
       try {
+        const affectedCids = new Set<string>();
         if (cleanPcs.length > 0) {
+          const getCidByPc = this.db.prepare('SELECT cid FROM cloud115_files WHERE pick_code = ?');
           const delByPc = this.db.prepare('DELETE FROM cloud115_files WHERE pick_code = ?');
           for (const pc of cleanPcs) {
+            const rows = getCidByPc.all(pc) as Array<{ cid?: string }>;
+            for (const row of rows) {
+              if (row.cid) affectedCids.add(String(row.cid));
+            }
             const r = delByPc.run(pc);
             deleted += Number(r.changes || 0);
           }
         }
         if (cleanFids.length > 0) {
+          const getCidByFid = this.db.prepare('SELECT cid FROM cloud115_files WHERE fid = ?');
           const delByFid = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
           for (const fid of cleanFids) {
+            const row = getCidByFid.get(fid) as { cid?: string } | undefined;
+            if (row?.cid) affectedCids.add(String(row.cid));
             const r = delByFid.run(fid);
             deleted += Number(r.changes || 0);
           }
+        }
+        const cids = [...affectedCids];
+        if (cids.length > 0) {
+          this.db.prepare(`
+            UPDATE cloud115_folders
+            SET item_count = (SELECT COUNT(*) FROM cloud115_files f WHERE f.cid = cloud115_folders.cid)
+            WHERE cid IN (${cids.map(() => '?').join(',')})
+          `).run(...cids);
         }
         this.db.exec('COMMIT');
       } catch (err) {

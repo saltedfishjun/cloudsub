@@ -395,6 +395,7 @@ export function registerSubscriptionRoutes(app: Express, deps: BaseRouteDeps): v
       return;
     }
     const [removed] = store.subs.splice(idx, 1);
+    store.markOrphanedReferences(removed.id);
     store.clearSubscriptionSuspect(removed.id, false);
     store.addLog('INFO', '删除订阅', `已移除订阅《${removed.official || removed.title}》(#${removed.id})`);
     store.persist();
