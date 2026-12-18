@@ -537,6 +537,8 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
           return { ok: false, restoredSubs: 0, msg: '订阅数量超过上限（最多 500 条）' };
         }
         const sanitizedSubs: Subscription[] = [];
+        const usedIds = new Set<number>();
+        let maxSeen = 0;
         for (const rawSub of payload.subs) {
           if (!rawSub || typeof rawSub !== 'object') continue;
           const s = rawSub as Record<string, unknown>;
@@ -559,8 +561,16 @@ export function applyBackupAuditMethods(Target: typeof CloudSubStore): void {
               ? (s.category_override as MediaCategory | '')
               : '';
 
+          const candidateId = Number(s.id);
+          const id =
+            Number.isSafeInteger(candidateId) && candidateId > 0 && !usedIds.has(candidateId)
+              ? candidateId
+              : maxSeen + 1;
+          usedIds.add(id);
+          maxSeen = Math.max(maxSeen, id);
+
           sanitizedSubs.push({
-            id: Number(s.id) || sanitizedSubs.length + 1,
+            id,
             tmdb_id: tmdbId,
             media_type: mediaType,
             title,

@@ -15063,6 +15063,68 @@ test('FX-29c: missing 115 folder invalidates its index, but cookie expiry does n
     reset115RateLimitState();
   }
 });
+
+test('FX-30a: restore registers its 16mb JSON parser before the global 256kb parser', () => {
+  const source = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  const statements =
+    source.match(/^[\t ]*app\.use\((?:'\/api\/[^']+', )?express\.json\(\{ limit: '[^']+' \}\)\);$/gm) || [];
+  assert.equal(statements.length, 3, 'The server JSON parser registration extraction must stay aligned with server.ts');
+
+  const registrations: unknown[][] = [];
+  const fakeApp = { use: (...args: unknown[]) => registrations.push(args) };
+  const fakeExpress = { json: (opts: { limit: string }) => ({ parser: 'json', limit: opts.limit }) };
+  new Function('app', 'express', statements.join('\n'))(fakeApp, fakeExpress);
+
+  const restoreIndex = registrations.findIndex((args) => args[0] === '/api/system/backup/restore');
+  const globalIndex = registrations.findIndex(
+    (args) => args.length === 1 && (args[0] as { limit?: string })?.limit === '256kb'
+  );
+  assert.ok(restoreIndex >= 0, 'Restore path must have a dedicated JSON parser');
+  assert.equal((registrations[restoreIndex][1] as { limit?: string }).limit, '16mb');
+  assert.ok(globalIndex >= 0, 'Global 256kb JSON parser must remain registered');
+  assert.ok(restoreIndex < globalIndex, 'Restore 16mb parser must run before the global 256kb parser');
+});
+
+test('FX-30b: restoreBackup de-duplicates subscription IDs while preserving legal first occurrences', () => {
+  const origDbEnv = process.env.CLOUDSUB_DB;
+  const origCleanEnv = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx30b-'));
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx30b.db');
+    process.env.CLOUDSUB_CLEAN_START = '1';
+    st = new CloudSubStore();
+    const restored = st.restoreBackup({
+      version: 1,
+      cfg: {},
+      subs: [
+        { id: 11, tmdb_id: 101, title: '十一', media_type: 'tv' },
+        { id: 11, tmdb_id: 102, title: '十一重复', media_type: 'tv' },
+        { id: 4, tmdb_id: 103, title: '四', media_type: 'movie' },
+        { id: 4, tmdb_id: 104, title: '四重复', media_type: 'movie' },
+        { id: 9, tmdb_id: 105, title: '九', media_type: 'tv' },
+      ],
+    });
+    assert.equal(restored.ok, true, restored.msg);
+    assert.equal(restored.restoredSubs, 5);
+    assert.deepEqual(st.subs.map((s) => s.id), [11, 12, 4, 13, 9]);
+    assert.equal(new Set(st.subs.map((s) => s.id)).size, 5, 'Restored subscription IDs must be unique');
+    assert.equal(st.subs.find((s) => s.tmdb_id === 101)?.id, 11);
+    assert.equal(st.subs.find((s) => s.tmdb_id === 103)?.id, 4);
+    assert.equal(st.subs.find((s) => s.tmdb_id === 105)?.id, 9);
+  } finally {
+    st?.db.close();
+    if (origDbEnv === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = origDbEnv;
+    if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
 (async () => {
   let passed = 0;
   let failed = 0;

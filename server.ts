@@ -36,6 +36,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+const spaPrecompressedStatic = createPrecompressedStaticMiddleware(path.resolve(__dirname, 'dist'), { maxAgeSec: 0 });
 
 async function startServer() {
   const app = express();
@@ -43,6 +44,7 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(createExpressCompressionMiddleware());
   app.use('/api/emby/covers/upload', express.json({ limit: '10mb' }));
+  app.use('/api/system/backup/restore', express.json({ limit: '16mb' }));
   app.use(express.json({ limit: '256kb' }));
 
   app.use((_req, res, next) => {
@@ -137,10 +139,9 @@ async function startServer() {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
         // Serve pre-compressed index.html if available (0 CPU)
-        const pre = createPrecompressedStaticMiddleware(distDir, { maxAgeSec: 0 });
         const origUrl = req.url;
         req.url = '/index.html';
-        pre(req, res, () => {
+        spaPrecompressedStatic(req, res, () => {
           req.url = origUrl;
           res.setHeader('Cache-Control', 'no-cache');
           res.sendFile(indexHtml);
