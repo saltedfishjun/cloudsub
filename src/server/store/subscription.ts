@@ -1647,6 +1647,7 @@ export function applySubscriptionMethods(Target: typeof CloudSubStore): void {
         const idx = this.subs.findIndex((s) => s.id === sub.id);
         if (idx >= 0) {
           this.subs.splice(idx, 1);
+          this.markOrphanedReferences(sub.id);
           this.addLog(
             'INFO',
             '完结自动移除',

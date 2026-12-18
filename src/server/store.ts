@@ -39,7 +39,7 @@ import type {
 } from '../types/cloudsub.ts';
 import { ROUND5_CONFIG_DEFAULTS, ROUND6_CONFIG_DEFAULTS } from '../types/cloudsub.ts';
 import type { DiscoveredLocalStrmShow } from './strmNfoScraper.ts';
-import { CloudSubDatabase } from './db.ts';
+import { CloudSubDatabase, type IdCounters } from './db.ts';
 import type { FunctionalAuditManager } from './functionalAudit.ts';
 import type { StandaloneSessionRecord } from './embyStandalone.ts';
 import {
@@ -1834,7 +1834,7 @@ export class CloudSubStore {
           }
         }
       }
-      this.syncSequenceCounters();
+      this.syncSequenceCounters(snap.idCounters);
       const activeSubIdsOnBoot = new Set(
         this.subs.filter((s) => s.status === 'active').map((s) => s.id)
       );
@@ -1950,14 +1950,14 @@ export class CloudSubStore {
     );
   }
 
-  protected syncSequenceCounters(): void {
+  protected syncSequenceCounters(persisted?: IdCounters | null): void {
     const maxId = (arr: Array<{ id: number }>, base: number) =>
       arr.reduce((m, x) => (x.id > m ? x.id : m), base);
-    this.nextSubId = maxId(this.subs, 10);
-    this.nextFoundId = maxId(this.found, 100);
-    this.nextLogId = maxId(this.logs, 200);
-    this.nextLedgerId = maxId(this.archiveLedger, 30);
-    this.nextIngestId = maxId(this.ingested, 40);
+    this.nextSubId = Math.max(this.nextSubId, persisted?.sub || 0, maxId(this.subs, 10));
+    this.nextFoundId = Math.max(this.nextFoundId, persisted?.found || 0, maxId(this.found, 100));
+    this.nextLogId = Math.max(this.nextLogId, persisted?.log || 0, maxId(this.logs, 200));
+    this.nextLedgerId = Math.max(this.nextLedgerId, persisted?.ledger || 0, maxId(this.archiveLedger, 30));
+    this.nextIngestId = Math.max(this.nextIngestId, persisted?.ingest || 0, maxId(this.ingested, 40));
     this.nextPendingId = maxId(this.pending, 20);
     this.nextInstantId = maxId(this.instantTasks, 0);
     this.nextOfflineTaskId = maxId(this.offlineTasks, 0);
@@ -2020,6 +2020,13 @@ export class CloudSubStore {
         offlineTasks: this.offlineTasks,
         logs: this.logs,
         jobs: this.jobs.map(({ running: _running, running_since: _runningSince, ...persisted }) => persisted),
+        idCounters: {
+          sub: this.nextSubId,
+          found: this.nextFoundId,
+          ledger: this.nextLedgerId,
+          ingest: this.nextIngestId,
+          log: this.nextLogId,
+        },
       });
       this.persistFlushCount += 1;
     } catch (err) {

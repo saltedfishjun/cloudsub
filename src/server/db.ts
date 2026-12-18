@@ -21,6 +21,15 @@ import type {
   SubscriptionQualityCeiling,
   SuspectItem,
 } from '../types/cloudsub.ts';
+import { trimPendingItems } from './store/helpers.ts';
+
+export interface IdCounters {
+  sub: number;
+  found: number;
+  ledger: number;
+  ingest: number;
+  log: number;
+}
 
 export interface PersistedSnapshot {
   cfg: Record<string, unknown>;
@@ -37,6 +46,7 @@ export interface PersistedSnapshot {
   offlineTasks?: OfflineDownloadTask[];
   logs: LogEntry[];
   jobs: JobStatusItem[];
+  idCounters?: IdCounters;
 }
 
 export interface Cloud115IndexedFile {
@@ -437,6 +447,7 @@ export class CloudSubDatabase {
     const wordsReplaceText = this.getKv<string>('words_replace') || undefined;
     const jobs = this.getKv<JobStatusItem[]>('jobs') || undefined;
     const instantTasks = this.getKv<InstantIngestTask[]>('instant_tasks') || undefined;
+    const idCounters = this.getKv<IdCounters>('id_counters_v1') || undefined;
 
     const subRows = this.db.prepare('SELECT * FROM subs ORDER BY created_at DESC, id DESC').all() as Array<
       Record<string, unknown>
@@ -608,6 +619,7 @@ export class CloudSubDatabase {
       ingested,
       archiveLedger,
       instantTasks,
+      idCounters,
       offlineTasks,
       logs,
     };
@@ -664,6 +676,11 @@ export class CloudSubDatabase {
 
     const jobsJson = JSON.stringify(snapshot.jobs);
     consider('kv:jobs', jobsJson, () => setKvRaw('jobs', jobsJson));
+
+    if (snapshot.idCounters) {
+      const idCountersJson = JSON.stringify(snapshot.idCounters);
+      consider('kv:id_counters_v1', idCountersJson, () => setKvRaw('id_counters_v1', idCountersJson));
+    }
 
     const instantTasksSlice = (snapshot.instantTasks || []).slice(0, 120);
     const instantJson = JSON.stringify(instantTasksSlice);
@@ -803,13 +820,15 @@ export class CloudSubDatabase {
       });
     };
 
-    considerJsonTable('pending', snapshot.pending.slice(0, 300));
-    considerJsonTable('suspects', snapshot.suspects.slice(0, 200));
+    const pendingSlice = snapshot.pending.slice();
+    trimPendingItems(pendingSlice);
+    considerJsonTable('pending', pendingSlice);
+    considerJsonTable('suspects', snapshot.suspects.slice(0, 500));
     considerJsonTable('library', snapshot.library, true);
-    considerJsonTable('ingested', snapshot.ingested.slice(0, 500));
-    considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 500));
+    considerJsonTable('ingested', snapshot.ingested.slice(0, 5000));
+    considerJsonTable('archive_ledger', snapshot.archiveLedger.slice(0, 5000));
 
-    const offlineSlice = (snapshot.offlineTasks || []).slice(0, 300);
+    const offlineSlice = (snapshot.offlineTasks || []).slice(0, 1000);
     const offlineEncoded = offlineSlice.map((row) => ({
       id: row.id,
       infoHash: String(row.info_hash || '').toLowerCase(),

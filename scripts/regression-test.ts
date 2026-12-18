@@ -139,6 +139,7 @@ import {
   selectOfflineTorrentFilesForSubscription,
 } from '../src/server/drivers.ts';
 import { reconcileOfflineTaskWithRemote } from '../src/server/store/transfer.ts';
+import { trimPendingItems } from '../src/server/store/helpers.ts';
 import { findDuplicatePendingForCandidate } from '../src/server/store/subscriptionPoll.ts';
 import { copyTextToClipboard } from '../src/lib/clipboard.ts';
 import { matchStandaloneVideoSubtitles } from '../src/server/embyStandalone.ts';
@@ -243,6 +244,54 @@ const DEFAULT_CATEGORY_DIRS: CategoryDirConfig = {
   anime: '动漫',
   documentary: '纪录片',
 };
+
+function makeBatchPending(
+  id: number,
+  subId: number | null,
+  state: PendingItem['state'] = 'done'
+): PendingItem {
+  return {
+    id,
+    sub_id: subId,
+    tmdb_id: 930000 + id,
+    media_type: 'tv',
+    title: `批1+2 待确认 ${id}`,
+    year: '2026',
+    poster: '',
+    cloud: '115',
+    source: 'pansou',
+    url: `https://115.com/s/batch${id}`,
+    pw: '',
+    note: `batch pending ${id}`,
+    score: 0.8,
+    reason: 'batch regression',
+    ai_verdict: 'batch regression',
+    state,
+    created_at: 1700000000 + id,
+  };
+}
+
+function makeBatchOffline(id: number, subId: number): OfflineDownloadTask {
+  const infoHash = id.toString(16).padStart(40, '0');
+  return {
+    id,
+    sub_id: subId,
+    tmdb_id: 940000 + id,
+    media_type: 'tv',
+    sub_title: `批1+2 离线 ${id}`,
+    source: 'mikan',
+    magnet: `magnet:?xt=urn:btih:${infoHash}`,
+    info_hash: infoHash,
+    note: `batch offline ${id}`,
+    target_cid: 'batch-target',
+    status: 'archived',
+    percent: 100,
+    msg: 'batch regression',
+    created_at: 1700000000 + id,
+    updated_at: 1700000000 + id,
+    last_checked_at: 0,
+  };
+}
 
 function makeOnePieceSub(overrides: Partial<Subscription> = {}): Subscription {
   return {
@@ -15118,6 +15167,396 @@ test('FX-30b: restoreBackup de-duplicates subscription IDs while preserving lega
     else process.env.CLOUDSUB_DB = origDbEnv;
     if (origCleanEnv === undefined) delete process.env.CLOUDSUB_CLEAN_START;
     else process.env.CLOUDSUB_CLEAN_START = origCleanEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-31a: manual subscription deletion marks only matching pending/offline references orphaned', async () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx31a-'));
+  let st: CloudSubStore | null = null;
+  let stReload: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx31a.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    const target = st.addSubscription({ tmdb_id: 931001, media_type: 'tv', title: '手动删除目标', year: '2026' });
+    const other = st.addSubscription({ tmdb_id: 931002, media_type: 'tv', title: '手动删除保留', year: '2026' });
+    st.pending = [makeBatchPending(1, target.id, 'done'), makeBatchPending(2, other.id, 'wait')];
+    st.offlineTasks = [makeBatchOffline(1, target.id), makeBatchOffline(2, other.id)];
+
+    type RouteHandler = (req: any, res: any) => any;
+    const postHandlers = new Map<string, RouteHandler>();
+    const fakeApp: any = {
+      get: () => {},
+      post: (route: string, handler: RouteHandler) => postHandlers.set(route, handler),
+    };
+    registerSubscriptionRoutes(fakeApp, { store: st } as any);
+    const handler = postHandlers.get('/api/subscriptions/delete');
+    assert.ok(handler, 'Manual subscription deletion route must be registered');
+    let statusCode = 200;
+    let responseBody: any = null;
+    const before = Math.floor(Date.now() / 1000);
+    await handler(
+      { body: { id: target.id } },
+      {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(payload: any) {
+          responseBody = payload;
+          return this;
+        },
+      }
+    );
+    const after = Math.floor(Date.now() / 1000);
+    assert.equal(statusCode, 200);
+    assert.equal(responseBody?.ok, true);
+    assert.equal(st.subs.some((s) => s.id === target.id), false);
+    const targetPending = st.pending.find((p) => p.sub_id === target.id);
+    const otherPending = st.pending.find((p) => p.sub_id === other.id);
+    const targetOffline = st.offlineTasks.find((t) => t.sub_id === target.id);
+    const otherOffline = st.offlineTasks.find((t) => t.sub_id === other.id);
+    assert.equal(targetPending?.orphaned, true);
+    assert.ok((targetPending?.orphaned_at || 0) >= before && (targetPending?.orphaned_at || 0) <= after);
+    assert.equal(targetOffline?.orphaned, true);
+    assert.equal(targetOffline?.orphaned_at, targetPending?.orphaned_at);
+    assert.equal(otherPending?.orphaned, undefined);
+    assert.equal(otherPending?.orphaned_at, undefined);
+    assert.equal(otherOffline?.orphaned, undefined);
+    assert.equal(otherOffline?.orphaned_at, undefined);
+
+    st.persist({ immediate: true });
+    st.db.close();
+    st = null;
+    stReload = new CloudSubStore();
+    assert.equal(stReload.pending.find((p) => p.sub_id === target.id)?.orphaned, true);
+    assert.equal(stReload.offlineTasks.find((t) => t.sub_id === target.id)?.orphaned, true);
+    assert.equal(stReload.pending.find((p) => p.sub_id === other.id)?.orphaned, undefined);
+    assert.equal(stReload.offlineTasks.find((t) => t.sub_id === other.id)?.orphaned, undefined);
+  } finally {
+    if (st) st.db.close();
+    if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("FX-31b: done_action='remove' marks only matching pending/offline references orphaned", () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx31b-'));
+  let st: CloudSubStore | null = null;
+  let stReload: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx31b.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.cfg.done_action = 'remove';
+    const target = st.addSubscription({ tmdb_id: 931101, media_type: 'movie', title: '完结移除目标', year: '2026' });
+    target.have_eps = 1;
+    target.total_eps = 1;
+    target.missing_eps = 0;
+    target.status = 'active';
+    target.tmdb_status = 'Ended';
+    const other = st.addSubscription({ tmdb_id: 931102, media_type: 'tv', title: '完结移除保留', year: '2026' });
+    st.pending = [makeBatchPending(11, target.id, 'wait'), makeBatchPending(12, other.id, 'ignored')];
+    st.offlineTasks = [makeBatchOffline(11, target.id), makeBatchOffline(12, other.id)];
+
+    const result = st.applyCompletionPolicy(target);
+    assert.equal(result.removed, true);
+    assert.equal(st.subs.some((s) => s.id === target.id), false);
+    assert.equal(st.subs.some((s) => s.id === other.id), true);
+    assert.equal(st.pending.find((p) => p.sub_id === target.id)?.orphaned, true);
+    assert.ok((st.pending.find((p) => p.sub_id === target.id)?.orphaned_at || 0) > 0);
+    assert.equal(st.offlineTasks.find((t) => t.sub_id === target.id)?.orphaned, true);
+    assert.ok((st.offlineTasks.find((t) => t.sub_id === target.id)?.orphaned_at || 0) > 0);
+    assert.equal(st.pending.find((p) => p.sub_id === other.id)?.orphaned, undefined);
+    assert.equal(st.offlineTasks.find((t) => t.sub_id === other.id)?.orphaned, undefined);
+
+    st.persist({ immediate: true });
+    st.db.close();
+    st = null;
+    stReload = new CloudSubStore();
+    assert.equal(stReload.pending.find((p) => p.sub_id === target.id)?.orphaned, true);
+    assert.equal(stReload.offlineTasks.find((t) => t.sub_id === target.id)?.orphaned, true);
+    assert.equal(stReload.pending.find((p) => p.sub_id === other.id)?.orphaned, undefined);
+    assert.equal(stReload.offlineTasks.find((t) => t.sub_id === other.id)?.orphaned, undefined);
+  } finally {
+    if (st) st.db.close();
+    if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-31c: persisted subscription counter never reuses the deleted maximum ID after reload', () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx31c-'));
+  const counterKeys = ['sub', 'found', 'ledger', 'ingest', 'log'] as const;
+  type CounterKey = (typeof counterKeys)[number];
+  let st: CloudSubStore | null = null;
+  let stReload: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx31c.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    const created = st.addSubscription({ tmdb_id: 931201, media_type: 'tv', title: '计数器目标', year: '2026' });
+    const deletedId = created.id;
+    st.subs.splice(st.subs.findIndex((s) => s.id === deletedId), 1);
+    st.persist({ immediate: true });
+    const countersBefore = st.db.getKv<Record<CounterKey, number>>('id_counters_v1');
+    assert.ok(countersBefore, 'id_counters_v1 must be written on flush');
+    assert.equal(countersBefore.sub, deletedId);
+    for (const key of counterKeys) assert.ok(Number.isFinite(countersBefore[key]), `${key} counter must be numeric`);
+    st.db.close();
+    st = null;
+
+    stReload = new CloudSubStore();
+    assert.equal(stReload.subs.length, 0, 'The deleted maximum-ID subscription must stay deleted');
+    const recreated = stReload.addSubscription({ tmdb_id: 931202, media_type: 'tv', title: '计数器新建', year: '2026' });
+    assert.ok(recreated.id > deletedId, `Expected ID > ${deletedId}, got ${recreated.id}`);
+    stReload.persist({ immediate: true });
+    const countersAfter = stReload.db.getKv<Record<CounterKey, number>>('id_counters_v1');
+    assert.ok(countersAfter);
+    assert.equal(countersAfter.sub, recreated.id);
+    for (const key of counterKeys) {
+      assert.ok(countersAfter[key] >= countersBefore[key], `${key} counter must remain monotonic`);
+    }
+  } finally {
+    if (st) st.db.close();
+    if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-32a: ingested and ledger append 5001st row with matching 5000-row memory/disk caps', () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx32a-'));
+  let st: CloudSubStore | null = null;
+  let stReload: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx32a.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.ingested = Array.from({ length: 5000 }, (_, index) => {
+      const id = 5000 - index;
+      return {
+        id,
+        tmdb_id: 932000,
+        title: '保留上限剧集',
+        media_type: 'tv' as const,
+        category: '动漫' as const,
+        sub_category: '日韩',
+        archive_path: '/media/anime/batch',
+        quality: '1080P',
+        episode_label: `S01E${String(id).padStart(2, '0')}`,
+        emby_refresh_status: '等待下次扫描' as const,
+        ts: 1700000000 + id,
+      };
+    });
+    st.archiveLedger = Array.from({ length: 5000 }, (_, index) => {
+      const id = 5000 - index;
+      return {
+        id,
+        sub_id: 0,
+        sub_title: '保留上限剧集',
+        original_name: `batch-${id}.mkv`,
+        renamed_name: `S01E${String(id).padStart(2, '0')}.mkv`,
+        category: '动漫' as const,
+        sub_category: '日韩',
+        archive_path: '/media/anime/batch',
+        special_routed: false,
+        emby_refreshed: false,
+        ts: 1700000000 + id,
+      };
+    });
+    (st as any).syncSequenceCounters();
+    st.recordTransfer({
+      subId: 0,
+      subTitle: '保留上限剧集',
+      cloud: '115',
+      source: 'pansou',
+      url: 'https://115.com/s/fx32a',
+      pw: '',
+      note: '保留上限剧集 S01E01 1080P',
+      score: 0.9,
+      tmdbIdOverride: 932000,
+      mediaTypeOverride: 'tv',
+      actualArchivePath: '/media/anime/batch',
+      actualRenamedName: 'S01E01.mkv',
+    });
+    assert.equal(st.ingested.length, 5000);
+    assert.equal(st.archiveLedger.length, 5000);
+    assert.equal(st.ingested[0].id, 5001);
+    assert.equal(st.archiveLedger[0].id, 5001);
+    assert.equal(st.ingested.at(-1)?.id, 2, 'Oldest ingested row must be evicted');
+    assert.equal(st.archiveLedger.at(-1)?.id, 2, 'Oldest ledger row must be evicted');
+    st.persist({ immediate: true });
+    st.db.close();
+    st = null;
+
+    stReload = new CloudSubStore();
+    assert.equal(stReload.ingested.length, 5000);
+    assert.equal(stReload.archiveLedger.length, 5000);
+    assert.equal(stReload.ingested[0].id, 5001);
+    assert.equal(stReload.archiveLedger[0].id, 5001);
+    assert.equal(stReload.ingested.at(-1)?.id, 2);
+    assert.equal(stReload.archiveLedger.at(-1)?.id, 2);
+  } finally {
+    if (st) st.db.close();
+    if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-32b: pending keeps every wait/approved row and trims oldest history consistently across reload', () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx32b-'));
+  let st: CloudSubStore | null = null;
+  let stReload: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx32b.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.pending = [];
+    for (let id = 1; id <= 2001; id += 1) {
+      st.pending.unshift(makeBatchPending(id, 1, 'done'));
+      trimPendingItems(st.pending);
+    }
+    for (let id = 3001; id <= 3005; id += 1) {
+      st.pending.unshift(makeBatchPending(id, 1, 'wait'));
+      trimPendingItems(st.pending);
+    }
+    const waitIds = st.pending.filter((p) => p.state === 'wait').map((p) => p.id);
+    const history = st.pending.filter((p) => p.state !== 'wait' && p.state !== ('approved' as any));
+    assert.equal(st.pending.length, 2000);
+    assert.deepEqual(waitIds.sort((a, b) => a - b), [3001, 3002, 3003, 3004, 3005]);
+    assert.equal(history.length, 1995);
+    assert.equal(Math.min(...history.map((p) => p.id)), 7, 'Six oldest historical rows must be removed');
+    assert.deepEqual(st.pending.slice(0, 5).map((p) => p.id), [3005, 3004, 3003, 3002, 3001]);
+
+    const activeOnly = Array.from({ length: 2005 }, (_, index) => ({
+      state: index % 2 === 0 ? 'approved' : 'wait',
+    }));
+    trimPendingItems(activeOnly);
+    assert.equal(activeOnly.length, 2005, 'Active-only queues must remain intact even above 2000');
+
+    st.persist({ immediate: true });
+    st.db.close();
+    st = null;
+    stReload = new CloudSubStore();
+    assert.equal(stReload.pending.length, 2000);
+    assert.equal(stReload.pending.filter((p) => p.state === 'wait').length, 5);
+    assert.deepEqual(
+      stReload.pending.filter((p) => p.state === 'wait').map((p) => p.id).sort((a, b) => a - b),
+      [3001, 3002, 3003, 3004, 3005]
+    );
+    assert.equal(stReload.pending.filter((p) => p.state === 'done').length, 1995);
+    assert.equal(Math.min(...stReload.pending.filter((p) => p.state === 'done').map((p) => p.id)), 7);
+  } finally {
+    if (st) st.db.close();
+    if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-32c: offline task 1001st append has matching 1000-row memory/disk caps', async () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx32c-'));
+  let st: CloudSubStore | null = null;
+  let stReload: CloudSubStore | null = null;
+  let addCalls = 0;
+  const newHash = 'f'.repeat(40);
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx32c.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    reset115RateLimitState();
+    st = new CloudSubStore();
+    st.offlineTasks = Array.from({ length: 1000 }, (_, index) => makeBatchOffline(1000 - index, 0));
+    (st as any).syncSequenceCounters();
+    st.cfg.cdir_cid = 'batch-target';
+    st.secrets.cookie115 = 'UID=' + 'fx32c_A1_1; CID=fx32c; SEID=fx32c';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (raw.includes('ct=offline&ac=space')) {
+        return new Response(JSON.stringify({ state: true, sign: 'fx32c', time: 1700000100, uid: 'fx32c' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (raw.includes('ac=add_task_url')) {
+        addCalls += 1;
+        return new Response(JSON.stringify({ state: true, info_hash: newHash, name: 'FX-32c offline' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected FX-32c network call: ${raw}`);
+    }) as typeof fetch;
+
+    const result = await st.executeTransferReal({
+      subId: 0,
+      tmdbId: 932100,
+      mediaType: 'tv',
+      subTitle: '离线上限剧集',
+      cloud: '115',
+      source: 'mikan',
+      url: `magnet:?xt=urn:btih:${newHash}`,
+      pw: '',
+      note: '离线上限剧集 S01E01 1080P',
+      score: 0.9,
+    });
+    assert.equal(result.ok, true, result.msg);
+    assert.equal(result.offlineQueued, true);
+    assert.equal(addCalls, 1);
+    assert.equal(st.offlineTasks.length, 1000);
+    assert.equal(st.offlineTasks[0].id, 1001);
+    assert.equal(st.offlineTasks[0].info_hash, newHash);
+    assert.equal(st.offlineTasks.at(-1)?.id, 2, 'Oldest offline task must be evicted');
+    st.persist({ immediate: true });
+    st.db.close();
+    st = null;
+
+    stReload = new CloudSubStore();
+    assert.equal(stReload.offlineTasks.length, 1000);
+    assert.equal(stReload.offlineTasks.some((t) => t.info_hash === newHash), true);
+    assert.equal(stReload.offlineTasks.some((t) => t.id === 1), false);
+    assert.equal(stReload.offlineTasks.some((t) => t.id === 2), true);
+  } finally {
+    globalThis.fetch = origFetch;
+    reset115RateLimitState();
+    if (st) st.db.close();
+    if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

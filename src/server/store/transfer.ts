@@ -44,7 +44,7 @@ import {
 import { aliShareRapidTransferTo115Real } from '../rapid115.ts';
 import { summarizeArchivedEpisodes } from '../wecom.ts';
 import type { CloudSubStore } from '../store.ts';
-import { mountPrototypeMethods, nowSec } from './helpers.ts';
+import { mountPrototypeMethods, nowSec, trimPendingItems } from './helpers.ts';
 
 export interface TransferStoreMethods {
   recordTransfer(params: {
@@ -415,6 +415,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         emby_refreshed: this.cfg.emby_auto_refresh,
         ts: t,
       });
+      if (this.archiveLedger.length > 5000) this.archiveLedger.length = 5000;
 
       // Upsert Emby Media Library inventory
       const qualityLabel = evalRes.tag_string ? evalRes.tag_string.split('.').slice(0, 3).join(' · ') : '4K · HEVC';
@@ -507,6 +508,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
         emby_refresh_status: refreshStatus,
         ts: t,
       });
+      if (this.ingested.length > 5000) this.ingested.length = 5000;
 
       this.addLog('INFO', '自动归档入库', `[#${sub?.id ?? params.subId} ${params.subTitle}] ${msg}`);
       this.persist();
@@ -856,7 +858,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
               : {}),
           };
           this.offlineTasks.unshift(task);
-          if (this.offlineTasks.length > 300) this.offlineTasks.length = 300;
+          if (this.offlineTasks.length > 1000) this.offlineTasks.length = 1000;
         }
 
         // Write a FoundRecord with transferred=false (async: do NOT inflate have_eps or write ingested yet!)
@@ -1592,6 +1594,7 @@ export function applyTransferMethods(Target: typeof CloudSubStore): void {
             ],
             created_at: nowSec(),
           });
+          trimPendingItems(this.pending);
         }
       }
 
