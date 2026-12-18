@@ -15113,6 +15113,47 @@ test('FX-29c: missing 115 folder invalidates its index, but cookie expiry does n
   }
 });
 
+test('FX-29d: delete115Real cleanup removes folder indexes without damaging file-id deletes', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx29d-'));
+  const db = new CloudSubDatabase(path.join(tmpDir, 'fx29d.db'));
+  try {
+    db.replaceCloud115FolderSnapshot(
+      'cid-a',
+      [
+        { fid: 'fid-a1', cid: 'cid-a', pickCode: 'pc-a1', name: 'a1.mkv', size: 1 },
+        { fid: 'fid-a2', cid: 'cid-a', pickCode: 'pc-a2', name: 'a2.mkv', size: 1 },
+      ],
+      'a'
+    );
+    db.replaceCloud115FolderSnapshot(
+      'cid-b',
+      [{ fid: 'fid-b1', cid: 'cid-b', pickCode: 'pc-b1', name: 'b1.mkv', size: 1 }],
+      'b'
+    );
+
+    // Mirror delete115Real's successful folder-delete index cleanup sequence.
+    db.deleteCloud115FilesByFids(['cid-a']);
+    db.invalidateCloud115Folder('cid-a');
+
+    assert.equal(db.getCloud115FolderSnapshot('cid-a'), null, 'Folder A and its child rows must be removed');
+    const folderB = db.getCloud115FolderSnapshot('cid-b');
+    assert.deepEqual(folderB?.items.map((f) => f.fid), ['fid-b1'], 'Folder B must remain intact');
+
+    // A file id cannot collide with a folder cid, so folder invalidation is a no-op here.
+    db.deleteCloud115FilesByFids(['fid-b1']);
+    db.invalidateCloud115Folder('fid-b1');
+
+    const remainingB = db.getCloud115FolderSnapshot('cid-b');
+    assert.ok(remainingB, 'Deleting a file must retain its parent folder row');
+    assert.deepEqual(remainingB.items, [], 'Only the requested file row must be removed');
+    assert.equal(db.getCloud115FolderSnapshot('cid-a'), null, 'Folder A must stay deleted');
+    assert.equal(db.listCloud115FoldersForAudit().find((f) => f.cid === 'cid-b')?.itemCount, 0);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('FX-30a: restore registers its 16mb JSON parser before the global 256kb parser', () => {
   const source = fs.readFileSync(path.resolve('server.ts'), 'utf8');
   const statements =

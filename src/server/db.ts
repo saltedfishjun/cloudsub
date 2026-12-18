@@ -1076,6 +1076,8 @@ export class CloudSubDatabase {
     }
   }
 
+  // Folder-level cleanup is handled by delete115Real via invalidateCloud115Folder;
+  // this method deletes file rows only.
   deleteCloud115FilesByFids(fids: string[]): void {
     const clean = [...new Set(fids.map((f) => String(f || '').trim()).filter(Boolean))];
     if (clean.length === 0) return;

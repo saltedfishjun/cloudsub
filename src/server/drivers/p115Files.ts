@@ -659,6 +659,11 @@ export async function delete115Real(
   }
   // Incrementally remove deleted fids (and deleted folder cids) from SQLite & memory caches
   cloud115IndexBackend?.deleteCloud115FilesByFids(fids);
+  // 115 unified ID space: an id is either a file or a folder, never both.
+  // invalidateCloud115Folder removes the folder row + its child file rows when the
+  // deleted id is a folder; it is a no-op for file ids. This restores folder-index
+  // cleanup that Fix1 (c8969ee) inadvertently removed from deleteCloud115FilesByFids.
+  for (const id of fids) cloud115IndexBackend?.invalidateCloud115Folder(String(id));
   const delSet = new Set(fids.map(String));
   for (const [k, cached] of folderFilesCache.entries()) {
     const cidPart = k.split(':').pop() || '';
