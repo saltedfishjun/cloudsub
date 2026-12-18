@@ -1083,12 +1083,19 @@ export class CloudSubDatabase {
       this.db.exec('BEGIN IMMEDIATE');
       try {
         const delFile = this.db.prepare('DELETE FROM cloud115_files WHERE fid = ?');
+        // 115 unified ID space: an id is either a file or a folder, never both. These
+        // cid-scoped statements are no-ops for file ids and clean up a folder and its
+        // children for folder ids. Intentional dual semantics (G3 misdiagnosis reverted).
+        const delFolderFiles = this.db.prepare('DELETE FROM cloud115_files WHERE cid = ?');
+        const delFolder = this.db.prepare('DELETE FROM cloud115_folders WHERE cid = ?');
         const getCid = this.db.prepare('SELECT cid FROM cloud115_files WHERE fid = ?');
         const affectedCids = new Set<string>();
         for (const fid of clean) {
           const row = getCid.get(fid) as { cid?: string } | undefined;
           if (row?.cid) affectedCids.add(String(row.cid));
           delFile.run(fid);
+          delFolderFiles.run(fid);
+          delFolder.run(fid);
         }
         const cids = [...affectedCids];
         if (cids.length > 0) {
