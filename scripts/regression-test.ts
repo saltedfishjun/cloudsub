@@ -15009,30 +15009,39 @@ test('FX-28: 115 selective BT offline download — file list mapping, missing/up
   }
 });
 
-test('FX-29a: deleteCloud115FilesByFids keeps a colliding folder cid and its files intact', () => {
+test('FX-29a: deleteCloud115FilesByFids handles folder and file ids in the unified 115 ID space', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx29a-'));
   const db = new CloudSubDatabase(path.join(tmpDir, 'fx29a.db'));
   try {
     db.replaceCloud115FolderSnapshot(
-      'cid-target',
-      [{ fid: 'fid-collision', cid: 'cid-target', pickCode: 'pc-target', name: 'delete.mkv', size: 1 }],
-      'target'
+      'cid-a',
+      [
+        { fid: 'fid-a1', cid: 'cid-a', pickCode: 'pc-a1', name: 'a1.mkv', size: 1 },
+        { fid: 'fid-a2', cid: 'cid-a', pickCode: 'pc-a2', name: 'a2.mkv', size: 2 },
+      ],
+      'a'
     );
     db.replaceCloud115FolderSnapshot(
-      'fid-collision',
-      [{ fid: 'fid-keep', cid: 'fid-collision', pickCode: 'pc-keep', name: 'keep.mkv', size: 2 }],
-      'keep'
+      'cid-b',
+      [
+        { fid: 'fid-b1', cid: 'cid-b', pickCode: 'pc-b1', name: 'b1.mkv', size: 1 },
+        { fid: 'fid-b2', cid: 'cid-b', pickCode: 'pc-b2', name: 'b2.mkv', size: 2 },
+      ],
+      'b'
     );
 
-    db.deleteCloud115FilesByFids(['fid-collision']);
+    db.deleteCloud115FilesByFids(['cid-a']);
 
-    assert.equal(db.getCloud115FolderSnapshot('cid-target')?.items.length, 0, 'Only the target file row must be deleted');
-    const collidingFolder = db.getCloud115FolderSnapshot('fid-collision');
-    assert.ok(collidingFolder, 'A folder whose cid equals the deleted fid must remain');
-    assert.deepEqual(collidingFolder.items.map((f) => f.fid), ['fid-keep'], 'Files in the colliding folder must remain');
-    const counts = new Map(db.listCloud115FoldersForAudit().map((f) => [f.cid, f.itemCount]));
-    assert.equal(counts.get('cid-target'), 0);
-    assert.equal(counts.get('fid-collision'), 1);
+    assert.equal(db.getCloud115FolderSnapshot('cid-a'), null, 'Folder A and all its child rows must be deleted');
+    const folderB = db.getCloud115FolderSnapshot('cid-b');
+    assert.deepEqual(folderB?.items.map((f) => f.fid), ['fid-b1', 'fid-b2'], 'Folder B must remain intact');
+
+    db.deleteCloud115FilesByFids(['fid-b1']);
+
+    const remainingB = db.getCloud115FolderSnapshot('cid-b');
+    assert.ok(remainingB, 'Deleting a file id must retain its parent folder row');
+    assert.deepEqual(remainingB.items.map((f) => f.fid), ['fid-b2'], 'Only the requested file row must be deleted');
+    assert.equal(db.listCloud115FoldersForAudit().find((f) => f.cid === 'cid-b')?.itemCount, 1);
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
