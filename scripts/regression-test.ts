@@ -215,6 +215,7 @@ import { convertSubtitleToWebVtt, decodeSubtitleBuffer } from '../src/server/sub
 import {
   ROUND5_CONFIG_DEFAULTS,
   type CategoryDirConfig,
+  type DiscoveredSeriesCandidate,
   type LibraryItem,
   type OfflineDownloadTask,
   type PendingItem,
@@ -15562,6 +15563,198 @@ test('FX-32c: offline task 1001st append has matching 1000-row memory/disk caps'
     reset115RateLimitState();
     if (st) st.db.close();
     if (stReload) stReload.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeFx33Candidate(overrides: Partial<DiscoveredSeriesCandidate> = {}): DiscoveredSeriesCandidate {
+  return {
+    rawFolderName: 'FX-33 discovered movie',
+    cleanedTitle: 'FX-33 discovered movie',
+    year: '2026',
+    mediaTypeGuess: 'movie',
+    fileCount: 1,
+    relationReason: 'FX-33 archived dedup regression',
+    sourceSubId: 0,
+    sourceSubTitle: 'FX-33 source series',
+    cloud: '115',
+    shareUrl: 'https://115.com/s/fx33',
+    sharePw: '',
+    fromStaging: true,
+    ...overrides,
+  };
+}
+
+function makeFx33LibraryItem(overrides: Partial<LibraryItem> = {}): LibraryItem {
+  return {
+    id: 'emby_fx33',
+    tmdb_id: 933301,
+    title: 'FX-33 archived movie',
+    year: '2026',
+    media_type: 'movie',
+    category: '电影',
+    sub_category: '动画电影',
+    poster: '',
+    library_path: '/电影/动画电影/FX-33 archived movie (2026)',
+    quality: '2160P',
+    have_eps: 1,
+    total_eps: 1,
+    special_eps: 0,
+    file_count: 1,
+    size_gb: 1,
+    emby_item_id: 'emby_fx33',
+    updated_at: 1700000000,
+    ...overrides,
+  };
+}
+
+test('FX-33a: discovered companion with exact archived TMDB ID is skipped without a subscription', async () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const origFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx33a-'));
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx33a.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.subs = [];
+    st.pending = [];
+    st.library = [makeFx33LibraryItem({ title: '已归档但不同的显示标题' })];
+    st.secrets.tmdb_api_key = 'mock_fx33_tmdb_key';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (raw.includes('api.themoviedb.org') && raw.includes('/search/')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 933301,
+                media_type: 'movie',
+                title: 'FX-33 archived movie',
+                original_title: 'FX-33 archived movie',
+                release_date: '2026-01-01',
+                genre_ids: [16],
+                original_language: 'en',
+                poster_path: '',
+                popularity: 75,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected FX-33a network call: ${raw}`);
+    }) as typeof fetch;
+
+    const added = await st.handleDiscoveredCompanionSeries([
+      makeFx33Candidate({ cleanedTitle: 'FX-33 archived movie', rawFolderName: 'FX-33 archived movie' }),
+    ]);
+    assert.equal(added, 0);
+    assert.equal(st.pending.length, 0);
+    assert.equal(st.logs.filter((log) => log.msg === '《FX-33 archived movie》已在库，跳过重复发现').length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (st) st.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-33b: unresolved companion exactly matching an archived manifest directory is skipped and log throttled', async () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx33b-'));
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx33b.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.subs = [];
+    st.pending = [];
+    st.secrets.tmdb_api_key = '';
+    st.cfg.strm_dir = path.join(tmpDir, 'strm');
+    st.library = [
+      makeFx33LibraryItem({
+        tmdb_id: 1653994,
+        title: '遮天剧场版：背棺战王腾',
+        library_path: '/电影/动画电影/Shrouding the Heavens The Imperial Path (2026)',
+      }),
+    ];
+    saveStrmManifest(st.cfg.strm_dir, {
+      '电影/动画电影/Shrouding the Heavens The Imperial Path (2026)/movie.strm': {
+        relPath: '电影/动画电影/Shrouding the Heavens The Imperial Path (2026)/movie.strm',
+        fid: 'fx33b-fid',
+        pickCode: 'fx33bPickCode',
+        fileName: 'movie.strm',
+        syncedAt: 1700000000,
+      },
+    });
+    const candidate = makeFx33Candidate({
+      cleanedTitle: 'Shrouding the Heavens The Imperial Path',
+      rawFolderName: 'Shrouding the Heavens The Imperial Path',
+    });
+
+    const added = await st.handleDiscoveredCompanionSeries([candidate, { ...candidate }]);
+    assert.equal(added, 0);
+    assert.equal(st.pending.length, 0);
+    assert.equal(
+      st.logs.filter(
+        (log) => log.msg === '《Shrouding the Heavens The Imperial Path》已在库，跳过重复发现'
+      ).length,
+      1,
+      'Same-title archived discoveries must emit at most one INFO log per handler run'
+    );
+  } finally {
+    if (st) st.db.close();
+    if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
+    else process.env.CLOUDSUB_DB = prevDb;
+    if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;
+    else process.env.CLOUDSUB_CLEAN_START = prevClean;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FX-33c: genuinely new companion without exact library or manifest match still enters pending', async () => {
+  const prevDb = process.env.CLOUDSUB_DB;
+  const prevClean = process.env.CLOUDSUB_CLEAN_START;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudsub-fx33c-'));
+  let st: CloudSubStore | null = null;
+  try {
+    process.env.CLOUDSUB_DB = path.join(tmpDir, 'fx33c.db');
+    process.env.CLOUDSUB_CLEAN_START = 'true';
+    st = new CloudSubStore();
+    st.subs = [];
+    st.pending = [];
+    st.secrets.tmdb_api_key = '';
+    st.cfg.strm_dir = path.join(tmpDir, 'strm');
+    st.library = [makeFx33LibraryItem({ title: 'Already Archived Other Movie' })];
+    saveStrmManifest(st.cfg.strm_dir, {
+      '电影/动画电影/Already Archived Other Movie (2025) {tmdb-933399}/movie.strm': {
+        relPath: '电影/动画电影/Already Archived Other Movie (2025) {tmdb-933399}/movie.strm',
+        fid: 'fx33c-fid',
+        pickCode: 'fx33cPickCode',
+        fileName: 'movie.strm',
+        syncedAt: 1700000000,
+      },
+    });
+
+    const added = await st.handleDiscoveredCompanionSeries([
+      makeFx33Candidate({ cleanedTitle: 'A Genuinely New Movie', rawFolderName: 'A Genuinely New Movie' }),
+    ]);
+    assert.equal(added, 1);
+    assert.equal(st.pending.length, 1);
+    assert.equal(st.pending[0].title, 'A Genuinely New Movie');
+    assert.equal(st.pending[0].sub_id, null);
+  } finally {
+    if (st) st.db.close();
     if (prevDb === undefined) delete process.env.CLOUDSUB_DB;
     else process.env.CLOUDSUB_DB = prevDb;
     if (prevClean === undefined) delete process.env.CLOUDSUB_CLEAN_START;

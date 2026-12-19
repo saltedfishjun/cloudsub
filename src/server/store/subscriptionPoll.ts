@@ -54,7 +54,7 @@ import {
   shouldRejectRemuxAboveCeiling,
 } from '../../lib/qualityProfile.ts';
 import { resolvePendingItemSource } from '../../lib/reviewSource.ts';
-import { computeSimpleQualityRank, listExistingLocalEpisodeRanks } from '../strm.ts';
+import { computeSimpleQualityRank, listExistingLocalEpisodeRanks, loadStrmManifest } from '../strm.ts';
 import type { CloudSubStore } from '../store.ts';
 import { mountPrototypeMethods, nowSec, trimPendingItems } from './helpers.ts';
 
@@ -189,6 +189,41 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         string,
         { status: 'ok' | 'dead' | 'unknown'; msg: string; checkedAt: number }
       >();
+      const archivedDiscoveryLoggedTitles = new Set<string>();
+      const archivedLibraryTitleNorms = new Set(
+        this.library.map((item) => normalizeText(item.title)).filter(Boolean)
+      );
+      const archivedManifestTitleNorms = new Set<string>();
+      if (this.cfg.strm_dir) {
+        const manifest = loadStrmManifest(this.cfg.strm_dir);
+        for (const [manifestKey, entry] of Object.entries(manifest)) {
+          const segments = String(entry.relPath || manifestKey).split('/').filter(Boolean);
+          segments.pop();
+          if (segments.length === 0) continue;
+          let showDir = segments[segments.length - 1];
+          if (/^Season\s+\d+$/i.test(showDir) && segments.length >= 2) {
+            showDir = segments[segments.length - 2];
+          }
+          const showTitle = showDir
+            .replace(/\s*\{tmdb-[^}]+\}\s*$/i, '')
+            .replace(/\s*\((?:19|20)\d{2}\)\s*$/, '')
+            .trim();
+          const normShowTitle = normalizeText(showTitle);
+          if (normShowTitle) archivedManifestTitleNorms.add(normShowTitle);
+        }
+      }
+      const ingestedSourceUrls = new Set<string>();
+      for (const row of this.ingested) {
+        // Current IngestedItem has no source URL; accept optional legacy/future fields when present.
+        const withSource = row as typeof row & {
+          url?: unknown;
+          source_url?: unknown;
+          share_url?: unknown;
+        };
+        for (const url of [withSource.url, withSource.source_url, withSource.share_url]) {
+          if (typeof url === 'string' && url) ingestedSourceUrls.add(url);
+        }
+      }
 
       const mergeStagedFilesIntoPending = (
         existing: PendingItem,
@@ -595,6 +630,31 @@ export function applySubscriptionPollMethods(Target: typeof CloudSubStore): void
         );
         if (existingPendingPost) {
           mergeStagedFilesIntoPending(existingPendingPost, cand.stagingFiles);
+          continue;
+        }
+
+        // Guard 4: an archived standalone movie need not have a subscription. Skip only on
+        // exact TMDB/media-type, normalized title/manifest directory, or source-URL equality.
+        const normArchivedResolved = normalizeText(resolvedTitle);
+        const alreadyArchived =
+          !matchedExistingSub &&
+          (Boolean(
+            resolvedTmdbId &&
+              this.library.some(
+                (item) => item.tmdb_id === resolvedTmdbId && item.media_type === resolvedMediaType
+              )
+          ) ||
+            Boolean(
+              normArchivedResolved &&
+                (archivedLibraryTitleNorms.has(normArchivedResolved) ||
+                  archivedManifestTitleNorms.has(normArchivedResolved))
+            ) ||
+            Boolean(cand.shareUrl && ingestedSourceUrls.has(cand.shareUrl)));
+        if (alreadyArchived) {
+          if (!archivedDiscoveryLoggedTitles.has(normArchivedResolved)) {
+            archivedDiscoveryLoggedTitles.add(normArchivedResolved);
+            this.addLog('INFO', '同系列发现', `《${resolvedTitle}》已在库，跳过重复发现`);
+          }
           continue;
         }
 
